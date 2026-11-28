@@ -4639,13 +4639,17 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                         std::rc::Rc<std::cell::Cell<bool>>,
                         std::rc::Rc<dyn Fn(#property_enum)>,
                     )>>>> = handlers.upgrade();
+                    // `active` is already cleared, so the handler can never run again. The list can
+                    // be borrowed right now when this cancel runs while it is being cleared (a
+                    // handler's drop releasing another subscription on the same owner); the entry
+                    // then goes away with the list instead.
                     if let Some(handlers) = upgraded_handlers {
-                        handlers
-                            .borrow_mut()
-                            .retain(|entry: &(
+                        if let Ok(mut handlers) = handlers.try_borrow_mut() {
+                            handlers.retain(|entry: &(
                                 std::rc::Rc<std::cell::Cell<bool>>,
                                 std::rc::Rc<dyn Fn(#property_enum)>,
                             )| !std::rc::Rc::ptr_eq(&entry.0, &active));
+                        }
                     }
                 })
             }
@@ -5600,13 +5604,14 @@ fn generate_component(
                 )>>> = std::rc::Rc::downgrade(&self.__property_changed_handlers);
                 elwindui::core::reactive::Subscription::new(move || {
                     active.set(false);
+                    // See the viewmodel `subscribe_property_changed`: the entry is already inactive.
                     if let Some(handlers) = handlers.upgrade() {
-                        handlers
-                            .borrow_mut()
-                            .retain(|entry: &(
-                                std::rc::Rc<std::cell::Cell<bool>>,
-                                std::rc::Rc<dyn Fn(#component_property_enum)>,
+                        if let Ok(mut handlers) = handlers.try_borrow_mut() {
+                            handlers.retain(|entry: &(
+                                    std::rc::Rc<std::cell::Cell<bool>>,
+                                    std::rc::Rc<dyn Fn(#component_property_enum)>,
                             )| !std::rc::Rc::ptr_eq(&entry.0, &active));
+                        }
                     }
                 })
             }
@@ -7239,13 +7244,14 @@ fn generate_view(
             )>>> = std::rc::Rc::downgrade(&self.__property_changed_handlers);
             elwindui::core::reactive::Subscription::new(move || {
                 active.set(false);
+                // See the viewmodel `subscribe_property_changed`: the entry is already inactive.
                 if let Some(handlers) = handlers.upgrade() {
-                    handlers
-                        .borrow_mut()
-                        .retain(|entry: &(
-                            std::rc::Rc<std::cell::Cell<bool>>,
-                            std::rc::Rc<dyn Fn(#component_property_enum)>,
+                    if let Ok(mut handlers) = handlers.try_borrow_mut() {
+                        handlers.retain(|entry: &(
+                                std::rc::Rc<std::cell::Cell<bool>>,
+                                std::rc::Rc<dyn Fn(#component_property_enum)>,
                         )| !std::rc::Rc::ptr_eq(&entry.0, &active));
+                    }
                 }
             })
         }
@@ -7936,31 +7942,15 @@ fn generate_view(
                 }
                 continue;
             }
-            // Issue #138: a binding may be unbound while its arm is eagerly constructed; the
-            // binding's initial rebind sets these attributes once it is bound.
-            let binding_free = binding_free_node(node, &ctx);
-            if binding_free.is_some() {
-                if let Some(info) = table.resolve(from, &node.type_path) {
-                    for attribute in &node.attributes {
-                        let fixed_input = info.bindable_fields.contains(&attribute.name)
-                            || info
-                                .param_fields
-                                .iter()
-                                .any(|(name, _)| name == &attribute.name);
-                        if fixed_input
-                            && !view_expr_owner_dependencies(&attribute.value, &ctx).is_empty()
-                        {
-                            let message = format!(
-                                "`{}.{}` receives an `if let`/`match` binding as a fixed construction input; place `{}` directly in the arm (an arm whose entries are childless elements) so it can be rebuilt when the binding changes (docs/specs/dsl_spec.md §5)",
-                                node.type_path, attribute.name, node.type_path
-                            );
-                            child_construct_stmts.extend(quote! { compile_error!(#message); });
-                        }
-                    }
-                }
-            }
-            let node = binding_free.as_ref().unwrap_or(node);
-            emit_construction(node, &ctx, from, table, &mut child_construct_stmts, &plan);
+            // Issue #138: a binding may be unbound while its arm is eagerly constructed.
+            emit_binding_free_construction(
+                node,
+                &ctx,
+                from,
+                table,
+                &mut child_construct_stmts,
+                &plan,
+            );
             if node.type_path == ENVIRONMENT_SCOPE_MARKER {
                 let binding = &node.binding;
                 struct_fields.extend(quote! {
@@ -8561,8 +8551,10 @@ fn generate_view(
                 }
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounting);
                 #call_on_unmount
-                self.__property_changed_handlers.borrow_mut().clear();
-                self.__property_changed_subscriptions.borrow_mut().clear();
+                let __elwindui_released_property_changed_handlers = std::mem::take(&mut *self.__property_changed_handlers.borrow_mut());
+                drop(__elwindui_released_property_changed_handlers);
+                let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
+                drop(__elwindui_released_property_changed_subscriptions);
                 #owner_graph_unmount_stmts
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
             }
@@ -8678,8 +8670,10 @@ fn generate_view(
                 }
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounting);
                 #call_on_unmount
-                self.__property_changed_handlers.borrow_mut().clear();
-                self.__property_changed_subscriptions.borrow_mut().clear();
+                let __elwindui_released_property_changed_handlers = std::mem::take(&mut *self.__property_changed_handlers.borrow_mut());
+                drop(__elwindui_released_property_changed_handlers);
+                let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
+                drop(__elwindui_released_property_changed_subscriptions);
                 #owner_graph_unmount_stmts
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
             }
@@ -8737,8 +8731,10 @@ fn generate_view(
             }
             self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounting);
             #call_on_unmount
-            self.__property_changed_handlers.borrow_mut().clear();
-            self.__property_changed_subscriptions.borrow_mut().clear();
+            let __elwindui_released_property_changed_handlers = std::mem::take(&mut *self.__property_changed_handlers.borrow_mut());
+                drop(__elwindui_released_property_changed_handlers);
+            let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
+                drop(__elwindui_released_property_changed_subscriptions);
             #owner_graph_unmount_stmts
             self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
         }
@@ -10825,7 +10821,7 @@ pub(crate) fn lower_template_body(
     let parent_ident = format_ident!("__elwindui_template_parent");
     let environment_ident = format_ident!("__environment");
     let refresh_cell_ident = format_ident!("__elwindui_template_refresh_cell");
-    let ctx = ViewCtx {
+    let mut ctx = ViewCtx {
         closure_param: None,
         closure_param_type: None,
         own_fields: HashMap::new(),
@@ -10858,6 +10854,10 @@ pub(crate) fn lower_template_body(
         owner_graph: Rc::new(OwnerGraph::default()),
         bindings: Rc::new(HashMap::new()),
     };
+    // Issue #138: arm bindings and owner paths of the template body.
+    ctx.bindings = Rc::new(collect_template_bindings(body, lets));
+    ctx.owner_graph = Rc::new(build_template_owner_graph(body, lets, &ctx));
+    let ctx = ctx;
 
     let mut plan = Vec::new();
     let mut lets_map: HashMap<String, (syn::Ident, String)> = HashMap::new();
@@ -10880,7 +10880,7 @@ pub(crate) fn lower_template_body(
         );
         for planned in &plan[start..] {
             if planned.dynamic.is_none() {
-                emit_construction(planned, &ctx, from, table, &mut prelude, &plan);
+                emit_binding_free_construction(planned, &ctx, from, table, &mut prelude, &plan);
             }
         }
         let alias = format_ident!("__elwindui_let_{}", binding.name);
@@ -10996,7 +10996,7 @@ pub(crate) fn lower_template_body(
     // receive a constructor of their own.
     for planned in &plan[root_start..] {
         if planned.dynamic.is_none() {
-            emit_construction(planned, &ctx, from, table, &mut statements, &plan);
+            emit_binding_free_construction(planned, &ctx, from, table, &mut statements, &plan);
         }
     }
 
@@ -11083,6 +11083,9 @@ pub(crate) fn lower_template_body(
     emit_content_presenter_wiring(&plan, &ctx, &mut wiring);
 
     let dynamic_regions = emit_template_dynamic_regions(&plan, &ctx, from, table);
+    let owner_observers =
+        template_owner_observers(&ctx.owner_graph, &ctx, &binding_lazy_rebuilds(&plan, &ctx));
+    statements.extend(owner_observers.clone().unwrap_or_default());
     statements.extend(wiring.clone());
     statements.extend(resync.clone());
     statements.extend(dynamic_regions.clone());
@@ -11119,7 +11122,9 @@ pub(crate) fn lower_template_body(
     } else {
         TokenStream::new()
     };
+    let owner_rebind = owner_observers.map(|_| quote! { (__elwindui_owner_rebind)(); });
     let refresh = quote! {
+        #owner_rebind
         #resync
         #dynamic_regions
         #root_refresh
@@ -20318,6 +20323,10 @@ enum OwnerNodeKind {
     /// A `for` item (the renderer's closure parameter); its nested owners are observed per item
     /// (`for_item_nested_observer`), never by the component's owner graph.
     Item(String),
+    /// A templated parent property read through `TemplateProperty` inside a ControlTemplate
+    /// (`templated_parent.shell` / a default template's bare `shell`); observed per template
+    /// instance (`template_owner_observers`).
+    TemplateParent(String),
     /// `parent.segment`, optionally reached through `?`.
     Nested {
         parent: String,
@@ -20375,9 +20384,12 @@ impl OwnerGraph {
 
     /// Nodes that need generated `__resync_<name>` methods beyond the pre-existing bindable ones.
     fn non_bindable_nodes(&self) -> impl Iterator<Item = &OwnerNode> {
-        self.nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, OwnerNodeKind::Bindable | OwnerNodeKind::Item(_)))
+        self.nodes.iter().filter(|node| {
+            !matches!(
+                node.kind,
+                OwnerNodeKind::Bindable | OwnerNodeKind::Item(_) | OwnerNodeKind::TemplateParent(_)
+            )
+        })
     }
 
     fn add_binding_value(&mut self, name: &str) {
@@ -20463,52 +20475,73 @@ pub(crate) fn arm_pattern_binding(pattern: &str) -> Option<String> {
     }
 }
 
+fn collect_bindings_in_child(child: &ChildEntry, out: &mut HashMap<String, BindingInfo>) {
+    match child {
+        ChildEntry::Literal(node) => collect_bindings_in_node(node, out),
+        ChildEntry::If {
+            then_branch,
+            else_branch,
+            ..
+        } => then_branch
+            .iter()
+            .chain(else_branch)
+            .for_each(|entry| collect_bindings_in_child(entry, out)),
+        ChildEntry::Match { value, arms } => {
+            for arm in arms {
+                if let Some(name) = arm_pattern_binding(&arm.pattern) {
+                    if let Ok(pattern) =
+                        syn::parse::Parser::parse_str(syn::Pat::parse_single, &arm.pattern)
+                    {
+                        out.insert(
+                            name,
+                            BindingInfo {
+                                subject: value.clone(),
+                                pattern,
+                            },
+                        );
+                    }
+                }
+                arm.body
+                    .iter()
+                    .for_each(|entry| collect_bindings_in_child(entry, out));
+            }
+        }
+        ChildEntry::For { body, .. } => body
+            .iter()
+            .for_each(|entry| collect_bindings_in_child(entry, out)),
+        _ => {}
+    }
+}
+
+fn collect_bindings_in_node(node: &ElementNode, out: &mut HashMap<String, BindingInfo>) {
+    node.children
+        .iter()
+        .for_each(|child| collect_bindings_in_child(child, out));
+}
+
 /// Every `match` arm binding in `view` (`if let` is desugared to `match` by the parser).
 fn collect_view_bindings(view: &ViewDef) -> HashMap<String, BindingInfo> {
-    fn visit_child(child: &ChildEntry, out: &mut HashMap<String, BindingInfo>) {
-        match child {
-            ChildEntry::Literal(node) => visit_node(node, out),
-            ChildEntry::If {
-                then_branch,
-                else_branch,
-                ..
-            } => then_branch
-                .iter()
-                .chain(else_branch)
-                .for_each(|entry| visit_child(entry, out)),
-            ChildEntry::Match { value, arms } => {
-                for arm in arms {
-                    if let Some(name) = arm_pattern_binding(&arm.pattern) {
-                        if let Ok(pattern) =
-                            syn::parse::Parser::parse_str(syn::Pat::parse_single, &arm.pattern)
-                        {
-                            out.insert(
-                                name,
-                                BindingInfo {
-                                    subject: value.clone(),
-                                    pattern,
-                                },
-                            );
-                        }
-                    }
-                    arm.body.iter().for_each(|entry| visit_child(entry, out));
-                }
-            }
-            ChildEntry::For { body, .. } => body.iter().for_each(|entry| visit_child(entry, out)),
-            _ => {}
-        }
-    }
-    fn visit_node(node: &ElementNode, out: &mut HashMap<String, BindingInfo>) {
-        node.children
-            .iter()
-            .for_each(|child| visit_child(child, out));
-    }
     let mut out = HashMap::new();
     if let Some(root) = resolve_view_root_element(&view.root, None, false) {
-        visit_node(&root, &mut out);
+        collect_bindings_in_node(&root, &mut out);
     }
     for binding in &view.lets {
-        visit_node(&binding.element, &mut out);
+        collect_bindings_in_node(&binding.element, &mut out);
+    }
+    out
+}
+
+/// `collect_view_bindings` for a ControlTemplate body.
+fn collect_template_bindings(
+    body: &ViewBody,
+    lets: &[crate::ast::LetBinding],
+) -> HashMap<String, BindingInfo> {
+    let mut out = HashMap::new();
+    body.children
+        .iter()
+        .for_each(|child| collect_bindings_in_child(child, &mut out));
+    for binding in lets {
+        collect_bindings_in_node(&binding.element, &mut out);
     }
     out
 }
@@ -20529,7 +20562,7 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
     // A lazily-materialized arm leaf is constructed in `EmitMode::Construction` from
     // `__refresh_dynamic_regions`, where `__build_view`'s bare owner locals do not exist; the
     // subject is always reachable through `self` there.
-    let self_mode = EmitMode::WithSelf(quote! { self });
+    let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
     let subject_mode = match mode {
         EmitMode::Construction => &self_mode,
         other => other,
@@ -20537,6 +20570,19 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
     let subject = emit_expr(&info.subject, ctx, subject_mode);
     let pattern = &info.pattern;
     let ident = format_ident!("{}", name);
+    // Construction-mode reads only happen while building a lazy arm leaf, i.e. while the arm (and
+    // so the binding) is active; eager construction never reads a binding
+    // (`emit_binding_free_construction`).
+    if matches!(mode, EmitMode::Construction) {
+        let message = format!("arm binding `{name}` read while its arm is inactive");
+        return quote! {
+            match #subject {
+                #pattern => #ident,
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(#message),
+            }
+        };
+    }
     let marker = format_ident!("{}", UNBOUND_BINDING_MARKER);
     quote! {
         match #subject {
@@ -20717,10 +20763,51 @@ fn resolve_owner_path(path: &OwnerPath, ctx: &ViewCtx) -> Option<ResolvedOwnerPa
             return Some(resolved);
         }
     }
-    let (mut node, mut kind) = resolve_owner_root(&path.root, ctx)?;
+    // Inside a ControlTemplate, `alias.property.rest` and a default template's bare
+    // `property.rest` start at the templated parent's property.
+    let template_root = match &path.root {
+        OwnerRoot::Name(root)
+            if ctx.template_parent.is_some()
+                && ctx.is_template_parent_alias(root)
+                && path.segments.len() >= 2 =>
+        {
+            Some((path.segments[0].clone(), &path.segments[1..]))
+        }
+        OwnerRoot::Name(root)
+            if ctx.template_parent.is_some()
+                && ctx.template_bare_parent_fields.contains(root)
+                && !ctx.bindings.contains_key(root) =>
+        {
+            Some((
+                OwnerSegment {
+                    name: root.clone(),
+                    optional: false,
+                },
+                &path.segments[..],
+            ))
+        }
+        _ => None,
+    };
+    let (mut node, mut kind, segments) = match template_root {
+        // An optional-chained templated parent property (`alias.selected?.title`) is not an
+        // owner path root; it stays ordinary Rust.
+        Some((property, _)) if property.optional => return None,
+        Some((property, rest)) => (
+            format!("__parent_{}", property.name),
+            OwnerNodeKind::TemplateParent(property.name.clone()),
+            rest,
+        ),
+        None => {
+            let (node, kind) = resolve_owner_root(&path.root, ctx)?;
+            (node, kind, &path.segments[..])
+        }
+    };
+    if segments.is_empty() {
+        return None;
+    }
     let mut chain = Vec::new();
     let mut kinds = Vec::new();
-    for segment in &path.segments {
+    for segment in segments {
         chain.push((node.clone(), segment.clone()));
         kinds.push(kind.clone());
         let child = nested_node_name(&node, &segment.name);
@@ -20750,7 +20837,11 @@ fn dotted_owner_path(path: &[String], ctx: &ViewCtx) -> Option<ResolvedOwnerPath
         || through_implicit_owner
         || matches!(
             resolved.kinds.first(),
-            Some(OwnerNodeKind::Environment | OwnerNodeKind::Binding(_))
+            Some(
+                OwnerNodeKind::Environment
+                    | OwnerNodeKind::Binding(_)
+                    | OwnerNodeKind::TemplateParent(_)
+            )
         );
     uses_owner_machinery.then_some(resolved)
 }
@@ -20807,30 +20898,25 @@ fn owner_root_value(resolved: &ResolvedOwnerPath, ctx: &ViewCtx, mode: &EmitMode
             let ident = format_ident!("{}", name);
             quote! { #ident }
         }
+        OwnerNodeKind::TemplateParent(property) => {
+            template_parent_property_read(property, ctx, mode)
+        }
         OwnerNodeKind::Nested { .. } => unreachable!("an owner path root is never a nested node"),
     }
+}
+
+/// A templated parent property's current value, through the template's own parent bridge.
+fn template_parent_property_read(property: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
+    let alias = ctx
+        .template_parent_alias
+        .clone()
+        .expect("a templated parent property root needs the template parent alias");
+    emit_path_get(&[alias, property.to_string()], ctx, mode)
 }
 
 fn store_instance_tokens(path: &str) -> TokenStream {
     let path: syn::Path = syn::parse_str(path).expect("store owner path re-parses");
     quote! { <#path as elwindui::core::reactive::StoreInstance>::instance() }
-}
-
-/// A replaceable ControlTemplate is lowered into a shared template factory whose subscriptions are
-/// owned by the `TemplateProperty` runtime, not by an owner graph, so a store/environment/nested/
-/// binding owner path there would read once and never update. Reject it instead of going stale.
-fn unsupported_owner_path_context(
-    resolved: &ResolvedOwnerPath,
-    ctx: &ViewCtx,
-) -> Option<TokenStream> {
-    if !ctx.is_template_storage() {
-        return None;
-    }
-    let message = format!(
-        "owner path `{}` is not supported inside a ControlTemplate yet (it would not update); read it in the component's own `view!` and pass the value through a template parent property",
-        resolved.path.display()
-    );
-    Some(quote! { compile_error!(#message) })
 }
 
 /// Reads an owner path: `root.a().b()`, or for an optional chain
@@ -20840,9 +20926,6 @@ fn emit_owner_path_get(
     ctx: &ViewCtx,
     mode: &EmitMode,
 ) -> TokenStream {
-    if let Some(error) = unsupported_owner_path_context(resolved, ctx) {
-        return error;
-    }
     let mut value = owner_root_value(resolved, ctx, mode);
     for (_, segment) in &resolved.chain {
         let getter = format_ident!("{}", segment.name);
@@ -20908,6 +20991,10 @@ fn owner_node_option_value(
             let ident = format_ident!("{}", name);
             quote! { ::core::option::Option::Some(std::rc::Rc::clone(#ident)) }
         }
+        OwnerNodeKind::TemplateParent(property) => {
+            let value = template_parent_property_read(property, ctx, mode);
+            quote! { ::core::option::Option::Some(#value) }
+        }
         OwnerNodeKind::Binding(binding) => {
             let info = &ctx.bindings[binding];
             let subject = emit_expr(&info.subject, ctx, mode);
@@ -20935,6 +21022,49 @@ fn owner_node_option_value(
             }
         }
     }
+}
+
+/// `emit_construction` for an eagerly constructed node: attributes reading an arm binding (which
+/// may be unbound now) are left to the first resync/rebind, and a fixed construction input fed by
+/// a binding — which only a rebuildable lazy arm leaf can receive — is a compile error.
+fn emit_binding_free_construction(
+    node: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    out: &mut TokenStream,
+    plan: &[PlannedNode],
+) {
+    let binding_free = binding_free_node(node, ctx);
+    if binding_free.is_some() {
+        if let Some(info) = table.resolve(from, &node.type_path) {
+            for attribute in &node.attributes {
+                let fixed_input = info.bindable_fields.contains(&attribute.name)
+                    || info
+                        .param_fields
+                        .iter()
+                        .any(|(name, _)| name == &attribute.name);
+                let reads_binding = view_expr_owner_dependencies(&attribute.value, ctx)
+                    .iter()
+                    .any(|(owner, _)| owner.starts_with("__bind_"));
+                if fixed_input && reads_binding {
+                    let message = format!(
+                        "`{}.{}` receives an `if let`/`match` binding as a fixed construction input; place `{}` directly in the arm (an arm whose entries are childless elements) so it can be rebuilt when the binding changes (docs/specs/dsl_spec.md §5)",
+                        node.type_path, attribute.name, node.type_path
+                    );
+                    out.extend(quote! { compile_error!(#message); });
+                }
+            }
+        }
+    }
+    emit_construction(
+        binding_free.as_ref().unwrap_or(node),
+        ctx,
+        from,
+        table,
+        out,
+        plan,
+    );
 }
 
 /// `node` without the attributes that read an arm binding, or `None` when it has none.
@@ -21172,68 +21302,226 @@ fn for_item_nested_observer(
 /// and `if`/`match`/`for` subjects, recursively; deferred views and closures are separate
 /// lowering units/non-reactive and are skipped).
 fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
-    fn visit_node(node: &ElementNode, ctx: &ViewCtx, graph: &mut OwnerGraph) {
-        for attribute in &node.attributes {
-            if attribute.kind == AssignmentKind::Once {
-                continue;
-            }
-            visit_expr(&attribute.value, ctx, graph);
-        }
-        for child in &node.children {
-            visit_child(child, ctx, graph);
-        }
-    }
-    fn visit_expr(expr: &ViewExpr, ctx: &ViewCtx, graph: &mut OwnerGraph) {
-        match expr {
-            ViewExpr::Element(element) => visit_node(element, ctx, graph),
-            other => {
-                for resolved in view_expr_owner_paths(other, ctx) {
-                    graph.add_path(&resolved);
-                }
-                for name in view_expr_bare_bindings(other, ctx) {
-                    graph.add_binding_value(&name);
-                }
-            }
-        }
-    }
-    fn visit_child(child: &ChildEntry, ctx: &ViewCtx, graph: &mut OwnerGraph) {
-        match child {
-            ChildEntry::Literal(node) => visit_node(node, ctx, graph),
-            ChildEntry::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                visit_expr(condition, ctx, graph);
-                for entry in then_branch.iter().chain(else_branch) {
-                    visit_child(entry, ctx, graph);
-                }
-            }
-            ChildEntry::Match { value, arms } => {
-                visit_expr(value, ctx, graph);
-                for arm in arms {
-                    for entry in &arm.body {
-                        visit_child(entry, ctx, graph);
-                    }
-                }
-            }
-            ChildEntry::For {
-                collection, body, ..
-            } => {
-                visit_expr(collection, ctx, graph);
-                for entry in body {
-                    visit_child(entry, ctx, graph);
-                }
-            }
-            _ => {}
-        }
-    }
     let mut graph = OwnerGraph::default();
     for binding in &view.lets {
-        visit_node(&binding.element, ctx, &mut graph);
+        owner_graph_visit_node(&binding.element, ctx, &mut graph);
     }
     if let Some(root) = resolve_view_root_element(&view.root, None, false) {
-        visit_node(&root, ctx, &mut graph);
+        owner_graph_visit_node(&root, ctx, &mut graph);
+    }
+    graph
+}
+
+fn owner_graph_visit_node(node: &ElementNode, ctx: &ViewCtx, graph: &mut OwnerGraph) {
+    for attribute in &node.attributes {
+        if attribute.kind == AssignmentKind::Once {
+            continue;
+        }
+        owner_graph_visit_expr(&attribute.value, ctx, graph);
+    }
+    for child in &node.children {
+        owner_graph_visit_child(child, ctx, graph);
+    }
+}
+fn owner_graph_visit_expr(expr: &ViewExpr, ctx: &ViewCtx, graph: &mut OwnerGraph) {
+    match expr {
+        ViewExpr::Element(element) => owner_graph_visit_node(element, ctx, graph),
+        other => {
+            for resolved in view_expr_owner_paths(other, ctx) {
+                graph.add_path(&resolved);
+            }
+            for name in view_expr_bare_bindings(other, ctx) {
+                graph.add_binding_value(&name);
+            }
+        }
+    }
+}
+fn owner_graph_visit_child(child: &ChildEntry, ctx: &ViewCtx, graph: &mut OwnerGraph) {
+    match child {
+        ChildEntry::Literal(node) => owner_graph_visit_node(node, ctx, graph),
+        ChildEntry::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            owner_graph_visit_expr(condition, ctx, graph);
+            for entry in then_branch.iter().chain(else_branch) {
+                owner_graph_visit_child(entry, ctx, graph);
+            }
+        }
+        ChildEntry::Match { value, arms } => {
+            owner_graph_visit_expr(value, ctx, graph);
+            for arm in arms {
+                for entry in &arm.body {
+                    owner_graph_visit_child(entry, ctx, graph);
+                }
+            }
+        }
+        ChildEntry::For {
+            collection, body, ..
+        } => {
+            owner_graph_visit_expr(collection, ctx, graph);
+            for entry in body {
+                owner_graph_visit_child(entry, ctx, graph);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Issue #138: per-template-instance observation of every owner a ControlTemplate body reads
+/// through an owner path. `__elwindui_owner_rebind` re-evaluates every owner node from its root
+/// (templated parent property, store, arm binding, then nested levels), rebinds one `OwnerSlot`
+/// per node (`BindingValue`: identity-checked for an `Rc`, always-changed for a plain value) and
+/// drops the lazy leaves that receive a re-bound arm binding as a fixed input. A notification for
+/// a property the template reads calls the template's ordinary refresh, which starts by calling
+/// `__elwindui_owner_rebind`. All of it is kept by `__subscriptions` (released by the template's
+/// unmount hook); listeners reach the refresh cell weakly. `None` when the body reads no owner.
+fn template_owner_observers(
+    graph: &OwnerGraph,
+    ctx: &ViewCtx,
+    lazy_rebuilds: &HashMap<String, Vec<syn::Ident>>,
+) -> Option<TokenStream> {
+    if graph.nodes.is_empty() {
+        return None;
+    }
+    let refresh_cell = format_ident!("__elwindui_template_refresh_cell");
+    let parent = ctx
+        .template_parent
+        .clone()
+        .expect("a ControlTemplate body has a parent binding");
+    let slot_ident = |name: &str| format_ident!("__elwindui_slot_{}", name.trim_start_matches('_'));
+    let value_ident =
+        |name: &str| format_ident!("__elwindui_owner_{}", name.trim_start_matches('_'));
+    let construction = EmitMode::Construction;
+    let slot_decls = graph.nodes.iter().map(|node| {
+        let slot = slot_ident(&node.name);
+        quote! { let #slot = std::rc::Rc::new(elwindui::core::reactive::OwnerSlot::new()); }
+    });
+    let slot_clones = graph.nodes.iter().map(|node| {
+        let slot = slot_ident(&node.name);
+        quote! { let #slot = std::rc::Rc::clone(&#slot); }
+    });
+    let mut cache_clones = TokenStream::new();
+    let mut seen_caches = HashSet::new();
+    for cache in lazy_rebuilds.values().flatten() {
+        if seen_caches.insert(cache.to_string()) {
+            cache_clones.extend(quote! { let #cache = std::rc::Rc::clone(&#cache); });
+        }
+    }
+    let rebinds = graph.nodes.iter().map(|node| {
+        let slot = slot_ident(&node.name);
+        let value = value_ident(&node.name);
+        let evaluate = match &node.kind {
+            OwnerNodeKind::Nested {
+                parent,
+                segment,
+                optional,
+            } => {
+                let parent = value_ident(parent);
+                let getter = format_ident!("{}", segment);
+                if *optional {
+                    quote! { #parent.clone().and_then(|__elwindui_parent| __elwindui_parent.#getter()) }
+                } else {
+                    quote! { #parent.clone().map(|__elwindui_parent| __elwindui_parent.#getter()) }
+                }
+            }
+            _ => owner_node_option_value(graph, &node.name, ctx, &construction),
+        };
+        let properties: Vec<&String> = node
+            .properties
+            .iter()
+            .filter(|property| property.as_str() != BINDING_VALUE_PROPERTY)
+            .collect();
+        let read = if properties.is_empty() {
+            quote! { false }
+        } else {
+            quote! { matches!(property, #(#properties)|*) }
+        };
+        let rebuilds = match &node.kind {
+            OwnerNodeKind::Binding(binding) => lazy_rebuilds.get(binding).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        quote! {
+            #[allow(clippy::redundant_clone)]
+            let #value = #evaluate;
+            let changed = match &#value {
+                ::core::option::Option::Some(owner) => {
+                    #[allow(unused_imports)]
+                    use elwindui::core::reactive::{PlainBinding as _, RcBinding as _};
+                    (&elwindui::core::reactive::BindingValue(owner)).rebind_slot(
+                        &#slot,
+                        |owner, _token| {
+                            let weak_cell = weak_cell.clone();
+                            #[allow(unused_imports)]
+                            use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                            (&elwindui::core::reactive::ItemObservation(owner)).observe_item(
+                                move |property: &'static str| {
+                                    if !(#read) {
+                                        return;
+                                    }
+                                    let refresh = weak_cell
+                                        .upgrade()
+                                        .and_then(|cell| cell.borrow().clone());
+                                    if let Some(refresh) = refresh {
+                                        refresh();
+                                    }
+                                },
+                            )
+                        },
+                    )
+                }
+                ::core::option::Option::None => #slot.clear(),
+            };
+            if changed {
+                #( let _ = #rebuilds.borrow_mut().take(); )*
+            }
+        }
+    });
+    Some(quote! {
+        #(#slot_decls)*
+        let __elwindui_owner_rebind: std::rc::Rc<dyn Fn()> = {
+            let weak_parent = std::rc::Rc::downgrade(&#parent);
+            let weak_cell = std::rc::Rc::downgrade(&#refresh_cell);
+            #(#slot_clones)*
+            #cache_clones
+            std::rc::Rc::new(move || {
+                let Some(#parent) = weak_parent.upgrade() else { return; };
+                let _ = &#parent;
+                #(#rebinds)*
+            })
+        };
+        {
+            let keep = std::rc::Rc::clone(&__elwindui_owner_rebind);
+            let keep_cell = std::rc::Rc::clone(&#refresh_cell);
+            __subscriptions
+                .borrow_mut()
+                .push(elwindui::core::reactive::Subscription::new(move || {
+                    drop(keep);
+                    drop(keep_cell);
+                }));
+        }
+        (__elwindui_owner_rebind)();
+    })
+}
+
+/// `build_owner_graph` for a ControlTemplate body (its root attributes, children and `let`s).
+fn build_template_owner_graph(
+    body: &ViewBody,
+    lets: &[crate::ast::LetBinding],
+    ctx: &ViewCtx,
+) -> OwnerGraph {
+    let mut graph = OwnerGraph::default();
+    for binding in lets {
+        owner_graph_visit_node(&binding.element, ctx, &mut graph);
+    }
+    for attribute in &body.attributes {
+        if attribute.kind != AssignmentKind::Once {
+            owner_graph_visit_expr(&attribute.value, ctx, &mut graph);
+        }
+    }
+    for child in &body.children {
+        owner_graph_visit_child(child, ctx, &mut graph);
     }
     graph
 }
@@ -21247,8 +21535,10 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
     for node in &graph.nodes {
         let resync = format_ident!("__resync_{}", node.name);
         match &node.kind {
-            // `for` items are observed per item (`for_item_nested_observer`).
-            OwnerNodeKind::Bindable | OwnerNodeKind::Item(_) => {}
+            // `for` items are observed per item (`for_item_nested_observer`), templated parent
+            // properties per template instance (`template_owner_observers`).
+            OwnerNodeKind::Bindable | OwnerNodeKind::Item(_) | OwnerNodeKind::TemplateParent(_) => {
+            }
             OwnerNodeKind::Store(path) => {
                 let owner = store_instance_tokens(path);
                 out.extend(quote! {

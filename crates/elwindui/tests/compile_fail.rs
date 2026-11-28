@@ -47,5 +47,4 @@ fn observable_owner_path_rules_are_enforced() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/owner_path_rules.rs");
     cases.compile_fail("tests/ui/owner_path_non_store.rs");
-    cases.compile_fail("tests/ui/owner_path_in_control_template.rs");
 }

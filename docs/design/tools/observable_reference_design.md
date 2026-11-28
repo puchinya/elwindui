@@ -155,8 +155,14 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
 - **Opaque macros:** `owner_path::rewrite_owner_paths_in_tokens` finds owner-path token sequences in
   the macro arguments; dependency analysis treats them like markers, and the rewriter replaces each
   resolved one with its read (other tokens untouched).
-- **Replaceable ControlTemplates** own subscriptions through the `TemplateProperty` runtime; an
-  owner path there is rejected (`unsupported_owner_path_context`) rather than left non-updating.
+- **Replaceable ControlTemplates:** a templated parent property is a root of kind
+  `TemplateParent` (read through the existing `TemplateProperty` bridge). `template_owner_observers`
+  gives every template instance one `OwnerSlot` per owner node, rebound by
+  `__elwindui_owner_rebind` (identity-checked through `BindingValue`; lazy arm leaves that receive a
+  re-bound binding as a fixed input are dropped). A notification for a property the template reads
+  calls the template's ordinary refresh, which starts by rebinding. Everything is held by the
+  instance's `__subscriptions` and released by its unmount hook; the core `TemplateProperty`
+  contract is unchanged.
 
 ## 10. Alternatives rejected
 

@@ -594,3 +594,108 @@ fn an_opaque_macro_argument_owner_path_is_read_and_followed() {
         "only the named property is a dependency"
     );
 }
+
+// --- ControlTemplate ------------------------------------------------------------------------------
+
+thread_local! {
+    static TEMPLATE_EDITOR_MOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathTemplateEditor {
+    #[bindable]
+    doc: Rc<OwnerPathDocument>,
+
+    body: view! {
+        on_mount {
+            TEMPLATE_EDITOR_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        OwnerPathProbe { slot: 73, value: doc.title }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathTemplateEditor {}
+
+#[elwindui::component(inherits ContentControl)]
+struct OwnerPathTemplatedHost {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    template: template_view!(|templated_parent: Self| {
+        VerticalLayout {
+            OwnerPathProbe { slot: 70, value: format!("{}", OwnerPathStore::instance().unrelated) }
+            OwnerPathProbe { slot: 71, value: shell.document.title }
+            if let Some(doc) = shell.selected {
+                OwnerPathProbe { slot: 72, value: doc.title }
+            }
+            if let Some(editing) = shell.selected {
+                OwnerPathTemplateEditor { doc: editing }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnerPathTemplatedHost {}
+
+#[test]
+fn owner_paths_and_bindings_work_inside_a_control_template() {
+    let shell = OwnerPathShell::new();
+    shell.document().set_title("templated".to_string());
+    let host = elwindui::new!(OwnerPathTemplatedHost(shell: Rc::clone(&shell)));
+    assert!(elwindui::core::ui::UIElementExt::apply_template(&*host));
+    let mounts = || TEMPLATE_EDITOR_MOUNTS.with(Cell::get);
+    assert_eq!(probe_value(71), "templated");
+
+    // Nested through a templated parent property.
+    let next = OwnerPathDocument::new();
+    next.set_title("next".to_string());
+    let previous = shell.document();
+    shell.set_document(Rc::clone(&next));
+    assert_eq!(probe_value(71), "next");
+    let before = probe_updates(71);
+    previous.set_title("stale".to_string());
+    assert_eq!(
+        probe_updates(71),
+        before,
+        "the replaced owner no longer reaches the template"
+    );
+    next.set_title("next, edited".to_string());
+    assert_eq!(probe_value(71), "next, edited");
+
+    // Store.
+    OwnerPathStore::instance().set_unrelated(9);
+    assert_eq!(probe_value(70), "9");
+
+    // Bindings and a fixed-input receiver.
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(probe_value(72), "a");
+    assert_eq!(probe_value(73), "a");
+    assert_eq!(mounts(), 1);
+    a.set_title("a, edited".to_string());
+    assert_eq!(probe_value(72), "a, edited");
+    assert_eq!(
+        mounts(),
+        1,
+        "a property change of the binding does not rebuild"
+    );
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(probe_value(72), "b");
+    assert_eq!(probe_value(73), "b");
+    assert_eq!(
+        mounts(),
+        2,
+        "the fixed-input receiver is rebuilt for the new binding"
+    );
+    let before = probe_updates(72);
+    a.set_title("stale".to_string());
+    assert_eq!(probe_updates(72), before);
+
+    drop(host);
+}

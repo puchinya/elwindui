@@ -1681,7 +1681,7 @@ mod tests {
         assert!(s.contains("__unmount_local"), "{s}");
         assert!(s.contains("unmount_subtree"), "{s}");
         assert!(
-            s.contains("__property_changed_subscriptions . borrow_mut () . clear ()"),
+            s.contains("std :: mem :: take (& mut * self . __property_changed_subscriptions . borrow_mut ())"),
             "{s}"
         );
     }
@@ -1707,7 +1707,7 @@ mod tests {
         assert!(s.contains("__run_on_unmount"), "{s}");
         assert!(s.contains("unmount_subtree"), "{s}");
         assert!(
-            s.contains("__property_changed_subscriptions . borrow_mut () . clear ()"),
+            s.contains("std :: mem :: take (& mut * self . __property_changed_subscriptions . borrow_mut ())"),
             "{s}"
         );
     }

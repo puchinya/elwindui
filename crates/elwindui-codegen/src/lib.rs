@@ -1642,7 +1642,8 @@ pub(crate) fn emit_compiled_template_factory(
             let __template_target_for_cleanup: std::rc::Rc<#target_type> =
                 __elwindui_template_parent.clone();
             __template_target_for_cleanup.add_unmount_hook(Box::new(move || {
-                __template_subscriptions_for_cleanup.borrow_mut().clear();
+                let __elwindui_released_template_subscriptions_for_cleanup = std::mem::take(&mut *__template_subscriptions_for_cleanup.borrow_mut());
+                drop(__elwindui_released_template_subscriptions_for_cleanup);
             }));
             __root
     });

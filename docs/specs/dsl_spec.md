@@ -1176,7 +1176,7 @@ impl VolumeSlider {}
 - **ネスト**: property pathは任意段数書ける(`vm.document.title`、`CounterStore::instance().selection.item.name`)。中間のpropertyは`Rc<U>`(Observableな`U`)を返さなければならない。中間propertyの値が別の`Rc`に変わると、それより下流の購読を旧インスタンスから解除して新インスタンスへ張り直し、依存する箇所を現在値へ再同期する。旧インスタンスのproperty変化はUIへ影響しない。
 - **Optional chaining**: 中間propertyが`Option<Rc<U>>`の場合はRustの`?`で連鎖する(`vm.document?.title`)。`?`を含むowner pathの値は`Option<T>`になり、その外側に通常のRust式を続けてよい(`vm.document?.title.unwrap_or_default()`、`vm.document?.title.map(|t| t.len())`)。値が`None`の間はその先を購読せず、`Some`になった時点で購読する。`?`による書き換えはowner pathの範囲だけに適用され、それ以外の`?`(`Result`等)は通常のRust式のままである。
 - 依存はowner pathごと・propertyごとに区別される。無関係なpropertyの変化では再評価しない。1つの式に複数のowner pathがあれば、そのすべてに依存する。
-- **現在の適用範囲**: owner pathはcomponent自身の`view!`(`if`/`match`/`if let`/`for`を含む)とdeferred view(`context_popup: view! { .. }`等。enclosing componentのfieldを起点とするowner pathはenclosing component経由で追従する)で使える。置換可能なControlTemplate(`template_view!`)内のowner pathは、更新されない状態を避けるためコンパイルエラーになる(`docs/status/implementation_status.md`)。
+- **適用範囲**: owner pathと`if let`/`match`の束縛はcomponent自身の`view!`(`if`/`match`/`if let`/`for`を含む)、deferred view(`context_popup: view! { .. }`等。enclosing componentのfieldを起点とするowner pathはenclosing component経由で追従する)、置換可能なControlTemplate(`template_view!`。templated parentのproperty(`templated_parent.shell.document.title`、既定テンプレートでは裸の`shell.document.title`)を起点にできる)で使える。ControlTemplate内では、参照しているpropertyが変化したときにだけ、テンプレート本体の通常の再同期が行われる。templated parentのproperty自体を`?`で連鎖する形(`templated_parent.selected?.title`)は通常のRust式として扱う。
 - 型の検証は生成コードを通じてRustの型検査に委ねる。同一コンパイル単位で宣言が見える`viewmodel`/`store`については、codegenが未知property等を先に検出する(§13ルール12)。
 
 ### 式の走査とマクロ

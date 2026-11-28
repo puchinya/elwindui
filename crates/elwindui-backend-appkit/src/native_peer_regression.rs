@@ -1077,12 +1077,94 @@ fn programmatic_focus_moves_the_native_first_responder() {
     );
 }
 
+/// PR #343 review: an arrow on a native control inside a nested host (ScrollView content) reaches
+/// the control, and the outer host's Core focus never sees it.
+fn nested_native_arrow_does_not_reach_the_outer_host() {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSSlider};
+    use objc2_foundation::NSPoint;
+
+    let outer_keys = Rc::new(Cell::new(0_u32));
+    let outer = VerticalLayout::new();
+    outer.set_tab_stop(true);
+    let outer_keys_cb = Rc::clone(&outer_keys);
+    outer.register_routed_handler::<elwindui_core::input::KeyEventArgs>(
+        "on_key_down",
+        Box::new(move |_, _| outer_keys_cb.set(outer_keys_cb.get() + 1)),
+    );
+    let slider = Slider::new();
+    slider.set_max(1.0);
+    let scrolled = VerticalLayout::new();
+    scrolled
+        .children()
+        .add(slider.clone() as Rc<dyn UIElementExt>);
+    let scroll = ScrollView::new();
+    scroll.set_height(80.0);
+    scroll.set_content(scrolled as Rc<dyn UIElementExt>);
+    let root = VerticalLayout::new();
+    root.children().add(outer.clone() as Rc<dyn UIElementExt>);
+    root.children().add(scroll.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root as Rc<dyn UIElementExt>);
+    window.__window_peer();
+    let scroll_ns: Retained<objc2_app_kit::NSScrollView> = native(&scroll);
+    let Some(ns_window) = scroll_ns.window() else {
+        panic!("the ScrollView is in the Window's view tree");
+    };
+    for _ in 0..3 {
+        if let Some(content) = ns_window.contentView() {
+            content.setNeedsLayout(true);
+            content.layoutSubtreeIfNeeded();
+        }
+        if let Some(document) = scroll_ns.documentView() {
+            document.setNeedsLayout(true);
+            document.layoutSubtreeIfNeeded();
+        }
+    }
+    let slider_ns: Retained<NSSlider> = native(&slider);
+    if !slider_ns.acceptsFirstResponder() {
+        window.close();
+        eprintln!("native_peer_runtime: SKIP nested_native_arrow (keyboard navigation off)");
+        return;
+    }
+    assert!(outer.focus(), "the outer host focuses its own tab stop");
+    assert!(slider.focus(), "the nested host focuses its slider");
+    assert!(ns_window.firstResponder().is_some_and(|r| std::ptr::eq(
+        Retained::as_ptr(&r).cast::<()>(),
+        Retained::as_ptr(&slider_ns).cast::<()>()
+    )));
+    let chars = NSString::from_str("\u{f703}");
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function,
+        0.0,
+        ns_window.windowNumber(),
+        None,
+        &chars,
+        &chars,
+        false,
+        124,
+    )
+    .expect("synthetic key event");
+    let before = slider_ns.doubleValue();
+    ns_window.sendEvent(&event);
+    assert!(slider_ns.doubleValue() > before, "the nested slider moves");
+    assert_eq!(
+        outer_keys.get(),
+        0,
+        "the outer host's focused element sees no key"
+    );
+    window.close();
+    eprintln!("native_peer_runtime: PASS nested_native_arrow (slider moved, outer on_key_down=0)");
+}
+
 pub(crate) fn run_all() {
     input_controls_release_themselves_mid_callback();
     menu_order_follows_core_list();
     tab_view_reorder_keeps_hosts_and_selection();
     dropdown_selection_survives_item_changes();
     programmatic_focus_moves_the_native_first_responder();
+    nested_native_arrow_does_not_reach_the_outer_host();
     focus_bounce_through_the_window_is_not_a_focus_change();
     tab_chips_shrink_together_when_they_overflow();
     nested_hosted_trees_are_spliced_into_the_owner();

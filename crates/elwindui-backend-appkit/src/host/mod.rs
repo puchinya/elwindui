@@ -1141,7 +1141,7 @@ impl TreeHost {
 
     /// A navigation key that reached this view by bubbling up from a native descendant that is
     /// first responder (an `NSSlider` does not consume arrows in `keyDown:` itself) continues up
-    /// the AppKit responder chain after Core has seen it, so the window turns it into the native
+    /// to the window after Core has seen it, so the window turns it into the native
     /// command (`moveRight:` and so on) for that control (Issue #341). Only the navigation keys
     /// of `is_native_command_key` continue: Tab stays with Core's focus navigation and Return
     /// with `forward_default_button_key`, so neither is handled twice. A key aimed at this view
@@ -1150,20 +1150,23 @@ impl TreeHost {
         if !is_native_command_key(event.keyCode()) {
             return;
         }
-        let bubbled = self
-            .window()
-            .and_then(|window| window.firstResponder())
-            .is_some_and(|responder| {
-                !std::ptr::eq(
-                    Retained::as_ptr(&responder).cast::<()>(),
-                    (self as *const Self).cast::<()>(),
-                ) && responder
-                    .downcast_ref::<NSView>()
-                    .is_some_and(|view| view.isDescendantOf(self))
-            });
+        let Some(window) = self.window() else {
+            return;
+        };
+        let bubbled = window.firstResponder().is_some_and(|responder| {
+            !std::ptr::eq(
+                Retained::as_ptr(&responder).cast::<()>(),
+                (self as *const Self).cast::<()>(),
+            ) && responder
+                .downcast_ref::<NSView>()
+                .is_some_and(|view| view.isDescendantOf(self))
+        });
         if bubbled {
+            // Straight to the window, the end of the responder chain: walking `super` would pass
+            // through any ancestor `TreeHost` (this host nested in a TabView page or ScrollView),
+            // which would dispatch the same key to its own Core focus.
             unsafe {
-                let _: () = msg_send![super(self), keyDown: event];
+                let _: () = msg_send![&*window, keyDown: event];
             }
         }
     }

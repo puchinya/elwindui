@@ -46,8 +46,8 @@ On AppKit, a Core focus request for a native control also makes its native view 
 (a self-drawn target takes first responder back to its host), and the bridge reports that gain as
 `Programmatic`. A native control that does not consume a navigation key in `keyDown:` (an
 `NSSlider` with an arrow) lets it bubble to the host: Core still sees it, and then arrows,
-Home/End and Page Up/Down continue up the AppKit responder chain so the window turns them into the
-control's command (`moveRight:` and so on). Tab stays with Core's focus navigation and Return with
+Home/End and Page Up/Down go straight to the window, which turns them into the control's command
+(`moveRight:` and so on); they skip any ancestor host, whose Core focus must not see them again. Tab stays with Core's focus navigation and Return with
 the default-button forwarding, so neither is handled twice.
 
 ## Keyboard navigation

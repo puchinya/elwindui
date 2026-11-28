@@ -55,6 +55,47 @@ fn resolve_focus_owner(
     None
 }
 
+/// A native leaf's focus-out to the window itself, reported on the next main-queue turn (Issue
+/// #337). AppKit passes focus through the window and straight back within one event (a text
+/// field ending and re-beginning editing on Return); if the same owner holds first responder
+/// again by the time this runs, focus never left it and nothing is reported. Otherwise this is
+/// the ordinary `native_focus_lost`, which itself leaves a newer focus target alone. Holds only
+/// weak references, so a window or host released meanwhile makes it a no-op.
+struct DeferredFocusLost {
+    window: objc2::rc::Weak<ElwinduiWindow>,
+    host: objc2::rc::Weak<TreeHost>,
+    owner_id: u64,
+}
+
+impl DeferredFocusLost {
+    fn run(self) {
+        let (Some(window), Some(host)) = (self.window.load(), self.host.load()) else {
+            return;
+        };
+        let regained = resolve_focus_owner(window.firstResponder()).is_some_and(|(current, id)| {
+            Retained::as_ptr(&current) == Retained::as_ptr(&host) && id == self.owner_id
+        });
+        if !regained {
+            elwindui_core::focus::native_focus_lost(&host.ivars().keyboard.focus, self.owner_id);
+        }
+    }
+}
+
+fn defer_focus_lost(window: &ElwinduiWindow, host: &TreeHost, owner_id: u64) {
+    let job = Box::new(DeferredFocusLost {
+        window: objc2::rc::Weak::new(window),
+        host: objc2::rc::Weak::new(host),
+        owner_id,
+    });
+    // The main queue runs the job on this (the main) thread; the pointer only crosses the
+    // `Send` bound of `exec_async`.
+    let job = Box::into_raw(job) as usize;
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let job = unsafe { Box::from_raw(job as *mut DeferredFocusLost) };
+        job.run();
+    });
+}
+
 /// Issue #162 §3.21: the native close-request handler `ElwinduiWindow::windowShouldClose:`
 /// consults. Lives on `ElwinduiWindow`'s own ivars (not `InnerWindow`) since that override method
 /// only ever has `self: &ElwinduiWindow`/`self.ivars()` in scope, not a real `InnerWindow`.
@@ -141,6 +182,11 @@ define_class!(
                 return ok;
             }
             let new = self.firstResponder();
+            // Responder moved to the window itself (or nowhere), not to any view: AppKit does
+            // this transiently, e.g. a text field ending and re-beginning editing on Return.
+            let resigned_to_window = new
+                .as_deref()
+                .is_none_or(|responder| responder.downcast_ref::<NSView>().is_none());
             if let Some((host, owner_id)) = resolve_focus_owner(new) {
                 let target = host
                     .ivars()
@@ -156,7 +202,11 @@ define_class!(
                     );
                 }
             } else if let Some((host, owner_id)) = resolve_focus_owner(old) {
-                elwindui_core::focus::native_focus_lost(&host.ivars().keyboard.focus, owner_id);
+                if resigned_to_window {
+                    defer_focus_lost(self, &host, owner_id);
+                } else {
+                    elwindui_core::focus::native_focus_lost(&host.ivars().keyboard.focus, owner_id);
+                }
             }
             ok
         }

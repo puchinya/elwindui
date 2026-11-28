@@ -681,11 +681,114 @@ fn default_button_answers_return_from_tree_host() {
     );
 }
 
+/// Issue #337: focus that passes through the window itself and straight back to the same native
+/// field (AppKit's end-and-re-begin editing on Return) fires neither `on_lost_focus` nor
+/// `on_got_focus`; focus that stays on the window fires `on_lost_focus` once; moving to another
+/// native field still fires lost/gained synchronously.
+fn focus_bounce_through_the_window_is_not_a_focus_change() {
+    use crate::host::TreeHost;
+    use objc2_app_kit::{NSTextField, NSView};
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+
+    fn drain_main_queue() {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+    }
+    let counted = |text_box: &Rc<TextBox>| {
+        let (got, lost) = (Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)));
+        let got_cb = Rc::clone(&got);
+        text_box.register_routed_handler::<()>(
+            "on_got_focus",
+            Box::new(move |_, _| got_cb.set(got_cb.get() + 1)),
+        );
+        let lost_cb = Rc::clone(&lost);
+        text_box.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| lost_cb.set(lost_cb.get() + 1)),
+        );
+        (got, lost)
+    };
+
+    let (first, second) = (TextBox::new(), TextBox::new());
+    let (got, lost) = counted(&first);
+    let (got_second, lost_second) = counted(&second);
+    let root = VerticalLayout::new();
+    root.children().add(first.clone() as Rc<dyn UIElementExt>);
+    root.children().add(second.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root as Rc<dyn UIElementExt>);
+    window.__window_peer();
+    let first_field: Retained<NSTextField> = native(&first);
+    let second_field: Retained<NSTextField> = native(&second);
+    // The window's content host is the nearest `TreeHost` above the field.
+    let host_of = |field: &NSTextField| -> Option<Retained<TreeHost>> {
+        let mut view: Option<Retained<NSView>> = unsafe { field.superview() };
+        while let Some(current) = view {
+            match current.downcast::<TreeHost>() {
+                Ok(host) => return Some(host),
+                Err(current) => view = unsafe { current.superview() },
+            }
+        }
+        None
+    };
+    for _ in 0..3 {
+        if let Some(host) = host_of(&first_field) {
+            host.setNeedsLayout(true);
+            host.layoutSubtreeIfNeeded();
+        }
+    }
+    let ns_window = first_field
+        .window()
+        .expect("the field is in the Window's view tree");
+    let counts = || (got.get(), lost.get());
+
+    assert!(ns_window.makeFirstResponder(Some(&first_field)));
+    assert_eq!(counts(), (1, 0), "focusing the field fires got_focus once");
+
+    // The Return bounce: window, then straight back to the same field within one turn.
+    assert!(ns_window.makeFirstResponder(None));
+    assert!(ns_window.makeFirstResponder(Some(&first_field)));
+    drain_main_queue();
+    assert_eq!(
+        counts(),
+        (1, 0),
+        "a bounce through the window is not a focus change"
+    );
+
+    // Focus that stays on the window is a real focus-out, reported once.
+    assert!(ns_window.makeFirstResponder(None));
+    assert_eq!(counts(), (1, 0), "the focus-out to the window is deferred");
+    drain_main_queue();
+    assert_eq!(
+        counts(),
+        (1, 1),
+        "focus that stays on the window fires lost_focus once"
+    );
+
+    // Field to field stays synchronous.
+    assert!(ns_window.makeFirstResponder(Some(&first_field)));
+    assert!(ns_window.makeFirstResponder(Some(&second_field)));
+    assert_eq!(
+        counts(),
+        (2, 2),
+        "moving to another field fires lost_focus synchronously"
+    );
+    assert_eq!((got_second.get(), lost_second.get()), (1, 0));
+    drain_main_queue();
+    assert_eq!(counts(), (2, 2), "no stray deferred lost_focus");
+    assert_eq!((got_second.get(), lost_second.get()), (1, 0));
+
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS focus_bounce (bounce=0 events, window focus-out=1 deferred, field-to-field synchronous)"
+    );
+}
+
 pub(crate) fn run_all() {
     input_controls_release_themselves_mid_callback();
     menu_order_follows_core_list();
     tab_view_reorder_keeps_hosts_and_selection();
     dropdown_selection_survives_item_changes();
+    focus_bounce_through_the_window_is_not_a_focus_change();
     nested_hosted_trees_are_spliced_into_the_owner();
     default_button_answers_return_from_tree_host();
 }

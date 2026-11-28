@@ -21393,7 +21393,6 @@ fn template_owner_observers(
     let slot_ident = |name: &str| format_ident!("__elwindui_slot_{}", name.trim_start_matches('_'));
     let value_ident =
         |name: &str| format_ident!("__elwindui_owner_{}", name.trim_start_matches('_'));
-    let construction = EmitMode::Construction;
     let slot_decls = graph.nodes.iter().map(|node| {
         let slot = slot_ident(&node.name);
         quote! { let #slot = std::rc::Rc::new(elwindui::core::reactive::OwnerSlot::new()); }
@@ -21426,7 +21425,7 @@ fn template_owner_observers(
                     quote! { #parent.clone().map(|__elwindui_parent| __elwindui_parent.#getter()) }
                 }
             }
-            _ => owner_node_option_value(graph, &node.name, ctx, &construction),
+            _ => owner_node_option_value(graph, &node.name, ctx, &EmitMode::Construction),
         };
         let properties: Vec<&String> = node
             .properties

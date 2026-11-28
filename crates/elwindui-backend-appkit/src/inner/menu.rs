@@ -6,7 +6,7 @@ use elwindui_core::graphics::{IconSource, ImageSource, SystemIcon};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send, sel};
-use objc2_app_kit::{NSImage, NSMenu, NSMenuItem};
+use objc2_app_kit::{NSEventModifierFlags, NSImage, NSMenu, NSMenuItem};
 use objc2_foundation::{
     NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSSize, NSString,
 };
@@ -54,11 +54,17 @@ impl InnerMenuItem {
         self.ns.setEnabled(enabled);
     }
 
-    /// A bare key character (e.g. `"s"`); macOS defaults a menu item's modifier mask to Cmd,
-    /// which matches the common `Cmd+<letter>` shortcuts notepad needs.
-    pub(crate) fn set_shortcut(&self, key_equivalent: &str) {
-        self.ns
-            .setKeyEquivalent(&NSString::from_str(key_equivalent));
+    /// Applies the `docs/specs/ui_spec.md` `MenuItem.shortcut` grammar (Issue #306): a parsed
+    /// shortcut sets the lowercase key as `keyEquivalent` and its modifiers as
+    /// `keyEquivalentModifierMask`; anything unsupported (or `""`) installs no accelerator, and an
+    /// `NSMenuItem` cannot show arbitrary text in its shortcut column, so nothing is shown either.
+    pub(crate) fn set_shortcut(&self, shortcut: &str) {
+        let (key, mask) = match parse_shortcut(shortcut) {
+            Some(parsed) => (parsed.key.to_string(), parsed.modifiers),
+            None => (String::new(), NSEventModifierFlags::Command),
+        };
+        self.ns.setKeyEquivalentModifierMask(mask);
+        self.ns.setKeyEquivalent(&NSString::from_str(&key));
     }
 
     /// Installs the activation callback, or with `None` detaches the target entirely.
@@ -344,6 +350,103 @@ impl InnerMenuBar {
     }
     pub(crate) fn remove_item(&self, item: &InnerMenuBarItem) {
         self.ns.removeItem(&item.ns);
+    }
+}
+
+/// A `MenuItem.shortcut` the grammar accepts: modifiers plus one lowercase ASCII letter or digit.
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedShortcut {
+    modifiers: NSEventModifierFlags,
+    key: char,
+}
+
+/// `docs/specs/ui_spec.md` `MenuItem.shortcut` grammar, as realized on macOS — the same grammar as
+/// WinUI3's `parse_shortcut`:
+///
+/// - a single ASCII letter or digit (`"s"`) is the platform primary modifier plus that key — Cmd
+///   here, Ctrl on Windows;
+/// - otherwise `Modifier+...+Key`, case-insensitive, where each modifier is `Cmd`/`Command`/`Ctrl`/
+///   `Control` (all the primary modifier, Cmd on macOS), `Shift`, or `Alt`/`Option`, and `Key` is a
+///   single ASCII letter or digit.
+///
+/// Anything else (unknown modifier, multi-character key, empty part) is unsupported: `None`. The
+/// key is lowercase because AppKit reads an uppercase `keyEquivalent` as an implicit Shift; Shift
+/// is expressed only through the modifier mask.
+fn parse_shortcut(shortcut: &str) -> Option<ParsedShortcut> {
+    let parts: Vec<&str> = shortcut.split('+').map(str::trim).collect();
+    let (key_part, modifier_parts) = parts.split_last()?;
+    let mut key_chars = key_part.chars();
+    let key = key_chars.next()?;
+    if key_chars.next().is_some() || !key.is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut modifiers = NSEventModifierFlags::empty();
+    if modifier_parts.is_empty() {
+        modifiers = NSEventModifierFlags::Command;
+    }
+    for part in modifier_parts {
+        modifiers |= match part.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "ctrl" | "control" => NSEventModifierFlags::Command,
+            "shift" => NSEventModifierFlags::Shift,
+            "alt" | "option" => NSEventModifierFlags::Option,
+            _ => return None,
+        };
+    }
+    Some(ParsedShortcut {
+        modifiers,
+        key: key.to_ascii_lowercase(),
+    })
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::{ParsedShortcut, parse_shortcut};
+    use objc2_app_kit::NSEventModifierFlags as M;
+
+    fn parsed(modifiers: M, key: char) -> Option<ParsedShortcut> {
+        Some(ParsedShortcut { modifiers, key })
+    }
+
+    #[test]
+    fn the_grammar_maps_to_appkit_modifiers_and_a_lowercase_key() {
+        assert_eq!(parse_shortcut("s"), parsed(M::Command, 's'));
+        assert_eq!(parse_shortcut("S"), parsed(M::Command, 's'));
+        assert_eq!(parse_shortcut("7"), parsed(M::Command, '7'));
+        assert_eq!(parse_shortcut("Cmd+S"), parsed(M::Command, 's'));
+        assert_eq!(parse_shortcut("ctrl+x"), parsed(M::Command, 'x'));
+        assert_eq!(
+            parse_shortcut("Command+Shift+S"),
+            parsed(M::Command | M::Shift, 's')
+        );
+        assert_eq!(parse_shortcut("Alt+1"), parsed(M::Option, '1'));
+        assert_eq!(
+            parse_shortcut("Option+Shift+z"),
+            parsed(M::Option | M::Shift, 'z')
+        );
+        assert_eq!(
+            parse_shortcut(" Cmd + Shift + S "),
+            parsed(M::Command | M::Shift, 's')
+        );
+    }
+
+    #[test]
+    fn anything_else_is_unsupported() {
+        for unsupported in [
+            "",
+            "F5",
+            "Cmd+F5",
+            "Cmd+Foo",
+            "Hyper+S",
+            "Cmd+",
+            "+S",
+            "Cmd++S",
+            "Cmd+Shift",
+            "Cmd+-",
+            "é",
+            "Cmd+é",
+        ] {
+            assert_eq!(parse_shortcut(unsupported), None, "{unsupported:?}");
+        }
     }
 }
 

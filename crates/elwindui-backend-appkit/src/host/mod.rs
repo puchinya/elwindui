@@ -71,6 +71,14 @@ pub struct TreeHostIvars {
         >,
     >,
     pub(crate) accessibility_runtime: Rc<elwindui_core::accessibility::AccessibilityRuntime>,
+    /// The control (native `TabView` / `ScrollView`) whose nested hosted tree this host is;
+    /// `None` for a host that is not nested content (a window root, a popup). Weak only, so it
+    /// never extends the control's lifetime (Issue #330).
+    pub(crate) hosted_owner: RefCell<Option<std::rc::Weak<dyn UIElementExt>>>,
+    /// `true` only while `AppKitFocusHost::request_focus` moves the window's first responder, so
+    /// `ElwinduiWindow::makeFirstResponder:` reports that gain as `FocusState::Programmatic`
+    /// rather than `Pointer` (Issue #341).
+    pub(crate) programmatic_focus: Cell<bool>,
     /// Native islands whose owning Core Visual is currently not eligible for input/focus. They
     /// remain visible during an exit transition, while `hitTest:` routes their mouse events back
     /// to this host so Core's presentation-aware hit test can choose the active tree instead.
@@ -269,16 +277,61 @@ impl AnimationFrameHost for AppKitAnimationFrameHost {
 /// `TreeHostIvars::keyboard.focus`, the single source of truth for this view's own hosted tree.
 pub(crate) struct AppKitFocusHost(objc2::rc::Weak<TreeHost>);
 
+/// Clears `TreeHostIvars::programmatic_focus` when dropped, so the flag never outlives the
+/// `makeFirstResponder:` call it marks, even on unwind.
+struct ProgrammaticFocusGuard<'a>(&'a Cell<bool>);
+
+impl<'a> ProgrammaticFocusGuard<'a> {
+    fn new(flag: &'a Cell<bool>) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for ProgrammaticFocusGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl FocusHost for AppKitFocusHost {
+    /// Moves Core focus and, as WinUI3's host does, synchronizes the native first responder
+    /// (Issue #341): a native leaf becomes first responder itself, and a self-drawn target takes
+    /// first responder back to this host from another view, so keys reach what Core focused.
+    /// The native-to-Core bridge in `ElwinduiWindow::makeFirstResponder:` moves Core focus first
+    /// (as `Programmatic`); the `set_focus` below is then a no-op for the same target. When AppKit
+    /// refuses the native view (an `NSSlider` without keyboard navigation), Core focus still
+    /// moves, as before.
     fn request_focus(&self, target: &Rc<dyn UIElementExt>) -> bool {
-        match self.0.load() {
-            Some(view) => view
-                .ivars()
-                .keyboard
-                .focus
-                .set_focus(target, FocusState::Programmatic),
-            None => false,
+        let Some(view) = self.0.load() else {
+            return false;
+        };
+        if !target.is_tab_stop() {
+            return false;
         }
+        if let Some(window) = view.window() {
+            let responder: Option<Retained<NSView>> =
+                match view.native_view_for_owner(target.render_group_id()) {
+                    Some(native) => Some(native),
+                    None => {
+                        let elsewhere = window.firstResponder().is_some_and(|current| {
+                            !std::ptr::eq(
+                                Retained::as_ptr(&current).cast::<()>(),
+                                Retained::as_ptr(&view).cast::<()>(),
+                            )
+                        });
+                        elsewhere.then(|| Retained::into_super(view.clone()))
+                    }
+                };
+            if let Some(responder) = responder {
+                let _guard = ProgrammaticFocusGuard::new(&view.ivars().programmatic_focus);
+                let _ = window.makeFirstResponder(Some(&responder));
+            }
+        }
+        view.ivars()
+            .keyboard
+            .focus
+            .set_focus(target, FocusState::Programmatic)
     }
 
     fn clear_focus_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool {
@@ -609,6 +662,8 @@ define_class!(
             }
             self.dispatch_key(event, true);
             self.dispatch_text_input(event);
+            self.forward_default_button_key(event);
+            self.continue_native_key_down(event);
         }
 
         #[unsafe(method(keyUp:))]
@@ -709,6 +764,19 @@ define_class!(
 
 fn is_pointer_cancel_key(key: Option<Key>) -> bool {
     key == Some(Key::Escape)
+}
+
+/// Arrows, Home/End and Page Up/Down (`keyCode`s 123..=126, 115, 119, 116, 121): the keys a
+/// native control turns into commands (`moveRight:`, `scrollToBeginningOfDocument:`, ...)
+/// through the window's key bindings.
+fn is_native_command_key(key_code: u16) -> bool {
+    matches!(key_code, 123..=126 | 115 | 119 | 116 | 121)
+}
+
+/// The Return key (`keyCode` 36) with no Shift/Control/Option/Command: the key a window's default
+/// button answers to. WinUI3's default-button `KeyboardAccelerator` is the same unmodified Enter.
+fn is_default_button_key(key_code: u16, modifiers: KeyModifiers) -> bool {
+    key_code == 36 && modifiers == KeyModifiers::default()
 }
 
 impl Drop for TreeHost {
@@ -896,6 +964,8 @@ impl TreeHost {
             native_owner_ids: RefCell::new(HashMap::new()),
             accessibility_elements: RefCell::new(HashMap::new()),
             accessibility_runtime: elwindui_core::accessibility::AccessibilityRuntime::new(),
+            hosted_owner: RefCell::new(None),
+            programmatic_focus: Cell::new(false),
             suppressed_native_ids: RefCell::new(HashSet::new()),
             replay_state: RefCell::new(ReplayState::default()),
             weak_self: RefCell::new(objc2::rc::Weak::default()),
@@ -929,6 +999,7 @@ impl TreeHost {
             .host
             .store(Retained::as_ptr(&this) as usize, Ordering::Release);
         *this.ivars().weak_self.borrow_mut() = objc2::rc::Weak::from_retained(&this);
+        accessibility::register_host(&this);
         let notifications = NSNotificationCenter::defaultCenter();
         unsafe {
             notifications.addObserver_selector_name_object(
@@ -1054,6 +1125,52 @@ impl TreeHost {
         );
     }
 
+    /// Hands an unmodified Return on to the window's key equivalents after Core has seen it, so a
+    /// native `is_default` button (`keyEquivalent "\r"`) fires even while this view is first
+    /// responder (Issue #329). Like WinUI3, whose host never marks the XAML key event handled, the
+    /// default button fires whether or not Core handled the key. No other key goes on: this view
+    /// still never returns keys to `super`, so unhandled keys do not beep.
+    fn forward_default_button_key(&self, event: &NSEvent) {
+        if !is_default_button_key(event.keyCode(), nsevent_modifiers(event)) {
+            return;
+        }
+        if let Some(window) = self.window() {
+            let _ = window.performKeyEquivalent(event);
+        }
+    }
+
+    /// A navigation key that reached this view by bubbling up from a native descendant that is
+    /// first responder (an `NSSlider` does not consume arrows in `keyDown:` itself) continues up
+    /// to the window after Core has seen it, so the window turns it into the native
+    /// command (`moveRight:` and so on) for that control (Issue #341). Only the navigation keys
+    /// of `is_native_command_key` continue: Tab stays with Core's focus navigation and Return
+    /// with `forward_default_button_key`, so neither is handled twice. A key aimed at this view
+    /// itself still stops here, so unhandled keys on ElwindUI content do not beep.
+    fn continue_native_key_down(&self, event: &NSEvent) {
+        if !is_native_command_key(event.keyCode()) {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        let bubbled = window.firstResponder().is_some_and(|responder| {
+            !std::ptr::eq(
+                Retained::as_ptr(&responder).cast::<()>(),
+                (self as *const Self).cast::<()>(),
+            ) && responder
+                .downcast_ref::<NSView>()
+                .is_some_and(|view| view.isDescendantOf(self))
+        });
+        if bubbled {
+            // Straight to the window, the end of the responder chain: walking `super` would pass
+            // through any ancestor `TreeHost` (this host nested in a TabView page or ScrollView),
+            // which would dispatch the same key to its own Core focus.
+            unsafe {
+                let _: () = msg_send![&*window, keyDown: event];
+            }
+        }
+    }
+
     /// `event.characters()` (post-modifier, pre-IME — see `nsevent_key`'s own doc comment on the
     /// same "no full `NSTextInputClient`" limitation) fed to `KeyboardDispatcher::handle_text_input`
     /// as `on_text_input`, filtered to a single non-control character. Control keys (arrows, Tab,
@@ -1167,6 +1284,8 @@ impl TreeHost {
                     NSAccessibilityLayoutChangedNotification,
                 );
             }
+            // A nested host's root is not public: the host it is spliced into re-enumerates.
+            accessibility::notify_owning_hosts(self);
         }
     }
 
@@ -1696,6 +1815,23 @@ impl TreeHost {
     /// the window's first-responder subtree. Logical focus teardown must call this before an exit
     /// transition unmounts the element; waiting for the next render projection is too late when
     /// the animation runtime completes during the beginning of a relayout pass.
+    /// The native control view of the island owned by `owner_id`, if this host has one.
+    fn native_view_for_owner(&self, owner_id: u64) -> Option<Retained<NSView>> {
+        let identity = self
+            .ivars()
+            .native_owner_ids
+            .borrow()
+            .iter()
+            .find_map(|(identity, owner)| (*owner == owner_id).then_some(*identity))?;
+        let container = self
+            .ivars()
+            .native_containers
+            .borrow()
+            .get(&identity)
+            .cloned()?;
+        container.subviews().firstObject()
+    }
+
     fn clear_native_focus_for_owner(&self, owner_id: u64) -> bool {
         let identity =
             self.ivars()
@@ -1824,6 +1960,41 @@ mod coordinate_conversion_tests {
         assert!(is_pointer_cancel_key(Some(Key::Escape)));
         assert!(!is_pointer_cancel_key(Some(Key::Enter)));
         assert!(!is_pointer_cancel_key(None));
+    }
+
+    #[test]
+    fn only_navigation_keys_continue_to_a_native_first_responder() {
+        for key_code in [123, 124, 125, 126, 115, 119, 116, 121] {
+            assert!(is_native_command_key(key_code), "{key_code}");
+        }
+        // Tab, Return, keypad Enter, Escape, Space, Delete and letters stay with Core.
+        for key_code in [48, 36, 76, 53, 49, 51, 0] {
+            assert!(!is_native_command_key(key_code), "{key_code}");
+        }
+    }
+
+    #[test]
+    fn only_an_unmodified_return_reaches_the_default_button() {
+        let none = KeyModifiers::default();
+        assert!(is_default_button_key(36, none));
+        for modifiers in [
+            KeyModifiers {
+                shift: true,
+                ..none
+            },
+            KeyModifiers {
+                control: true,
+                ..none
+            },
+            KeyModifiers { alt: true, ..none },
+            KeyModifiers { meta: true, ..none },
+        ] {
+            assert!(!is_default_button_key(36, modifiers), "{modifiers:?}");
+        }
+        // Keypad Enter, Escape, Space and Tab stay with Core alone.
+        for key_code in [76, 53, 49, 48] {
+            assert!(!is_default_button_key(key_code, none), "{key_code}");
+        }
     }
 }
 

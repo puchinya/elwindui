@@ -8,8 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSControlSize, NSStackView,
-    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
+    NSAccessibility, NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSControlSize,
+    NSLayoutConstraint, NSStackView, NSTrackingArea, NSTrackingAreaOptions,
+    NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_foundation::{NSEdgeInsets, NSObjectProtocol, NSPoint, NSRect};
 use std::cell::{Cell, RefCell};
@@ -113,6 +114,66 @@ pub(crate) struct TabChipViewIvars {
     /// testing gives that subview the event directly and this view's own `mouseDown:` never
     /// fires for it.
     on_select: RefCell<Option<Box<dyn Fn()>>>,
+    /// This chip's own minimum-width constraint (`TabChipView::new`). Its constant is the floor
+    /// `TabChipStack::layout` keeps satisfiable for every chip at once (Issue #338).
+    min_width: RefCell<Option<Retained<NSLayoutConstraint>>>,
+}
+
+/// The preferred minimum chip width while the strip has room for it.
+const CHIP_MIN_WIDTH: f64 = 70.0;
+
+/// The floor every chip gets when `count` chips share `available` points: the preferred
+/// minimum, or an equal share when even that does not fit, so all floors hold at once and the
+/// chips shrink together instead of one chip absorbing the whole shortfall (Issue #338).
+fn chip_floor(available: f64, count: usize) -> f64 {
+    if count == 0 {
+        return CHIP_MIN_WIDTH;
+    }
+    (available.max(0.0) / count as f64).min(CHIP_MIN_WIDTH)
+}
+
+define_class!(
+    #[unsafe(super(NSStackView))]
+    #[thread_kind = objc2::MainThreadOnly]
+    pub(crate) struct TabChipStack;
+
+    unsafe impl NSObjectProtocol for TabChipStack {}
+
+    impl TabChipStack {
+        /// Re-fits every chip's floor to this row's current width before Auto Layout solves it.
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            self.update_chip_floors();
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+        }
+    }
+);
+
+impl TabChipStack {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc(mtm()).set_ivars(());
+        let this: Retained<Self> =
+            unsafe { msg_send![super(this), initWithFrame: NSRect::default()] };
+        this.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        this
+    }
+
+    fn update_chip_floors(&self) {
+        let chips: Vec<Retained<TabChipView>> = self
+            .arrangedSubviews()
+            .iter()
+            .filter_map(|view| view.downcast::<TabChipView>().ok())
+            .collect();
+        let insets = self.edgeInsets();
+        let gaps = self.spacing() * chips.len().saturating_sub(1) as f64;
+        let available = self.frame().size.width - insets.left - insets.right - gaps;
+        let floor = chip_floor(available, chips.len());
+        for chip in chips {
+            chip.set_min_width(floor);
+        }
+    }
 }
 
 define_class!(
@@ -229,6 +290,7 @@ impl TabChipView {
             close_button,
             tracking_area: RefCell::new(None),
             on_select: RefCell::new(None),
+            min_width: RefCell::new(None),
         };
         let this = Self::alloc(m).set_ivars(ivars);
         let this: Retained<Self> =
@@ -255,7 +317,7 @@ impl TabChipView {
         );
         let min_width = this
             .widthAnchor()
-            .constraintGreaterThanOrEqualToConstant(70.0);
+            .constraintGreaterThanOrEqualToConstant(CHIP_MIN_WIDTH);
         // One below `NSLayoutPriorityRequired` (1000): `new_tab_button` (`create_tab_strip`)
         // gets *required* horizontal compression resistance specifically so that in a genuine
         // conflict — a window narrow enough that even every chip at this floor still doesn't
@@ -263,8 +325,19 @@ impl TabChipView {
         // than `new_tab_button` being pushed out of the strip and made unreachable.
         min_width.setPriority(999.0);
         min_width.setActive(true);
+        *this.ivars().min_width.borrow_mut() = Some(min_width);
         this.sync_close_presentation();
         this
+    }
+
+    /// Sets this chip's floor, touching the constraint only when the value changes so a layout
+    /// pass that re-applies the same floor does not schedule another one.
+    fn set_min_width(&self, floor: f64) {
+        if let Some(constraint) = self.ivars().min_width.borrow().as_ref() {
+            if (constraint.constant() - floor).abs() > 0.25 {
+                constraint.setConstant(floor);
+            }
+        }
     }
 
     /// Delegates to this chip's own layerless drawing state instead of `CALayer` — see
@@ -389,7 +462,7 @@ fn create_tab_strip() -> TabStripImpl {
             objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
         );
 
-    let chips_stack = new_stack(Vec::new(), NSUserInterfaceLayoutOrientation::Horizontal);
+    let chips_stack: Retained<NSStackView> = Retained::into_super(TabChipStack::new());
     // Zero inter-chip spacing plus zero top/bottom insets: Safari/Xcode-style tabs sit
     // directly adjacent to each other and fill the full height of the tab bar, rather than
     // floating as separated pills — `TabChipView::draw_rect`'s per-chip leading hairline
@@ -477,6 +550,16 @@ impl TabStripImpl {
 #[cfg(all(feature = "native-peer-regression", target_os = "macos"))]
 impl InnerTabView {
     /// For each chip view in the strip's native arranged order, its index in `chips`.
+    /// Every chip's laid-out width, in the strip's native order.
+    pub(crate) fn native_chip_widths(&self) -> Vec<f64> {
+        self.strip
+            .chips_stack
+            .arrangedSubviews()
+            .iter()
+            .map(|view| view.frame().size.width)
+            .collect()
+    }
+
     pub(crate) fn native_chip_order(&self, chips: &[&TabChipImpl]) -> Vec<usize> {
         self.strip
             .chips_stack
@@ -632,6 +715,18 @@ impl InnerTabView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chip_floor_is_the_preferred_minimum_until_it_no_longer_fits() {
+        assert_eq!(chip_floor(700.0, 3), CHIP_MIN_WIDTH);
+        assert_eq!(chip_floor(700.0, 10), CHIP_MIN_WIDTH);
+        // Ten chips in 600pt: every chip gets an equal 60pt share instead of one collapsing.
+        assert_eq!(chip_floor(600.0, 10), 60.0);
+        // No chips, or a row not laid out yet: no division by zero, never negative.
+        assert_eq!(chip_floor(600.0, 0), CHIP_MIN_WIDTH);
+        assert_eq!(chip_floor(0.0, 4), 0.0);
+        assert_eq!(chip_floor(-12.0, 4), 0.0);
+    }
 
     #[test]
     fn close_presentation_matches_tab_state() {

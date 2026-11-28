@@ -37,6 +37,11 @@ programmatic native focus must converge on the already selected owner rather tha
 second transition. Same-target requests remain idempotent and do not rewrite the acquisition mode
 or dispatch another loss/gain pair.
 
+AppKit can move first responder to the window itself and straight back to the same native leaf
+within one event (a text field ending and re-beginning editing on Return). A focus-out to the window
+(rather than to another view) is therefore reported on the next main-queue turn and dropped if the
+same owner holds first responder again by then; focus-outs to another view stay synchronous.
+
 ## Keyboard navigation
 
 Tab order is derived from active visual traversal plus `is_tab_stop` and explicit ordering metadata. Collapsed or inactive subtrees are excluded. Directional and shortcut dispatch share the same participation predicate.

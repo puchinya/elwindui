@@ -474,16 +474,23 @@ mod counter_store {
 - `#[async_computed(expr = expr)]`:`expr`は`Result<T, E>`(`E: std::fmt::Display`)を返す非同期式で、依存フィールドが変化するたびに`spawn_local`(`docs/design/runtime/state_management_design.md`「Async work」参照)へ再スポーンされる。生成されるgetterの戻り値型は宣言した値型`T`ではなく`elwindui::core::reactive::AsyncComputed<T>`(`Loading`/`Ready(T)`/`Failed(String)`)——フィールド宣言自体は`T`のままでよく、ラップはコード生成が行う。再スポーンは直前の実行中タスクをフィールド単位の世代カウンタで supersede するだけで、真のキャンセルではない(詳細は設計ドキュメント参照)。`viewmodel`/`store`以外への付与は§13ルール20により拒否される。
 - `impl`ブロック内の`fn`/`async fn`はそのままaction(§13で別途言及)として自動検出され、追加の属性は不要。
 
-**`store`固有の性質——プロセス全体のシングルトン**: `store`型のインスタンスは`component`が保持する`viewmodel`(`#[bindable]`)とは異なり、どのcomponentにも所有されない。`TypeName::instance() -> Rc<TypeName>`が、初回呼び出し時に遅延構築される共有インスタンスを返す(`docs/design/runtime/state_management_design.md`「Stores」参照)。`view!`内からは所有フィールドを介さず、型名で修飾した裸参照`TypeName.field`で直接参照する想定である:
+**`store`固有の性質——プロセス全体のシングルトン**: `store`型のインスタンスは`component`が保持する`viewmodel`(`#[bindable]`)とは異なり、どのcomponentにも所有されない。`TypeName::instance() -> Rc<TypeName>`が、初回呼び出し時に遅延構築される共有インスタンスを返す(`docs/design/runtime/state_management_design.md`「Stores」参照)。`view!`内からは所有フィールドを介さず、**`TypeName::instance().field`**(正準リアクティブ参照)で直接参照する:
 
 ```rust
 body: view! {
-    TextBlock { text: CounterStore.count }
+    TextBlock { text: CounterStore::instance().count }
+    Slider { value <=> CounterStore::instance().count }
     Button { on_click: || CounterStore::instance().increment() }
 }
 ```
 
-このパスは§13ルール12(参照先フィールドの存在検証)・ルール13(`#[param]`側からの直接参照の禁止)の対象になる。**現状の実装状況**: `store`宣言・シングルトンアクセス(`TypeName::instance()`)・`#[async_computed]`は実装済みだが、`view!`内での`TypeName.field`裸参照とその自動購読コード生成、および対応するルール12/13の検証はまだ実装されていない——`docs/status/implementation_status.md`を参照。それまでは、storeのフィールドは`TypeName::instance().field()`という通常のRust呼び出しとして(actionや`on_click`等の中で)読み書きする。
+- `TypeName`は通常のRustの型パス(`use`・alias・`crate::`/外部crateパスを含む)であり、型名の大文字判定や短縮名でstoreとみなすことはない。DSLが`instance()`を特別扱いするのは「型パス`::instance()`の直後に`.field`が続く」形だけで、任意の関数呼び出し(`foo().count`、`X::new().count`)をリアクティブownerとして扱うことはない。
+- この形は`<TypeName as elwindui::core::reactive::StoreInstance>::instance()`として解決される。`#[elwindui::store]`型以外を指定すると`StoreInstance`未実装のコンパイルエラーになる。
+- `instance()`はプロセス全体で同一の`Rc`を返す(singleton identityは差し替えられない)ため、`view!`側の購読はcomponent(または動的領域)の生存期間中固定である。storeはcomponentを強参照しない。
+- 通常のRustコード(action、`on_click`等のclosure)では従来通り`TypeName::instance().field()`/`set_field(..)`/actionメソッドを呼ぶ。closure本体はリアクティブ参照の対象ではない。
+- 旧記法`TypeName.field`(型名に対するドットアクセス)は採用しない。
+
+このパスは§13ルール12(参照先フィールドの存在検証)・ルール13(`#[param]`側からの直接参照の禁止)の対象になる。データバインディング上の扱いは§9を参照。
 
 ---
 
@@ -611,9 +618,34 @@ impl SettingsView {}
 - 読み取り専用(`instance.field()`のgetterのみ。setter相当の操作は静的エラー)
 - リアクティブ——参照元のEnvironment値が変化すると、依存する`view`の該当箇所だけが再同期される(§9「変更の伝搬」と同じ仕組み)
 - 実体化時に固定される値ではなく親から継承される値であり、コンストラクタ引数にはならない
-- public propertyではなく、component自身のstateでもなく、TwoWay Bindingのtargetにもならない
+- public propertyではなく、component自身のstateでもなく、field自体はTwoWay Bindingのtargetにもならない
 
 `#[param]`/`#[prop]`/`#[state]`/`#[bindable]`との併用は静的エラー(13章ルール33)。
+
+**Observable値のEnvironment注入(Issue #138)**: Keyの`Value`を`viewmodel`/`store`の`Rc`にすると、Environment経由でObservableを注入できる。`view!`内で`field.property`(必要に応じてさらにネスト、§9)と書くと、その`#[environment]` fieldはObservable参照の取得元(owner)になる:
+
+```rust
+#[elwindui::environment_key(name = counter, value = std::rc::Rc<CounterViewModel>, default = CounterViewModel::new())]
+pub struct CounterKey;
+
+#[elwindui::component(inherits VerticalLayout)]
+struct CounterView {
+    #[environment(counter)]
+    counter: Rc<CounterViewModel>,
+
+    body: view! {
+        TextBlock { text: counter.count }
+        Slider { value <=> counter.count }
+    }
+}
+```
+
+- 2種類の変化を区別して追跡する: (a)現在の参照先Observableのproperty変化(そのpropertyに依存する箇所だけを再同期)、(b)effective Environmentでそのkeyが指すインスタンス自体の変化(`EnvironmentScope`の上書き値の変化、`EnvironmentContext::set`、再mount時の再解決)。(b)では旧インスタンスの購読を解除し、新インスタンスを購読してから、そのownerに依存する箇所を現在値へ再同期する。同一`Rc`(ポインタ同一)の再設定では何もしない。
+- 旧インスタンスのproperty変化はUIへ影響しない。`<=>`の書き戻しは書き込み時点のeffectiveな参照先に対して行う。
+- 購読は参照先が`ObservableExt`を実装する場合にだけ張られる。`ObservableExt`を実装しないEnvironment値に対する`field.property`は、従来通りEnvironment値の変化時だけ再評価されるgetter呼び出しとなる。
+- field自体は引き続き読み取り専用であり、`<=>`のtargetにできるのは参照先Observableの書込み可能property(`counter.count`)だけである。
+- Keyの既定値はroot Environmentで初回解決時に一度だけ生成・共有されるため、上書きのない範囲では全componentが同一インスタンスを参照する(`docs/specs/theme_environment_spec.md`§2)。
+- storeの共有インスタンス(`CounterStore::instance()`)をKeyの値として注入してもよい。Environmentの上書きはそのKeyから取得する参照だけを変え、store自体のsingleton identityは変えない。
 
 `#[param]`初期化式中の`env::*`(§8「動的定数」)とは別の仕組みである。`env::*`は実体化時に一度だけ評価される静的なOS/実行環境定数(`env::os()`等)で、以後変化せず継承もされない。`#[environment(name)]`は親から継承され実行時に変化しうるリアクティブなUI context値であり、`EnvironmentScope`によってsubtreeごとに上書きできる(§5「`EnvironmentScope`」参照)。
 
@@ -848,8 +880,9 @@ Rust標準の制御構文(`for`/`if`/`match`)をそのまま採用し、専用�
 | 構文 | 用途 | 条件/対象の書き方 | 生成されるUI要素 |
 |---|---|---|---|
 | `for item in collection` | コレクションの要素ごとに繰り返す | `collection`は裸のプロパティ参照 | 各itemごとに1組ずつ |
-| `if cond { .. } else { .. }` | 真偽値による条件分岐 | `cond`は裸の真偽値プロパティ参照(比較式は不可) | 選択された1分岐のみ |
-| `match value { .. }` | enumによる分岐(網羅性検査つき) | `value`は裸のenumプロパティ参照 | 選択された1分岐のみ |
+| `if cond { .. } else { .. }` | 真偽値による条件分岐 | `cond`は真偽値のプロパティ参照またはowner path(比較式は不可) | 選択された1分岐のみ |
+| `if let Some(name) = path { .. } else { .. }` | `Option<Rc<T>>`の有無による分岐と束縛 | `path`はowner path(§9) | 選択された1分岐のみ |
+| `match value { .. }` | enumによる分岐(網羅性検査つき、単一フィールドvariantの束縛可) | `value`はenumのプロパティ参照またはowner path | 選択された1分岐のみ |
 
 ```rust
 #[elwindui::component(inherits VerticalLayout)]
@@ -900,11 +933,38 @@ impl ItemList {}
 
 `match` は列挙体の全メンバーを網羅していれば `_ =>` を省略できる。網羅されていない場合はコンパイルエラーとなる(Rustの`match`と同じ挙動)。
 
-`if`/`match`の条件式は裸のプロパティ参照のみを受け付ける——`if is_admin`のような真偽値フィールドの参照や`match status`のような列挙体フィールドの参照はできるが、`if orientation == Orientation::Horizontal`のような比較式は書けない(§3参照)。enumによる分岐は常に`match`を使う。
+`if`/`match`の条件式はプロパティ参照またはowner path(§9)のみを受け付ける——`if is_admin`のような真偽値フィールドの参照や`match status`のような列挙体フィールドの参照はできるが、`if orientation == Orientation::Horizontal`のような比較式は書けない(§3参照)。enumによる分岐は常に`match`を使う。
 
 `if`/`match`の各分岐(`else if`チェーンを含む)には、さらに`if`/`match`/`for`を入れ子で書ける——`else if`は`else`ブロックの中にネストした`if`が1つある形として扱われる。
 
 実際にUI要素として構築されるのは、選択された1つの分岐だけである——選択されなかった分岐は構築されない。条件/`match`対象の値が変わって選択される分岐が切り替わると、それまで構築されていた要素は破棄され、新しく選択された分岐が構築される(分岐間で要素が使い回されることはない)。
+
+### `if let` / `match`の束縛(Issue #138)
+
+SwiftUIの`if let`/`switch`と同じく(構文はRust標準の`if let Some(..) =`)、Optionalやvariant payloadのObservableを分岐内で非Optionalのownerとして扱える:
+
+```rust
+body: view! {
+    if let Some(doc) = vm.document {
+        TextBox { text <=> doc.title }
+        Button { text: "保存", on_click: || doc.save() }
+    } else {
+        TextBlock { text: "未選択" }
+    }
+
+    match vm.state {
+        DocState::Loaded(doc) => TextBlock { text: doc.title },
+        DocState::Empty => TextBlock { text: "空" },
+    }
+}
+```
+
+- `if let Some(name) = path`の`path`は§9のowner path(`#[prop]`/`#[state]`/`#[computed]`の裸参照、`#[bindable]`/`#[environment]`/store/束縛名を起点とするproperty path)で、値の型は`Option<Rc<T>>`でなければならない。`else`は省略できる。比較式・任意のRust式は書けない。
+- `match`のarmには、`_`・unit variantに加えて、**フィールドが1つのtuple variantの束縛**(`Some(doc)`、`DocState::Loaded(doc)`)を書ける。複数フィールドのvariant、struct variant、ガード(`if`)、`|`パターン、ネストしたパターンは書けない。
+- 束縛名は分岐内だけで有効なownerになる。payloadが`Rc<T>`なら、分岐内で`name.property`のOneWay・TwoWay・さらなるネスト・入れ子の`if`/`match`/`for`・子componentの`#[bindable]`への受け渡しに使える。payloadが`Rc`でない場合は値の読み取り(OneWay)だけに使え、`<=>`のtargetにはできない。束縛名は自componentのfield名・owner名・外側の束縛名・`for`の束縛名と衝突してはならない。
+- **identityは構造位置で決まる**: 分岐(arm)が切り替わるのは`None`⇔`Some`の変化、またはvariantの変化のときだけである。同じ分岐のまま値だけが別の`Rc`(または別の値)に変わった場合は、分岐内の要素を維持したまま束縛だけを張り替え、束縛に依存する属性・動的領域だけを再同期する。同一`Rc`(ポインタ同一)での再通知では何もしない。
+- 分岐内のclosure(`on_click`等)とTwoWayの書き戻しは、束縛を構築時の値で捕捉せず、**呼び出し時点の現在の束縛**に作用する。張り替え前の旧ownerのproperty変化はUIへ影響せず、旧ownerへ書き戻すこともない。
+- 例外として、束縛(またはそれを起点とするowner)を子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。
 
 ### 子要素の格納先フィールドによる制約
 
@@ -1097,10 +1157,29 @@ impl VolumeSlider {}
 
 依存解析によって、`expr`の中に**リアクティブな参照**が見つかるかどうかで自動的に分類する:
 
-- **見つかれば OneWay**(依存先が変わるたびに再評価): 自componentの`#[prop]`/`#[state]`/`#[computed]`フィールドへの裸参照、または`#[bindable]`ownerに対する`owner.property`という形の参照
+- **見つかれば OneWay**(依存先が変わるたびに再評価): 自componentの`#[prop]`/`#[state]`/`#[computed]`フィールドへの裸参照、または下記の**owner path**
 - **見つからなければ Once**(初期化時に一度だけ評価): リテラル・`#[param]`フィールドの参照のみで構成される式
 
-この判定は式を実際に構文木として走査して行う——`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中は再帰的に見るが、それ以外のマクロ呼び出しは中身を検査できないため、依存の有無に関わらず**安全側に倒してOneWay扱い**にする(§3の`#[computed(expr = ...)]`の依存検出にも同じ不透明マクロの制約がある)。
+### Observable参照: owner path
+
+`view!`内でObservable(`viewmodel`/`store`等の`ObservableExt`実装型)のpropertyを参照する形を**owner path**と呼ぶ。owner pathは「取得元(root)」と「property path」から成る:
+
+| 取得元(root) | 書き方の例 | 参照先の同一性 |
+|---|---|---|
+| `#[bindable]` field | `vm.count` | 構築時に固定 |
+| store singleton | `CounterStore::instance().count`(§3) | プロセス全体で固定 |
+| `#[environment]` field | `counter.count`(§4) | effective Environmentの変化で交換されうる |
+| `if let`/`match`の束縛(§5) | `doc.title` | 束縛の張り替えで交換されうる |
+| `for`のitem(§5) | `item.title` | itemごとに固定 |
+
+- **ネスト**: property pathは任意段数書ける(`vm.document.title`、`CounterStore::instance().selection.item.name`)。中間のpropertyは`Rc<U>`(Observableな`U`)を返さなければならない。中間propertyの値が別の`Rc`に変わると、それより下流の購読を旧インスタンスから解除して新インスタンスへ張り直し、依存する箇所を現在値へ再同期する。旧インスタンスのproperty変化はUIへ影響しない。
+- **Optional chaining**: 中間propertyが`Option<Rc<U>>`の場合はRustの`?`で連鎖する(`vm.document?.title`)。`?`を含むowner pathの値は`Option<T>`になり、その外側に通常のRust式を続けてよい(`vm.document?.title.unwrap_or_default()`、`vm.document?.title.map(|t| t.len())`)。値が`None`の間はその先を購読せず、`Some`になった時点で購読する。`?`による書き換えはowner pathの範囲だけに適用され、それ以外の`?`(`Result`等)は通常のRust式のままである。
+- 依存はowner pathごと・propertyごとに区別される。無関係なpropertyの変化では再評価しない。1つの式に複数のowner pathがあれば、そのすべてに依存する。
+- 型の検証は生成コードを通じてRustの型検査に委ねる。同一コンパイル単位で宣言が見える`viewmodel`/`store`については、codegenが未知property等を先に検出する(§13ルール12)。
+
+### 式の走査とマクロ
+
+この判定は式を実際に構文木として走査して行う——`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中は再帰的に見る。それ以外のマクロ呼び出し(不透明マクロ)は引数を式として解析できないため、引数のトークン列から owner path の並び(`root . ident (. ident)*`、`型パス :: instance ( ) . ident ...`)と自componentのリアクティブfieldの裸名を抽出し、それを依存として登録する(トークン自体は書き換えない)。抽出できる依存が1つもない不透明マクロは、**安全側に倒してOneWay扱い**にする(§3の`#[computed(expr = ...)]`の依存検出にも同じ不透明マクロの制約がある)。
 
 ### `once!(expr)`:明示的なOnce
 
@@ -1111,12 +1190,12 @@ impl VolumeSlider {}
 `<=>`の右辺(`target`)に書けるのは次のいずれかに限る:
 
 - 同一componentの`#[prop]`/`#[state]`フィールド(`<=>`は`view`を持つcomponentの中でしか書けないため、§4のとおりこれらは常に書き込み可能)
-- `#[bindable]` ownerに対する`owner.property`(直接参照。式は不可)
+- 末端が書込み可能なproperty(`#[observable]`または`#[prop]`)であるowner path(`vm.count`、`CounterStore::instance().count`、`counter.count`、`doc.title`、`vm.document.title`)。式は不可。`#[computed]`/`#[async_computed]`等の読み取り専用propertyは書けない。owner pathに`?`を含むものは書けない(SwiftUIと同じく、`if let Some(doc) = ..`で外すか、子componentの`#[bindable]`へ渡してから書く)。書き戻しは書き込み時点のowner(張り替え後の現在の参照先)に対して行う
 - 安定した`for` itemの`item.property`——ただしitemの列が明示的な`Vec<Rc<T>>`または`#[observable] Vec<T>`として生成されるviewmodel collectionである場合に限る(§5の`for`要素再利用の仕組みが安定したidを提供できることが前提)。この場合`property`は対象の`#[prop]`または`#[observable]`でなければならない
 
 `<=>`の widget→model 方向(ユーザー操作で値が変わったときの書き戻し)は、対応するsetterを呼ぶだけでよい——別途component全体の再同期を呼んではならない(setter自体が必要な範囲の再同期を担うため、二重に呼ぶと無駄な更新が発生する)。
 
-### 変更の伝搬:2つの仕組み
+### 変更の伝搬
 
 OneWayの再評価・TwoWayの model→widget 方向の反映は、参照先がどこにあるかによって次の仕組みで実現される。いずれも**componentの`view`全体を再構築せず、依存する属性・動的領域だけを更新する**という結果は同じだが、実現方法が違う:
 
@@ -1124,7 +1203,11 @@ OneWayの再評価・TwoWayの model→widget 方向の反映は、参照先が�
 2. **祖先componentが宣言したフィールドの変更**(§3「祖先が宣言したフィールドへの派生`view`からのアクセス」): 格納先と通知は宣言した祖先にある。派生componentは自分の`base`値の名前付き変更通知(`ObservableExt`)を購読し、変更されたプロパティに依存する`view`の属性・動的領域だけを再同期する(無関係なプロパティの変更では何も再評価しない)。生成componentの`ObservableExt::subscribe_property_changed`は、自分自身のプロパティに加えて祖先が宣言したプロパティ名の変更も通知する(派生インスタンスは祖先のプロパティも持つため)。型付きの`subscribe_property_changed({Component}Property)`は自分自身のプロパティだけを通知し、この点は変わらない
 3. **`#[bindable]`で保持しているviewmodelの変更**: viewmodel側は別の`#[elwindui::viewmodel]`マクロ展開で生成されるため、component側はコンパイル時にその内部構造を知らない。そのため`#[observable]`のsetterは代入後に型付き`PropertyChanged`を発火し、component側は`Subscription`によるランタイム購読でそれを受け取り、該当する属性・動的領域だけを更新する。表示領域が破棄されると`Subscription`はDropにより解除される。例えば`TextArea { text <=> doc.content }`の入力は、その`TextArea`と`doc.content`に依存する表示だけを更新し、親の`TabView`の`children`コレクションを再同期しない
 
-`for` itemのTwoWayコールバックも(2)と同じ`DynamicChild`の寿命に属し、itemが置換・削除されると購読とともに解放される。`for`/`if`/`match`の構造変更(§5参照)は親view全体ではなく対応する動的領域だけを差し替える。依存プロパティを静的に特定できない任意のRust式はビルド時エラーとなり、必要な計算は`#[computed]`または解析可能なprop参照へ分解する。
+4. **store・`#[environment]`・束縛・ネストを起点とするowner pathの変更**: (3)と同じ`PropertyChanged`のランタイム購読で受け取る。参照先が交換されうるowner(`#[environment]`、`if let`/`match`の束縛、ネストの中間property)では、購読をownerごとのスロットに保持し、交換時に「旧購読の解除→新しい参照先の購読→依存箇所の再同期」の順で張り替える。交換前に登録された通知が交換後に届いても無視される。storeは固定identityなので(3)と同様に1度だけ購読する。いずれもcomponent(または動的領域)が破棄されると解除され、Observable側がcomponentを強参照することはない
+
+`once!(expr)`はこれらのどの購読も生成しない。
+
+`for` itemのTwoWayコールバックも(2)と同じ`DynamicChild`の寿命に属し、itemが置換・削除されると購読とともに解放される。`for`/`if`/`match`の構造変更(§5参照)は親view全体ではなく対応する動的領域だけを差し替える。依存プロパティを静的に特定できない任意のRust式(不透明マクロは前述「式の走査とマクロ」の規則に従う)はビルド時エラーとなり、必要な計算は`#[computed]`または解析可能なprop参照・owner pathへ分解する。依存を黙ってOnce扱いにすることはない。
 
 ---
 
@@ -1395,8 +1478,8 @@ impl SaveButton {}
 8. importの循環・未解決パス → エラー
 9. (欠番 — `native!` / `target::backend()` 構文の廃止に伴い不要)
 11. `on_mount`/`on_update`/`on_unmount`を含むあらゆる実行contextで`#[param]`フィールドの再代入相当の操作が行われている → エラー([`ui_tree_design.md`](../design/runtime/ui_tree_design.md)参照。paramの不変性は生涯を通じて保証される)
-12. リアクティブ属性式または`<=>`の参照先が`store`宣言(`docs/design/runtime/state_management_design.md`)の型・フィールドとして存在しない → エラー
-13. `store`/`viewmodel`フィールドへの`#[param]`側からの直接参照 → エラー(`docs/design/runtime/state_management_design.md`、`docs/agents/codegen.md`参照。store/viewmodelはViewのリアクティブ属性式または明示的な`<=>`から参照する)
+12. owner path(§9)の検証 → エラー: 参照先の`viewmodel`/`store`に存在しないproperty、`型パス::instance()`の型が`store`でない、`<=>`のtargetが読み取り専用property(`#[computed]`/`#[async_computed]`等)・`?`を含むowner path・`Rc`でない束縛、中間propertyが`Rc<U>`/`Option<Rc<U>>`でない連鎖、`if let`/`match`の非対応パターン(§5)、束縛名の衝突。同一コンパイル単位で宣言が見える型はcodegenが`compile_error!`で検出し、見えない型(外部crate・alias経由など)は生成コードの型境界(`StoreInstance`、getter/setterの存在)によりrustcが検出する
+13. `store`/`viewmodel`フィールドへの`#[param]`側からの直接参照(`#[bindable]`/`#[environment]`を起点とするowner path、`型パス::instance()`形、optional chainingを含む) → エラー(`docs/design/runtime/state_management_design.md`、`docs/agents/codegen.md`参照。store/viewmodelはViewのリアクティブ属性式または明示的な`<=>`から参照する)
 14. (欠番 — 0.1.0には`NavigationHost`固有の構文がないため不要)
 15. (欠番 — `native!` / `target::backend()` 構文の廃止に伴い不要)
 16. `#[animation(animation = ..., value = ...)]` は `animation_spec.md` が定義する AST メタデータとして検証し、`value` は許可された bare trigger field のみ受理する。`#[transition(...)]` は dynamic UIElement child の supported visual collection に限り受理し、static/non-UIElement collection entry はエラー。未実装の `KeyframeAnimation` 構文は受理しない → エラー

@@ -278,6 +278,12 @@ impl NativePeer for AppKitTabViewPeer {
 impl AppKitTabViewPeer {
     /// `(title, content host identity, host visible)` per chip, in the native strip's arranged
     /// order. Only the `native_peer_runtime` regression reads it.
+    /// Every chip's laid-out width in native order. Only the `native_peer_runtime` regression
+    /// reads it.
+    pub(crate) fn regression_chip_widths(&self) -> Vec<f64> {
+        self.state.inner.native_chip_widths()
+    }
+
     pub(crate) fn regression_snapshot(&self) -> Vec<(String, usize, bool)> {
         let chips = self.state.chips.borrow();
         let refs: Vec<&TabChipImpl> = chips.iter().map(|(chip, _)| chip).collect();

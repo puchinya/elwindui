@@ -12,8 +12,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use elwindui::core::reactive::ObservableExt;
-
 #[elwindui::store]
 mod owner_path_store {
     pub struct OwnerPathStore {
@@ -47,12 +45,31 @@ mod owner_path_shell {
     }
 }
 
+thread_local! {
+    static PROBE_UPDATES: std::cell::RefCell<std::collections::HashMap<usize, u32>> =
+        Default::default();
+}
+
+fn record_probe_update(slot: usize) {
+    PROBE_UPDATES.with(|updates| *updates.borrow_mut().entry(slot).or_default() += 1);
+}
+
+fn probe_updates(slot: usize) -> u32 {
+    PROBE_UPDATES.with(|updates| updates.borrow().get(&slot).copied().unwrap_or_default())
+}
+
+/// Each probe reports its own `value` updates under its `slot` (every test runs on its own thread).
 #[elwindui::component(inherits VerticalLayout)]
 struct OwnerPathProbe {
+    #[param(default = 0usize)]
+    slot: usize,
     #[prop]
     value: String,
 
     body: view! {
+        on_update(value): {
+            record_probe_update(slot);
+        }
         TextBlock { text: value }
     },
 }
@@ -60,19 +77,24 @@ struct OwnerPathProbe {
 #[elwindui::component]
 impl OwnerPathProbe {}
 
-/// Counts how often `probe.value` is re-set by its owning view.
-fn count_updates(probe: &Rc<OwnerPathProbe>) -> Rc<Cell<u32>> {
-    let updates = Rc::new(Cell::new(0));
-    let counter = updates.clone();
-    std::mem::forget(ObservableExt::subscribe_property_changed(
-        &**probe,
-        move |property| {
-            if property == "value" {
-                counter.set(counter.get() + 1);
-            }
-        },
-    ));
-    updates
+/// Counts how often `probe.value` is re-set by its owning view from now on.
+struct Updates {
+    slot: usize,
+    base: u32,
+}
+
+impl Updates {
+    fn get(&self) -> u32 {
+        probe_updates(self.slot) - self.base
+    }
+}
+
+fn count_updates(probe: &Rc<OwnerPathProbe>) -> Updates {
+    let slot = probe.slot();
+    Updates {
+        slot,
+        base: probe_updates(slot),
+    }
 }
 
 // --- store singleton ------------------------------------------------------------------------
@@ -206,6 +228,7 @@ struct OwnerPathNestedView {
         let title = OwnerPathProbe { value: shell.document.title };
         #[id("selected")]
         let selected = OwnerPathProbe {
+            slot: 1,
             value: shell.selected?.title.unwrap_or_else(|| "none".to_string())
         };
 

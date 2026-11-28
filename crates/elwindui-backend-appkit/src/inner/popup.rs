@@ -127,8 +127,14 @@ impl InnerPopupSurface {
                             return std::ptr::null_mut();
                         }
                     } else if event.windowNumber() != popup_window_num {
-                        // Click outside the popup window within the app
+                        // Click outside the popup window within the app. `ui_spec.md` (Dismiss
+                        // and replacement, Issue #306): a secondary click closes the popup and
+                        // then reaches its target in the same click, so it can open that
+                        // target's menu; any other button only dismisses and is consumed.
                         s.close();
+                        if !outside_click_passes_through(event.r#type()) {
+                            return std::ptr::null_mut();
+                        }
                     }
                 }
                 event_ptr.as_ptr()
@@ -219,6 +225,13 @@ impl Drop for InnerPopupSurface {
     }
 }
 
+/// Whether a mouse-down outside an open light-dismiss popup, after closing it, still reaches the
+/// window underneath: only a secondary click does (it replaces the popup with the context request
+/// at its position); a primary or other-button click only dismisses (`ui_spec.md`, Issue #306).
+fn outside_click_passes_through(kind: NSEventType) -> bool {
+    kind == NSEventType::RightMouseDown
+}
+
 /// Handle implementing [`PopupSurfaceHandle`] for programmatic dismissal.
 #[derive(Clone)]
 pub struct AppKitPopupHandle {
@@ -250,5 +263,18 @@ impl PopupHost for AppKitPopupHost {
         // coordinate-conversion/`Popup::new()` path) — always `Some`.
         let surface = InnerPopupSurface::show(request, self.owner_window.as_deref());
         Some(Rc::new(AppKitPopupHandle { surface }))
+    }
+}
+
+#[cfg(test)]
+mod outside_click_tests {
+    use super::outside_click_passes_through;
+    use objc2_app_kit::NSEventType;
+
+    #[test]
+    fn only_a_secondary_click_outside_reaches_the_window_underneath() {
+        assert!(outside_click_passes_through(NSEventType::RightMouseDown));
+        assert!(!outside_click_passes_through(NSEventType::LeftMouseDown));
+        assert!(!outside_click_passes_through(NSEventType::OtherMouseDown));
     }
 }

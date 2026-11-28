@@ -350,6 +350,7 @@ pub fn owner_paths_in_expr(expr: &syn::Expr) -> Vec<OwnerPath> {
                 .last()
                 .map(|segment| segment.ident.to_string());
             if !matches!(name.as_deref(), Some("format" | "format_args" | "vec")) {
+                self.0.extend(owner_paths_in_tokens(&node.mac.tokens));
                 return;
             }
             use syn::parse::Parser as _;
@@ -366,6 +367,152 @@ pub fn owner_paths_in_expr(expr: &syn::Expr) -> Vec<OwnerPath> {
     let mut collector = Collector(Vec::new());
     syn::visit::Visit::visit_expr(&mut collector, expr);
     collector.0
+}
+
+/// Issue #138 (`docs/specs/dsl_spec.md` §9 "式の走査とマクロ"): finds owner-path token sequences in
+/// an opaque macro's arguments — `root (. ident ?)+` and `Type :: Path :: instance ( ) (. ident)+` —
+/// and replaces each one `replace` returns tokens for. A sequence that is preceded by `.`/`::`
+/// (a field of something else) or whose final segment is called (`vm.save()`: the call stays, its
+/// receiver is the chain) is matched only up to its last plain field. Groups are scanned
+/// recursively. Returns the rewritten tokens and every path found (replaced or not).
+pub fn rewrite_owner_paths_in_tokens(
+    tokens: TokenStream,
+    replace: &mut dyn FnMut(&OwnerPath) -> Option<TokenStream>,
+    found: &mut Vec<OwnerPath>,
+) -> TokenStream {
+    use proc_macro2::Group;
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut out: Vec<TokenTree> = Vec::new();
+    let mut index = 0;
+    while index < trees.len() {
+        if let Some((path, consumed)) = match_token_chain(&trees, index) {
+            found.push(path.clone());
+            match replace(&path) {
+                Some(replacement) => {
+                    out.push(TokenTree::Group(Group::new(
+                        proc_macro2::Delimiter::Parenthesis,
+                        replacement,
+                    )));
+                }
+                None => out.extend(trees[index..index + consumed].iter().cloned()),
+            }
+            index += consumed;
+            continue;
+        }
+        match &trees[index] {
+            TokenTree::Group(group) => {
+                let inner = rewrite_owner_paths_in_tokens(group.stream(), replace, found);
+                let mut rebuilt = Group::new(group.delimiter(), inner);
+                rebuilt.set_span(group.span());
+                out.push(TokenTree::Group(rebuilt));
+            }
+            other => out.push(other.clone()),
+        }
+        index += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// Every owner-path token sequence in an opaque macro's arguments.
+pub fn owner_paths_in_tokens(tokens: &TokenStream) -> Vec<OwnerPath> {
+    let mut found = Vec::new();
+    rewrite_owner_paths_in_tokens(tokens.clone(), &mut |_| None, &mut found);
+    found
+}
+
+fn is_joint_colon_pair(trees: &[TokenTree], at: usize) -> bool {
+    matches!(
+        (trees.get(at), trees.get(at + 1)),
+        (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+            if a.as_char() == ':' && b.as_char() == ':'
+    )
+}
+
+/// `(path, tokens consumed)` for an owner chain starting at `start`.
+fn match_token_chain(trees: &[TokenTree], start: usize) -> Option<(OwnerPath, usize)> {
+    let TokenTree::Ident(first) = &trees[start] else {
+        return None;
+    };
+    if first == "self" {
+        return None;
+    }
+    // Not a field/path continuation of something before it.
+    if start > 0 {
+        let preceded = match &trees[start - 1] {
+            TokenTree::Punct(punct) => punct.as_char() == '.' || punct.as_char() == ':',
+            _ => false,
+        };
+        if preceded {
+            return None;
+        }
+    }
+    let mut index = start + 1;
+    let root = if is_joint_colon_pair(trees, index) {
+        // `Type :: Path :: instance ( )`
+        let mut segments = vec![first.to_string()];
+        while is_joint_colon_pair(trees, index) {
+            let TokenTree::Ident(ident) = trees.get(index + 2)? else {
+                return None;
+            };
+            segments.push(ident.to_string());
+            index += 3;
+        }
+        if segments.last().map(String::as_str) != Some("instance") {
+            return None;
+        }
+        match trees.get(index) {
+            Some(TokenTree::Group(group))
+                if group.delimiter() == proc_macro2::Delimiter::Parenthesis
+                    && group.stream().is_empty() =>
+            {
+                index += 1;
+            }
+            _ => return None,
+        }
+        segments.pop();
+        OwnerRoot::Store(segments.join("::"))
+    } else {
+        OwnerRoot::Name(first.to_string())
+    };
+    let mut path = OwnerPath {
+        root,
+        segments: Vec::new(),
+    };
+    let mut consumed_until = index;
+    loop {
+        let optional = matches!(trees.get(index), Some(tree) if is_punct(tree, '?'));
+        let dot_at = if optional { index + 1 } else { index };
+        if !matches!(trees.get(dot_at), Some(tree) if is_punct(tree, '.')) {
+            break;
+        }
+        let Some(TokenTree::Ident(field)) = trees.get(dot_at + 1) else {
+            break;
+        };
+        // A called final segment is a method of the chain, not a property.
+        let called = matches!(
+            trees.get(dot_at + 2),
+            Some(TokenTree::Group(group)) if group.delimiter() == proc_macro2::Delimiter::Parenthesis
+        );
+        if called {
+            break;
+        }
+        if optional {
+            match path.segments.last_mut() {
+                Some(last) => last.optional = true,
+                None => break,
+            }
+        }
+        path.segments.push(OwnerSegment {
+            name: field.to_string(),
+            optional: false,
+        });
+        index = dot_at + 2;
+        consumed_until = index;
+    }
+    if path.segments.is_empty() {
+        return None;
+    }
+    Some((path, consumed_until - start))
 }
 
 /// Whether a token stream (an opaque macro's arguments) mentions `name` as an identifier.
@@ -457,5 +604,42 @@ mod tests {
             match_chain(&expr).unwrap().display(),
             "Store::instance().doc?.title"
         );
+    }
+
+    #[test]
+    fn finds_owner_paths_in_opaque_macro_tokens() {
+        let tokens: TokenStream = syn::parse_str(
+            "\"{} {}\", vm.document?.title, crate::app::Store::instance().count, vm.save(), x.vm.count, self.a.b",
+        )
+        .unwrap();
+        let paths: Vec<String> = owner_paths_in_tokens(&tokens)
+            .iter()
+            .map(OwnerPath::display)
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "vm.document?.title",
+                "crate::app::Store::instance().count",
+                "x.vm.count"
+            ],
+            "`vm.save()` is a call and `self.a.b` is never an owner; `x.vm.count` is found as an              `x`-rooted chain (codegen decides whether `x` is an owner)"
+        );
+    }
+
+    #[test]
+    fn rewrites_only_replaced_paths_in_opaque_macro_tokens() {
+        let tokens: TokenStream = syn::parse_str("vm.count + other.count").unwrap();
+        let mut found = Vec::new();
+        let rewritten = rewrite_owner_paths_in_tokens(
+            tokens,
+            &mut |path| (path.root_name() == Some("vm")).then(|| quote! { self.vm.count() }),
+            &mut found,
+        );
+        assert_eq!(
+            rewritten.to_string(),
+            "(self . vm . count ()) + other . count"
+        );
+        assert_eq!(found.len(), 2);
     }
 }

@@ -50,8 +50,23 @@ thread_local! {
         Default::default();
 }
 
-fn record_probe_update(slot: usize) {
+thread_local! {
+    static PROBE_VALUES: std::cell::RefCell<std::collections::HashMap<usize, String>> =
+        Default::default();
+}
+
+fn record_probe_value(slot: usize, value: String) {
+    PROBE_VALUES.with(|values| values.borrow_mut().insert(slot, value));
+}
+
+fn record_probe_update(slot: usize, value: String) {
     PROBE_UPDATES.with(|updates| *updates.borrow_mut().entry(slot).or_default() += 1);
+    record_probe_value(slot, value);
+}
+
+/// The last value a probe without an `#[id]` accessor (inside a `for`) reported for `slot`.
+fn probe_value(slot: usize) -> String {
+    PROBE_VALUES.with(|values| values.borrow().get(&slot).cloned().unwrap_or_default())
 }
 
 fn probe_updates(slot: usize) -> u32 {
@@ -67,8 +82,11 @@ struct OwnerPathProbe {
     value: String,
 
     body: view! {
+        on_mount {
+            record_probe_value(slot, value.clone());
+        }
         on_update(value): {
-            record_probe_update(slot);
+            record_probe_update(slot, value.clone());
         }
         TextBlock { text: value }
     },
@@ -464,4 +482,115 @@ fn store_roots_follow_ordinary_rust_type_paths() {
     assert_eq!(view.crate_path().value(), "40");
     elwindui_external_component_fixture::ExternalCounterStore::instance().set_count(7);
     assert_eq!(view.external().value(), "7");
+}
+
+// --- `for` item nested owners ------------------------------------------------------------------
+
+#[elwindui::viewmodel]
+mod owner_path_row {
+    pub struct OwnerPathRow {
+        #[observable(default = OwnerPathDocument::new())]
+        document: std::rc::Rc<OwnerPathDocument>,
+    }
+}
+
+#[elwindui::viewmodel]
+mod owner_path_rows {
+    pub struct OwnerPathRows {
+        #[observable(default = Vec::new())]
+        rows: Vec<std::rc::Rc<OwnerPathRow>>,
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathForView {
+    #[bindable]
+    list: Rc<OwnerPathRows>,
+
+    body: view! {
+        VerticalLayout {
+            for row in list.rows {
+                OwnerPathProbe { slot: 50, value: row.document.title }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathForView {}
+
+#[test]
+fn a_for_item_nested_owner_follows_the_items_current_intermediate_owner() {
+    let list = OwnerPathRows::new();
+    let row = OwnerPathRow::new();
+    let first = row.document();
+    first.set_title("first".to_string());
+    list.set_rows(vec![Rc::clone(&row)]);
+    let view = elwindui::new!(OwnerPathForView(list: Rc::clone(&list)));
+    assert_eq!(probe_value(50), "first");
+
+    first.set_title("first, edited".to_string());
+    assert_eq!(probe_value(50), "first, edited");
+
+    let second = OwnerPathDocument::new();
+    second.set_title("second".to_string());
+    row.set_document(Rc::clone(&second));
+    assert_eq!(probe_value(50), "second");
+
+    let before = probe_updates(50);
+    first.set_title("stale".to_string());
+    assert_eq!(
+        probe_updates(50),
+        before,
+        "the replaced owner no longer reaches the item"
+    );
+
+    second.set_title("second, edited".to_string());
+    assert_eq!(probe_value(50), "second, edited");
+
+    drop(view);
+    assert_eq!(Rc::strong_count(&first), 1);
+    assert_eq!(
+        Rc::strong_count(&second),
+        2,
+        "only `row` still holds the current document"
+    );
+}
+
+// --- opaque macros -------------------------------------------------------------------------------
+
+macro_rules! owner_path_shout {
+    ($value:expr) => {
+        format!("{}!", $value)
+    };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathMacroView {
+    body: view! {
+        #[id("probe")]
+        let probe = OwnerPathProbe { slot: 60, value: owner_path_shout!(OwnerPathStore::instance().count) };
+
+        probe
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathMacroView {}
+
+#[test]
+fn an_opaque_macro_argument_owner_path_is_read_and_followed() {
+    let store = OwnerPathStore::instance();
+    store.set_count(1);
+    let view = OwnerPathMacroView::new();
+    assert_eq!(view.probe().value(), "1!");
+    store.set_count(2);
+    assert_eq!(view.probe().value(), "2!");
+    let before = probe_updates(60);
+    store.set_unrelated(3);
+    assert_eq!(
+        probe_updates(60),
+        before,
+        "only the named property is a dependency"
+    );
 }

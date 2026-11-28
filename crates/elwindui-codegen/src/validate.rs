@@ -618,7 +618,7 @@ fn check_binding_assignments(
     let target_info = table.resolve(from, &node.type_path);
     for attribute in &node.attributes {
         if attribute.kind != AssignmentKind::Once
-            && let Some(macro_name) = unsupported_dependency_macro(&attribute.value)
+            && let Some(macro_name) = unsupported_dependency_macro(&attribute.value, component)
         {
             errors.item_local(format!(
                 "{}: {}:{}: cannot safely analyze dependencies inside `{macro_name}!`; wrap the whole RHS in once!(...) to evaluate it only during initialization",
@@ -1290,16 +1290,17 @@ fn check_owner_path(
     }
 }
 
-fn unsupported_dependency_macro(expr: &ViewExpr) -> Option<String> {
+fn unsupported_dependency_macro(expr: &ViewExpr, component: &ComponentDef) -> Option<String> {
     match expr {
         ViewExpr::TFluent(_, args) => args
             .iter()
-            .find_map(|(_, value)| unsupported_dependency_macro(value)),
+            .find_map(|(_, value)| unsupported_dependency_macro(value, component)),
         ViewExpr::Expr(expr) => {
-            struct Collector {
+            struct Collector<'a> {
                 unsupported: Option<String>,
+                component: &'a ComponentDef,
             }
-            impl<'ast> Visit<'ast> for Collector {
+            impl<'ast> Visit<'ast> for Collector<'_> {
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
                     let name = node
                         .mac
@@ -1309,6 +1310,19 @@ fn unsupported_dependency_macro(expr: &ViewExpr) -> Option<String> {
                         .map(|segment| segment.ident.to_string())
                         .unwrap_or_default();
                     if crate::owner_path::is_owner_path_marker(node) {
+                        return;
+                    }
+                    // Issue #138: an opaque macro is analyzable when its arguments name at least
+                    // one owner path (a store, or a #[bindable]/#[environment] field).
+                    let names_an_owner = crate::owner_path::owner_paths_in_tokens(&node.mac.tokens)
+                        .iter()
+                        .any(|path| match &path.root {
+                            crate::owner_path::OwnerRoot::Store(_) => true,
+                            crate::owner_path::OwnerRoot::Name(root) => {
+                                owner_root_type(self.component, root).is_some()
+                            }
+                        });
+                    if names_an_owner {
                         return;
                     }
                     if matches!(name.as_str(), "format" | "format_args" | "vec") {
@@ -1328,21 +1342,24 @@ fn unsupported_dependency_macro(expr: &ViewExpr) -> Option<String> {
                     self.unsupported.get_or_insert(name);
                 }
             }
-            let mut collector = Collector { unsupported: None };
+            let mut collector = Collector {
+                unsupported: None,
+                component,
+            };
             collector.visit_expr(expr);
             collector.unsupported
         }
         ViewExpr::Element(element) => element
             .attributes
             .iter()
-            .find_map(|attribute| unsupported_dependency_macro(&attribute.value)),
+            .find_map(|attribute| unsupported_dependency_macro(&attribute.value, component)),
         ViewExpr::Closure {
             body: ClosureBody::Element(element),
             ..
         } => element
             .attributes
             .iter()
-            .find_map(|attribute| unsupported_dependency_macro(&attribute.value)),
+            .find_map(|attribute| unsupported_dependency_macro(&attribute.value, component)),
         // A deferred view's value is never reactively resynced (Issue #162 §3.9), so whatever
         // macros its own nested body uses are irrelevant to *this* dependency-macro check, which
         // exists only to police attribute values that participate in reactive resync.
@@ -2134,6 +2151,13 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
     fn allowed(expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::Macro(marker) if crate::owner_path::is_owner_path_marker(marker) => true,
+            // An opaque macro whose arguments name owner paths: its dependencies are those paths
+            // (`check_binding_assignments` rejects one whose paths name no owner).
+            syn::Expr::Macro(opaque)
+                if !crate::owner_path::owner_paths_in_tokens(&opaque.mac.tokens).is_empty() =>
+            {
+                true
+            }
             // `vm.document?.title.unwrap_or_default()`, `vm.count.to_string()`,
             // `vm.title.map(|title| title.len())`: a method chain on an owner-path value.
             syn::Expr::MethodCall(call) if reads_owner_path(&call.receiver) => {

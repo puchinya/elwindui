@@ -12747,7 +12747,8 @@ fn emit_for_item_subscriptions(
                     expr,
                     ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
                 )
-                || !view_expr_references_closure_parameter(expr, parameter.to_string().as_str())
+                || (!view_expr_references_closure_parameter(expr, parameter.to_string().as_str())
+                    && for_item_nested_paths(expr, ctx).is_empty())
                 || (info.has_view
                     && info.param_fields.iter().any(|(field, _)| field == name)
                     && !is_settable_field(
@@ -12774,6 +12775,17 @@ fn emit_for_item_subscriptions(
                 quote! { __elwindui_item_widget.#setter(&(#value)); }
             };
             let trait_use = builtin_trait_use(&node.type_path, Some(info));
+            let nested_paths = for_item_nested_paths(expr, ctx);
+            if !nested_paths.is_empty() {
+                out.extend(for_item_nested_observer(
+                    &parameter,
+                    binding,
+                    trait_use,
+                    setter_call,
+                    &nested_paths,
+                ));
+                continue;
+            }
             out.extend(quote! {
                 {
                     #trait_use
@@ -12833,6 +12845,7 @@ fn emit_external_for_item_subscriptions(
                     ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
                 )
                 && view_expr_references_closure_parameter(&attribute.value, &parameter_name)
+                && for_item_nested_paths(&attribute.value, ctx).is_empty()
         })
         .filter_map(|attribute| {
             values
@@ -12841,12 +12854,50 @@ fn emit_external_for_item_subscriptions(
         })
         .filter(|value| !value.synthesized && !tokens_reference_receiver(&value.value))
         .collect();
-    if observed.is_empty() {
-        return TokenStream::new();
-    }
     let binding = &node.binding;
     let ext_path = dsl_ext_path(&node.type_path, None);
     let environment = semantic_brush_construction_environment(node, ctx);
+    // Issue #138: attributes reading nested owners of the item get their own per-item observer.
+    let mut nested_paths = Vec::new();
+    let nested_sets: Vec<TokenStream> = node
+        .attributes
+        .iter()
+        .filter(|attribute| {
+            !attribute.name.starts_with("on_") && attribute.kind != AssignmentKind::Once
+        })
+        .filter_map(|attribute| {
+            let paths = for_item_nested_paths(&attribute.value, ctx);
+            if paths.is_empty() {
+                return None;
+            }
+            let value = values
+                .iter()
+                .find(|value| value.name == attribute.name.as_str())?;
+            nested_paths.extend(paths);
+            Some(external_item_set(node, &value.name, &value.value))
+        })
+        .collect();
+    let nested_observer = (!nested_sets.is_empty()).then(|| {
+        for_item_nested_observer(
+            parameter,
+            binding,
+            quote! {
+                #[allow(unused_imports)]
+                use elwindui::ui::*;
+                #[allow(unused_imports)]
+                use #ext_path as _;
+                let __elwindui_item_environment = (*#environment).clone();
+            },
+            quote! {
+                let _ = &__elwindui_item_environment;
+                #(#nested_sets)*
+            },
+            &nested_paths,
+        )
+    });
+    if observed.is_empty() {
+        return nested_observer.unwrap_or_default();
+    }
     let sets = observed
         .iter()
         .map(|attribute| external_item_set(node, &attribute.name, &attribute.value));
@@ -12874,6 +12925,7 @@ fn emit_external_for_item_subscriptions(
                 __dynamic_item_subscriptions.push(subscription);
             }
         }
+        #nested_observer
     }
 }
 
@@ -18751,6 +18803,31 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
     }
 
     fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
+        // Issue #138: an opaque macro's owner-path token sequences read through their owner
+        // chain like any other owner path (the rest of its tokens are left untouched).
+        if supported_macro_expr_arguments(node).is_none()
+            && !crate::owner_path::is_owner_path_marker(node)
+        {
+            let mut found = Vec::new();
+            let ctx = self.ctx;
+            let mode = self.mode;
+            let scopes = &self.scopes;
+            node.mac.tokens = crate::owner_path::rewrite_owner_paths_in_tokens(
+                node.mac.tokens.clone(),
+                &mut |path| {
+                    if path
+                        .root_name()
+                        .is_some_and(|root| scopes.iter().any(|scope| scope.contains(root)))
+                    {
+                        return None;
+                    }
+                    let resolved = resolve_owner_path(path, ctx)?;
+                    Some(emit_owner_path_get(&resolved, ctx, mode))
+                },
+                &mut found,
+            );
+            return;
+        }
         if let Some(mut arguments) = supported_macro_expr_arguments(node) {
             for argument in &mut arguments {
                 if let syn::Expr::Assign(named) = argument {
@@ -19486,7 +19563,8 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
                         for argument in &arguments {
                             self.visit_expr(argument);
                         }
-                    } else {
+                    } else if crate::owner_path::owner_paths_in_tokens(&node.mac.tokens).is_empty()
+                    {
                         self.opaque_macro = true;
                     }
                 }
@@ -20237,6 +20315,9 @@ enum OwnerNodeKind {
     Environment,
     /// An `if let` / `match` arm binding (by bound name).
     Binding(String),
+    /// A `for` item (the renderer's closure parameter); its nested owners are observed per item
+    /// (`for_item_nested_observer`), never by the component's owner graph.
+    Item(String),
     /// `parent.segment`, optionally reached through `?`.
     Nested {
         parent: String,
@@ -20296,7 +20377,7 @@ impl OwnerGraph {
     fn non_bindable_nodes(&self) -> impl Iterator<Item = &OwnerNode> {
         self.nodes
             .iter()
-            .filter(|node| node.kind != OwnerNodeKind::Bindable)
+            .filter(|node| !matches!(node.kind, OwnerNodeKind::Bindable | OwnerNodeKind::Item(_)))
     }
 
     fn add_binding_value(&mut self, name: &str) {
@@ -20588,9 +20669,10 @@ fn resolve_owner_root(root: &OwnerRoot, ctx: &ViewCtx) -> Option<(String, OwnerN
     match root {
         OwnerRoot::Store(path) => Some((store_node_name(path), OwnerNodeKind::Store(path.clone()))),
         OwnerRoot::Name(name) => {
-            if ctx.closure_param.as_deref() == Some(name.as_str())
-                || ctx.is_template_parent_alias(name)
-            {
+            if ctx.closure_param.as_deref() == Some(name.as_str()) {
+                return Some((format!("__item_{name}"), OwnerNodeKind::Item(name.clone())));
+            }
+            if ctx.is_template_parent_alias(name) {
                 return None;
             }
             if ctx.bindings.contains_key(name) {
@@ -20610,6 +20692,31 @@ fn resolve_owner_root(root: &OwnerRoot, ctx: &ViewCtx) -> Option<(String, OwnerN
 }
 
 fn resolve_owner_path(path: &OwnerPath, ctx: &ViewCtx) -> Option<ResolvedOwnerPath> {
+    // Inside a lowered deferred view, a non-bindable field of the source component
+    // (`#[environment]`, `#[prop]` holding an Observable) is reached through the implicit weak
+    // lexical owner: `counter.count` is `__view_owner.counter.count`, so the source's own
+    // `counter` change notification rebinds it like any nested owner.
+    if let (OwnerRoot::Name(root), Some(implicit)) = (&path.root, &ctx.implicit_owner) {
+        if implicit.reactive_fields.contains(root)
+            && !implicit.bindable_fields.contains(root)
+            && !ctx.own_fields.contains_key(root)
+            && !ctx.bindings.contains_key(root)
+            && ctx.closure_param.as_deref() != Some(root.as_str())
+        {
+            let mut segments = vec![OwnerSegment {
+                name: root.clone(),
+                optional: false,
+            }];
+            segments.extend(path.segments.iter().cloned());
+            let through_owner = OwnerPath {
+                root: OwnerRoot::Name(implicit.field_name.clone()),
+                segments,
+            };
+            let mut resolved = resolve_owner_path(&through_owner, ctx)?;
+            resolved.path = path.clone();
+            return Some(resolved);
+        }
+    }
     let (mut node, mut kind) = resolve_owner_root(&path.root, ctx)?;
     let mut chain = Vec::new();
     let mut kinds = Vec::new();
@@ -20637,7 +20744,10 @@ fn resolve_owner_path(path: &OwnerPath, ctx: &ViewCtx) -> Option<ResolvedOwnerPa
 fn dotted_owner_path(path: &[String], ctx: &ViewCtx) -> Option<ResolvedOwnerPath> {
     let owner_path = OwnerPath::from_dotted(path)?;
     let resolved = resolve_owner_path(&owner_path, ctx)?;
+    // Resolved through a deferred view's implicit owner (the chain gained a segment).
+    let through_implicit_owner = resolved.chain.len() + 1 != path.len();
     let uses_owner_machinery = path.len() >= 3
+        || through_implicit_owner
         || matches!(
             resolved.kinds.first(),
             Some(OwnerNodeKind::Environment | OwnerNodeKind::Binding(_))
@@ -20693,6 +20803,10 @@ fn owner_root_value(resolved: &ResolvedOwnerPath, ctx: &ViewCtx, mode: &EmitMode
         }
         OwnerNodeKind::Store(path) => store_instance_tokens(path),
         OwnerNodeKind::Binding(name) => emit_binding_read(name, ctx, mode),
+        OwnerNodeKind::Item(name) => {
+            let ident = format_ident!("{}", name);
+            quote! { #ident }
+        }
         OwnerNodeKind::Nested { .. } => unreachable!("an owner path root is never a nested node"),
     }
 }
@@ -20789,6 +20903,10 @@ fn owner_node_option_value(
         OwnerNodeKind::Store(path) => {
             let value = store_instance_tokens(path);
             quote! { ::core::option::Option::Some(#value) }
+        }
+        OwnerNodeKind::Item(name) => {
+            let ident = format_ident!("{}", name);
+            quote! { ::core::option::Option::Some(std::rc::Rc::clone(#ident)) }
         }
         OwnerNodeKind::Binding(binding) => {
             let info = &ctx.bindings[binding];
@@ -20923,6 +21041,133 @@ fn binding_rebind_method(
     }
 }
 
+/// Issue #138: the nested owner paths a `for` item attribute reads from the item
+/// (`item.document.title`).
+fn for_item_nested_paths(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<ResolvedOwnerPath> {
+    view_expr_owner_paths(expr, ctx)
+        .into_iter()
+        .filter(|resolved| {
+            matches!(resolved.kinds.first(), Some(OwnerNodeKind::Item(_)))
+                && resolved.chain.len() >= 2
+        })
+        .collect()
+}
+
+/// Issue #138: a per-item observer for attributes that read nested owners of a `for` item. One
+/// `OwnerSlot` per intermediate owner is kept by a refresh closure that re-evaluates every level
+/// from the item, rebinds each slot (identity-checked) and re-applies `sets`. The item's own
+/// changes and every slot's owner changes call the refresh; all of it is owned by the item's
+/// `DynamicChild` through `__dynamic_item_subscriptions` (the listeners reach the refresh weakly,
+/// so no owner keeps the item view alive).
+fn for_item_nested_observer(
+    parameter: &syn::Ident,
+    binding: &syn::Ident,
+    prelude: TokenStream,
+    sets: TokenStream,
+    paths: &[ResolvedOwnerPath],
+) -> TokenStream {
+    // Distinct intermediate nodes in parent-before-child order.
+    let mut levels: Vec<(String, Option<String>, String, bool)> = Vec::new();
+    for resolved in paths {
+        for (index, (node, segment)) in resolved.chain.iter().enumerate() {
+            if index + 1 == resolved.chain.len() {
+                break;
+            }
+            let child = &resolved.chain[index + 1].0;
+            if levels.iter().any(|(name, ..)| name == child) {
+                continue;
+            }
+            let parent = (index > 0).then(|| node.clone());
+            levels.push((
+                child.clone(),
+                parent,
+                segment.name.clone(),
+                segment.optional,
+            ));
+        }
+    }
+    let slot_ident = |name: &str| format_ident!("__elwindui_slot_{}", name.trim_start_matches('_'));
+    let value_ident =
+        |name: &str| format_ident!("__elwindui_owner_{}", name.trim_start_matches('_'));
+    let slot_decls = levels.iter().map(|(name, ..)| {
+        let slot = slot_ident(name);
+        quote! { let #slot = std::rc::Rc::new(elwindui::core::reactive::OwnerSlot::new()); }
+    });
+    let slot_clones = levels.iter().map(|(name, ..)| {
+        let slot = slot_ident(name);
+        quote! { let #slot = std::rc::Rc::clone(&#slot); }
+    });
+    let rebinds = levels.iter().map(|(name, parent, segment, optional)| {
+        let slot = slot_ident(name);
+        let value = value_ident(name);
+        let parent_value = match parent {
+            Some(parent) => {
+                let parent = value_ident(parent);
+                quote! { #parent.clone() }
+            }
+            None => quote! { ::core::option::Option::Some(std::rc::Rc::clone(&source)) },
+        };
+        let getter = format_ident!("{}", segment);
+        let step = if *optional {
+            quote! { #parent_value.and_then(|__elwindui_parent| __elwindui_parent.#getter()) }
+        } else {
+            quote! { #parent_value.map(|__elwindui_parent| __elwindui_parent.#getter()) }
+        };
+        quote! {
+            let #value = #step;
+            #slot.rebind(#value.as_ref(), |owner, _token| {
+                let weak_cell = weak_cell.clone();
+                #[allow(unused_imports)]
+                use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                (&elwindui::core::reactive::ItemObservation(owner)).observe_item(move |_| {
+                    let refresh = weak_cell
+                        .upgrade()
+                        .and_then(|cell| cell.borrow().clone());
+                    if let Some(refresh) = refresh {
+                        refresh();
+                    }
+                })
+            });
+        }
+    });
+    quote! {
+        {
+            #prelude
+            #[allow(unused_imports)]
+            use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+            let source = std::rc::Rc::clone(#parameter);
+            let weak_item: std::rc::Weak<_> = std::rc::Rc::downgrade(&#binding);
+            #(#slot_decls)*
+            let refresh_cell: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let weak_cell = std::rc::Rc::downgrade(&refresh_cell);
+            let refresh: std::rc::Rc<dyn Fn()> = std::rc::Rc::new({
+                let source = std::rc::Rc::clone(&source);
+                #(#slot_clones)*
+                move || {
+                    #(#rebinds)*
+                    if let Some(__elwindui_item_widget) = weak_item.upgrade() {
+                        let #parameter = &source;
+                        let _ = (&__elwindui_item_widget, #parameter);
+                        #sets
+                    }
+                }
+            });
+            *refresh_cell.borrow_mut() = Some(std::rc::Rc::clone(&refresh));
+            (refresh)();
+            let item_refresh = std::rc::Rc::clone(&refresh);
+            if let Some(subscription) = (&elwindui::core::reactive::ItemObservation(&*source))
+                .observe_item(move |_| item_refresh())
+            {
+                __dynamic_item_subscriptions.push(subscription);
+            }
+            __dynamic_item_subscriptions.push(elwindui::core::reactive::Subscription::new(move || {
+                drop(refresh_cell);
+            }));
+        }
+    }
+}
+
 /// Collects every owner path the authored view reads (attributes — including TwoWay targets —
 /// and `if`/`match`/`for` subjects, recursively; deferred views and closures are separate
 /// lowering units/non-reactive and are skipped).
@@ -21002,7 +21247,8 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
     for node in &graph.nodes {
         let resync = format_ident!("__resync_{}", node.name);
         match &node.kind {
-            OwnerNodeKind::Bindable => {}
+            // `for` items are observed per item (`for_item_nested_observer`).
+            OwnerNodeKind::Bindable | OwnerNodeKind::Item(_) => {}
             OwnerNodeKind::Store(path) => {
                 let owner = store_instance_tokens(path);
                 out.extend(quote! {

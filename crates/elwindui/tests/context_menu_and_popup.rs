@@ -2641,3 +2641,180 @@ fn declarative_context_popup_nested_direct_qualified_source_path_live_updates_wh
     unmount_subtree(&outer_content);
     outer_handle.close();
 }
+
+// Issue #138: store, nested and `#[environment]` owner paths inside a declarative deferred view
+// read the owner's current values and stay live while the popup is open.
+
+#[elwindui::store]
+mod deferred_owner_path_store {
+    pub struct DeferredOwnerPathStore {
+        #[observable(default = 0i32)]
+        count: i32,
+    }
+}
+
+#[elwindui::viewmodel]
+mod deferred_owner_path_document {
+    pub struct DeferredOwnerPathDocument {
+        #[observable(default = String::new())]
+        title: String,
+    }
+}
+
+#[elwindui::viewmodel]
+mod deferred_owner_path_shell {
+    pub struct DeferredOwnerPathShell {
+        #[observable(default = DeferredOwnerPathDocument::new())]
+        document: std::rc::Rc<DeferredOwnerPathDocument>,
+    }
+}
+
+#[elwindui::environment_key(
+    name = deferred_owner_path_injected,
+    value = std::rc::Rc<DeferredOwnerPathDocument>,
+    default = DeferredOwnerPathDocument::new()
+)]
+pub struct DeferredOwnerPathInjected;
+
+#[elwindui::component(inherits VerticalLayout)]
+struct DeferredOwnerPathProbe {
+    #[param]
+    log: std::rc::Rc<RefCell<Vec<String>>>,
+    #[prop]
+    value: String,
+    body: view! {
+        on_mount {
+            log.borrow_mut().push(value.clone());
+        }
+        on_update(value): {
+            log.borrow_mut().push(value.clone());
+        }
+        TextBlock { text: value }
+    },
+}
+
+#[elwindui::component]
+impl DeferredOwnerPathProbe {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct DeferredOwnerPathHost {
+    #[bindable]
+    shell: std::rc::Rc<DeferredOwnerPathShell>,
+    #[environment(deferred_owner_path_injected)]
+    injected: std::rc::Rc<DeferredOwnerPathDocument>,
+    #[param]
+    log: std::rc::Rc<RefCell<Vec<String>>>,
+    body: view! {
+        #[id("target")]
+        let target = TextBlock {
+            text: "Open popup",
+            context_popup: view! {
+                DeferredOwnerPathProbe {
+                    log: log,
+                    value: format!(
+                        "{}|{}|{}",
+                        shell.document.title,
+                        injected.title,
+                        DeferredOwnerPathStore::instance().count
+                    )
+                }
+            },
+        };
+
+        VerticalLayout {
+            target
+        }
+    },
+}
+
+#[elwindui::component]
+impl DeferredOwnerPathHost {}
+
+#[test]
+fn deferred_view_owner_paths_are_current_and_live_while_open() {
+    let environment = elwindui::core::environment::application_environment();
+    let injected = DeferredOwnerPathDocument::new();
+    injected.set_title("env".to_string());
+    environment.set::<DeferredOwnerPathInjected>(Rc::clone(&injected));
+    let shell = DeferredOwnerPathShell::new();
+    shell.document().set_title("doc".to_string());
+    let store = DeferredOwnerPathStore::instance();
+    store.set_count(1);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let owner = elwindui::new!(DeferredOwnerPathHost(
+        shell: Rc::clone(&shell),
+        log: Rc::clone(&log),
+    ));
+    let last = || log.borrow().last().cloned().unwrap_or_default();
+
+    let target_dyn: Rc<dyn UIElementExt> = owner.target();
+    let request = ContextRequest::keyboard(Some(PopupAnchor::Point(Point { x: 0.0, y: 0.0 })));
+    let (resolved, anchor) = ContextMenuService::process_request_for_target(&target_dyn, &request)
+        .expect("target should resolve a context popup");
+    let ResolvedContextDefinition::Popup { template: t } = resolved.definition else {
+        panic!("expected Popup definition");
+    };
+    let host = TestPopupHost::new();
+    let work_area = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
+    let handle = ContextMenuService::open_custom_popup(
+        &host,
+        &resolved.owner,
+        &t,
+        &anchor,
+        resolved.owner.effective_environment(),
+        work_area,
+    )
+    .expect("owner is alive, deferred view should build");
+    assert_eq!(last(), "doc|env|1");
+
+    shell.document().set_title("doc, edited".to_string());
+    assert_eq!(last(), "doc, edited|env|1");
+
+    let next = DeferredOwnerPathDocument::new();
+    next.set_title("next".to_string());
+    let previous = shell.document();
+    shell.set_document(Rc::clone(&next));
+    assert_eq!(last(), "next|env|1");
+    let before = log.borrow().len();
+    previous.set_title("stale".to_string());
+    assert_eq!(
+        log.borrow().len(),
+        before,
+        "the replaced document no longer reaches the popup"
+    );
+
+    let replaced = DeferredOwnerPathDocument::new();
+    replaced.set_title("env 2".to_string());
+    environment.set::<DeferredOwnerPathInjected>(Rc::clone(&replaced));
+    assert_eq!(last(), "next|env 2|1");
+
+    store.set_count(2);
+    assert_eq!(last(), "next|env 2|2");
+
+    // The test host keeps the shown content; unmount it as a real popup surface does on close.
+    let content = Rc::clone(&host.shown.borrow()[0].0);
+    let weak_content = Rc::downgrade(&content);
+    unmount_subtree(&content);
+    handle.close();
+    let before = log.borrow().len();
+    store.set_count(3);
+    next.set_title("closed".to_string());
+    replaced.set_title("closed".to_string());
+    assert_eq!(
+        log.borrow().len(),
+        before,
+        "a closed popup no longer observes its owners"
+    );
+
+    drop(content);
+    drop(host);
+    assert!(
+        weak_content.upgrade().is_none(),
+        "no owner-path subscription keeps the closed popup content alive"
+    );
+}

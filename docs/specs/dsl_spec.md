@@ -1176,12 +1176,12 @@ impl VolumeSlider {}
 - **ネスト**: property pathは任意段数書ける(`vm.document.title`、`CounterStore::instance().selection.item.name`)。中間のpropertyは`Rc<U>`(Observableな`U`)を返さなければならない。中間propertyの値が別の`Rc`に変わると、それより下流の購読を旧インスタンスから解除して新インスタンスへ張り直し、依存する箇所を現在値へ再同期する。旧インスタンスのproperty変化はUIへ影響しない。
 - **Optional chaining**: 中間propertyが`Option<Rc<U>>`の場合はRustの`?`で連鎖する(`vm.document?.title`)。`?`を含むowner pathの値は`Option<T>`になり、その外側に通常のRust式を続けてよい(`vm.document?.title.unwrap_or_default()`、`vm.document?.title.map(|t| t.len())`)。値が`None`の間はその先を購読せず、`Some`になった時点で購読する。`?`による書き換えはowner pathの範囲だけに適用され、それ以外の`?`(`Result`等)は通常のRust式のままである。
 - 依存はowner pathごと・propertyごとに区別される。無関係なpropertyの変化では再評価しない。1つの式に複数のowner pathがあれば、そのすべてに依存する。
-- **現在の適用範囲**: owner pathはcomponent自身の`view!`(`if`/`match`/`if let`を含む)で使える。置換可能なControlTemplate(`template_view!`)内のowner pathは、更新されない状態を避けるためコンパイルエラーになる(値はcomponent自身の`view!`で読み、template parent propertyで渡す)。deferred view(`context_popup: view! { .. }`等)内でのstore/`#[environment]`/ネスト参照、`for` itemを起点とするネスト(`item.a.b`)、不透明マクロ引数からの依存抽出は未対応である(`docs/status/implementation_status.md`)。
+- **現在の適用範囲**: owner pathはcomponent自身の`view!`(`if`/`match`/`if let`/`for`を含む)とdeferred view(`context_popup: view! { .. }`等。enclosing componentのfieldを起点とするowner pathはenclosing component経由で追従する)で使える。置換可能なControlTemplate(`template_view!`)内のowner pathは、更新されない状態を避けるためコンパイルエラーになる(`docs/status/implementation_status.md`)。
 - 型の検証は生成コードを通じてRustの型検査に委ねる。同一コンパイル単位で宣言が見える`viewmodel`/`store`については、codegenが未知property等を先に検出する(§13ルール12)。
 
 ### 式の走査とマクロ
 
-この判定は式を実際に構文木として走査して行う——`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中は再帰的に見る。それ以外のマクロ呼び出し(不透明マクロ)は引数を式として解析できないため、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。引数トークン列からowner pathを抽出して依存登録する方式は将来の拡張として予約する。依存を黙ってOnce扱いにすることはない(§3の`#[computed(expr = ...)]`の依存検出にも同じ不透明マクロの制約がある)。
+この判定は式を実際に構文木として走査して行う——`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中は再帰的に見る。それ以外のマクロ呼び出し(不透明マクロ)は引数を式として解析できないため、引数のトークン列からowner pathの並び(`root . ident (. ident)*`(`?`を含む)、`型パス :: instance ( ) . ident ...`)を抽出し、それを依存として登録する。抽出したowner pathはマクロへ渡す前に現在値の読み出し(getter呼び出し)へ置き換え、それ以外のトークンは変更しない。末尾が呼び出し(`vm.save()`)の場合は呼び出しの手前までがowner pathである。ownerを指すowner pathが1つも抽出できない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。依存を黙ってOnce扱いにすることはない(§3の`#[computed(expr = ...)]`の依存検出にも同じ不透明マクロの制約がある)。
 
 ### `once!(expr)`:明示的なOnce
 

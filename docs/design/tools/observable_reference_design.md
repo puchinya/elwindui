@@ -141,12 +141,22 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   on an identity change and are rebuilt by the region refresh; an eager element receiving a binding
   as a fixed input is a compile error.
 
-## 9. Current limits
+## 9. Other lowering contexts
 
-- Replaceable ControlTemplates own subscriptions through the `TemplateProperty` runtime; an owner
-  path there is rejected (`unsupported_owner_path_context`) rather than left non-updating.
-- Deferred-view hidden components, `for`-item-rooted nested chains and opaque-macro token
-  extraction are not covered yet.
+- **`for` items:** a closure-parameter root is `OwnerNodeKind::Item`. Attributes reading a nested
+  item chain get a per-item observer (`for_item_nested_observer`): one `OwnerSlot` per intermediate
+  owner, a refresh closure that re-evaluates every level from the item, rebinds the slots and
+  re-applies the attribute, triggered by the item and by every slot owner. It is owned by the item's
+  `DynamicChild` (`__dynamic_item_subscriptions`); listeners reach the refresh weakly.
+- **Deferred views:** the hidden component resolves a non-bindable reactive field of the source
+  component through the implicit weak owner (`counter.count` → `__view_owner.counter.count`), so the
+  source's own property notification rebinds it like a nested owner. Store and bindable roots work
+  as in any view.
+- **Opaque macros:** `owner_path::rewrite_owner_paths_in_tokens` finds owner-path token sequences in
+  the macro arguments; dependency analysis treats them like markers, and the rewriter replaces each
+  resolved one with its read (other tokens untouched).
+- **Replaceable ControlTemplates** own subscriptions through the `TemplateProperty` runtime; an
+  owner path there is rejected (`unsupported_owner_path_context`) rather than left non-updating.
 
 ## 10. Alternatives rejected
 

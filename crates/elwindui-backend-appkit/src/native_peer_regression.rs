@@ -895,6 +895,15 @@ fn programmatic_focus_moves_the_native_first_responder() {
     let reported: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(Vec::new()));
     let reported_cb = Rc::clone(&reported);
     slider.set_on_value_change(Box::new(move |value| reported_cb.borrow_mut().push(value)));
+    let stepped = Slider::new();
+    stepped.set_max(2.0);
+    stepped.set_step(0.25);
+    stepped.set_value(1.0);
+    let stepped_reported: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(Vec::new()));
+    let stepped_reported_cb = Rc::clone(&stepped_reported);
+    stepped.set_on_value_change(Box::new(move |value| {
+        stepped_reported_cb.borrow_mut().push(value)
+    }));
     let default_clicks = Rc::new(Cell::new(0_u32));
     let default_button = Button::new();
     default_button.set_text("OK");
@@ -908,6 +917,7 @@ fn programmatic_focus_moves_the_native_first_responder() {
     let root = VerticalLayout::new();
     root.children().add(field.clone() as Rc<dyn UIElementExt>);
     root.children().add(slider.clone() as Rc<dyn UIElementExt>);
+    root.children().add(stepped.clone() as Rc<dyn UIElementExt>);
     root.children()
         .add(default_button.clone() as Rc<dyn UIElementExt>);
     root.children().add(pad.clone() as Rc<dyn UIElementExt>);
@@ -1024,6 +1034,34 @@ fn programmatic_focus_moves_the_native_first_responder() {
             "Core reports the native slider value once moved: {last:?} vs {after}"
         );
         arrow_step = Some(after - before);
+        // A stepped slider moves exactly one step per arrow, in both directions.
+        let stepped_ns: Retained<NSSlider> = native(&stepped);
+        assert!(stepped.focus(), "focus() on the stepped Slider");
+        let arrow = |code: u16, chars: &str| {
+            ns_window.sendEvent(&key(
+                code,
+                chars,
+                NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function,
+            ))
+        };
+        arrow(124, "\u{f703}");
+        assert_eq!(
+            stepped_ns.doubleValue(),
+            1.25,
+            "right arrow is one 0.25 step"
+        );
+        arrow(124, "\u{f703}");
+        arrow(123, "\u{f702}");
+        assert_eq!(
+            stepped_ns.doubleValue(),
+            1.25,
+            "left arrow is one step back"
+        );
+        assert_eq!(
+            *stepped_reported.borrow(),
+            [1.25, 1.5, 1.25],
+            "Core reports each step once, on the grid"
+        );
         ns_window.sendEvent(&key(36, "\r", NSEventModifierFlags::empty()));
         assert_eq!(
             default_clicks.get(),
@@ -1033,7 +1071,7 @@ fn programmatic_focus_moves_the_native_first_responder() {
     }
     window.close();
     eprintln!(
-        "native_peer_runtime: PASS programmatic_focus (TextBox native+Programmatic, self-drawn -> host, slider native={slider_native}, accepts={}, arrow_step={arrow_step:?}, default_clicks={})",
+        "native_peer_runtime: PASS programmatic_focus (TextBox native+Programmatic, self-drawn -> host, slider native={slider_native}, accepts={}, arrow_step={arrow_step:?}, stepped=0.25/key, default_clicks={})",
         slider_ns.acceptsFirstResponder(),
         default_clicks.get()
     );

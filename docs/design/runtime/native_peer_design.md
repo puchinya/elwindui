@@ -374,7 +374,9 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
     `StepFrequency`/`SmallChange` to the step; when continuous it sets `StepFrequency` to 1/10000 of
     the range (overriding the toolkit default of 1, which snapped every 0..1 slider to its ends) and
     keeps `SmallChange` = 1, and it recomputes these when `min`/`max` change. AppKit (`NSSlider`) has
-    no step API and relies on Core's correction (cross-checked only, #316).
+    no step API: pointer changes rely on Core's correction, and while a step is set its keyboard
+    commands (`moveRight:`/`moveUp:`/`moveLeft:`/`moveDown:`) move by exactly one step, like
+    WinUI3's `SmallChange` (#341); a continuous slider keeps the native increment.
   - The accessibility `ValueRange.step` exposes the valid step.
 - **CheckBox from `Indeterminate`:** a user click on a box showing `Indeterminate` lands on `Checked`
   (`ui_spec.md`). Core enforces it in the change callback: whatever state the toolkit's own cycle

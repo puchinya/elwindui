@@ -195,10 +195,17 @@ define_class!(
                     .as_ref()
                     .and_then(|rt| elwindui_core::focus::resolve_native_focus_target(rt, owner_id));
                 if let Some(target) = target {
+                    // A `focus()`/accessibility request moving first responder (Issue #341) is
+                    // programmatic; any other native focus change counts as pointer-driven.
+                    let state = if host.ivars().programmatic_focus.get() {
+                        FocusState::Programmatic
+                    } else {
+                        FocusState::Pointer
+                    };
                     elwindui_core::focus::native_focus_gained(
                         &target,
                         &host.ivars().keyboard.focus,
-                        FocusState::Pointer,
+                        state,
                     );
                 }
             } else if let Some((host, owner_id)) = resolve_focus_owner(old) {

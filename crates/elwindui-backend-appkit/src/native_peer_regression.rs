@@ -869,11 +869,302 @@ fn focus_bounce_through_the_window_is_not_a_focus_change() {
     );
 }
 
+/// Issue #341: Core `focus()` on a native control makes its native view the window's first
+/// responder with `FocusState::Programmatic` and one got/lost pair; focusing a self-drawn tab stop
+/// takes first responder back to the host; a slider becomes first responder when AppKit allows it
+/// (keyboard navigation on).
+fn programmatic_focus_moves_the_native_first_responder() {
+    use crate::host::TreeHost;
+    use elwindui_core::input::FocusState;
+    use objc2_app_kit::{NSResponder, NSSlider, NSTextField, NSView};
+
+    let field = TextBox::new();
+    let (got, lost) = (Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)));
+    let got_cb = Rc::clone(&got);
+    field.register_routed_handler::<()>(
+        "on_got_focus",
+        Box::new(move |_, _| got_cb.set(got_cb.get() + 1)),
+    );
+    let lost_cb = Rc::clone(&lost);
+    field.register_routed_handler::<()>(
+        "on_lost_focus",
+        Box::new(move |_, _| lost_cb.set(lost_cb.get() + 1)),
+    );
+    let slider = Slider::new();
+    slider.set_max(1.0);
+    let reported: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(Vec::new()));
+    let reported_cb = Rc::clone(&reported);
+    slider.set_on_value_change(Box::new(move |value| reported_cb.borrow_mut().push(value)));
+    let stepped = Slider::new();
+    stepped.set_max(2.0);
+    stepped.set_step(0.25);
+    stepped.set_value(1.0);
+    let stepped_reported: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(Vec::new()));
+    let stepped_reported_cb = Rc::clone(&stepped_reported);
+    stepped.set_on_value_change(Box::new(move |value| {
+        stepped_reported_cb.borrow_mut().push(value)
+    }));
+    let default_clicks = Rc::new(Cell::new(0_u32));
+    let default_button = Button::new();
+    default_button.set_text("OK");
+    default_button.set_is_default(true);
+    let default_clicks_cb = Rc::clone(&default_clicks);
+    default_button.set_on_click(Box::new(move || {
+        default_clicks_cb.set(default_clicks_cb.get() + 1)
+    }));
+    let pad = VerticalLayout::new();
+    pad.set_tab_stop(true);
+    let root = VerticalLayout::new();
+    root.children().add(field.clone() as Rc<dyn UIElementExt>);
+    root.children().add(slider.clone() as Rc<dyn UIElementExt>);
+    root.children().add(stepped.clone() as Rc<dyn UIElementExt>);
+    root.children()
+        .add(default_button.clone() as Rc<dyn UIElementExt>);
+    root.children().add(pad.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root as Rc<dyn UIElementExt>);
+    window.__window_peer();
+    let field_ns: Retained<NSTextField> = native(&field);
+    let slider_ns: Retained<NSSlider> = native(&slider);
+    let host = {
+        let mut view: Option<Retained<NSView>> = unsafe { field_ns.superview() };
+        loop {
+            let current = view.expect("the field sits under a TreeHost");
+            match current.downcast::<TreeHost>() {
+                Ok(host) => break host,
+                Err(current) => view = unsafe { current.superview() },
+            }
+        }
+    };
+    for _ in 0..3 {
+        host.setNeedsLayout(true);
+        host.layoutSubtreeIfNeeded();
+    }
+    let ns_window = field_ns
+        .window()
+        .expect("the field is in the Window's view tree");
+    // Whether `view` is the first responder or an ancestor of it (a text field's field editor).
+    let first_responder_is_within = |view: &NSView| -> bool {
+        let Some(responder) = ns_window.firstResponder() else {
+            return false;
+        };
+        let mut current: Option<Retained<NSView>> = responder.downcast::<NSView>().ok();
+        while let Some(candidate) = current {
+            if std::ptr::eq::<NSView>(&*candidate, view) {
+                return true;
+            }
+            current = unsafe { candidate.superview() };
+        }
+        false
+    };
+    let first_responder_is = |responder: &NSResponder| -> bool {
+        ns_window
+            .firstResponder()
+            .is_some_and(|current| std::ptr::eq::<NSResponder>(&*current, responder))
+    };
+
+    assert!(field.focus(), "focus() on the TextBox succeeds");
+    assert!(
+        first_responder_is_within(&field_ns),
+        "the TextBox's native field is first responder"
+    );
+    assert_eq!(field.focus_state(), FocusState::Programmatic);
+    assert_eq!(
+        (got.get(), lost.get()),
+        (1, 0),
+        "one got_focus, no lost_focus"
+    );
+
+    assert!(field.focus(), "refocusing the focused TextBox succeeds");
+    assert_eq!((got.get(), lost.get()), (1, 0), "refocusing is idempotent");
+
+    assert!(pad.focus(), "focus() on a self-drawn tab stop succeeds");
+    assert!(
+        first_responder_is(&host),
+        "first responder goes back to the host for a self-drawn target"
+    );
+    assert_eq!(
+        (got.get(), lost.get()),
+        (1, 1),
+        "the TextBox loses focus once"
+    );
+
+    assert!(slider.focus(), "focus() on the Slider moves Core focus");
+    let slider_native = first_responder_is(&slider_ns);
+    let mut arrow_step = None;
+    if slider_ns.acceptsFirstResponder() {
+        assert!(
+            slider_native,
+            "an NSSlider that accepts first responder becomes it"
+        );
+        // Real window delivery: the arrow bubbles from the NSSlider to the host, continues to the
+        // window, and comes back as `moveRight:`; Return still fires the default button once.
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::NSPoint;
+        let key = |code: u16, chars: &str, flags: NSEventModifierFlags| -> Retained<NSEvent> {
+            let chars = NSString::from_str(chars);
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::new(0.0, 0.0),
+                flags,
+                0.0,
+                ns_window.windowNumber(),
+                None,
+                &chars,
+                &chars,
+                false,
+                code,
+            )
+            .expect("synthetic key event")
+        };
+        let before = slider_ns.doubleValue();
+        ns_window.sendEvent(&key(
+            124,
+            "\u{f703}",
+            NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function,
+        ));
+        let after = slider_ns.doubleValue();
+        assert!(
+            after > before,
+            "right arrow moves the focused NSSlider: {before} -> {after}"
+        );
+        let last = reported.borrow().last().copied();
+        assert!(
+            last.is_some_and(|value| (value as f64 - after).abs() < 1e-6),
+            "Core reports the native slider value once moved: {last:?} vs {after}"
+        );
+        arrow_step = Some(after - before);
+        // A stepped slider moves exactly one step per arrow, in both directions.
+        let stepped_ns: Retained<NSSlider> = native(&stepped);
+        assert!(stepped.focus(), "focus() on the stepped Slider");
+        let arrow = |code: u16, chars: &str| {
+            ns_window.sendEvent(&key(
+                code,
+                chars,
+                NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function,
+            ))
+        };
+        arrow(124, "\u{f703}");
+        assert_eq!(
+            stepped_ns.doubleValue(),
+            1.25,
+            "right arrow is one 0.25 step"
+        );
+        arrow(124, "\u{f703}");
+        arrow(123, "\u{f702}");
+        assert_eq!(
+            stepped_ns.doubleValue(),
+            1.25,
+            "left arrow is one step back"
+        );
+        assert_eq!(
+            *stepped_reported.borrow(),
+            [1.25, 1.5, 1.25],
+            "Core reports each step once, on the grid"
+        );
+        ns_window.sendEvent(&key(36, "\r", NSEventModifierFlags::empty()));
+        assert_eq!(
+            default_clicks.get(),
+            1,
+            "Return from a native first responder fires the default button once"
+        );
+    }
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS programmatic_focus (TextBox native+Programmatic, self-drawn -> host, slider native={slider_native}, accepts={}, arrow_step={arrow_step:?}, stepped=0.25/key, default_clicks={})",
+        slider_ns.acceptsFirstResponder(),
+        default_clicks.get()
+    );
+}
+
+/// PR #343 review: an arrow on a native control inside a nested host (ScrollView content) reaches
+/// the control, and the outer host's Core focus never sees it.
+fn nested_native_arrow_does_not_reach_the_outer_host() {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSSlider};
+    use objc2_foundation::NSPoint;
+
+    let outer_keys = Rc::new(Cell::new(0_u32));
+    let outer = VerticalLayout::new();
+    outer.set_tab_stop(true);
+    let outer_keys_cb = Rc::clone(&outer_keys);
+    outer.register_routed_handler::<elwindui_core::input::KeyEventArgs>(
+        "on_key_down",
+        Box::new(move |_, _| outer_keys_cb.set(outer_keys_cb.get() + 1)),
+    );
+    let slider = Slider::new();
+    slider.set_max(1.0);
+    let scrolled = VerticalLayout::new();
+    scrolled
+        .children()
+        .add(slider.clone() as Rc<dyn UIElementExt>);
+    let scroll = ScrollView::new();
+    scroll.set_height(80.0);
+    scroll.set_content(scrolled as Rc<dyn UIElementExt>);
+    let root = VerticalLayout::new();
+    root.children().add(outer.clone() as Rc<dyn UIElementExt>);
+    root.children().add(scroll.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root as Rc<dyn UIElementExt>);
+    window.__window_peer();
+    let scroll_ns: Retained<objc2_app_kit::NSScrollView> = native(&scroll);
+    let Some(ns_window) = scroll_ns.window() else {
+        panic!("the ScrollView is in the Window's view tree");
+    };
+    for _ in 0..3 {
+        if let Some(content) = ns_window.contentView() {
+            content.setNeedsLayout(true);
+            content.layoutSubtreeIfNeeded();
+        }
+        if let Some(document) = scroll_ns.documentView() {
+            document.setNeedsLayout(true);
+            document.layoutSubtreeIfNeeded();
+        }
+    }
+    let slider_ns: Retained<NSSlider> = native(&slider);
+    if !slider_ns.acceptsFirstResponder() {
+        window.close();
+        eprintln!("native_peer_runtime: SKIP nested_native_arrow (keyboard navigation off)");
+        return;
+    }
+    assert!(outer.focus(), "the outer host focuses its own tab stop");
+    assert!(slider.focus(), "the nested host focuses its slider");
+    assert!(ns_window.firstResponder().is_some_and(|r| std::ptr::eq(
+        Retained::as_ptr(&r).cast::<()>(),
+        Retained::as_ptr(&slider_ns).cast::<()>()
+    )));
+    let chars = NSString::from_str("\u{f703}");
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function,
+        0.0,
+        ns_window.windowNumber(),
+        None,
+        &chars,
+        &chars,
+        false,
+        124,
+    )
+    .expect("synthetic key event");
+    let before = slider_ns.doubleValue();
+    ns_window.sendEvent(&event);
+    assert!(slider_ns.doubleValue() > before, "the nested slider moves");
+    assert_eq!(
+        outer_keys.get(),
+        0,
+        "the outer host's focused element sees no key"
+    );
+    window.close();
+    eprintln!("native_peer_runtime: PASS nested_native_arrow (slider moved, outer on_key_down=0)");
+}
+
 pub(crate) fn run_all() {
     input_controls_release_themselves_mid_callback();
     menu_order_follows_core_list();
     tab_view_reorder_keeps_hosts_and_selection();
     dropdown_selection_survives_item_changes();
+    programmatic_focus_moves_the_native_first_responder();
+    nested_native_arrow_does_not_reach_the_outer_host();
     focus_bounce_through_the_window_is_not_a_focus_change();
     tab_chips_shrink_together_when_they_overflow();
     nested_hosted_trees_are_spliced_into_the_owner();

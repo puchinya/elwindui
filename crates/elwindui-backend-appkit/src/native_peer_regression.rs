@@ -681,6 +681,92 @@ fn default_button_answers_return_from_tree_host() {
     );
 }
 
+/// Issue #338: when the tab chips' preferred 70pt floors no longer fit in the strip, every chip
+/// shrinks to the same width instead of one chip collapsing; with room, chips keep at least the
+/// preferred floor.
+fn tab_chips_shrink_together_when_they_overflow() {
+    use crate::host::TreeHost;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let headers = [
+        "TextBox",
+        "PasswordBox",
+        "ScrollView",
+        "Button",
+        "Selection",
+        "Dropdown",
+        "Slider",
+        "Context Menu",
+        "Popup Hosts",
+        "Regression (TextArea/Button)",
+    ];
+    let widths_for = |count: usize| -> Vec<f64> {
+        let mtm = crate::ffi::mtm();
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 300.0)),
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let host = TreeHost::new();
+        window.setContentView(Some(&host));
+        let tab_view = TabView::new();
+        tab_view.set_children(
+            headers[..count]
+                .iter()
+                .map(|header| {
+                    let item = TabViewItem::new();
+                    item.set_header(header);
+                    item.set_closable(false);
+                    item.set_content(VerticalLayout::new() as Rc<dyn UIElementExt>);
+                    item
+                })
+                .collect(),
+        );
+        host.set_tree(tab_view.clone() as Rc<dyn UIElementExt>);
+        for _ in 0..3 {
+            host.setNeedsLayout(true);
+            host.layoutSubtreeIfNeeded();
+        }
+        let widths = tab_view
+            .__tab_view_peer()
+            .as_any()
+            .downcast_ref::<AppKitTabViewPeer>()
+            .expect("AppKit TabView peer")
+            .regression_chip_widths();
+        window.close();
+        widths
+    };
+
+    let crowded = widths_for(headers.len());
+    let (min, max) = crowded
+        .iter()
+        .fold((f64::MAX, 0.0_f64), |(lo, hi), w| (lo.min(*w), hi.max(*w)));
+    assert!(
+        min > 0.0 && max < 70.0,
+        "ten chips overflow the 70pt floors: {crowded:?}"
+    );
+    assert!(
+        max - min <= 1.0,
+        "overflowing chips shrink together: {crowded:?}"
+    );
+
+    let roomy = widths_for(3);
+    assert!(
+        roomy.iter().all(|w| *w >= 69.5),
+        "chips that fit keep the preferred floor: {roomy:?}"
+    );
+    eprintln!(
+        "native_peer_runtime: PASS tab_chip_overflow (10 chips {min:.1}..{max:.1}pt, 3 chips {roomy:?})"
+    );
+}
+
 /// Issue #337: focus that passes through the window itself and straight back to the same native
 /// field (AppKit's end-and-re-begin editing on Return) fires neither `on_lost_focus` nor
 /// `on_got_focus`; focus that stays on the window fires `on_lost_focus` once; moving to another
@@ -789,6 +875,7 @@ pub(crate) fn run_all() {
     tab_view_reorder_keeps_hosts_and_selection();
     dropdown_selection_survives_item_changes();
     focus_bounce_through_the_window_is_not_a_focus_change();
+    tab_chips_shrink_together_when_they_overflow();
     nested_hosted_trees_are_spliced_into_the_owner();
     default_button_answers_return_from_tree_host();
 }

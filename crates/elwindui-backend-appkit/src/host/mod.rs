@@ -663,6 +663,7 @@ define_class!(
             self.dispatch_key(event, true);
             self.dispatch_text_input(event);
             self.forward_default_button_key(event);
+            self.continue_native_key_down(event);
         }
 
         #[unsafe(method(keyUp:))]
@@ -763,6 +764,13 @@ define_class!(
 
 fn is_pointer_cancel_key(key: Option<Key>) -> bool {
     key == Some(Key::Escape)
+}
+
+/// Arrows, Home/End and Page Up/Down (`keyCode`s 123..=126, 115, 119, 116, 121): the keys a
+/// native control turns into commands (`moveRight:`, `scrollToBeginningOfDocument:`, ...)
+/// through the window's key bindings.
+fn is_native_command_key(key_code: u16) -> bool {
+    matches!(key_code, 123..=126 | 115 | 119 | 116 | 121)
 }
 
 /// The Return key (`keyCode` 36) with no Shift/Control/Option/Command: the key a window's default
@@ -1128,6 +1136,35 @@ impl TreeHost {
         }
         if let Some(window) = self.window() {
             let _ = window.performKeyEquivalent(event);
+        }
+    }
+
+    /// A navigation key that reached this view by bubbling up from a native descendant that is
+    /// first responder (an `NSSlider` does not consume arrows in `keyDown:` itself) continues up
+    /// the AppKit responder chain after Core has seen it, so the window turns it into the native
+    /// command (`moveRight:` and so on) for that control (Issue #341). Only the navigation keys
+    /// of `is_native_command_key` continue: Tab stays with Core's focus navigation and Return
+    /// with `forward_default_button_key`, so neither is handled twice. A key aimed at this view
+    /// itself still stops here, so unhandled keys on ElwindUI content do not beep.
+    fn continue_native_key_down(&self, event: &NSEvent) {
+        if !is_native_command_key(event.keyCode()) {
+            return;
+        }
+        let bubbled = self
+            .window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| {
+                !std::ptr::eq(
+                    Retained::as_ptr(&responder).cast::<()>(),
+                    (self as *const Self).cast::<()>(),
+                ) && responder
+                    .downcast_ref::<NSView>()
+                    .is_some_and(|view| view.isDescendantOf(self))
+            });
+        if bubbled {
+            unsafe {
+                let _: () = msg_send![super(self), keyDown: event];
+            }
         }
     }
 
@@ -1920,6 +1957,17 @@ mod coordinate_conversion_tests {
         assert!(is_pointer_cancel_key(Some(Key::Escape)));
         assert!(!is_pointer_cancel_key(Some(Key::Enter)));
         assert!(!is_pointer_cancel_key(None));
+    }
+
+    #[test]
+    fn only_navigation_keys_continue_to_a_native_first_responder() {
+        for key_code in [123, 124, 125, 126, 115, 119, 116, 121] {
+            assert!(is_native_command_key(key_code), "{key_code}");
+        }
+        // Tab, Return, keypad Enter, Escape, Space, Delete and letters stay with Core.
+        for key_code in [48, 36, 76, 53, 49, 51, 0] {
+            assert!(!is_native_command_key(key_code), "{key_code}");
+        }
     }
 
     #[test]

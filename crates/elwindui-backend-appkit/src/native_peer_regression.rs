@@ -891,11 +891,25 @@ fn programmatic_focus_moves_the_native_first_responder() {
         Box::new(move |_, _| lost_cb.set(lost_cb.get() + 1)),
     );
     let slider = Slider::new();
+    slider.set_max(1.0);
+    let reported: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(Vec::new()));
+    let reported_cb = Rc::clone(&reported);
+    slider.set_on_value_change(Box::new(move |value| reported_cb.borrow_mut().push(value)));
+    let default_clicks = Rc::new(Cell::new(0_u32));
+    let default_button = Button::new();
+    default_button.set_text("OK");
+    default_button.set_is_default(true);
+    let default_clicks_cb = Rc::clone(&default_clicks);
+    default_button.set_on_click(Box::new(move || {
+        default_clicks_cb.set(default_clicks_cb.get() + 1)
+    }));
     let pad = VerticalLayout::new();
     pad.set_tab_stop(true);
     let root = VerticalLayout::new();
     root.children().add(field.clone() as Rc<dyn UIElementExt>);
     root.children().add(slider.clone() as Rc<dyn UIElementExt>);
+    root.children()
+        .add(default_button.clone() as Rc<dyn UIElementExt>);
     root.children().add(pad.clone() as Rc<dyn UIElementExt>);
     let window = Window::new();
     window.set_content(root as Rc<dyn UIElementExt>);
@@ -967,16 +981,61 @@ fn programmatic_focus_moves_the_native_first_responder() {
 
     assert!(slider.focus(), "focus() on the Slider moves Core focus");
     let slider_native = first_responder_is(&slider_ns);
+    let mut arrow_step = None;
     if slider_ns.acceptsFirstResponder() {
         assert!(
             slider_native,
             "an NSSlider that accepts first responder becomes it"
         );
+        // Real window delivery: the arrow bubbles from the NSSlider to the host, continues to the
+        // window, and comes back as `moveRight:`; Return still fires the default button once.
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::NSPoint;
+        let key = |code: u16, chars: &str, flags: NSEventModifierFlags| -> Retained<NSEvent> {
+            let chars = NSString::from_str(chars);
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::new(0.0, 0.0),
+                flags,
+                0.0,
+                ns_window.windowNumber(),
+                None,
+                &chars,
+                &chars,
+                false,
+                code,
+            )
+            .expect("synthetic key event")
+        };
+        let before = slider_ns.doubleValue();
+        ns_window.sendEvent(&key(
+            124,
+            "\u{f703}",
+            NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function,
+        ));
+        let after = slider_ns.doubleValue();
+        assert!(
+            after > before,
+            "right arrow moves the focused NSSlider: {before} -> {after}"
+        );
+        let last = reported.borrow().last().copied();
+        assert!(
+            last.is_some_and(|value| (value as f64 - after).abs() < 1e-6),
+            "Core reports the native slider value once moved: {last:?} vs {after}"
+        );
+        arrow_step = Some(after - before);
+        ns_window.sendEvent(&key(36, "\r", NSEventModifierFlags::empty()));
+        assert_eq!(
+            default_clicks.get(),
+            1,
+            "Return from a native first responder fires the default button once"
+        );
     }
     window.close();
     eprintln!(
-        "native_peer_runtime: PASS programmatic_focus (TextBox native+Programmatic, self-drawn -> host, slider native={slider_native}, accepts={})",
-        slider_ns.acceptsFirstResponder()
+        "native_peer_runtime: PASS programmatic_focus (TextBox native+Programmatic, self-drawn -> host, slider native={slider_native}, accepts={}, arrow_step={arrow_step:?}, default_clicks={})",
+        slider_ns.acceptsFirstResponder(),
+        default_clicks.get()
     );
 }
 

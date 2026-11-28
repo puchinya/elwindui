@@ -1158,9 +1158,55 @@ fn nested_native_arrow_does_not_reach_the_outer_host() {
     eprintln!("native_peer_runtime: PASS nested_native_arrow (slider moved, outer on_key_down=0)");
 }
 
+/// Issue #306: `MenuItem.shortcut` reaches the native `NSMenuItem` as a lowercase key plus a
+/// modifier mask; an unsupported string clears both, and `""` unregisters.
+fn menu_item_shortcut_follows_the_grammar() {
+    use objc2_app_kit::NSEventModifierFlags as M;
+
+    let item = MenuItem::new();
+    item.set_text("Save");
+    let menu = Menu::new();
+    menu.add(item.clone());
+    let ns = __menu_peer_of(&*menu)
+        .as_any()
+        .downcast_ref::<crate::native_ui::menu::AppKitMenuPeer>()
+        .expect("AppKit menu peer")
+        .ns();
+    let native = || {
+        let entry = ns.itemAtIndex(0).expect("native entry");
+        (
+            entry.keyEquivalent().to_string(),
+            entry.keyEquivalentModifierMask(),
+        )
+    };
+    for (shortcut, expected) in [
+        ("s", ("s", M::Command)),
+        ("Cmd+Shift+S", ("s", M::Command | M::Shift)),
+        ("Alt+1", ("1", M::Option)),
+        ("Ctrl+X", ("x", M::Command)),
+    ] {
+        item.set_shortcut(shortcut);
+        assert_eq!(
+            native(),
+            (expected.0.to_string(), expected.1),
+            "{shortcut:?}"
+        );
+    }
+    item.set_shortcut("Cmd+Shift+S");
+    item.set_shortcut("F5");
+    assert_eq!(native().0, "", "an unsupported shortcut registers nothing");
+    item.set_shortcut("Cmd+Shift+S");
+    item.set_shortcut("");
+    assert_eq!(native().0, "", "an empty shortcut unregisters");
+    eprintln!(
+        "native_peer_runtime: PASS menu_shortcut (s, Cmd+Shift+S, Alt+1, Ctrl+X mapped; F5 and \"\" register nothing)"
+    );
+}
+
 pub(crate) fn run_all() {
     input_controls_release_themselves_mid_callback();
     menu_order_follows_core_list();
+    menu_item_shortcut_follows_the_grammar();
     tab_view_reorder_keeps_hosts_and_selection();
     dropdown_selection_survives_item_changes();
     programmatic_focus_moves_the_native_first_responder();

@@ -75,6 +75,10 @@ pub struct TreeHostIvars {
     /// `None` for a host that is not nested content (a window root, a popup). Weak only, so it
     /// never extends the control's lifetime (Issue #330).
     pub(crate) hosted_owner: RefCell<Option<std::rc::Weak<dyn UIElementExt>>>,
+    /// `true` only while `AppKitFocusHost::request_focus` moves the window's first responder, so
+    /// `ElwinduiWindow::makeFirstResponder:` reports that gain as `FocusState::Programmatic`
+    /// rather than `Pointer` (Issue #341).
+    pub(crate) programmatic_focus: Cell<bool>,
     /// Native islands whose owning Core Visual is currently not eligible for input/focus. They
     /// remain visible during an exit transition, while `hitTest:` routes their mouse events back
     /// to this host so Core's presentation-aware hit test can choose the active tree instead.
@@ -273,16 +277,61 @@ impl AnimationFrameHost for AppKitAnimationFrameHost {
 /// `TreeHostIvars::keyboard.focus`, the single source of truth for this view's own hosted tree.
 pub(crate) struct AppKitFocusHost(objc2::rc::Weak<TreeHost>);
 
+/// Clears `TreeHostIvars::programmatic_focus` when dropped, so the flag never outlives the
+/// `makeFirstResponder:` call it marks, even on unwind.
+struct ProgrammaticFocusGuard<'a>(&'a Cell<bool>);
+
+impl<'a> ProgrammaticFocusGuard<'a> {
+    fn new(flag: &'a Cell<bool>) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for ProgrammaticFocusGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl FocusHost for AppKitFocusHost {
+    /// Moves Core focus and, as WinUI3's host does, synchronizes the native first responder
+    /// (Issue #341): a native leaf becomes first responder itself, and a self-drawn target takes
+    /// first responder back to this host from another view, so keys reach what Core focused.
+    /// The native-to-Core bridge in `ElwinduiWindow::makeFirstResponder:` moves Core focus first
+    /// (as `Programmatic`); the `set_focus` below is then a no-op for the same target. When AppKit
+    /// refuses the native view (an `NSSlider` without keyboard navigation), Core focus still
+    /// moves, as before.
     fn request_focus(&self, target: &Rc<dyn UIElementExt>) -> bool {
-        match self.0.load() {
-            Some(view) => view
-                .ivars()
-                .keyboard
-                .focus
-                .set_focus(target, FocusState::Programmatic),
-            None => false,
+        let Some(view) = self.0.load() else {
+            return false;
+        };
+        if !target.is_tab_stop() {
+            return false;
         }
+        if let Some(window) = view.window() {
+            let responder: Option<Retained<NSView>> =
+                match view.native_view_for_owner(target.render_group_id()) {
+                    Some(native) => Some(native),
+                    None => {
+                        let elsewhere = window.firstResponder().is_some_and(|current| {
+                            !std::ptr::eq(
+                                Retained::as_ptr(&current).cast::<()>(),
+                                Retained::as_ptr(&view).cast::<()>(),
+                            )
+                        });
+                        elsewhere.then(|| Retained::into_super(view.clone()))
+                    }
+                };
+            if let Some(responder) = responder {
+                let _guard = ProgrammaticFocusGuard::new(&view.ivars().programmatic_focus);
+                let _ = window.makeFirstResponder(Some(&responder));
+            }
+        }
+        view.ivars()
+            .keyboard
+            .focus
+            .set_focus(target, FocusState::Programmatic)
     }
 
     fn clear_focus_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool {
@@ -908,6 +957,7 @@ impl TreeHost {
             accessibility_elements: RefCell::new(HashMap::new()),
             accessibility_runtime: elwindui_core::accessibility::AccessibilityRuntime::new(),
             hosted_owner: RefCell::new(None),
+            programmatic_focus: Cell::new(false),
             suppressed_native_ids: RefCell::new(HashSet::new()),
             replay_state: RefCell::new(ReplayState::default()),
             weak_self: RefCell::new(objc2::rc::Weak::default()),
@@ -1725,6 +1775,23 @@ impl TreeHost {
     /// the window's first-responder subtree. Logical focus teardown must call this before an exit
     /// transition unmounts the element; waiting for the next render projection is too late when
     /// the animation runtime completes during the beginning of a relayout pass.
+    /// The native control view of the island owned by `owner_id`, if this host has one.
+    fn native_view_for_owner(&self, owner_id: u64) -> Option<Retained<NSView>> {
+        let identity = self
+            .ivars()
+            .native_owner_ids
+            .borrow()
+            .iter()
+            .find_map(|(identity, owner)| (*owner == owner_id).then_some(*identity))?;
+        let container = self
+            .ivars()
+            .native_containers
+            .borrow()
+            .get(&identity)
+            .cloned()?;
+        container.subviews().firstObject()
+    }
+
     fn clear_native_focus_for_owner(&self, owner_id: u64) -> bool {
         let identity =
             self.ivars()

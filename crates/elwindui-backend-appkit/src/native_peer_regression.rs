@@ -869,11 +869,123 @@ fn focus_bounce_through_the_window_is_not_a_focus_change() {
     );
 }
 
+/// Issue #341: Core `focus()` on a native control makes its native view the window's first
+/// responder with `FocusState::Programmatic` and one got/lost pair; focusing a self-drawn tab stop
+/// takes first responder back to the host; a slider becomes first responder when AppKit allows it
+/// (keyboard navigation on).
+fn programmatic_focus_moves_the_native_first_responder() {
+    use crate::host::TreeHost;
+    use elwindui_core::input::FocusState;
+    use objc2_app_kit::{NSResponder, NSSlider, NSTextField, NSView};
+
+    let field = TextBox::new();
+    let (got, lost) = (Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)));
+    let got_cb = Rc::clone(&got);
+    field.register_routed_handler::<()>(
+        "on_got_focus",
+        Box::new(move |_, _| got_cb.set(got_cb.get() + 1)),
+    );
+    let lost_cb = Rc::clone(&lost);
+    field.register_routed_handler::<()>(
+        "on_lost_focus",
+        Box::new(move |_, _| lost_cb.set(lost_cb.get() + 1)),
+    );
+    let slider = Slider::new();
+    let pad = VerticalLayout::new();
+    pad.set_tab_stop(true);
+    let root = VerticalLayout::new();
+    root.children().add(field.clone() as Rc<dyn UIElementExt>);
+    root.children().add(slider.clone() as Rc<dyn UIElementExt>);
+    root.children().add(pad.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root as Rc<dyn UIElementExt>);
+    window.__window_peer();
+    let field_ns: Retained<NSTextField> = native(&field);
+    let slider_ns: Retained<NSSlider> = native(&slider);
+    let host = {
+        let mut view: Option<Retained<NSView>> = unsafe { field_ns.superview() };
+        loop {
+            let current = view.expect("the field sits under a TreeHost");
+            match current.downcast::<TreeHost>() {
+                Ok(host) => break host,
+                Err(current) => view = unsafe { current.superview() },
+            }
+        }
+    };
+    for _ in 0..3 {
+        host.setNeedsLayout(true);
+        host.layoutSubtreeIfNeeded();
+    }
+    let ns_window = field_ns
+        .window()
+        .expect("the field is in the Window's view tree");
+    // Whether `view` is the first responder or an ancestor of it (a text field's field editor).
+    let first_responder_is_within = |view: &NSView| -> bool {
+        let Some(responder) = ns_window.firstResponder() else {
+            return false;
+        };
+        let mut current: Option<Retained<NSView>> = responder.downcast::<NSView>().ok();
+        while let Some(candidate) = current {
+            if std::ptr::eq::<NSView>(&*candidate, view) {
+                return true;
+            }
+            current = unsafe { candidate.superview() };
+        }
+        false
+    };
+    let first_responder_is = |responder: &NSResponder| -> bool {
+        ns_window
+            .firstResponder()
+            .is_some_and(|current| std::ptr::eq::<NSResponder>(&*current, responder))
+    };
+
+    assert!(field.focus(), "focus() on the TextBox succeeds");
+    assert!(
+        first_responder_is_within(&field_ns),
+        "the TextBox's native field is first responder"
+    );
+    assert_eq!(field.focus_state(), FocusState::Programmatic);
+    assert_eq!(
+        (got.get(), lost.get()),
+        (1, 0),
+        "one got_focus, no lost_focus"
+    );
+
+    assert!(field.focus(), "refocusing the focused TextBox succeeds");
+    assert_eq!((got.get(), lost.get()), (1, 0), "refocusing is idempotent");
+
+    assert!(pad.focus(), "focus() on a self-drawn tab stop succeeds");
+    assert!(
+        first_responder_is(&host),
+        "first responder goes back to the host for a self-drawn target"
+    );
+    assert_eq!(
+        (got.get(), lost.get()),
+        (1, 1),
+        "the TextBox loses focus once"
+    );
+
+    assert!(slider.focus(), "focus() on the Slider moves Core focus");
+    let slider_native = first_responder_is(&slider_ns);
+    if slider_ns.acceptsFirstResponder() {
+        assert!(
+            slider_native,
+            "an NSSlider that accepts first responder becomes it"
+        );
+    }
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS programmatic_focus (TextBox native+Programmatic, self-drawn -> host, slider native={slider_native}, accepts={})",
+        slider_ns.acceptsFirstResponder()
+    );
+}
+
 pub(crate) fn run_all() {
     input_controls_release_themselves_mid_callback();
     menu_order_follows_core_list();
     tab_view_reorder_keeps_hosts_and_selection();
     dropdown_selection_survives_item_changes();
+    programmatic_focus_moves_the_native_first_responder();
     focus_bounce_through_the_window_is_not_a_focus_change();
     tab_chips_shrink_together_when_they_overflow();
     nested_hosted_trees_are_spliced_into_the_owner();

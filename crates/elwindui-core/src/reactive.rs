@@ -79,6 +79,48 @@ pub trait PlainItem {
 
 impl<T: ?Sized> PlainItem for &ItemObservation<'_, T> {}
 
+/// Autoref dispatch for an `if let` / `match` binding's value (Issue #138): an `Rc<T>` payload is an
+/// owner, bound into its [`OwnerSlot`] (identity-checked, observed when `T: ObservableExt`); any other
+/// payload is a plain value, which has no identity to compare, so the slot is cleared and the change
+/// is always reported. `(&BindingValue(&value)).rebind_slot(&slot, subscribe)`.
+#[doc(hidden)]
+pub struct BindingValue<'a, T: ?Sized>(pub &'a T);
+
+#[doc(hidden)]
+pub trait RcBinding {
+    type Owner: ?Sized;
+    fn rebind_slot(
+        &self,
+        slot: &OwnerSlot,
+        subscribe: impl FnOnce(&Self::Owner, OwnerSlotToken) -> Option<Subscription>,
+    ) -> bool;
+}
+
+impl<T: ?Sized + 'static> RcBinding for BindingValue<'_, std::rc::Rc<T>> {
+    type Owner = T;
+    fn rebind_slot(
+        &self,
+        slot: &OwnerSlot,
+        subscribe: impl FnOnce(&T, OwnerSlotToken) -> Option<Subscription>,
+    ) -> bool {
+        slot.rebind(Some(self.0), subscribe)
+    }
+}
+
+#[doc(hidden)]
+pub trait PlainBinding {
+    fn rebind_slot(
+        &self,
+        slot: &OwnerSlot,
+        _subscribe: impl FnOnce(&(), OwnerSlotToken) -> Option<Subscription>,
+    ) -> bool {
+        slot.clear();
+        true
+    }
+}
+
+impl<T: ?Sized> PlainBinding for &BindingValue<'_, T> {}
+
 /// The process-wide shared instance of a `#[elwindui::store]` type.
 ///
 /// `#[elwindui::store]` implements this alongside its inherent `instance()`. A `view!` owner path
@@ -114,6 +156,17 @@ pub struct OwnerSlot {
     owner: std::cell::RefCell<Option<Box<dyn std::any::Any>>>,
     generation: std::cell::Cell<u64>,
     subscription: std::cell::RefCell<Option<Subscription>>,
+    rebinding: std::cell::Cell<bool>,
+}
+
+/// Marks an [`OwnerSlot`] as being re-bound until dropped; see [`OwnerSlot::begin_rebind`].
+#[doc(hidden)]
+pub struct OwnerSlotRebindGuard<'a>(&'a OwnerSlot);
+
+impl Drop for OwnerSlotRebindGuard<'_> {
+    fn drop(&mut self) {
+        self.0.rebinding.set(false);
+    }
 }
 
 impl OwnerSlot {
@@ -168,6 +221,17 @@ impl OwnerSlot {
     /// Whether the slot is currently bound to an owner.
     pub fn is_bound(&self) -> bool {
         self.identity.get().is_some()
+    }
+
+    /// Starts a generated rebind pass, or returns `None` if one is already running on this slot.
+    /// A rebind re-synchronizes dependents, which can refresh the dynamic region that triggered the
+    /// rebind in the first place; the guard turns that re-entry into a no-op.
+    pub fn begin_rebind(&self) -> Option<OwnerSlotRebindGuard<'_>> {
+        if self.rebinding.replace(true) {
+            None
+        } else {
+            Some(OwnerSlotRebindGuard(self))
+        }
     }
 
     /// The token of the current binding.
@@ -545,7 +609,11 @@ mod tests {
         assert_eq!(*seen.borrow(), ["count"]);
 
         assert!(observe(&slot, &b, &seen));
-        assert_eq!(a.listeners.borrow().len(), 0, "old owner must be unsubscribed");
+        assert_eq!(
+            a.listeners.borrow().len(),
+            0,
+            "old owner must be unsubscribed"
+        );
         assert_eq!(b.listeners.borrow().len(), 1);
         a.notify("count");
         b.notify("title");
@@ -587,7 +655,11 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let a = Rc::new(CountingOwner::default());
         observe(&slot, &a, &seen);
-        assert_eq!(Rc::strong_count(&a), 2, "the slot keeps the bound owner alive");
+        assert_eq!(
+            Rc::strong_count(&a),
+            2,
+            "the slot keeps the bound owner alive"
+        );
         assert!(slot.clear());
         assert!(!slot.is_bound());
         assert_eq!(Rc::strong_count(&a), 1);
@@ -618,5 +690,19 @@ mod tests {
         }
         assert_eq!(a.listeners.borrow().len(), 0);
         assert_eq!(Rc::strong_count(&a), 1);
+    }
+
+    #[test]
+    fn binding_value_dispatches_rc_payloads_to_the_slot_and_plain_values_to_always_changed() {
+        use super::{BindingValue, PlainBinding as _, RcBinding as _};
+        let slot = OwnerSlot::new();
+        let a = Rc::new(CountingOwner::default());
+        assert!((&BindingValue(&a)).rebind_slot(&slot, |_, _| None));
+        assert!(!(&BindingValue(&a)).rebind_slot(&slot, |_, _| None));
+        assert!(slot.is_bound());
+        let text = String::from("plain");
+        assert!((&BindingValue(&text)).rebind_slot(&slot, |_, _| None));
+        assert!((&BindingValue(&text)).rebind_slot(&slot, |_, _| None));
+        assert!(!slot.is_bound());
     }
 }

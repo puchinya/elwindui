@@ -119,7 +119,36 @@ with `?`). The first type it cannot see ends the check; rustc then type-checks t
 and setter calls. Owner-path markers and method chains on them are accepted as statically analyzable
 view expressions.
 
-## 8. Alternatives rejected
+## 8. `if let` / `match` bindings
+
+The parser desugars `if let Some(name) = subject { A } else { B }` into
+`match subject { Some(name) => { A }, _ => { B } }`, so one mechanism serves both.
+
+- A binding (`codegen::BindingInfo`: subject + single-field tuple pattern) is an owner root of kind
+  `Binding`, node `__bind_<name>`. Bindings are addressed by name, hence unique per view.
+- Every read re-matches the subject (`match subject { Some(name) => name, _ => return default }`), so
+  closures and TwoWay writes always act on the current value. The `return` is confined by
+  `guard_binding_reads`: each resync attribute is collected in a `BindingGuardSink` and wrapped in an
+  immediately invoked closure when it reads a binding, so an unbound arm skips only those statements.
+- Eager construction omits binding-reading attributes (`binding_free_node`); the binding's initial
+  rebind (`__rebind___bind_<name>(true)`, at subscribe time) sets them.
+- The binding slot is rebound at the start of `__refresh_dynamic_regions` (every subject change
+  refreshes its region). `BindingValue` autoref binds an `Rc` payload by identity and observes it;
+  a plain payload always counts as changed. `OwnerSlot::begin_rebind` makes the resync → refresh →
+  rebind re-entry a no-op.
+- Identity is structural: the arm stays while the variant stays. Lazily materialized arm leaves that
+  receive the binding value itself (a fixed `#[bindable]`/`#[param]` input) have their cache dropped
+  on an identity change and are rebuilt by the region refresh; an eager element receiving a binding
+  as a fixed input is a compile error.
+
+## 9. Current limits
+
+- Replaceable ControlTemplates own subscriptions through the `TemplateProperty` runtime; an owner
+  path there is rejected (`unsupported_owner_path_context`) rather than left non-updating.
+- Deferred-view hidden components, `for`-item-rooted nested chains and opaque-macro token
+  extraction are not covered yet.
+
+## 10. Alternatives rejected
 
 - **Runtime access tracking (SwiftUI Observation):** contradicts the static dependency model and
   the partial-update guarantees.

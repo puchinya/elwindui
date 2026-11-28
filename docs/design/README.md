@@ -24,6 +24,7 @@
 | WinUI 3 backend | [`backends/winui3_backend_design.md`](backends/winui3_backend_design.md) |
 | DSL parser / codegen | [`tools/codegen_design.md`](tools/codegen_design.md) |
 | `#[class]` macro internals | [`tools/class_macro_design.md`](tools/class_macro_design.md) |
+| Observable owner paths（store / environment / nested / bindings） | [`tools/observable_reference_design.md`](tools/observable_reference_design.md) |
 | Environment Key cross-crate macro | [`tools/environment_key_macro_design.md`](tools/environment_key_macro_design.md) |
 | Language server | [`tools/languageserver_design.md`](tools/languageserver_design.md) |
 | Animation runtime, transition ownership, and frame capabilities | [`runtime/animation_design.md`](runtime/animation_design.md) |

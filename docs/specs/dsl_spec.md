@@ -964,7 +964,8 @@ body: view! {
 - 束縛名は分岐内だけで有効なownerになる。payloadが`Rc<T>`なら、分岐内で`name.property`のOneWay・TwoWay・さらなるネスト・入れ子の`if`/`match`/`for`・子componentの`#[bindable]`への受け渡しに使える。payloadが`Rc`でない場合は値の読み取り(OneWay)だけに使え、`<=>`のtargetにはできない。束縛名は自componentのfield名・owner名・外側の束縛名・`for`の束縛名と衝突してはならない。
 - **identityは構造位置で決まる**: 分岐(arm)が切り替わるのは`None`⇔`Some`の変化、またはvariantの変化のときだけである。同じ分岐のまま値だけが別の`Rc`(または別の値)に変わった場合は、分岐内の要素を維持したまま束縛だけを張り替え、束縛に依存する属性・動的領域だけを再同期する。同一`Rc`(ポインタ同一)での再通知では何もしない。
 - 分岐内のclosure(`on_click`等)とTwoWayの書き戻しは、束縛を構築時の値で捕捉せず、**呼び出し時点の現在の束縛**に作用する。張り替え前の旧ownerのproperty変化はUIへ影響せず、旧ownerへ書き戻すこともない。
-- 例外として、束縛(またはそれを起点とするowner)を子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。
+- 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。作り直すため、このような子要素は分岐(arm)の直下に置き、その分岐の要素はすべて子を持たない要素でなければならない(それ以外はコンパイルエラー)。
+- 束縛名は同一`view!`内で一意でなければならない(`if let`/`match`ごとに別の名前を付ける)。
 
 ### 子要素の格納先フィールドによる制約
 
@@ -1175,11 +1176,12 @@ impl VolumeSlider {}
 - **ネスト**: property pathは任意段数書ける(`vm.document.title`、`CounterStore::instance().selection.item.name`)。中間のpropertyは`Rc<U>`(Observableな`U`)を返さなければならない。中間propertyの値が別の`Rc`に変わると、それより下流の購読を旧インスタンスから解除して新インスタンスへ張り直し、依存する箇所を現在値へ再同期する。旧インスタンスのproperty変化はUIへ影響しない。
 - **Optional chaining**: 中間propertyが`Option<Rc<U>>`の場合はRustの`?`で連鎖する(`vm.document?.title`)。`?`を含むowner pathの値は`Option<T>`になり、その外側に通常のRust式を続けてよい(`vm.document?.title.unwrap_or_default()`、`vm.document?.title.map(|t| t.len())`)。値が`None`の間はその先を購読せず、`Some`になった時点で購読する。`?`による書き換えはowner pathの範囲だけに適用され、それ以外の`?`(`Result`等)は通常のRust式のままである。
 - 依存はowner pathごと・propertyごとに区別される。無関係なpropertyの変化では再評価しない。1つの式に複数のowner pathがあれば、そのすべてに依存する。
+- **現在の適用範囲**: owner pathはcomponent自身の`view!`(`if`/`match`/`if let`を含む)で使える。置換可能なControlTemplate(`template_view!`)内のowner pathは、更新されない状態を避けるためコンパイルエラーになる(値はcomponent自身の`view!`で読み、template parent propertyで渡す)。deferred view(`context_popup: view! { .. }`等)内でのstore/`#[environment]`/ネスト参照、`for` itemを起点とするネスト(`item.a.b`)、不透明マクロ引数からの依存抽出は未対応である(`docs/status/implementation_status.md`)。
 - 型の検証は生成コードを通じてRustの型検査に委ねる。同一コンパイル単位で宣言が見える`viewmodel`/`store`については、codegenが未知property等を先に検出する(§13ルール12)。
 
 ### 式の走査とマクロ
 
-この判定は式を実際に構文木として走査して行う——`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中は再帰的に見る。それ以外のマクロ呼び出し(不透明マクロ)は引数を式として解析できないため、引数のトークン列から owner path の並び(`root . ident (. ident)*`、`型パス :: instance ( ) . ident ...`)と自componentのリアクティブfieldの裸名を抽出し、それを依存として登録する(トークン自体は書き換えない)。抽出できる依存が1つもない不透明マクロは依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない(§3の`#[computed(expr = ...)]`の依存検出にも同じ不透明マクロの制約がある)。
+この判定は式を実際に構文木として走査して行う——`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中は再帰的に見る。それ以外のマクロ呼び出し(不透明マクロ)は引数を式として解析できないため、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。引数トークン列からowner pathを抽出して依存登録する方式は将来の拡張として予約する。依存を黙ってOnce扱いにすることはない(§3の`#[computed(expr = ...)]`の依存検出にも同じ不透明マクロの制約がある)。
 
 ### `once!(expr)`:明示的なOnce
 

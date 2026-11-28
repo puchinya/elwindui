@@ -556,6 +556,8 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                                     &enum_variants,
                                     &mut errors,
                                 );
+                                check_arm_bindings(&resolved_root, c, &mut errors);
+                                check_param_owner_references(c, &mut errors);
                             }
                             None => errors.registry_dependent(format!(
                                 "{}: view root must be exactly one element unless it inherits a \
@@ -631,7 +633,15 @@ fn check_binding_assignments(
             .collect();
         if attribute.kind != AssignmentKind::Once {
             for path in view_expr_checked_owner_paths(&attribute.value, component, &lexical_roots) {
-                check_owner_path(&path, false, from, component, table, &owner_location, errors);
+                check_owner_path(
+                    &path,
+                    false,
+                    from,
+                    component,
+                    table,
+                    &owner_location,
+                    errors,
+                );
             }
         }
         if attribute.kind == AssignmentKind::TwoWay
@@ -1054,7 +1064,10 @@ fn owner_root_type<'a>(component: &'a ComponentDef, name: &str) -> Option<&'a st
         .find(|field| field.name == name)
         .filter(|field| {
             field.kind == FieldKind::Environment
-                || field.attrs.iter().any(|attr| matches!(attr, Attr::Bindable))
+                || field
+                    .attrs
+                    .iter()
+                    .any(|attr| matches!(attr, Attr::Bindable))
         })
         .map(|field| codegen::strip_rc_wrapper(&field.ty))
 }
@@ -1107,6 +1120,13 @@ fn two_way_owner_path(
     lexical_roots: &[&str],
 ) -> Option<crate::owner_path::OwnerPath> {
     match expr {
+        ViewExpr::Path(path)
+            if path.len() == 2
+                && !lexical_roots.contains(&path[0].as_str())
+                && !component.fields.iter().any(|field| field.name == path[0]) =>
+        {
+            crate::owner_path::OwnerPath::from_dotted(path)
+        }
         ViewExpr::Path(_) => view_expr_checked_owner_paths(expr, component, lexical_roots)
             .into_iter()
             .next(),
@@ -1132,7 +1152,15 @@ fn check_owner_paths_in_subject(
         .chain(template_parent_alias)
         .collect();
     for path in view_expr_checked_owner_paths(expr, component, &lexical_roots) {
-        check_owner_path(&path, false, from, component, table, "control-flow subject", errors);
+        check_owner_path(
+            &path,
+            false,
+            from,
+            component,
+            table,
+            "control-flow subject",
+            errors,
+        );
     }
 }
 
@@ -1141,7 +1169,10 @@ fn owner_segment_inner_type(ty: &str, optional: bool) -> Result<&str, &'static s
     let ty = ty.trim();
     let option_inner = ["std::option::Option<", "option::Option<", "Option<"]
         .iter()
-        .find_map(|prefix| ty.strip_prefix(prefix).and_then(|rest| rest.strip_suffix('>')));
+        .find_map(|prefix| {
+            ty.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix('>'))
+        });
     match (option_inner, optional) {
         (Some(inner), true) => {
             let unwrapped = codegen::strip_rc_wrapper(inner);
@@ -1188,6 +1219,9 @@ fn check_owner_path(
     let mut owner_ty: String = match &path.root {
         OwnerRoot::Name(root) => match owner_root_type(component, root) {
             Some(ty) => ty.to_string(),
+            // A name that is no field of this component is lexical (an `if let`/`match` binding):
+            // its payload type is checked by rustc through the generated getters/setters.
+            None if !component.fields.iter().any(|field| &field.name == root) => return,
             None => {
                 errors.item_local(format!(
                     "{}: {location}: `{display}`: `{root}` is not an owner (a #[bindable] or #[environment] field, a store `Type::instance()`, or a binding)",
@@ -1198,7 +1232,10 @@ fn check_owner_path(
         },
         OwnerRoot::Store(type_path) => {
             let name = type_path.rsplit("::").next().unwrap_or(type_path);
-            match table.resolve(from, type_path).or_else(|| table.resolve(from, name)) {
+            match table
+                .resolve(from, type_path)
+                .or_else(|| table.resolve(from, name))
+            {
                 Some(info) if info.is_store => name.to_string(),
                 Some(_) => {
                     errors.registry_dependent(format!(
@@ -1224,7 +1261,11 @@ fn check_owner_path(
             return;
         };
         if index == last {
-            if two_way && !matches!(kind, FieldKind::Observable | FieldKind::Prop | FieldKind::State)
+            if two_way
+                && !matches!(
+                    kind,
+                    FieldKind::Observable | FieldKind::Prop | FieldKind::State
+                )
             {
                 errors.registry_dependent(format!(
                     "{}: {location}: two-way target `{display}`: `{owner_ty}.{}` is read-only ({kind:?})",
@@ -1384,6 +1425,131 @@ fn check_binding_assignments_in_expr(
     }
 }
 
+/// `docs/specs/dsl_spec.md` §13 rule 13: a `#[param]` initializer is evaluated once at
+/// construction and must stay static, so it may not read a store/viewmodel through an owner path —
+/// a `#[bindable]`/`#[environment]`-rooted chain, `Type::instance()`, or an optional chain.
+fn check_param_owner_references(component: &ComponentDef, errors: &mut ValidationErrors) {
+    use crate::owner_path::OwnerRoot;
+    for field in &component.fields {
+        if field.kind != FieldKind::Param {
+            continue;
+        }
+        let Some(crate::ast::Initializer::Expr(initializer)) = &field.initializer else {
+            continue;
+        };
+        let mut lowered = initializer.clone();
+        crate::owner_path::lower_owner_paths(&mut lowered);
+        for path in crate::owner_path::owner_paths_in_expr(&lowered) {
+            let reads_owner = match &path.root {
+                OwnerRoot::Store(_) => true,
+                OwnerRoot::Name(root) => owner_root_type(component, root).is_some(),
+            };
+            if reads_owner {
+                errors.item_local(format!(
+                    "{}: #[param] `{}` reads `{}`; a #[param] is fixed at construction and may not reference a store/viewmodel — bind it from the view or use a #[prop]/#[computed] (§13 rule 13)",
+                    component.name,
+                    field.name,
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Whether an arm pattern introduces a binding (`Some(doc)`), as opposed to matching only paths,
+/// literals and wildcards (`Some(_)`, `State::Ready`, `_`), which predate bindings and are left to
+/// rustc.
+fn pattern_binds_a_name(pattern: &str) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_pat_ident(&mut self, _: &'ast syn::PatIdent) {
+            self.0 = true;
+        }
+    }
+    let Ok(pattern) = syn::parse::Parser::parse_str(syn::Pat::parse_single, pattern) else {
+        return false;
+    };
+    // A bare `Name` pattern parses as an identifier binding but is a unit variant in a DSL match.
+    if matches!(pattern, syn::Pat::Ident(_)) {
+        return false;
+    }
+    let mut finder = Finder(false);
+    finder.visit_pat(&pattern);
+    finder.0
+}
+
+/// Issue #138 (`docs/specs/dsl_spec.md` §5): a `match` arm (and a desugared `if let`) may bind
+/// exactly one field of a tuple variant to a plain name; the name must not shadow a component
+/// field and must be unique within the view (bindings are addressed by name).
+fn check_arm_bindings(node: &ElementNode, component: &ComponentDef, errors: &mut ValidationErrors) {
+    fn visit_child(
+        child: &ChildEntry,
+        component: &ComponentDef,
+        seen: &mut HashSet<String>,
+        errors: &mut ValidationErrors,
+    ) {
+        match child {
+            ChildEntry::Literal(node) => visit_node(node, component, seen, errors),
+            ChildEntry::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                for entry in then_branch.iter().chain(else_branch) {
+                    visit_child(entry, component, seen, errors);
+                }
+            }
+            ChildEntry::Match { arms, .. } => {
+                for arm in arms {
+                    let pattern = arm.pattern.trim();
+                    if pattern_binds_a_name(pattern) {
+                        match codegen::arm_pattern_binding(pattern) {
+                            Some(name) => {
+                                if component.fields.iter().any(|field| field.name == name) {
+                                    errors.item_local(format!(
+                                        "{}: binding `{name}` in `{pattern}` shadows the field `{name}`; choose another name",
+                                        component.name
+                                    ));
+                                } else if !seen.insert(name.clone()) {
+                                    errors.item_local(format!(
+                                        "{}: binding `{name}` is bound more than once in this view; give each `if let`/`match` binding a distinct name",
+                                        component.name
+                                    ));
+                                }
+                            }
+                            None => errors.item_local(format!(
+                                "{}: unsupported match pattern `{pattern}` — an arm may bind exactly one field of a tuple variant to a name (`Some(doc)`, `State::Loaded(doc)`); multi-field, struct, guarded, nested and `|` patterns are not supported",
+                                component.name
+                            )),
+                        }
+                    }
+                    for entry in &arm.body {
+                        visit_child(entry, component, seen, errors);
+                    }
+                }
+            }
+            ChildEntry::For { body, .. } => {
+                for entry in body {
+                    visit_child(entry, component, seen, errors);
+                }
+            }
+            ChildEntry::Ref(_) => {}
+        }
+    }
+    fn visit_node(
+        node: &ElementNode,
+        component: &ComponentDef,
+        seen: &mut HashSet<String>,
+        errors: &mut ValidationErrors,
+    ) {
+        for child in &node.children {
+            visit_child(child, component, seen, errors);
+        }
+    }
+    let mut seen = HashSet::new();
+    visit_node(node, component, &mut seen, errors);
+}
+
 fn check_match_exhaustiveness(
     node: &ElementNode,
     component: &ComponentDef,
@@ -1484,7 +1650,11 @@ fn check_match_in_child(
                 // up front) keeps this variant-name extraction correct in both cases.
                 let covered: HashSet<String> = arms
                     .iter()
-                    .filter_map(|arm| arm.pattern.rsplit("::").next().map(str::trim))
+                    .filter_map(|arm| {
+                        // `Loaded(doc)` covers the `Loaded` variant (Issue #138 arm bindings).
+                        let pattern = arm.pattern.split('(').next().unwrap_or(&arm.pattern);
+                        pattern.rsplit("::").next().map(str::trim)
+                    })
                     .filter(|variant| *variant != "_")
                     .map(str::to_string)
                     .collect();
@@ -1968,10 +2138,9 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
             // `vm.title.map(|title| title.len())`: a method chain on an owner-path value.
             syn::Expr::MethodCall(call) if reads_owner_path(&call.receiver) => {
                 allowed(&call.receiver)
-                    && call
-                        .args
-                        .iter()
-                        .all(|argument| matches!(argument, syn::Expr::Closure(_)) || allowed(argument))
+                    && call.args.iter().all(|argument| {
+                        matches!(argument, syn::Expr::Closure(_)) || allowed(argument)
+                    })
             }
             syn::Expr::Lit(_) | syn::Expr::Path(_) => true,
             syn::Expr::Array(array) => array.elems.iter().all(allowed),

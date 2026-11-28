@@ -442,7 +442,11 @@ mod tests {
             let syn::Expr::Macro(marker) = path.to_marker() else {
                 panic!("marker is a macro expression");
             };
-            assert_eq!(OwnerPath::from_marker(&marker).as_ref(), Some(&path), "{source}");
+            assert_eq!(
+                OwnerPath::from_marker(&marker).as_ref(),
+                Some(&path),
+                "{source}"
+            );
         }
     }
 

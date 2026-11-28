@@ -64,11 +64,14 @@ impl OwnerPathProbe {}
 fn count_updates(probe: &Rc<OwnerPathProbe>) -> Rc<Cell<u32>> {
     let updates = Rc::new(Cell::new(0));
     let counter = updates.clone();
-    std::mem::forget(ObservableExt::subscribe_property_changed(&**probe, move |property| {
-        if property == "value" {
-            counter.set(counter.get() + 1);
-        }
-    }));
+    std::mem::forget(ObservableExt::subscribe_property_changed(
+        &**probe,
+        move |property| {
+            if property == "value" {
+                counter.set(counter.get() + 1);
+            }
+        },
+    ));
     updates
 }
 
@@ -101,11 +104,19 @@ fn a_store_reference_displays_and_follows_only_its_own_property() {
     assert_eq!(updates.get(), 1);
 
     store.set_unrelated(5);
-    assert_eq!(updates.get(), 1, "an unrelated store property must not re-evaluate");
+    assert_eq!(
+        updates.get(),
+        1,
+        "an unrelated store property must not re-evaluate"
+    );
 
     drop(view);
     store.set_count(3);
-    assert_eq!(updates.get(), 1, "a dropped view must not keep observing the store");
+    assert_eq!(
+        updates.get(),
+        1,
+        "a dropped view must not keep observing the store"
+    );
 }
 
 // --- environment-injected Observable --------------------------------------------------------
@@ -152,11 +163,19 @@ fn an_environment_observable_follows_both_property_and_instance_changes() {
     let second = OwnerPathDocument::new();
     second.set_title("second".to_string());
     environment.set::<OwnerPathDocumentKey>(Rc::clone(&second));
-    assert_eq!(probe.value(), "second", "the new instance is re-synchronized");
+    assert_eq!(
+        probe.value(),
+        "second",
+        "the new instance is re-synchronized"
+    );
 
     let before = updates.get();
     first.set_title("stale".to_string());
-    assert_eq!(updates.get(), before, "the replaced instance no longer reaches the view");
+    assert_eq!(
+        updates.get(),
+        before,
+        "the replaced instance no longer reaches the view"
+    );
     assert_eq!(probe.value(), "second");
 
     second.set_title("second, edited".to_string());
@@ -213,7 +232,11 @@ fn a_nested_owner_moves_its_subscription_when_the_intermediate_owner_changes() {
     assert_eq!(updates.get(), 1);
 
     shell.set_unrelated(1);
-    assert_eq!(updates.get(), 1, "an unrelated property must not re-evaluate");
+    assert_eq!(
+        updates.get(),
+        1,
+        "an unrelated property must not re-evaluate"
+    );
 
     let second = OwnerPathDocument::new();
     second.set_title("second".to_string());
@@ -222,14 +245,22 @@ fn a_nested_owner_moves_its_subscription_when_the_intermediate_owner_changes() {
 
     let before = updates.get();
     first.set_title("stale".to_string());
-    assert_eq!(updates.get(), before, "the replaced intermediate owner no longer reaches the view");
+    assert_eq!(
+        updates.get(),
+        before,
+        "the replaced intermediate owner no longer reaches the view"
+    );
 
     second.set_title("second, edited".to_string());
     assert_eq!(title.value(), "second, edited");
 
     drop(view);
     drop(title);
-    assert_eq!(Rc::strong_count(&first), 1, "no subscription keeps the old owner alive");
+    assert_eq!(
+        Rc::strong_count(&first),
+        1,
+        "no subscription keeps the old owner alive"
+    );
 }
 
 #[test]
@@ -253,14 +284,161 @@ fn an_optional_chain_subscribes_only_while_the_owner_is_present() {
     assert_eq!(selected.value(), "b");
     let updates = count_updates(&selected);
     a.set_title("stale".to_string());
-    assert_eq!(updates.get(), 0, "the previous selection no longer reaches the view");
+    assert_eq!(
+        updates.get(),
+        0,
+        "the previous selection no longer reaches the view"
+    );
 
     shell.set_selected(None);
     assert_eq!(selected.value(), "none");
     let before = updates.get();
     b.set_title("detached".to_string());
     assert_eq!(updates.get(), before);
-    assert_eq!(Rc::strong_count(&b), 1, "clearing the selection released its subscription");
+    assert_eq!(
+        Rc::strong_count(&b),
+        1,
+        "clearing the selection released its subscription"
+    );
 
     drop(view);
+}
+
+// --- `if let` bindings ------------------------------------------------------------------------
+
+thread_local! {
+    static BOUND_EDITOR_MOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathBoundEditor {
+    #[bindable]
+    doc: Rc<OwnerPathDocument>,
+
+    body: view! {
+        on_mount {
+            BOUND_EDITOR_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        TextBlock { text: doc.title }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathBoundEditor {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathBindingView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        #[id("bound")]
+        let bound = OwnerPathProbe { value: doc.title };
+
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                VerticalLayout { bound }
+            } else {
+                OwnerPathProbe { value: "none" }
+            }
+            if let Some(editing) = shell.selected {
+                OwnerPathBoundEditor { doc: editing }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathBindingView {}
+
+#[test]
+fn an_if_let_binding_follows_the_current_value_and_rebuilds_only_fixed_input_receivers() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathBindingView(shell: Rc::clone(&shell)));
+    let bound = view.bound();
+    let mounts = || BOUND_EDITOR_MOUNTS.with(Cell::get);
+    assert_eq!(mounts(), 0, "the `else` arm is active while unbound");
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(bound.value(), "a");
+    assert_eq!(mounts(), 1);
+
+    a.set_title("a, edited".to_string());
+    assert_eq!(bound.value(), "a, edited");
+    assert_eq!(
+        mounts(),
+        1,
+        "a property change of the bound owner does not rebuild"
+    );
+
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(mounts(), 1, "re-setting the same instance does not rebuild");
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(
+        bound.value(),
+        "b",
+        "the arm stays and the binding is re-bound"
+    );
+    assert_eq!(
+        mounts(),
+        2,
+        "only the element receiving the binding as a fixed input is rebuilt"
+    );
+    assert!(Rc::ptr_eq(&bound, &view.bound()));
+
+    let updates = count_updates(&bound);
+    a.set_title("stale".to_string());
+    assert_eq!(
+        updates.get(),
+        0,
+        "the previous binding no longer reaches the view"
+    );
+
+    shell.set_selected(None);
+    let before = updates.get();
+    b.set_title("detached".to_string());
+    assert_eq!(updates.get(), before);
+
+    drop(view);
+    drop(bound);
+    assert_eq!(Rc::strong_count(&a), 1);
+    assert_eq!(Rc::strong_count(&b), 1);
+}
+
+// --- type paths: alias, crate path and an external crate --------------------------------------
+
+type AliasedOwnerPathStore = OwnerPathStore;
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathTypePathView {
+    body: view! {
+        #[id("aliased")]
+        let aliased = OwnerPathProbe { value: format!("{}", AliasedOwnerPathStore::instance().count) };
+        #[id("crate_path")]
+        let crate_path = OwnerPathProbe { value: format!("{}", crate::OwnerPathStore::instance().count) };
+        #[id("external")]
+        let external = OwnerPathProbe {
+            value: format!("{}", elwindui_external_component_fixture::ExternalCounterStore::instance().count)
+        };
+
+        VerticalLayout { aliased crate_path external }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathTypePathView {}
+
+#[test]
+fn store_roots_follow_ordinary_rust_type_paths() {
+    let view = OwnerPathTypePathView::new();
+    OwnerPathStore::instance().set_count(40);
+    assert_eq!(view.aliased().value(), "40");
+    assert_eq!(view.crate_path().value(), "40");
+    elwindui_external_component_fixture::ExternalCounterStore::instance().set_count(7);
+    assert_eq!(view.external().value(), "7");
 }

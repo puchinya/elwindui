@@ -1,0 +1,7 @@
+error: owner path `TemplateStore::instance().count` is not supported inside a ControlTemplate yet (it would not update); read it in the component's own `view!` and pass the value through a template parent property
+  --> tests/ui/owner_path_in_control_template.rs:22:1
+   |
+22 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -6115,6 +6115,7 @@ fn generate_view(
         dynamic_slots_are_lexical: false,
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),
+        bindings: Rc::new(HashMap::new()),
         template_parent_type: view
             .template_header
             .as_ref()
@@ -6366,6 +6367,7 @@ fn generate_view(
         .iter()
         .map(|field| field.name.clone())
         .collect();
+    ctx.bindings = Rc::new(collect_view_bindings(view));
     ctx.owner_graph = Rc::new(build_owner_graph(view, &ctx));
     // PR #165 post-final rereview remediation, A9 (§10): a source-Component `#[bindable]` field
     // (e.g. `vm`) referenced directly inside a lowered `DeferredView` (`vm.label`) is never a
@@ -7934,6 +7936,30 @@ fn generate_view(
                 }
                 continue;
             }
+            // Issue #138: a binding may be unbound while its arm is eagerly constructed; the
+            // binding's initial rebind sets these attributes once it is bound.
+            let binding_free = binding_free_node(node, &ctx);
+            if binding_free.is_some() {
+                if let Some(info) = table.resolve(from, &node.type_path) {
+                    for attribute in &node.attributes {
+                        let fixed_input = info.bindable_fields.contains(&attribute.name)
+                            || info
+                                .param_fields
+                                .iter()
+                                .any(|(name, _)| name == &attribute.name);
+                        if fixed_input
+                            && !view_expr_owner_dependencies(&attribute.value, &ctx).is_empty()
+                        {
+                            let message = format!(
+                                "`{}.{}` receives an `if let`/`match` binding as a fixed construction input; place `{}` directly in the arm (an arm whose entries are childless elements) so it can be rebuilt when the binding changes (docs/specs/dsl_spec.md §5)",
+                                node.type_path, attribute.name, node.type_path
+                            );
+                            child_construct_stmts.extend(quote! { compile_error!(#message); });
+                        }
+                    }
+                }
+            }
+            let node = binding_free.as_ref().unwrap_or(node);
             emit_construction(node, &ctx, from, table, &mut child_construct_stmts, &plan);
             if node.type_path == ENVIRONMENT_SCOPE_MARKER {
                 let binding = &node.binding;
@@ -8336,6 +8362,20 @@ fn generate_view(
             })
         })
         .collect();
+    // Issue #138: a region refresh follows every change of a region subject, so it is where an
+    // arm binding learns that its subject now holds a different value.
+    let binding_rebinds: TokenStream = ctx
+        .owner_graph
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, OwnerNodeKind::Binding(_)))
+        .map(|node| {
+            let rebind = format_ident!("__rebind_{}", node.name);
+            quote! { self.#rebind(true); }
+        })
+        .collect();
+    let dynamic_region_refresh_method: TokenStream =
+        quote! { #binding_rebinds #dynamic_region_refresh_method };
     let dynamic_region_refresh_method = if dynamic_region_refresh_method.is_empty() {
         quote! { fn __refresh_dynamic_regions(&self) {} }
     } else {
@@ -9094,7 +9134,11 @@ fn generate_view(
     let owner_graph_rebind_methods: TokenStream = if is_inherited_view_composition {
         TokenStream::new()
     } else {
-        mark_inherent(owner_graph_rebind_methods(&ctx.owner_graph, &ctx))
+        mark_inherent(owner_graph_rebind_methods(
+            &ctx.owner_graph,
+            &ctx,
+            &binding_lazy_rebuilds(&plan, &ctx),
+        ))
     };
     let property_resync_methods: TokenStream = quote! {
         #property_resync_methods
@@ -10520,6 +10564,8 @@ struct ViewCtx {
     environment_fields: HashSet<String>,
     /// Issue #138: every owner node the view's owner paths reach (`OwnerGraph`).
     owner_graph: Rc<OwnerGraph>,
+    /// Issue #138: `if let` / `match` arm bindings in this view, by bound name.
+    bindings: Rc<HashMap<String, BindingInfo>>,
 }
 
 impl ViewCtx {
@@ -10810,6 +10856,7 @@ pub(crate) fn lower_template_body(
         template_parent_type: Some(template_parent_type),
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),
+        bindings: Rc::new(HashMap::new()),
     };
 
     let mut plan = Vec::new();
@@ -11403,6 +11450,7 @@ fn template_expr_has_deferred_views(expr: &ViewExpr) -> bool {
 }
 
 /// One element flattened out of the tree, in construction order (children before parents).
+#[derive(Clone)]
 struct PlannedNode {
     binding: syn::Ident,
     type_path: String,
@@ -11483,6 +11531,7 @@ type DynamicMatchArm = (
     Option<Vec<PlannedNode>>,
 );
 
+#[derive(Clone)]
 enum DynamicPlan {
     If {
         condition: ViewExpr,
@@ -13412,7 +13461,7 @@ fn dynamic_content_value(
                         )
                     },
                 );
-                quote! { #pattern => #arm_value }
+                quote! { #[allow(unused_variables)] #pattern => #arm_value }
             });
             quote! { match #value { #(#arm_stmts)* } }
         }
@@ -13877,7 +13926,7 @@ fn emit_dynamic_node_refresh(
                         })
                         .collect();
                     quote! {
-                        #pattern => {
+                        #[allow(unused_variables)] #pattern => {
                             #clear_other_arms
                             #slot.replace_dynamic_children(#host_ref, #start, vec![#(#leaf_children),*]);
                             #refresh_nested
@@ -13998,7 +14047,7 @@ fn emit_scalar_dynamic_node_refresh(
                         )
                     },
                 );
-                    quote! { #pattern => { #arm_value } }
+                    quote! { #[allow(unused_variables)] #pattern => { #arm_value } }
                 });
             quote! {
                 match #value { #(#arm_stmts)* }
@@ -18296,8 +18345,8 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                 };
                 if let Some(resolved) = resolved {
                     let value = emit_owner_path_get(&resolved, self.ctx, self.mode);
-                    *node = syn::parse2(quote! { (#value) })
-                        .expect("generated owner-path read parses");
+                    *node =
+                        syn::parse2(quote! { (#value) }).expect("generated owner-path read parses");
                     return;
                 }
                 let root = match &path.root {
@@ -18638,6 +18687,11 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
             }
             if let [only] = segments.as_slice() {
                 if self.is_shadowed(only) {
+                    return;
+                }
+                if p.qself.is_none() && self.ctx.bindings.contains_key(only) {
+                    let value = emit_binding_read(only, self.ctx, self.mode);
+                    *node = syn::parse_quote! { (#value) };
                     return;
                 }
                 if let Some(value) = self.resolved_mutable_field_read(only) {
@@ -19083,7 +19137,9 @@ fn owner_path_marker_root(node: &syn::ExprMacro) -> Option<syn::ExprPath> {
 }
 
 fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
-    if !view_expr_owner_paths(expr, ctx).is_empty() {
+    if !view_expr_owner_paths(expr, ctx).is_empty()
+        || !view_expr_bare_bindings(expr, ctx).is_empty()
+    {
         return true;
     }
     match expr {
@@ -19594,6 +19650,10 @@ fn emit_resync_with_receiver(
     // still uses.
     let node_uses_owned_setters = info.is_some_and(|i| i.is_virtual_builtin || i.has_view);
     for attribute in &node.attributes {
+        // Issue #138: each attribute's statements are guarded on their own, so an unbound arm
+        // binding skips only the attributes that read it.
+        let mut binding_guard = BindingGuardSink::new(&mut *out);
+        let out: &mut TokenStream = &mut binding_guard;
         let name = &attribute.name;
         let expr = &attribute.value;
         if !matches!(filter, ResyncFilter::All)
@@ -19914,6 +19974,11 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
             // through — it isn't a `vm`-style field with a generated getter, so it must be
             // handled before `emit_path_get` (which has no 1-segment path shape).
             if let [only] = path {
+                if ctx.bindings.contains_key(only)
+                    && ctx.closure_param.as_deref() != Some(only.as_str())
+                {
+                    return emit_binding_read(only, ctx, mode);
+                }
                 if ctx.closure_param.as_deref() == Some(only.as_str()) {
                     // The closure parameter itself is always a reference (`&Rc<T>`, `&_` —
                     // `emit_closure_value`'s deliberately-typed closure param), but a passthrough
@@ -20170,6 +20235,8 @@ enum OwnerNodeKind {
     Store(String),
     /// An own `#[environment]` field.
     Environment,
+    /// An `if let` / `match` arm binding (by bound name).
+    Binding(String),
     /// `parent.segment`, optionally reached through `?`.
     Nested {
         parent: String,
@@ -20193,7 +20260,7 @@ impl OwnerNode {
     fn has_slot(&self) -> bool {
         matches!(
             self.kind,
-            OwnerNodeKind::Environment | OwnerNodeKind::Nested { .. }
+            OwnerNodeKind::Environment | OwnerNodeKind::Nested { .. } | OwnerNodeKind::Binding(_)
         )
     }
 }
@@ -20232,6 +20299,22 @@ impl OwnerGraph {
             .filter(|node| node.kind != OwnerNodeKind::Bindable)
     }
 
+    fn add_binding_value(&mut self, name: &str) {
+        let node_name = binding_node_name(name);
+        if self.node(&node_name).is_none() {
+            self.nodes.push(OwnerNode {
+                name: node_name.clone(),
+                kind: OwnerNodeKind::Binding(name.to_string()),
+                properties: BTreeSet::new(),
+                children: Vec::new(),
+            });
+        }
+        self.node_mut(&node_name)
+            .expect("node was just inserted")
+            .properties
+            .insert(BINDING_VALUE_PROPERTY.to_string());
+    }
+
     fn add_path(&mut self, resolved: &ResolvedOwnerPath) {
         for (index, (node_name, segment)) in resolved.chain.iter().enumerate() {
             if self.node(node_name).is_none() {
@@ -20246,11 +20329,9 @@ impl OwnerGraph {
             let node = self.node_mut(node_name).expect("node was just inserted");
             node.properties.insert(segment.name.clone());
             if let Some(next) = next {
-                if !node
-                    .children
-                    .iter()
-                    .any(|(existing_segment, child)| existing_segment == &segment.name && child == &next)
-                {
+                if !node.children.iter().any(|(existing_segment, child)| {
+                    existing_segment == &segment.name && child == &next
+                }) {
                     node.children.push((segment.name.clone(), next));
                 }
             }
@@ -20273,6 +20354,214 @@ impl ResolvedOwnerPath {
         self.chain
             .iter()
             .map(|(node, segment)| (node.as_str(), segment.name.as_str()))
+    }
+}
+
+/// One `match` arm binding: `pattern` (a single-field tuple-struct pattern such as `Some(doc)`)
+/// binds `name` from `subject`.
+#[derive(Clone)]
+struct BindingInfo {
+    subject: ViewExpr,
+    pattern: syn::Pat,
+}
+
+/// The bound name of a single-field tuple-struct arm pattern (`Some(doc)`, `State::Loaded(doc)`).
+pub(crate) fn arm_pattern_binding(pattern: &str) -> Option<String> {
+    let pattern = syn::parse::Parser::parse_str(syn::Pat::parse_single, pattern).ok()?;
+    let syn::Pat::TupleStruct(tuple) = pattern else {
+        return None;
+    };
+    if tuple.elems.len() != 1 {
+        return None;
+    }
+    match tuple.elems.first()? {
+        syn::Pat::Ident(ident) if ident.subpat.is_none() && ident.by_ref.is_none() => {
+            Some(ident.ident.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Every `match` arm binding in `view` (`if let` is desugared to `match` by the parser).
+fn collect_view_bindings(view: &ViewDef) -> HashMap<String, BindingInfo> {
+    fn visit_child(child: &ChildEntry, out: &mut HashMap<String, BindingInfo>) {
+        match child {
+            ChildEntry::Literal(node) => visit_node(node, out),
+            ChildEntry::If {
+                then_branch,
+                else_branch,
+                ..
+            } => then_branch
+                .iter()
+                .chain(else_branch)
+                .for_each(|entry| visit_child(entry, out)),
+            ChildEntry::Match { value, arms } => {
+                for arm in arms {
+                    if let Some(name) = arm_pattern_binding(&arm.pattern) {
+                        if let Ok(pattern) =
+                            syn::parse::Parser::parse_str(syn::Pat::parse_single, &arm.pattern)
+                        {
+                            out.insert(
+                                name,
+                                BindingInfo {
+                                    subject: value.clone(),
+                                    pattern,
+                                },
+                            );
+                        }
+                    }
+                    arm.body.iter().for_each(|entry| visit_child(entry, out));
+                }
+            }
+            ChildEntry::For { body, .. } => body.iter().for_each(|entry| visit_child(entry, out)),
+            _ => {}
+        }
+    }
+    fn visit_node(node: &ElementNode, out: &mut HashMap<String, BindingInfo>) {
+        node.children
+            .iter()
+            .for_each(|child| visit_child(child, out));
+    }
+    let mut out = HashMap::new();
+    if let Some(root) = resolve_view_root_element(&view.root, None, false) {
+        visit_node(&root, &mut out);
+    }
+    for binding in &view.lets {
+        visit_node(&binding.element, &mut out);
+    }
+    out
+}
+
+fn binding_node_name(name: &str) -> String {
+    format!("__bind_{name}")
+}
+
+/// The ident marking a binding read's unbound fallback; statements containing it are wrapped so
+/// the fallback `return` only skips that statement (`guard_binding_reads`).
+const UNBOUND_BINDING_MARKER: &str = "__elwindui_unbound_binding";
+
+/// Reads binding `name` by re-matching its subject: always the current value, never one captured
+/// at construction. When the subject no longer matches, the enclosing closure/guarded statement
+/// returns its default (`()` for a statement or event handler, `None` for an optional chain).
+fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
+    let info = &ctx.bindings[name];
+    // A lazily-materialized arm leaf is constructed in `EmitMode::Construction` from
+    // `__refresh_dynamic_regions`, where `__build_view`'s bare owner locals do not exist; the
+    // subject is always reachable through `self` there.
+    let self_mode = EmitMode::WithSelf(quote! { self });
+    let subject_mode = match mode {
+        EmitMode::Construction => &self_mode,
+        other => other,
+    };
+    let subject = emit_expr(&info.subject, ctx, subject_mode);
+    let pattern = &info.pattern;
+    let ident = format_ident!("{}", name);
+    let marker = format_ident!("{}", UNBOUND_BINDING_MARKER);
+    quote! {
+        match #subject {
+            #pattern => #ident,
+            #[allow(unreachable_patterns)]
+            _ => {
+                let #marker = ();
+                let _ = #marker;
+                return ::core::default::Default::default();
+            }
+        }
+    }
+}
+
+/// Collects one attribute's emitted statements and appends them to `outer` on drop, wrapped by
+/// `guard_binding_reads` (drop also covers every early `continue` of the emitting loop).
+struct BindingGuardSink<'a> {
+    outer: &'a mut TokenStream,
+    inner: TokenStream,
+}
+
+impl<'a> BindingGuardSink<'a> {
+    fn new(outer: &'a mut TokenStream) -> Self {
+        Self {
+            outer,
+            inner: TokenStream::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for BindingGuardSink<'_> {
+    type Target = TokenStream;
+    fn deref(&self) -> &TokenStream {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for BindingGuardSink<'_> {
+    fn deref_mut(&mut self) -> &mut TokenStream {
+        &mut self.inner
+    }
+}
+
+impl Drop for BindingGuardSink<'_> {
+    fn drop(&mut self) {
+        let inner = std::mem::take(&mut self.inner);
+        self.outer.extend(guard_binding_reads(inner));
+    }
+}
+
+/// Wraps `tokens` in an immediately-invoked closure when they read an unbound-capable binding, so
+/// the binding read's fallback `return` skips just these statements.
+fn guard_binding_reads(tokens: TokenStream) -> TokenStream {
+    if crate::owner_path::tokens_mention_ident(&tokens, UNBOUND_BINDING_MARKER) {
+        quote! {
+            #[allow(clippy::redundant_closure_call, unreachable_code)]
+            (|| { #tokens })();
+        }
+    } else {
+        tokens
+    }
+}
+
+/// Bare reads of a binding (`text: name`, `doc: doc`, `format!("{}", name)`).
+fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
+    let is_binding =
+        |name: &str| ctx.bindings.contains_key(name) && ctx.closure_param.as_deref() != Some(name);
+    match expr {
+        ViewExpr::Path(path) if path.len() == 1 && is_binding(&path[0]) => vec![path[0].clone()],
+        ViewExpr::Expr(expr) => {
+            struct Collector<'a> {
+                is_binding: &'a dyn Fn(&str) -> bool,
+                out: Vec<String>,
+            }
+            impl<'ast> Visit<'ast> for Collector<'_> {
+                fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+                    if let Some(ident) = node.path.get_ident() {
+                        let name = ident.to_string();
+                        if (self.is_binding)(&name) {
+                            self.out.push(name);
+                        }
+                    }
+                }
+                fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+                    if crate::owner_path::is_owner_path_marker(node) {
+                        return;
+                    }
+                    if let Some(arguments) = supported_macro_expr_arguments(node) {
+                        for argument in &arguments {
+                            self.visit_expr(argument);
+                        }
+                    }
+                }
+            }
+            let mut collector = Collector {
+                is_binding: &is_binding,
+                out: Vec::new(),
+            };
+            collector.visit_expr(expr);
+            collector.out
+        }
+        ViewExpr::TFluent(_, args) => args
+            .iter()
+            .flat_map(|(_, value)| view_expr_bare_bindings(value, ctx))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -20304,7 +20593,12 @@ fn resolve_owner_root(root: &OwnerRoot, ctx: &ViewCtx) -> Option<(String, OwnerN
             {
                 return None;
             }
-            if ctx.bindable_owners.contains(name) || is_implicit_bindable_owner(ctx, name) {
+            if ctx.bindings.contains_key(name) {
+                Some((
+                    binding_node_name(name),
+                    OwnerNodeKind::Binding(name.clone()),
+                ))
+            } else if ctx.bindable_owners.contains(name) || is_implicit_bindable_owner(ctx, name) {
                 Some((name.clone(), OwnerNodeKind::Bindable))
             } else if ctx.environment_fields.contains(name) {
                 Some((environment_node_name(name), OwnerNodeKind::Environment))
@@ -20343,8 +20637,11 @@ fn resolve_owner_path(path: &OwnerPath, ctx: &ViewCtx) -> Option<ResolvedOwnerPa
 fn dotted_owner_path(path: &[String], ctx: &ViewCtx) -> Option<ResolvedOwnerPath> {
     let owner_path = OwnerPath::from_dotted(path)?;
     let resolved = resolve_owner_path(&owner_path, ctx)?;
-    let uses_owner_machinery =
-        path.len() >= 3 || resolved.kinds.first() == Some(&OwnerNodeKind::Environment);
+    let uses_owner_machinery = path.len() >= 3
+        || matches!(
+            resolved.kinds.first(),
+            Some(OwnerNodeKind::Environment | OwnerNodeKind::Binding(_))
+        );
     uses_owner_machinery.then_some(resolved)
 }
 
@@ -20364,6 +20661,10 @@ fn view_expr_owner_paths(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<ResolvedOwnerPat
     }
 }
 
+/// The pseudo-property a bare binding read depends on: re-synchronized whenever the binding is
+/// re-bound to a different value.
+const BINDING_VALUE_PROPERTY: &str = "__value";
+
 fn view_expr_owner_dependencies(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<(String, String)> {
     view_expr_owner_paths(expr, ctx)
         .iter()
@@ -20373,6 +20674,11 @@ fn view_expr_owner_dependencies(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<(String, 
                 .map(|(node, property)| (node.to_string(), property.to_string()))
                 .collect::<Vec<_>>()
         })
+        .chain(
+            view_expr_bare_bindings(expr, ctx)
+                .into_iter()
+                .map(|name| (binding_node_name(&name), BINDING_VALUE_PROPERTY.to_string())),
+        )
         .collect()
 }
 
@@ -20386,6 +20692,7 @@ fn owner_root_value(resolved: &ResolvedOwnerPath, ctx: &ViewCtx, mode: &EmitMode
             emit_expr(&ViewExpr::Path(vec![field]), ctx, mode)
         }
         OwnerNodeKind::Store(path) => store_instance_tokens(path),
+        OwnerNodeKind::Binding(name) => emit_binding_read(name, ctx, mode),
         OwnerNodeKind::Nested { .. } => unreachable!("an owner path root is never a nested node"),
     }
 }
@@ -20395,9 +20702,33 @@ fn store_instance_tokens(path: &str) -> TokenStream {
     quote! { <#path as elwindui::core::reactive::StoreInstance>::instance() }
 }
 
+/// A replaceable ControlTemplate is lowered into a shared template factory whose subscriptions are
+/// owned by the `TemplateProperty` runtime, not by an owner graph, so a store/environment/nested/
+/// binding owner path there would read once and never update. Reject it instead of going stale.
+fn unsupported_owner_path_context(
+    resolved: &ResolvedOwnerPath,
+    ctx: &ViewCtx,
+) -> Option<TokenStream> {
+    if !ctx.is_template_storage() {
+        return None;
+    }
+    let message = format!(
+        "owner path `{}` is not supported inside a ControlTemplate yet (it would not update); read it in the component's own `view!` and pass the value through a template parent property",
+        resolved.path.display()
+    );
+    Some(quote! { compile_error!(#message) })
+}
+
 /// Reads an owner path: `root.a().b()`, or for an optional chain
 /// `(|| Some(root.a()?.b()))()` (`docs/specs/dsl_spec.md` §9 "Optional chaining").
-fn emit_owner_path_get(resolved: &ResolvedOwnerPath, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
+fn emit_owner_path_get(
+    resolved: &ResolvedOwnerPath,
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+) -> TokenStream {
+    if let Some(error) = unsupported_owner_path_context(resolved, ctx) {
+        return error;
+    }
     let mut value = owner_root_value(resolved, ctx, mode);
     for (_, segment) in &resolved.chain {
         let getter = format_ident!("{}", segment.name);
@@ -20438,7 +20769,12 @@ fn emit_owner_path_setter(
 }
 
 /// `Option<Rc<_>>` holding a slot node's current owner, evaluated from the root in `mode`.
-fn owner_node_option_value(graph: &OwnerGraph, name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
+fn owner_node_option_value(
+    graph: &OwnerGraph,
+    name: &str,
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+) -> TokenStream {
     let node = graph.node(name).expect("owner node exists");
     match &node.kind {
         OwnerNodeKind::Bindable => {
@@ -20454,6 +20790,19 @@ fn owner_node_option_value(graph: &OwnerGraph, name: &str, ctx: &ViewCtx, mode: 
             let value = store_instance_tokens(path);
             quote! { ::core::option::Option::Some(#value) }
         }
+        OwnerNodeKind::Binding(binding) => {
+            let info = &ctx.bindings[binding];
+            let subject = emit_expr(&info.subject, ctx, mode);
+            let pattern = &info.pattern;
+            let ident = format_ident!("{}", binding);
+            quote! {
+                match #subject {
+                    #pattern => ::core::option::Option::Some(#ident),
+                    #[allow(unreachable_patterns)]
+                    _ => ::core::option::Option::None,
+                }
+            }
+        }
         OwnerNodeKind::Nested {
             parent,
             segment,
@@ -20465,6 +20814,110 @@ fn owner_node_option_value(graph: &OwnerGraph, name: &str, ctx: &ViewCtx, mode: 
                 quote! { #parent.and_then(|__elwindui_owner| __elwindui_owner.#getter()) }
             } else {
                 quote! { #parent.map(|__elwindui_owner| __elwindui_owner.#getter()) }
+            }
+        }
+    }
+}
+
+/// `node` without the attributes that read an arm binding, or `None` when it has none.
+fn binding_free_node(node: &PlannedNode, ctx: &ViewCtx) -> Option<PlannedNode> {
+    let reads_binding = |attribute: &ViewAttribute| {
+        view_expr_owner_dependencies(&attribute.value, ctx)
+            .iter()
+            .any(|(owner, _)| owner.starts_with("__bind_"))
+    };
+    if !node.attributes.iter().any(reads_binding) {
+        return None;
+    }
+    let mut filtered = node.clone();
+    filtered
+        .attributes
+        .retain(|attribute| !reads_binding(attribute));
+    Some(filtered)
+}
+
+/// For every binding, the lazy-leaf caches of the leaves in its arm that receive the binding value
+/// itself as an attribute (`DocumentEditor { doc: doc }`).
+fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String, Vec<syn::Ident>> {
+    let mut out: HashMap<String, Vec<syn::Ident>> = HashMap::new();
+    for node in plan {
+        let Some(DynamicPlan::Match { arms, .. }) = &node.dynamic else {
+            continue;
+        };
+        for (pattern, _, lazy) in arms {
+            let Some(binding) = arm_pattern_binding(&quote! { #pattern }.to_string()) else {
+                continue;
+            };
+            for leaf in lazy.iter().flatten() {
+                if leaf.attributes.iter().any(|attribute| {
+                    view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
+                }) {
+                    out.entry(binding.clone())
+                        .or_default()
+                        .push(lazy_branch_cache_ident(&leaf.binding));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `__rebind___bind_<name>`: re-matches the binding's subject; an `Rc` payload is bound into the
+/// slot by identity (observed when Observable), a plain payload always counts as changed. On a
+/// change, lazily-materialized leaves that receive the binding itself as an attribute value are
+/// dropped (rebuilt by the following region refresh — their receivers cannot be re-assigned),
+/// children are rebound, and dependents re-synchronized when `resync`. Re-entry (a resync that
+/// refreshes the triggering region) is a no-op.
+fn binding_rebind_method(
+    node: &OwnerNode,
+    binding: &str,
+    ctx: &ViewCtx,
+    lazy_rebuilds: &[syn::Ident],
+) -> TokenStream {
+    let self_mode = EmitMode::WithSelf(quote! { self });
+    let slot = format_ident!("__owner_slot_{}", node.name);
+    let dispatch = format_ident!("__owner_dispatch_{}", node.name);
+    let rebind = format_ident!("__rebind_{}", node.name);
+    let resync = format_ident!("__resync_{}", node.name);
+    let info = &ctx.bindings[binding];
+    let subject = emit_expr(&info.subject, ctx, &self_mode);
+    let pattern = &info.pattern;
+    let ident = format_ident!("{}", binding);
+    let children = node
+        .children
+        .iter()
+        .map(|(_, child)| format_ident!("__rebind_{}", child));
+    let properties = node.properties.iter();
+    quote! {
+        #[doc(hidden)]
+        #[allow(clippy::redundant_clone, unused_variables)]
+        fn #rebind(&self, resync: bool) {
+            let dispatch = self.#dispatch.borrow().clone();
+            let Some(dispatch) = dispatch else { return; };
+            let Some(_guard) = self.#slot.begin_rebind() else { return; };
+            let changed = match #subject {
+                #pattern => {
+                    #[allow(unused_imports)]
+                    use elwindui::core::reactive::{PlainBinding as _, RcBinding as _};
+                    (&elwindui::core::reactive::BindingValue(&#ident)).rebind_slot(
+                        &self.#slot,
+                        move |owner, token| {
+                            #[allow(unused_imports)]
+                            use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                            (&elwindui::core::reactive::ItemObservation(owner))
+                                .observe_item(move |property: &'static str| dispatch(token, property))
+                        },
+                    )
+                }
+                #[allow(unreachable_patterns)]
+                _ => self.#slot.clear(),
+            };
+            if changed {
+                #( let _ = self.#lazy_rebuilds.borrow_mut().take(); )*
+                #( self.#children(resync); )*
+                if resync {
+                    #( self.#resync(#properties); )*
+                }
             }
         }
     }
@@ -20491,6 +20944,9 @@ fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
             other => {
                 for resolved in view_expr_owner_paths(other, ctx) {
                     graph.add_path(&resolved);
+                }
+                for name in view_expr_bare_bindings(other, ctx) {
+                    graph.add_binding_value(&name);
                 }
             }
         }
@@ -20560,7 +21016,9 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
                     }
                 });
             }
-            OwnerNodeKind::Environment | OwnerNodeKind::Nested { .. } => {
+            OwnerNodeKind::Environment
+            | OwnerNodeKind::Nested { .. }
+            | OwnerNodeKind::Binding(_) => {
                 let slot = format_ident!("__owner_slot_{}", node.name);
                 let dispatch = format_ident!("__owner_dispatch_{}", node.name);
                 out.extend(quote! {
@@ -20590,7 +21048,10 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
         };
         if !parent_has_slot {
             let rebind = format_ident!("__rebind_{}", node.name);
-            out.extend(quote! { this.#rebind(false); });
+            // A binding's dependents are not set at construction (`binding_free_attributes`):
+            // the initial bind re-synchronizes them.
+            let resync = matches!(node.kind, OwnerNodeKind::Binding(_));
+            out.extend(quote! { this.#rebind(#resync); });
         }
     }
     out
@@ -20632,16 +21093,35 @@ fn owner_graph_unmount_stmts(graph: &OwnerGraph) -> TokenStream {
 /// `fn __rebind_<node>(&self, resync: bool)` for every slot node: re-evaluates the node's owner
 /// from its root, moves the slot (and its subscription) when the identity changed, rebinds its
 /// children, and — when `resync` — re-synchronizes every property read through it.
-fn owner_graph_rebind_methods(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream {
+fn owner_graph_rebind_methods(
+    graph: &OwnerGraph,
+    ctx: &ViewCtx,
+    lazy_rebuilds: &HashMap<String, Vec<syn::Ident>>,
+) -> TokenStream {
     let self_mode = EmitMode::WithSelf(quote! { self });
     let mut out = TokenStream::new();
     for node in graph.nodes.iter().filter(|node| node.has_slot()) {
+        if let OwnerNodeKind::Binding(binding) = &node.kind {
+            out.extend(binding_rebind_method(
+                node,
+                binding,
+                ctx,
+                lazy_rebuilds
+                    .get(binding)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            ));
+            continue;
+        }
         let slot = format_ident!("__owner_slot_{}", node.name);
         let dispatch = format_ident!("__owner_dispatch_{}", node.name);
         let rebind = format_ident!("__rebind_{}", node.name);
         let resync = format_ident!("__resync_{}", node.name);
         let owner = owner_node_option_value(graph, &node.name, ctx, &self_mode);
-        let children = node.children.iter().map(|(_, child)| format_ident!("__rebind_{}", child));
+        let children = node
+            .children
+            .iter()
+            .map(|(_, child)| format_ident!("__rebind_{}", child));
         let properties = node.properties.iter();
         out.extend(quote! {
             #[doc(hidden)]
@@ -20716,10 +21196,17 @@ fn emit_path_get(path: &[String], ctx: &ViewCtx, mode: &EmitMode) -> TokenStream
             }
             quote! { #base.#getter() }
         }
-        other => panic!(
-            "unsupported path shape after bind resolution: `{}`",
-            other.join(".")
-        ),
+        // A 3+-segment path whose root is no owner here: the original Rust field access, left for
+        // rustc to diagnose.
+        [root, rest @ ..] => {
+            let mut value = emit_expr(&ViewExpr::Path(vec![root.clone()]), ctx, mode);
+            for segment in rest {
+                let ident = format_ident!("{segment}");
+                value = quote! { #value.#ident };
+            }
+            value
+        }
+        [] => panic!("an empty view path cannot be emitted"),
     }
 }
 
@@ -20793,6 +21280,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         template_parent_type: Some(template_parent_type),
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),
+        bindings: Rc::new(HashMap::new()),
     };
     emit_on_event_closure_body(body, closure_params, &ctx, &EmitMode::Construction)
 }
@@ -23127,6 +23615,68 @@ struct NotepadWindow {
             "condition-only property must still get a __resync_vm arm: {rendered}"
         );
         assert!(rendered.contains("__refresh_dynamic_regions"), "{rendered}");
+    }
+
+    /// Issue #138: a nested owner path reads through the chain, writes TwoWay through the chain as
+    /// evaluated at write time, and owns a replaceable slot for the intermediate owner whose
+    /// parent arm rebinds it before re-evaluating.
+    #[test]
+    fn nested_owner_path_reads_writes_and_rebinds_through_the_chain() {
+        let module = viewmodel_and_component_module(
+            r#"
+            mod nested_vm_mod {
+                struct NestedDocument {
+                    #[observable(default = String::new())]
+                    title: String,
+                }
+                struct NestedShell {
+                    #[observable(default = NestedDocument::new())]
+                    document: Rc<NestedDocument>,
+                }
+            }
+            "#,
+            None,
+            r#"
+            struct NestedHost {
+                #[bindable]
+                shell: Rc<NestedShell>,
+
+                body: view! {
+                    VerticalLayout {
+                        TextBox { text <=> shell.document.title }
+                    }
+                },
+            }
+            "#,
+        );
+        let table = build_symbol_table_with_builtins(&[module.clone()]);
+        let generated = generate_module(&module, &table);
+        assert_valid_rust("nested_owner_path", &generated);
+        let rendered = generated.to_string();
+        assert!(
+            rendered.contains("self . shell . document () . title ()"),
+            "reads evaluate the chain from the root: {rendered}"
+        );
+        assert!(
+            rendered.contains("this . shell . document () . set_title (new_value)"),
+            "TwoWay writes through the chain at write time: {rendered}"
+        );
+        assert!(
+            rendered.contains("__owner_slot_shell__document"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("fn __rebind_shell__document"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("self . __rebind_shell__document (false)"),
+            "the parent `document` arm rebinds the nested owner: {rendered}"
+        );
+        assert!(
+            rendered.contains("fn __resync_shell__document"),
+            "{rendered}"
+        );
     }
 
     #[test]

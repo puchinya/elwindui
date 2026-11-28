@@ -591,6 +591,39 @@ impl<'a> Parser<'a> {
 
     fn parse_control_child(&mut self) -> Result<ChildEntry, String> {
         if self.eat_keyword("if") {
+            self.skip_trivia();
+            // Issue #138: `if let Some(name) = subject { .. } else { .. }` is the two-arm `match`
+            // `match subject { Some(name) => { .. }, _ => { .. } }` (docs/specs/dsl_spec.md §5).
+            if self.eat_keyword("let") {
+                let pattern = self.take_balanced_until(&['='])?.trim().to_string();
+                self.expect_char('=')?;
+                let value = self.parse_control_expr_until('{')?;
+                let then_branch = self.parse_child_block()?;
+                self.skip_trivia();
+                let else_branch = if self.eat_keyword("else") {
+                    self.skip_trivia();
+                    if self.peek_keyword("if") {
+                        vec![self.parse_control_child()?]
+                    } else {
+                        self.parse_child_block()?
+                    }
+                } else {
+                    Vec::new()
+                };
+                return Ok(ChildEntry::Match {
+                    value,
+                    arms: vec![
+                        MatchArm {
+                            pattern,
+                            body: then_branch,
+                        },
+                        MatchArm {
+                            pattern: "_".to_string(),
+                            body: else_branch,
+                        },
+                    ],
+                });
+            }
             let condition = self.parse_control_expr_until('{')?;
             let then_branch = self.parse_child_block()?;
             self.skip_trivia();
@@ -1518,6 +1551,27 @@ fn split_top_level(source: &str, separator: char) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desugars_if_let_into_a_two_arm_match() {
+        let (_, _, _, _, root) = parse_view_body(
+            "VerticalLayout { if let Some(doc) = vm.document { TextBlock { text: doc.title } } else { TextBlock { text: \"none\" } } }",
+        )
+        .unwrap();
+        match &crate::codegen::resolve_view_root_element(&root, None, false)
+            .expect("an element root")
+            .children[0]
+        {
+            ChildEntry::Match { value, arms } => {
+                assert!(matches!(value, ViewExpr::Path(path) if path == &["vm", "document"]));
+                assert_eq!(arms.len(), 2);
+                assert_eq!(arms[0].pattern, "Some(doc)");
+                assert_eq!(arms[1].pattern, "_");
+                assert_eq!(arms[1].body.len(), 1);
+            }
+            other => panic!("expected a match, got {other:?}"),
+        }
+    }
 
     #[test]
     fn parses_dynamic_if_match_and_for_children() {

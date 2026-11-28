@@ -41,3 +41,11 @@ fn removed_class_modes_are_rejected_by_name() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/removed_class_modes.rs");
 }
+
+#[test]
+fn observable_owner_path_rules_are_enforced() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/owner_path_rules.rs");
+    cases.compile_fail("tests/ui/owner_path_non_store.rs");
+    cases.compile_fail("tests/ui/owner_path_in_control_template.rs");
+}

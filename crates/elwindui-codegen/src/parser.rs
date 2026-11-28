@@ -711,7 +711,17 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    /// Parses one view expression, then lowers every owner-path chain inside a Rust expression to
+    /// its `__elwindui_owner_path!(..)` marker (Issue #138, `crate::owner_path`).
     fn parse_view_expr(&mut self) -> Result<ViewExpr, String> {
+        let mut expr = self.parse_view_expr_unlowered()?;
+        if let ViewExpr::Expr(inner) = &mut expr {
+            crate::owner_path::lower_owner_paths(inner);
+        }
+        Ok(expr)
+    }
+
+    fn parse_view_expr_unlowered(&mut self) -> Result<ViewExpr, String> {
         self.skip_trivia();
 
         if self.peek_char() == Some('|') {
@@ -914,9 +924,19 @@ impl<'a> Parser<'a> {
         // Dotted field path. `()` is no longer special-cased here — a trailing call like
         // `vm.close_tab(index)` only ever appears inside a closure body (`parse_closure_expr_body`
         // falls back to `syn::Expr` for it), never as a bare top-level attribute value.
+        let start = self.pos;
         let mut path = vec![self.parse_ident()?];
         while self.eat_str(".") {
             path.push(self.parse_ident()?);
+        }
+        // Issue #138: a dotted path continued by optional chaining (`vm.document?.title`) or a
+        // method call (`vm.count.to_string()`) is an ordinary Rust expression around an owner path.
+        if matches!(self.peek_char(), Some('?' | '(')) {
+            self.pos = start;
+            let expr_src = self.take_expr_until_line_end_or(&[',', '}'])?;
+            let expr = syn::parse_str::<syn::Expr>(expr_src.trim())
+                .map_err(|e| format!("invalid expression `{}`: {e}", expr_src.trim()))?;
+            return Ok(ViewExpr::Expr(expr));
         }
         Ok(ViewExpr::Path(path))
     }

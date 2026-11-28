@@ -3,6 +3,7 @@ pub mod attr_frontend;
 pub mod codegen;
 pub mod component_frontend;
 pub mod environment_frontend;
+pub mod owner_path;
 pub mod parser;
 mod rust_analyzer_shadow;
 #[cfg(test)]

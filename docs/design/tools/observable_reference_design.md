@@ -1,0 +1,131 @@
+# Observable reference design
+
+Related specification: [`../../specs/dsl_spec.md`](../../specs/dsl_spec.md) §3 (store), §4
+(`#[environment]`), §5 (`if let` / `match` bindings), §9 (owner paths, propagation), §13 rules
+12–13; [`../../specs/theme_environment_spec.md`](../../specs/theme_environment_spec.md) §2.
+Related designs: [`codegen_design.md`](codegen_design.md),
+[`../runtime/state_management_design.md`](../runtime/state_management_design.md).
+
+This document describes how `elwindui-codegen` lowers Observable owner paths (Issue #138). It does
+not redefine the public contract.
+
+## 1. Goals and boundary
+
+- One dependency model for every way a view reaches an Observable: `#[bindable]` fields, store
+  singletons, `#[environment]` values, `if let` / `match` bindings and `for` items, with arbitrarily
+  nested and optional-chained property paths.
+- Dependencies stay **static**: codegen knows, for every attribute and dynamic-region subject,
+  exactly which `(owner node, property)` pairs it reads. There is no runtime access tracking.
+- One notification mechanism: `ObservableExt::subscribe_property_changed` / `Subscription` and the
+  generated string-keyed `__resync_<owner>(property)` methods. No per-source reactive engine.
+- Codegen never assumes it can see every type. Checks that need a type declared in another crate
+  are delegated to rustc through the shape of the generated code (trait bounds, getter/setter
+  calls).
+
+## 2. Representation
+
+`crate::owner_path::OwnerPath` = root + segments:
+
+- root: `Name(ident)` (decided later against the component) or `Store(type path)`;
+- segment: property name + `optional` (the source wrote `?` after it).
+
+Dotted DSL paths (`ViewExpr::Path`) are converted on demand (`OwnerPath::from_dotted`). Inside a Rust
+expression (`ViewExpr::Expr`) the parser replaces every **maximal** owner chain — `ident(.field)+`
+or `TypePath::instance()(.field)+`, with `?` between fields — by a marker macro
+`__elwindui_owner_path!(name vm . document ? . title)` (`lower_owner_paths`). The marker keeps the
+chain one unit for validation, dependency analysis and emission. The outer expression is left
+untouched (`vm.document?.title.unwrap_or_default()` keeps `.unwrap_or_default()`), as are `format!`
+argument structure and every other macro's tokens.
+
+A marker whose root is not an owner at emission time (a closure parameter, a local, an ordinary
+field) is emitted as the original Rust field access and analyzed like any other expression.
+
+A dotted path is handled by this machinery when it has three or more segments, or two segments
+rooted at an `#[environment]` field. Two-segment `#[bindable]` paths keep the pre-existing code path
+(`emit_path_get`), which produces identical tokens.
+
+## 3. Owner graph
+
+`codegen::OwnerGraph` is built per generated view from every non-`once!` attribute (including TwoWay
+targets) and every `if` / `match` / `for` subject. Resolving a path yields a chain of owner nodes:
+segment *i* is owned by node *i*, and every non-final segment introduces a nested node named
+`<parent>__<segment>`.
+
+| Node kind | Identity | Subscription owner |
+|---|---|---|
+| `Bindable` | fixed at construction | pre-existing `subscribe_stmts` → `__property_changed_subscriptions` |
+| `Store` (`__store_<path>`) | process-wide | one subscription → `__property_changed_subscriptions` |
+| `Environment` | effective Environment cell value | `OwnerSlot` |
+| `Nested` | the parent's property value | `OwnerSlot` |
+
+The dependency set of a path is every `(node, segment)` along its chain. Consequently an attribute
+reading `vm.document.title` is re-evaluated by both `__resync_vm("document")` and
+`__resync_vm__document("title")`, and no attribute is re-evaluated for an unrelated property.
+
+Reads always evaluate the chain from its root (`self.vm.document().title()`); slots only own
+subscriptions. An optional chain is emitted as `(|| -> Option<_> { Some(root.a()?.b()) })()`.
+
+## 4. Replaceable owners: `OwnerSlot`
+
+`elwindui_core::reactive::OwnerSlot` (`#[doc(hidden)]`) holds the currently bound `Rc` (so its
+address cannot be reused while compared), one `Subscription`, and a generation counter exposed as
+`OwnerSlotToken`.
+
+Per slot node a generated component has `__owner_slot_<node>`, a dispatcher
+`__owner_dispatch_<node>` (installed at subscribe time, capturing only the weak wiring handle), and
+`__rebind_<node>(&self, resync: bool)`:
+
+1. evaluate the node's owner as `Option<Rc<_>>` from the root;
+2. `OwnerSlot::rebind`: same pointer → no-op. Otherwise advance the generation, drop the old
+   subscription (outside any `RefCell` borrow), bind the new owner and subscribe through the
+   `ItemObservation` autoref (non-`ObservableExt` owners get no subscription);
+3. on change, rebind the node's children, and when `resync` re-run `__resync_<node>(p)` for every
+   property `p` read through it.
+
+The dispatcher ignores a notification whose token is no longer current, so a notification racing a
+switch never reaches the view. Triggers:
+
+- parent property change: the parent's `__resync_<parent>(segment)` arm calls
+  `__rebind_<child>(false)` before re-evaluating (the arm already re-evaluates every dependent);
+- Environment change: the field's existing Key-cell subscription calls `recompute_<field>()` then
+  `__rebind_<field>(true)`;
+- mount: dispatchers are installed and every slot node whose parent has no slot is bound (binding
+  cascades);
+- unmount: dispatchers are dropped and every slot is cleared, alongside the existing subscription
+  clear.
+
+No strong reference points from an Observable to a view: subscriptions capture the weak wiring
+handle. The view strongly owns slots, which own the observed `Rc`s.
+
+## 5. Stores
+
+`#[elwindui::store]` additionally implements `elwindui_core::reactive::StoreInstance`. A store root
+is emitted as `<Path as elwindui::core::reactive::StoreInstance>::instance()`, so a non-store type is
+rejected by rustc regardless of crate, alias or `use`. Store identity never changes, so a store node
+needs no slot.
+
+## 6. TwoWay
+
+An owner-path TwoWay target writes through `owner_chain_evaluated_now.set_<last>(value)` in the
+widget→model callback; no extra resync is issued (the setter's own notification drives the
+model→widget direction). Optional chains are not valid targets (validation, §13 rule 12).
+
+## 7. Validation
+
+`validate::check_owner_path` implements rule 12 for owner paths whose types are visible in the
+symbol table: unknown property, store-ness of a store root, read-only targets
+(`Computed` / `AsyncComputed`), and intermediate type shape (`Rc<U>` without `?`, `Option<Rc<U>>`
+with `?`). The first type it cannot see ends the check; rustc then type-checks the generated getter
+and setter calls. Owner-path markers and method chains on them are accepted as statically analyzable
+view expressions.
+
+## 8. Alternatives rejected
+
+- **Runtime access tracking (SwiftUI Observation):** contradicts the static dependency model and
+  the partial-update guarantees.
+- **`TypeName.field` store syntax:** introduces a type-name dot-access exception and would need a
+  type-name heuristic.
+- **A store-specific `#[store]` field attribute:** duplicates the bindable concept and gives the
+  singleton a per-component identity it does not have.
+- **Caching the current owner for reads:** would let a read observe a stale owner between a change
+  and its notification; reading from the root is always consistent.

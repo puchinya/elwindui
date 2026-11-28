@@ -79,6 +79,103 @@ pub trait PlainItem {
 
 impl<T: ?Sized> PlainItem for &ItemObservation<'_, T> {}
 
+/// The process-wide shared instance of a `#[elwindui::store]` type.
+///
+/// `#[elwindui::store]` implements this alongside its inherent `instance()`. A `view!` owner path
+/// written as `Type::instance().property` (`docs/specs/dsl_spec.md` §3/§9) is lowered through
+/// `<Type as StoreInstance>::instance()`, so naming a type that is not a store is an ordinary
+/// "trait not implemented" compile error — the DSL never decides store-ness from a type name.
+pub trait StoreInstance: 'static {
+    /// Returns the shared instance, constructing it on first access.
+    fn instance() -> std::rc::Rc<Self>;
+}
+
+/// Identifies the binding an [`OwnerSlot`] held when a listener was registered.
+///
+/// A listener captures the token current at registration time and checks
+/// [`OwnerSlot::is_current`] before acting, so a notification from an owner the slot has already
+/// let go of is ignored even if it is delivered after the switch (Issue #138).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerSlotToken(u64);
+
+/// A replaceable observation of one owner whose identity can change while a view is alive: an
+/// `#[environment]` field's value, an intermediate property in a nested owner path, or an
+/// `if let`/`match` binding (`docs/design/tools/observable_reference_design.md`).
+///
+/// The slot keeps the bound `Rc` alive (so its address can never be reused by another object while
+/// the slot compares against it) and owns the single property-change subscription on it. Generated
+/// views own their slots; observers capture only a weak handle to the view, so no slot ever forms a
+/// reference cycle with the owner it observes.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct OwnerSlot {
+    identity: std::cell::Cell<Option<*const ()>>,
+    owner: std::cell::RefCell<Option<Box<dyn std::any::Any>>>,
+    generation: std::cell::Cell<u64>,
+    subscription: std::cell::RefCell<Option<Subscription>>,
+}
+
+impl OwnerSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds the slot to `owner` (or to nothing for `None`). Returns `true` when the identity
+    /// changed, in which case the caller re-synchronizes everything that reads through this owner.
+    ///
+    /// On a change the order is fixed: the token is advanced (so in-flight notifications from the
+    /// old owner become stale), the old subscription is cancelled, then `subscribe` is called for
+    /// the new owner with the new token. No `RefCell` borrow is held while the old subscription is
+    /// dropped or while `subscribe` runs, so either may re-enter this slot. Rebinding to the same
+    /// `Rc` (pointer equality) does nothing and returns `false`.
+    pub fn rebind<T: ?Sized + 'static>(
+        &self,
+        owner: Option<&std::rc::Rc<T>>,
+        subscribe: impl FnOnce(&T, OwnerSlotToken) -> Option<Subscription>,
+    ) -> bool {
+        let identity = owner.map(|owner| std::rc::Rc::as_ptr(owner) as *const ());
+        if identity == self.identity.get() {
+            return false;
+        }
+        self.generation.set(self.generation.get().wrapping_add(1));
+        let token = OwnerSlotToken(self.generation.get());
+        let previous_subscription = self.subscription.borrow_mut().take();
+        drop(previous_subscription);
+        self.identity.set(identity);
+        let previous_owner = self.owner.borrow_mut().take();
+        drop(previous_owner);
+        if let Some(owner) = owner {
+            *self.owner.borrow_mut() = Some(Box::new(std::rc::Rc::clone(owner)));
+            let subscription = subscribe(owner, token);
+            if self.generation.get() == token.0 {
+                *self.subscription.borrow_mut() = subscription;
+            }
+        }
+        true
+    }
+
+    /// Unbinds the slot (cancelling its subscription). Returns `true` if it was bound.
+    pub fn clear(&self) -> bool {
+        self.rebind::<()>(None, |_, _| None)
+    }
+
+    /// Whether `token` still names the slot's current binding.
+    pub fn is_current(&self, token: OwnerSlotToken) -> bool {
+        self.generation.get() == token.0
+    }
+
+    /// Whether the slot is currently bound to an owner.
+    pub fn is_bound(&self) -> bool {
+        self.identity.get().is_some()
+    }
+
+    /// The token of the current binding.
+    pub fn token(&self) -> OwnerSlotToken {
+        OwnerSlotToken(self.generation.get())
+    }
+}
+
 /// Issue #166: a generated Component embedded as another Component's `base` value has no `Rc` of
 /// its own type, so it cannot install its own property-change subscription. The outermost
 /// Component (which does observe its `base` by name) relays every notification down the chain
@@ -337,7 +434,7 @@ impl<T> Default for AsyncComputed<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::Subscription;
+    use super::{ObservableExt, OwnerSlot, Subscription};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -384,5 +481,142 @@ mod tests {
             assert!(handlers.borrow().is_empty());
         }
         assert_eq!(Rc::strong_count(&handlers), 1);
+    }
+
+    /// A minimal observable owner whose listeners are counted, for `OwnerSlot` lifecycle tests.
+    #[derive(Default)]
+    struct CountingOwner {
+        listeners: Rc<RefCell<Vec<Rc<dyn Fn(&'static str)>>>>,
+    }
+
+    impl CountingOwner {
+        fn notify(&self, property: &'static str) {
+            let snapshot = self.listeners.borrow().clone();
+            for listener in snapshot {
+                listener(property);
+            }
+        }
+    }
+
+    impl ObservableExt for CountingOwner {
+        fn subscribe_property_changed(&self, f: impl Fn(&'static str) + 'static) -> Subscription {
+            let listener: Rc<dyn Fn(&'static str)> = Rc::new(f);
+            self.listeners.borrow_mut().push(listener.clone());
+            let listeners = Rc::downgrade(&self.listeners);
+            Subscription::new(move || {
+                if let Some(listeners) = listeners.upgrade() {
+                    listeners
+                        .borrow_mut()
+                        .retain(|registered| !Rc::ptr_eq(registered, &listener));
+                }
+            })
+        }
+    }
+
+    fn observe(
+        slot: &Rc<OwnerSlot>,
+        owner: &Rc<CountingOwner>,
+        seen: &Rc<RefCell<Vec<&'static str>>>,
+    ) -> bool {
+        let weak_slot = Rc::downgrade(slot);
+        let seen = seen.clone();
+        slot.rebind(Some(owner), move |owner, token| {
+            Some(owner.subscribe_property_changed(move |property| {
+                if weak_slot
+                    .upgrade()
+                    .is_some_and(|slot| slot.is_current(token))
+                {
+                    seen.borrow_mut().push(property);
+                }
+            }))
+        })
+    }
+
+    #[test]
+    fn owner_slot_moves_its_subscription_to_the_new_owner() {
+        let slot = Rc::new(OwnerSlot::new());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let a = Rc::new(CountingOwner::default());
+        let b = Rc::new(CountingOwner::default());
+
+        assert!(observe(&slot, &a, &seen));
+        assert_eq!(a.listeners.borrow().len(), 1);
+        a.notify("count");
+        assert_eq!(*seen.borrow(), ["count"]);
+
+        assert!(observe(&slot, &b, &seen));
+        assert_eq!(a.listeners.borrow().len(), 0, "old owner must be unsubscribed");
+        assert_eq!(b.listeners.borrow().len(), 1);
+        a.notify("count");
+        b.notify("title");
+        assert_eq!(*seen.borrow(), ["count", "title"]);
+    }
+
+    #[test]
+    fn owner_slot_rebinding_the_same_rc_is_a_no_op() {
+        let slot = Rc::new(OwnerSlot::new());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let a = Rc::new(CountingOwner::default());
+        assert!(observe(&slot, &a, &seen));
+        let token = slot.token();
+        assert!(!observe(&slot, &a, &seen));
+        assert_eq!(slot.token(), token);
+        assert_eq!(a.listeners.borrow().len(), 1);
+    }
+
+    #[test]
+    fn owner_slot_ignores_a_listener_registered_for_a_previous_binding() {
+        let slot = Rc::new(OwnerSlot::new());
+        let a = Rc::new(CountingOwner::default());
+        let b = Rc::new(CountingOwner::default());
+        let fired = Rc::new(Cell::new(0));
+        slot.rebind(Some(&a), |_, _| None);
+        let stale = slot.token();
+        slot.rebind(Some(&b), |_, _| None);
+        assert!(!slot.is_current(stale));
+        assert!(slot.is_current(slot.token()));
+        if slot.is_current(stale) {
+            fired.set(fired.get() + 1);
+        }
+        assert_eq!(fired.get(), 0);
+    }
+
+    #[test]
+    fn owner_slot_clear_releases_the_owner_and_its_subscription() {
+        let slot = Rc::new(OwnerSlot::new());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let a = Rc::new(CountingOwner::default());
+        observe(&slot, &a, &seen);
+        assert_eq!(Rc::strong_count(&a), 2, "the slot keeps the bound owner alive");
+        assert!(slot.clear());
+        assert!(!slot.is_bound());
+        assert_eq!(Rc::strong_count(&a), 1);
+        assert_eq!(a.listeners.borrow().len(), 0);
+        assert!(!slot.clear());
+    }
+
+    #[test]
+    fn owner_slot_subscribe_may_reenter_the_slot() {
+        let slot = Rc::new(OwnerSlot::new());
+        let a = Rc::new(CountingOwner::default());
+        let reentrant = slot.clone();
+        slot.rebind(Some(&a), move |_, token| {
+            assert!(reentrant.is_current(token));
+            assert!(reentrant.is_bound());
+            None
+        });
+    }
+
+    #[test]
+    fn owner_slot_dropping_releases_the_subscription() {
+        let a = Rc::new(CountingOwner::default());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        {
+            let slot = Rc::new(OwnerSlot::new());
+            observe(&slot, &a, &seen);
+            assert_eq!(a.listeners.borrow().len(), 1);
+        }
+        assert_eq!(a.listeners.borrow().len(), 0);
+        assert_eq!(Rc::strong_count(&a), 1);
     }
 }

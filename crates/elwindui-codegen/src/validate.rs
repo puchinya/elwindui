@@ -623,7 +623,30 @@ fn check_binding_assignments(
                 component.name, attribute.span.line, attribute.span.column
             ));
         }
-        if attribute.kind == AssignmentKind::TwoWay {
+        let owner_location = format!("{}:{}", attribute.span.line, attribute.span.column);
+        let lexical_roots: Vec<&str> = for_binding
+            .map(|binding| binding.name)
+            .into_iter()
+            .chain(template_parent_alias)
+            .collect();
+        if attribute.kind != AssignmentKind::Once {
+            for path in view_expr_checked_owner_paths(&attribute.value, component, &lexical_roots) {
+                check_owner_path(&path, false, from, component, table, &owner_location, errors);
+            }
+        }
+        if attribute.kind == AssignmentKind::TwoWay
+            && let Some(path) = two_way_owner_path(&attribute.value, component, &lexical_roots)
+        {
+            match target_info {
+                Some(info) if info.two_way_fields.contains(&attribute.name) => {}
+                Some(_) => errors.registry_dependent(format!(
+                    "{}: {owner_location}: `{}.{}` does not support #[two_way]",
+                    component.name, node.type_path, attribute.name
+                )),
+                None => {}
+            }
+            check_owner_path(&path, true, from, component, table, &owner_location, errors);
+        } else if attribute.kind == AssignmentKind::TwoWay {
             let location = format!("{}:{}", attribute.span.line, attribute.span.column);
             match target_info {
                 Some(info) if info.two_way_fields.contains(&attribute.name) => {}
@@ -745,10 +768,19 @@ fn check_binding_assignments(
             ),
             ChildEntry::Ref(_) => {}
             ChildEntry::If {
+                condition,
                 then_branch,
                 else_branch,
-                ..
             } => {
+                check_owner_paths_in_subject(
+                    condition,
+                    from,
+                    component,
+                    table,
+                    for_binding,
+                    template_parent_alias,
+                    errors,
+                );
                 for child in then_branch.iter().chain(else_branch) {
                     check_binding_assignment_child(
                         child,
@@ -761,7 +793,16 @@ fn check_binding_assignments(
                     );
                 }
             }
-            ChildEntry::Match { arms, .. } => {
+            ChildEntry::Match { value, arms } => {
+                check_owner_paths_in_subject(
+                    value,
+                    from,
+                    component,
+                    table,
+                    for_binding,
+                    template_parent_alias,
+                    errors,
+                );
                 for child in arms.iter().flat_map(|arm| &arm.body) {
                     check_binding_assignment_child(
                         child,
@@ -1004,6 +1045,210 @@ fn resolve_for_item_info<'a>(
     })
 }
 
+/// Issue #138: the owner fields of `component` — `#[bindable]` and `#[environment]` fields — with
+/// the Observable type each one holds.
+fn owner_root_type<'a>(component: &'a ComponentDef, name: &str) -> Option<&'a str> {
+    component
+        .fields
+        .iter()
+        .find(|field| field.name == name)
+        .filter(|field| {
+            field.kind == FieldKind::Environment
+                || field.attrs.iter().any(|attr| matches!(attr, Attr::Bindable))
+        })
+        .map(|field| codegen::strip_rc_wrapper(&field.ty))
+}
+
+/// Every owner path `expr` reads that this pass checks: markers (`crate::owner_path`) and dotted
+/// paths of three or more segments or rooted at an `#[environment]` field. Paths rooted at a
+/// lexical name (`for` item, template parent alias) keep their own pre-existing checks.
+fn view_expr_checked_owner_paths(
+    expr: &ViewExpr,
+    component: &ComponentDef,
+    lexical_roots: &[&str],
+) -> Vec<crate::owner_path::OwnerPath> {
+    use crate::owner_path::OwnerPath;
+    let lexical = |path: &OwnerPath| {
+        path.root_name()
+            .is_some_and(|root| lexical_roots.contains(&root))
+    };
+    match expr {
+        ViewExpr::Path(path) => OwnerPath::from_dotted(path)
+            .filter(|owner_path| !lexical(owner_path))
+            .filter(|_owner_path| {
+                path.len() >= 3
+                    || component
+                        .fields
+                        .iter()
+                        .any(|field| field.name == path[0] && field.kind == FieldKind::Environment)
+            })
+            .into_iter()
+            .collect(),
+        ViewExpr::Expr(expr) => crate::owner_path::owner_paths_in_expr(expr)
+            .into_iter()
+            .filter(|owner_path| !lexical(owner_path))
+            .filter(|owner_path| match owner_path.root_name() {
+                Some(root) => owner_root_type(component, root).is_some(),
+                None => true,
+            })
+            .collect(),
+        ViewExpr::TFluent(_, args) => args
+            .iter()
+            .flat_map(|(_, value)| view_expr_checked_owner_paths(value, component, lexical_roots))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A TwoWay target that is a single owner path handled by `check_owner_path`.
+fn two_way_owner_path(
+    expr: &ViewExpr,
+    component: &ComponentDef,
+    lexical_roots: &[&str],
+) -> Option<crate::owner_path::OwnerPath> {
+    match expr {
+        ViewExpr::Path(_) => view_expr_checked_owner_paths(expr, component, lexical_roots)
+            .into_iter()
+            .next(),
+        ViewExpr::Expr(syn::Expr::Macro(marker)) => {
+            crate::owner_path::OwnerPath::from_marker(marker)
+        }
+        _ => None,
+    }
+}
+
+fn check_owner_paths_in_subject(
+    expr: &ViewExpr,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    for_binding: Option<ForBinding<'_>>,
+    template_parent_alias: Option<&str>,
+    errors: &mut ValidationErrors,
+) {
+    let lexical_roots: Vec<&str> = for_binding
+        .map(|binding| binding.name)
+        .into_iter()
+        .chain(template_parent_alias)
+        .collect();
+    for path in view_expr_checked_owner_paths(expr, component, &lexical_roots) {
+        check_owner_path(&path, false, from, component, table, "control-flow subject", errors);
+    }
+}
+
+/// `Rc<U>` → `U`, `Option<Rc<U>>` → `U` (with `optional`), anything else → `None`.
+fn owner_segment_inner_type(ty: &str, optional: bool) -> Result<&str, &'static str> {
+    let ty = ty.trim();
+    let option_inner = ["std::option::Option<", "option::Option<", "Option<"]
+        .iter()
+        .find_map(|prefix| ty.strip_prefix(prefix).and_then(|rest| rest.strip_suffix('>')));
+    match (option_inner, optional) {
+        (Some(inner), true) => {
+            let unwrapped = codegen::strip_rc_wrapper(inner);
+            if unwrapped == inner.trim() {
+                Err("must be `Option<Rc<..>>` to be optional-chained")
+            } else {
+                Ok(unwrapped)
+            }
+        }
+        (Some(_), false) => Err("is optional — chain through it with `?`"),
+        (None, true) => Err("is not an `Option` — remove the `?`"),
+        (None, false) => {
+            let unwrapped = codegen::strip_rc_wrapper(ty);
+            if unwrapped == ty {
+                Err("must be `Rc<..>` to read a property through it")
+            } else {
+                Ok(unwrapped)
+            }
+        }
+    }
+}
+
+/// `docs/specs/dsl_spec.md` §13 rule 12 for one owner path. Checks every step whose owner type is
+/// declared in this compilation unit (`table`); the first step whose type it cannot see (external
+/// crate, alias) ends the check — rustc then checks the generated getters/setters/trait bounds.
+fn check_owner_path(
+    path: &crate::owner_path::OwnerPath,
+    two_way: bool,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    location: &str,
+    errors: &mut ValidationErrors,
+) {
+    use crate::owner_path::OwnerRoot;
+    let display = path.display();
+    if two_way && path.is_optional() {
+        errors.item_local(format!(
+            "{}: {location}: two-way target `{display}` reads through an optional (`?`) owner; unwrap it first with `if let Some(..) = ..` or pass it to a child component's #[bindable]",
+            component.name
+        ));
+        return;
+    }
+    let mut owner_ty: String = match &path.root {
+        OwnerRoot::Name(root) => match owner_root_type(component, root) {
+            Some(ty) => ty.to_string(),
+            None => {
+                errors.item_local(format!(
+                    "{}: {location}: `{display}`: `{root}` is not an owner (a #[bindable] or #[environment] field, a store `Type::instance()`, or a binding)",
+                    component.name
+                ));
+                return;
+            }
+        },
+        OwnerRoot::Store(type_path) => {
+            let name = type_path.rsplit("::").next().unwrap_or(type_path);
+            match table.resolve(from, type_path).or_else(|| table.resolve(from, name)) {
+                Some(info) if info.is_store => name.to_string(),
+                Some(_) => {
+                    errors.registry_dependent(format!(
+                        "{}: {location}: `{display}`: `{type_path}` is not a #[elwindui::store] type",
+                        component.name
+                    ));
+                    return;
+                }
+                None => return,
+            }
+        }
+    };
+    let last = path.segments.len() - 1;
+    for (index, segment) in path.segments.iter().enumerate() {
+        let Some(info) = table.resolve(from, &owner_ty) else {
+            return;
+        };
+        let Some(kind) = info.fields.get(&segment.name) else {
+            errors.registry_dependent(format!(
+                "{}: {location}: `{display}`: `{owner_ty}` has no property `{}`",
+                component.name, segment.name
+            ));
+            return;
+        };
+        if index == last {
+            if two_way && !matches!(kind, FieldKind::Observable | FieldKind::Prop | FieldKind::State)
+            {
+                errors.registry_dependent(format!(
+                    "{}: {location}: two-way target `{display}`: `{owner_ty}.{}` is read-only ({kind:?})",
+                    component.name, segment.name
+                ));
+            }
+            return;
+        }
+        let Some(ty) = info.value_field_types.get(&segment.name) else {
+            return;
+        };
+        match owner_segment_inner_type(ty, segment.optional) {
+            Ok(inner) => owner_ty = inner.to_string(),
+            Err(reason) => {
+                errors.registry_dependent(format!(
+                    "{}: {location}: `{display}`: `{owner_ty}.{}` ({ty}) {reason}",
+                    component.name, segment.name
+                ));
+                return;
+            }
+        }
+    }
+}
+
 fn unsupported_dependency_macro(expr: &ViewExpr) -> Option<String> {
     match expr {
         ViewExpr::TFluent(_, args) => args
@@ -1022,6 +1267,9 @@ fn unsupported_dependency_macro(expr: &ViewExpr) -> Option<String> {
                         .last()
                         .map(|segment| segment.ident.to_string())
                         .unwrap_or_default();
+                    if crate::owner_path::is_owner_path_marker(node) {
+                        return;
+                    }
                     if matches!(name.as_str(), "format" | "format_args" | "vec") {
                         use syn::parse::Parser as _;
                         if let Ok(arguments) = syn::punctuated::Punctuated::<
@@ -1708,8 +1956,23 @@ fn check_vm_expr(
 /// value forms the DSL already parses (literals, arrays, enum paths and enum constructors), while
 /// refusing arbitrary Rust code whose dependencies cannot be subscribed to safely.
 fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut ValidationErrors) {
+    /// Issue #138: whether `expr` reads an owner path (`crate::owner_path` marker) — its
+    /// dependencies are then the marker's, so ordinary method calls on it stay analyzable.
+    fn reads_owner_path(expr: &syn::Expr) -> bool {
+        !crate::owner_path::owner_paths_in_expr(expr).is_empty()
+    }
     fn allowed(expr: &syn::Expr) -> bool {
         match expr {
+            syn::Expr::Macro(marker) if crate::owner_path::is_owner_path_marker(marker) => true,
+            // `vm.document?.title.unwrap_or_default()`, `vm.count.to_string()`,
+            // `vm.title.map(|title| title.len())`: a method chain on an owner-path value.
+            syn::Expr::MethodCall(call) if reads_owner_path(&call.receiver) => {
+                allowed(&call.receiver)
+                    && call
+                        .args
+                        .iter()
+                        .all(|argument| matches!(argument, syn::Expr::Closure(_)) || allowed(argument))
+            }
             syn::Expr::Lit(_) | syn::Expr::Path(_) => true,
             syn::Expr::Array(array) => array.elems.iter().all(allowed),
             syn::Expr::Tuple(tuple) => tuple.elems.iter().all(allowed),

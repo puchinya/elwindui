@@ -401,8 +401,13 @@ pub(crate) fn children_for_host(
 }
 
 pub(crate) fn hit_test_host(host: &TreeHost, point: NSPoint) -> Option<Retained<AnyObject>> {
-    // Nested content is drawn inside its owner, in front of it.
+    // Nested content is drawn inside its owner, in front of it — but only where the nested host
+    // is actually visible: ScrollView content scrolled out of the viewport must not claim points
+    // over the owning host's other elements.
     for (_, nested) in anchored_nested_hosts(host) {
+        if !nested.visibly_contains_screen_point(point) {
+            continue;
+        }
         if let Some(hit) = hit_test_host(&nested, point) {
             return Some(hit);
         }
@@ -577,6 +582,21 @@ impl TreeHost {
             notify_hosts_anchoring(self, &previous);
         }
         notify_owning_hosts(self);
+    }
+
+    /// Whether the AppKit screen `point` lies in the part of this view not clipped by its
+    /// ancestors (`visibleRect`, which excludes content scrolled out of an `NSClipView`).
+    fn visibly_contains_screen_point(&self, point: NSPoint) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        let in_window = window.convertPointFromScreen(point);
+        let local = self.convertPoint_fromView(in_window, None);
+        let visible = self.visibleRect();
+        local.x >= visible.origin.x
+            && local.x < visible.origin.x + visible.size.width
+            && local.y >= visible.origin.y
+            && local.y < visible.origin.y + visible.size.height
     }
 
     /// The owner of this host while it is an active nested hosted tree.

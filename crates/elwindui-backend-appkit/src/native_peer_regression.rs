@@ -452,6 +452,12 @@ fn nested_hosted_trees_are_spliced_into_the_owner() {
     scroll.set_height(80.0);
     let scrolled = VerticalLayout::new();
     scrolled.children().add(button("scrolled-button"));
+    // Content taller than the viewport, so hidden rows extend below the ScrollView.
+    for row in 0..12 {
+        scrolled
+            .children()
+            .add(button(&format!("hidden-row-{row}")));
+    }
     scroll.set_content(scrolled as Rc<dyn UIElementExt>);
     let root = VerticalLayout::new();
     root.children().add(button("before"));
@@ -523,6 +529,39 @@ fn nested_hosted_trees_are_spliced_into_the_owner() {
     assert!(
         reached_outer,
         "the parent chain of nested content reaches the owning host"
+    );
+
+    // Hit testing over `after` (below the ScrollView, where its scrolled-out rows would lie)
+    // returns `after`, not a hidden nested row.
+    let (_, after) = found.iter().find(|(t, _)| t == "after").expect("after");
+    let frame: NSRect = unsafe { msg_send![&**after, accessibilityFrame] };
+    let center = NSPoint::new(
+        frame.origin.x + frame.size.width / 2.0,
+        frame.origin.y + frame.size.height / 2.0,
+    );
+    let hit: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*outer, accessibilityHitTest: center] };
+    let hit_label = hit.as_deref().and_then(label);
+    assert_eq!(
+        hit_label.as_deref(),
+        Some("after"),
+        "hit test over a sibling below the ScrollView"
+    );
+    let (_, scrolled_button) = found
+        .iter()
+        .find(|(t, _)| t == "scrolled-button")
+        .expect("scrolled");
+    let frame: NSRect = unsafe { msg_send![&**scrolled_button, accessibilityFrame] };
+    let center = NSPoint::new(
+        frame.origin.x + frame.size.width / 2.0,
+        frame.origin.y + frame.size.height / 2.0,
+    );
+    let hit: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*outer, accessibilityHitTest: center] };
+    assert_eq!(
+        hit.as_deref().and_then(label).as_deref(),
+        Some("scrolled-button"),
+        "hit test over visible nested content"
     );
 
     tab_view.set_selected_index(1);

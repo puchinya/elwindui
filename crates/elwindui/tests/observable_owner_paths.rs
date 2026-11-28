@@ -699,3 +699,106 @@ fn owner_paths_and_bindings_work_inside_a_control_template() {
 
     drop(host);
 }
+
+// --- once! and arm sibling identity ---------------------------------------------------------------
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathOnceView {
+    body: view! {
+        #[id("probe")]
+        let probe = OwnerPathProbe { slot: 80, value: once!(format!("{}", OwnerPathStore::instance().count)) };
+
+        probe
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathOnceView {}
+
+#[test]
+fn once_reads_an_owner_path_once_and_never_follows_it() {
+    let store = OwnerPathStore::instance();
+    store.set_count(5);
+    let view = OwnerPathOnceView::new();
+    assert_eq!(view.probe().value(), "5");
+    let before = probe_updates(80);
+    store.set_count(6);
+    assert_eq!(view.probe().value(), "5");
+    assert_eq!(probe_updates(80), before, "once! installs no subscription");
+}
+
+thread_local! {
+    static SIBLING_MOUNTS: Cell<u32> = const { Cell::new(0) };
+    static SIBLING_EDITOR_MOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathSibling {
+    body: view! {
+        on_mount {
+            SIBLING_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        TextBlock { text: "sibling" }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathSibling {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathSiblingEditor {
+    #[bindable]
+    doc: Rc<OwnerPathDocument>,
+
+    body: view! {
+        on_mount {
+            SIBLING_EDITOR_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        TextBlock { text: doc.title }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathSiblingEditor {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathSiblingView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                OwnerPathSibling {}
+                OwnerPathSiblingEditor { doc: doc }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathSiblingView {}
+
+#[test]
+fn rebinding_rebuilds_only_the_fixed_input_receiver_and_keeps_its_siblings() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathSiblingView(shell: Rc::clone(&shell)));
+    let siblings = || SIBLING_MOUNTS.with(Cell::get);
+    let editors = || SIBLING_EDITOR_MOUNTS.with(Cell::get);
+    shell.set_selected(Some(OwnerPathDocument::new()));
+    assert_eq!((siblings(), editors()), (1, 1));
+    shell.set_selected(Some(OwnerPathDocument::new()));
+    assert_eq!(
+        (siblings(), editors()),
+        (1, 2),
+        "a different Rc rebuilds only the receiver; the sibling in the same arm is kept"
+    );
+    shell.set_selected(None);
+    shell.set_selected(Some(OwnerPathDocument::new()));
+    assert_eq!(
+        (siblings(), editors()),
+        (1, 3),
+        "switching the arm away and back re-materializes only what was dropped"
+    );
+    drop(view);
+}

@@ -85,3 +85,35 @@ error: ShadowingBinding: no `#[elwindui::component] struct ShadowingBinding { ..
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: UnsupportedArmPattern: unsupported match pattern `Some(ref doc)` — an arm may bind exactly one field of a tuple variant to a name (`Some(doc)`, `State::Loaded(doc)`); multi-field, struct, guarded, nested and `|` patterns are not supported
+  --> tests/ui/owner_path_rules.rs:97:1
+   |
+97 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: UnsupportedArmPattern: no `#[elwindui::component] struct UnsupportedArmPattern { .. }` was expanded before this `impl` block — declare the struct first
+   --> tests/ui/owner_path_rules.rs:112:1
+    |
+112 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: PlainBindingTwoWay: 2:49: unknown two-way source `doc`
+   --> tests/ui/owner_path_rules.rs:115:1
+    |
+115 | #[elwindui::component(inherits VerticalLayout)]
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: PlainBindingTwoWay: no `#[elwindui::component] struct PlainBindingTwoWay { .. }` was expanded before this `impl` block — declare the struct first
+   --> tests/ui/owner_path_rules.rs:129:1
+    |
+129 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

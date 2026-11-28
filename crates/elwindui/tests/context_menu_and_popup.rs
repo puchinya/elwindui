@@ -2817,4 +2817,32 @@ fn deferred_view_owner_paths_are_current_and_live_while_open() {
         weak_content.upgrade().is_none(),
         "no owner-path subscription keeps the closed popup content alive"
     );
+
+    // Re-opening builds a fresh instance whose subscriptions do not accumulate with the old ones.
+    let host = TestPopupHost::new();
+    let (resolved, anchor) = ContextMenuService::process_request_for_target(&target_dyn, &request)
+        .expect("target should resolve a context popup again");
+    let ResolvedContextDefinition::Popup { template: t } = resolved.definition else {
+        panic!("expected Popup definition");
+    };
+    let handle = ContextMenuService::open_custom_popup(
+        &host,
+        &resolved.owner,
+        &t,
+        &anchor,
+        resolved.owner.effective_environment(),
+        work_area,
+    )
+    .expect("owner is alive, deferred view should build again");
+    let before = log.borrow().len();
+    store.set_count(4);
+    assert_eq!(
+        log.borrow().len(),
+        before + 1,
+        "exactly one live instance observes the store"
+    );
+    assert_eq!(last(), "closed|closed|4");
+    let content = Rc::clone(&host.shown.borrow()[0].0);
+    unmount_subtree(&content);
+    handle.close();
 }

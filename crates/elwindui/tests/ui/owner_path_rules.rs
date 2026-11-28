@@ -94,4 +94,39 @@ struct ShadowingBinding {
 #[elwindui::component]
 impl ShadowingBinding {}
 
+#[elwindui::component(inherits VerticalLayout)]
+struct UnsupportedArmPattern {
+    #[bindable]
+    shell: std::rc::Rc<RulesShell>,
+
+    body: view! {
+        VerticalLayout {
+            match shell.selected {
+                Some(ref doc) => TextBlock { text: "ref" },
+                None => TextBlock { text: "none" },
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl UnsupportedArmPattern {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct PlainBindingTwoWay {
+    #[bindable]
+    shell: std::rc::Rc<RulesShell>,
+
+    body: view! {
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                TextBox { text <=> doc }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl PlainBindingTwoWay {}
+
 fn main() {}

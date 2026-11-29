@@ -199,8 +199,13 @@ impl CustomTabStripPresenter {
         }
         let owner = self.semantic_owner();
         let base = button.as_ui_element();
-        let same_owner = match (base.parent.borrow().as_ref(), owner.as_ref()) {
-            (Some(current), Some(owner)) => current.ptr_eq(owner),
+        let current_parent: Option<Weak<dyn UIElementExt>> = base.parent.borrow().clone();
+        let same_owner = match (current_parent.as_ref(), owner.as_ref()) {
+            (Some(current), Some(owner)) => {
+                let current: *const dyn UIElementExt = current.as_ptr();
+                let owner: *const dyn UIElementExt = owner.as_ptr();
+                std::ptr::addr_eq(current, owner)
+            }
             (None, None) => true,
             _ => false,
         };

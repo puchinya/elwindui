@@ -1,0 +1,119 @@
+error: UnknownStoreProperty: 1:13: `RulesStore::instance().missing`: `RulesStore` has no property `missing`
+  --> tests/ui/owner_path_rules.rs:34:1
+   |
+34 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: UnknownStoreProperty: no `#[elwindui::component] struct UnknownStoreProperty { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/owner_path_rules.rs:41:1
+   |
+41 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ReadOnlyTwoWay: 1:11: two-way target `RulesStore::instance().doubled`: `RulesStore.doubled` is read-only (Computed)
+  --> tests/ui/owner_path_rules.rs:44:1
+   |
+44 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ReadOnlyTwoWay: no `#[elwindui::component] struct ReadOnlyTwoWay { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/owner_path_rules.rs:51:1
+   |
+51 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: OptionalTwoWay: 1:11: two-way target `shell.selected?.title` reads through an optional (`?`) owner; unwrap it first with `if let Some(..) = ..` or pass it to a child component's #[bindable]
+  --> tests/ui/owner_path_rules.rs:54:1
+   |
+54 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: OptionalTwoWay: no `#[elwindui::component] struct OptionalTwoWay { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/owner_path_rules.rs:64:1
+   |
+64 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ParamReadsStore: #[param] `initial` reads `RulesStore::instance().count`; a #[param] is fixed at construction and may not reference a store/viewmodel — bind it from the view or use a #[prop]/#[computed] (§13 rule 13)
+  --> tests/ui/owner_path_rules.rs:67:1
+   |
+67 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ParamReadsStore: no `#[elwindui::component] struct ParamReadsStore { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/owner_path_rules.rs:77:1
+   |
+77 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ShadowingBinding: `shell.title` — `RulesShell` has no field `title`
+  --> tests/ui/owner_path_rules.rs:80:1
+   |
+80 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ShadowingBinding: binding `shell` in `Some(shell)` shadows the field `shell`; choose another name
+  --> tests/ui/owner_path_rules.rs:80:1
+   |
+80 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ShadowingBinding: no `#[elwindui::component] struct ShadowingBinding { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/owner_path_rules.rs:94:1
+   |
+94 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: UnsupportedArmPattern: unsupported match pattern `Some(ref doc)` — an arm may bind exactly one field of a tuple variant to a name (`Some(doc)`, `State::Loaded(doc)`); multi-field, struct, guarded, nested and `|` patterns are not supported
+  --> tests/ui/owner_path_rules.rs:97:1
+   |
+97 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: UnsupportedArmPattern: no `#[elwindui::component] struct UnsupportedArmPattern { .. }` was expanded before this `impl` block — declare the struct first
+   --> tests/ui/owner_path_rules.rs:112:1
+    |
+112 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: PlainBindingTwoWay: 2:49: unknown two-way source `doc`
+   --> tests/ui/owner_path_rules.rs:115:1
+    |
+115 | #[elwindui::component(inherits VerticalLayout)]
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: PlainBindingTwoWay: no `#[elwindui::component] struct PlainBindingTwoWay { .. }` was expanded before this `impl` block — declare the struct first
+   --> tests/ui/owner_path_rules.rs:129:1
+    |
+129 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

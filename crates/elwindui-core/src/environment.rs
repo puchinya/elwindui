@@ -13,7 +13,7 @@
 
 use crate::reactive::Subscription;
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
@@ -87,6 +87,36 @@ struct EnvironmentState {
     /// Keys this exact context has overridden (via `set`) or, for the root, lazily materialized
     /// on first resolution. A context with no entry for `K` here defers to `parent`.
     own: RefCell<HashMap<TypeId, ErasedCell>>,
+    /// Issue #138: re-resolution hooks of every live subscription on this context *or a
+    /// descendant*, by key. A change of this context's own entry for a key (its first override,
+    /// or a clear) changes which cell those subscriptions resolve to, so each hook moves its
+    /// subscription to the newly effective cell and notifies it.
+    topology: RefCell<Vec<(TypeId, Rc<dyn Fn()>)>>,
+}
+
+impl EnvironmentState {
+    fn new(parent: Option<Rc<EnvironmentState>>) -> Self {
+        Self {
+            parent,
+            own: RefCell::new(HashMap::new()),
+            topology: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Runs the re-resolution hooks registered for `type_id` (snapshotted: a hook may subscribe,
+    /// cancel or re-enter).
+    fn topology_changed(&self, type_id: TypeId) {
+        let hooks: Vec<Rc<dyn Fn()>> = self
+            .topology
+            .borrow()
+            .iter()
+            .filter(|(key, _)| *key == type_id)
+            .map(|(_, hook)| hook.clone())
+            .collect();
+        for hook in hooks {
+            hook();
+        }
+    }
 }
 
 impl EnvironmentState {
@@ -145,10 +175,7 @@ impl EnvironmentContext {
     /// Creates the root context. Every key resolves to `K::default_value()` until overridden.
     pub fn root() -> Self {
         Self {
-            state: Rc::new(EnvironmentState {
-                parent: None,
-                own: RefCell::new(HashMap::new()),
-            }),
+            state: Rc::new(EnvironmentState::new(None)),
         }
     }
 
@@ -167,14 +194,40 @@ impl EnvironmentContext {
     /// (`docs/design/runtime/theme_environment_design.md`, "Change propagation").
     pub fn set<K: EnvironmentKey>(&self, value: K::Value) {
         let type_id = TypeId::of::<K>();
-        if let Some(existing) = self.state.own.borrow().get(&type_id) {
-            downcast_cell::<K>(existing).set(value);
+        let existing = self
+            .state
+            .own
+            .borrow()
+            .get(&type_id)
+            .map(downcast_cell::<K>);
+        if let Some(existing) = existing {
+            existing.set(value);
             return;
         }
         self.state
             .own
             .borrow_mut()
             .insert(type_id, Rc::new(EnvironmentCell::new(value)));
+        // Subscribers here and below that resolved through an ancestor now resolve to this cell.
+        self.state.topology_changed(type_id);
+    }
+
+    /// Removes this context's own override of `K` (Issue #138), so `K` resolves through the parent
+    /// again; live subscribers here and in descendants are moved to the inherited value and
+    /// notified. Clearing a key this context does not override does nothing. On the root, the key
+    /// returns to `K::default_value()`.
+    pub fn clear<K: EnvironmentKey>(&self) {
+        let type_id = TypeId::of::<K>();
+        let removed = self.state.own.borrow_mut().remove(&type_id);
+        if removed.is_some() {
+            drop(removed);
+            self.state.topology_changed(type_id);
+        }
+    }
+
+    /// Whether this exact context overrides `K` (a root reports a materialized default).
+    pub fn overrides<K: EnvironmentKey>(&self) -> bool {
+        self.state.own.borrow().contains_key(&TypeId::of::<K>())
     }
 
     /// Creates a child context. A key not later overridden on the child continues to resolve to
@@ -182,33 +235,162 @@ impl EnvironmentContext {
     /// (`docs/specs/theme_environment_spec.md` §2, `EnvironmentScope`).
     pub fn derive(&self) -> EnvironmentContext {
         Self {
-            state: Rc::new(EnvironmentState {
-                parent: Some(self.state.clone()),
-                own: RefCell::new(HashMap::new()),
-            }),
+            state: Rc::new(EnvironmentState::new(Some(self.state.clone()))),
         }
     }
 
-    /// Subscribes to changes of whichever cell `K` currently resolves to on this context.
+    /// Subscribes to changes of `K` as resolved on this context.
     ///
-    /// `elwindui-codegen` uses this to re-run a `#[environment(name)]` field's dependents through
-    /// the same generated notification path used for `#[prop]`; DSL author code never calls this
-    /// (`docs/specs/dsl_spec.md` §4). Callers must resolve/subscribe only after every ancestor
-    /// `EnvironmentScope` override in scope has already called `set` — `#[component]` codegen
-    /// guarantees this ordering (`docs/design/runtime/theme_environment_design.md`, "Resolution and
-    /// component integration").
+    /// The subscription follows the *effective* value: besides changes of the cell `K` currently
+    /// resolves to, a later first override of `K` on this context or an ancestor, and a `clear`,
+    /// move it to the newly effective cell and notify it (Issue #138). Exactly one registration is
+    /// eligible at a time: every registration gets its own generation, and the guard it places on
+    /// its cell delivers only while the subscription is active *and* that generation is still the
+    /// current registration's. A notification snapshot holding a guard of a replaced registration —
+    /// even one on a cell the subscription has since returned to (A→B→A) — or taken before a
+    /// cancellation is a no-op. `elwindui-codegen` uses this to re-run a `#[environment(name)]` field's dependents;
+    /// DSL author code never calls it (`docs/specs/dsl_spec.md` §4).
     #[doc(hidden)]
     pub fn subscribe<K: EnvironmentKey>(&self, listener: impl Fn() + 'static) -> Subscription {
-        let cell = self.state.resolve_cell::<K>();
+        type CellOf<K> = Rc<EnvironmentCell<<K as EnvironmentKey>::Value>>;
+        /// The cell a subscription currently listens to, its guard registered there, and the
+        /// registration's generation (registration identity, distinct from cell identity).
+        struct Registration<V> {
+            cell: Rc<EnvironmentCell<V>>,
+            guard: Rc<dyn Fn()>,
+            generation: u64,
+        }
+        let type_id = TypeId::of::<K>();
         let listener: Rc<dyn Fn()> = Rc::new(listener);
-        cell.listeners.borrow_mut().push(listener.clone());
-        let weak_cell: Weak<EnvironmentCell<K::Value>> = Rc::downgrade(&cell);
+        let active: Rc<Cell<bool>> = Rc::new(Cell::new(true));
+        let registration: Rc<RefCell<Option<Registration<K::Value>>>> = Rc::new(RefCell::new(None));
+        let generations: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+
+        // A guard delivers only while its own registration (by generation) is the current one.
+        let make_guard = {
+            let listener = listener.clone();
+            let active = active.clone();
+            let weak_registration = Rc::downgrade(&registration);
+            move |generation: u64| -> Rc<dyn Fn()> {
+                let listener = listener.clone();
+                let active = active.clone();
+                let weak_registration = weak_registration.clone();
+                Rc::new(move || {
+                    if !active.get() {
+                        return;
+                    }
+                    let registration: Option<Rc<RefCell<Option<Registration<K::Value>>>>> =
+                        weak_registration.upgrade();
+                    let Some(registration) = registration else {
+                        return;
+                    };
+                    let current = {
+                        let registered: std::cell::Ref<'_, Option<Registration<K::Value>>> =
+                            RefCell::borrow(&registration);
+                        let registered: Option<&Registration<K::Value>> =
+                            Option::as_ref(&*registered);
+                        match registered {
+                            Some(current) => current.generation == generation,
+                            None => false,
+                        }
+                    };
+                    if current {
+                        listener();
+                    }
+                })
+            }
+        };
+        let make_guard: Rc<dyn Fn(u64) -> Rc<dyn Fn()>> = Rc::new(make_guard);
+        let next_generation = {
+            let generations = generations.clone();
+            move || -> u64 {
+                let generation = generations.get() + 1;
+                generations.set(generation);
+                generation
+            }
+        };
+        let next_generation: Rc<dyn Fn() -> u64> = Rc::new(next_generation);
+
+        let initial: CellOf<K> = self.state.resolve_cell::<K>();
+        let initial_generation = next_generation();
+        let initial_guard = make_guard(initial_generation);
+        initial.listeners.borrow_mut().push(initial_guard.clone());
+        *registration.borrow_mut() = Some(Registration {
+            cell: initial,
+            guard: initial_guard,
+            generation: initial_generation,
+        });
+
+        // Re-resolution hook, registered on this context and every ancestor.
+        let weak_state = Rc::downgrade(&self.state);
+        let weak_registration = Rc::downgrade(&registration);
+        let hook_active = active.clone();
+        let hook_listener = listener.clone();
+        let hook_make_guard = make_guard.clone();
+        let hook_next_generation = next_generation.clone();
+        let hook: Rc<dyn Fn()> = Rc::new(move || {
+            if !hook_active.get() {
+                return;
+            }
+            let upgraded_state: Option<Rc<EnvironmentState>> = weak_state.upgrade();
+            let upgraded_registration: Option<Rc<RefCell<Option<Registration<K::Value>>>>> =
+                weak_registration.upgrade();
+            let (Some(state), Some(registration)) = (upgraded_state, upgraded_registration) else {
+                return;
+            };
+            let resolved: CellOf<K> = state.resolve_cell::<K>();
+            let unchanged = registration
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(&current.cell, &resolved));
+            if unchanged {
+                return;
+            }
+            // Commit the new registration first: its new generation invalidates every guard of the
+            // previous one (on whichever cell) before that registration is released.
+            let generation = hook_next_generation();
+            let guard = hook_make_guard(generation);
+            let previous: Option<Registration<K::Value>> =
+                registration.borrow_mut().replace(Registration {
+                    cell: resolved.clone(),
+                    guard: guard.clone(),
+                    generation,
+                });
+            if let Some(previous) = previous {
+                if let Ok(mut listeners) = previous.cell.listeners.try_borrow_mut() {
+                    listeners.retain(|registered| !Rc::ptr_eq(registered, &previous.guard));
+                }
+            }
+            resolved.listeners.borrow_mut().push(guard);
+            hook_listener();
+        });
+        let mut chain: Vec<Weak<EnvironmentState>> = Vec::new();
+        let mut state: Option<Rc<EnvironmentState>> = Some(self.state.clone());
+        while let Some(current_state) = state {
+            current_state
+                .topology
+                .borrow_mut()
+                .push((type_id, hook.clone()));
+            state = current_state.parent.clone();
+            chain.push(Rc::downgrade(&current_state));
+        }
+
         Subscription::new(move || {
-            let cell: Option<Rc<EnvironmentCell<K::Value>>> = weak_cell.upgrade();
-            if let Some(cell) = cell {
-                cell.listeners
-                    .borrow_mut()
-                    .retain(|registered| !Rc::ptr_eq(registered, &listener));
+            // Invalidate before detaching: a snapshot already taken can no longer deliver.
+            active.set(false);
+            for state in &chain {
+                let state: Option<Rc<EnvironmentState>> = state.upgrade();
+                if let Some(state) = state {
+                    if let Ok(mut topology) = state.topology.try_borrow_mut() {
+                        topology.retain(|(_, registered)| !Rc::ptr_eq(registered, &hook));
+                    }
+                }
+            }
+            let current: Option<Registration<K::Value>> = registration.borrow_mut().take();
+            if let Some(current) = current {
+                if let Ok(mut listeners) = current.cell.listeners.try_borrow_mut() {
+                    listeners.retain(|registered| !Rc::ptr_eq(registered, &current.guard));
+                }
             }
         })
     }
@@ -370,5 +552,222 @@ mod tests {
         // always allocates a fresh, unrelated state).
         super::application_environment().set::<LocaleKey>("ja-JP");
         assert_eq!(super::application_environment().get::<LocaleKey>(), "ja-JP");
+    }
+
+    fn recorder(
+        context: &EnvironmentContext,
+        seen: &Rc<RefCell<Vec<&'static str>>>,
+    ) -> Subscription {
+        let seen = seen.clone();
+        let observed = context.clone();
+        context.subscribe::<LocaleKey>(move || seen.borrow_mut().push(observed.get::<LocaleKey>()))
+    }
+
+    #[test]
+    fn a_first_override_after_subscription_moves_the_subscriber_to_the_override() {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let scope = root.derive();
+        let child = scope.derive();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = recorder(&child, &seen);
+
+        scope.set::<LocaleKey>("ja-JP");
+        assert_eq!(*seen.borrow(), ["ja-JP"], "the new override is announced");
+        root.set::<LocaleKey>("fr-FR");
+        assert_eq!(
+            *seen.borrow(),
+            ["ja-JP"],
+            "the inherited value no longer reaches it"
+        );
+        scope.set::<LocaleKey>("de-DE");
+        assert_eq!(*seen.borrow(), ["ja-JP", "de-DE"]);
+    }
+
+    #[test]
+    fn clear_returns_subscribers_to_the_inherited_value() {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let scope = root.derive();
+        scope.set::<LocaleKey>("ja-JP");
+        let child = scope.derive();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = recorder(&child, &seen);
+
+        scope.clear::<LocaleKey>();
+        assert_eq!(child.get::<LocaleKey>(), "en-US");
+        assert_eq!(*seen.borrow(), ["en-US"]);
+        root.set::<LocaleKey>("fr-FR");
+        assert_eq!(
+            *seen.borrow(),
+            ["en-US", "fr-FR"],
+            "the inherited cell is followed again"
+        );
+        assert!(!scope.overrides::<LocaleKey>());
+        scope.clear::<LocaleKey>();
+        assert_eq!(
+            seen.borrow().len(),
+            2,
+            "clearing a key that is not overridden does nothing"
+        );
+    }
+
+    #[test]
+    fn overriding_one_scope_does_not_affect_a_sibling_or_an_overriding_descendant() {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let left = root.derive();
+        let right = root.derive();
+        let inner = left.derive();
+        inner.set::<LocaleKey>("it-IT");
+        let (left_seen, right_seen, inner_seen) = (
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        let _a = recorder(&left, &left_seen);
+        let _b = recorder(&right, &right_seen);
+        let _c = recorder(&inner, &inner_seen);
+
+        left.set::<LocaleKey>("ja-JP");
+        assert_eq!(*left_seen.borrow(), ["ja-JP"]);
+        assert!(
+            right_seen.borrow().is_empty(),
+            "a sibling scope is unaffected"
+        );
+        assert!(
+            inner_seen.borrow().is_empty(),
+            "an overriding descendant keeps its own value"
+        );
+        left.clear::<LocaleKey>();
+        assert_eq!(*left_seen.borrow(), ["ja-JP", "en-US"]);
+        assert!(inner_seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_listener_may_clear_or_override_while_being_notified() {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let scope = root.derive();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let reentrant_scope = scope.clone();
+        let reentrant_seen = seen.clone();
+        let _subscription = scope.subscribe::<LocaleKey>(move || {
+            let value = reentrant_scope.get::<LocaleKey>();
+            reentrant_seen.borrow_mut().push(value);
+            if value == "ja-JP" {
+                reentrant_scope.clear::<LocaleKey>();
+            }
+        });
+        scope.set::<LocaleKey>("ja-JP");
+        assert_eq!(*seen.borrow(), ["ja-JP", "en-US"]);
+        root.set::<LocaleKey>("fr-FR");
+        assert_eq!(*seen.borrow(), ["ja-JP", "en-US", "fr-FR"]);
+    }
+
+    #[test]
+    fn dropping_a_subscription_unregisters_its_hooks_and_listener() {
+        let root = EnvironmentContext::root();
+        let scope = root.derive();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let subscription = recorder(&scope, &seen);
+        assert_eq!(root.state.topology.borrow().len(), 1);
+        assert_eq!(scope.state.topology.borrow().len(), 1);
+        drop(subscription);
+        assert!(root.state.topology.borrow().is_empty());
+        assert!(scope.state.topology.borrow().is_empty());
+        scope.set::<LocaleKey>("ja-JP");
+        root.set::<LocaleKey>("fr-FR");
+        assert!(seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_subscriber_migrated_during_a_notification_is_not_notified_again_by_the_old_snapshot() {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let scope = root.derive();
+        // First root listener: on the next root update, override the key on `scope`.
+        let override_scope = scope.clone();
+        let overridden_once = Rc::new(Cell::new(false));
+        let _first = root.subscribe::<LocaleKey>(move || {
+            if !overridden_once.replace(true) {
+                override_scope.set::<LocaleKey>("ja-JP");
+            }
+        });
+        // Second listener, on `scope`, still inheriting the root cell.
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _second = recorder(&scope, &seen);
+
+        root.set::<LocaleKey>("fr-FR");
+        assert_eq!(
+            *seen.borrow(),
+            ["ja-JP"],
+            "exactly one callback for the transition; the root snapshot's old guard is stale"
+        );
+        root.set::<LocaleKey>("de-DE");
+        assert_eq!(
+            seen.borrow().len(),
+            1,
+            "the old root cell no longer reaches the scope"
+        );
+        scope.set::<LocaleKey>("it-IT");
+        assert_eq!(*seen.borrow(), ["ja-JP", "it-IT"]);
+        scope.clear::<LocaleKey>();
+        assert_eq!(*seen.borrow(), ["ja-JP", "it-IT", "de-DE"]);
+        root.set::<LocaleKey>("es-ES");
+        assert_eq!(*seen.borrow(), ["ja-JP", "it-IT", "de-DE", "es-ES"]);
+    }
+
+    #[test]
+    fn a_subscriber_returning_to_its_old_cell_during_a_notification_is_not_notified_by_the_old_guard()
+     {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let scope = root.derive();
+        // First root listener: on the next root update, override the key on `scope` and clear it
+        // again, so the scope subscriber goes root (A) -> scope (B) -> root (A).
+        let override_scope = scope.clone();
+        let toggled_once = Rc::new(Cell::new(false));
+        let _first = root.subscribe::<LocaleKey>(move || {
+            if !toggled_once.replace(true) {
+                override_scope.set::<LocaleKey>("ja-JP");
+                override_scope.clear::<LocaleKey>();
+            }
+        });
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _second = recorder(&scope, &seen);
+
+        root.set::<LocaleKey>("fr-FR");
+        assert_eq!(
+            *seen.borrow(),
+            ["ja-JP", "fr-FR"],
+            "one callback per topology transition; the root snapshot's guard of the replaced              registration stays stale although the subscriber is back on that cell"
+        );
+        root.set::<LocaleKey>("de-DE");
+        assert_eq!(
+            *seen.borrow(),
+            ["ja-JP", "fr-FR", "de-DE"],
+            "a later root update is delivered exactly once"
+        );
+    }
+
+    #[test]
+    fn a_subscription_cancelled_during_a_notification_is_not_called_by_that_snapshot() {
+        let root = EnvironmentContext::root();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let victim: Rc<RefCell<Option<Subscription>>> = Rc::new(RefCell::new(None));
+        let cancel = victim.clone();
+        let _first = root.subscribe::<LocaleKey>(move || {
+            let taken = cancel.borrow_mut().take();
+            drop(taken);
+        });
+        *victim.borrow_mut() = Some(recorder(&root, &seen));
+        root.set::<LocaleKey>("fr-FR");
+        assert!(
+            seen.borrow().is_empty(),
+            "cancelled before its snapshotted call ran"
+        );
+        root.set::<LocaleKey>("de-DE");
+        assert!(seen.borrow().is_empty());
     }
 }

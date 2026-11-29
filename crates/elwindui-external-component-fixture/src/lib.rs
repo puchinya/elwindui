@@ -366,3 +366,13 @@ impl ExternalInputsOnlyMiddle {
         }
     }
 }
+
+/// Issue #138: a store declared in another crate, referenced from a downstream `view!` as
+/// `elwindui_external_component_fixture::ExternalCounterStore::instance().count`.
+#[elwindui::store]
+mod external_counter_store {
+    pub struct ExternalCounterStore {
+        #[observable(default = 0i32)]
+        count: i32,
+    }
+}

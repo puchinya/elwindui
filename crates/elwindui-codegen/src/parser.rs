@@ -452,12 +452,31 @@ impl<'a> Parser<'a> {
                 // single-`:` attribute case below (`eat_str("::")` only matches the literal 2-char
                 // sequence, so plain `ident:` is unaffected).
                 self.skip_trivia();
-                let field = self.parse_ident()?;
+                let mut field = self.parse_ident()?;
+                // Issue #138: `EnvironmentScope { crate::key?: optional }` (see below).
+                if self.peek_str("?:") {
+                    self.eat_char('?');
+                    field.push('?');
+                }
                 self.skip_trivia();
                 self.expect_char(':')?;
                 self.skip_trivia();
                 let value = self.parse_view_expr()?;
                 attached.push((ident, field, value));
+            } else if self.peek_str("?:") {
+                // Issue #138: `EnvironmentScope { key?: optional }` — an override that is present
+                // while `optional` is `Some` and cleared while it is `None`
+                // (docs/specs/dsl_spec.md §5). The name keeps the `?` marker.
+                self.eat_char('?');
+                self.expect_char(':')?;
+                self.skip_trivia();
+                let value = self.parse_view_expr()?;
+                attributes.push(ViewAttribute {
+                    name: format!("{ident}?"),
+                    value,
+                    kind: AssignmentKind::Normal,
+                    span: self.source_span(ident_start, self.pos),
+                });
             } else if self.eat_str("<=>") {
                 if pending_shortcut.is_some() {
                     return Err(self.err(
@@ -591,6 +610,39 @@ impl<'a> Parser<'a> {
 
     fn parse_control_child(&mut self) -> Result<ChildEntry, String> {
         if self.eat_keyword("if") {
+            self.skip_trivia();
+            // Issue #138: `if let Some(name) = subject { .. } else { .. }` is the two-arm `match`
+            // `match subject { Some(name) => { .. }, _ => { .. } }` (docs/specs/dsl_spec.md §5).
+            if self.eat_keyword("let") {
+                let pattern = self.take_balanced_until(&['='])?.trim().to_string();
+                self.expect_char('=')?;
+                let value = self.parse_control_expr_until('{')?;
+                let then_branch = self.parse_child_block()?;
+                self.skip_trivia();
+                let else_branch = if self.eat_keyword("else") {
+                    self.skip_trivia();
+                    if self.peek_keyword("if") {
+                        vec![self.parse_control_child()?]
+                    } else {
+                        self.parse_child_block()?
+                    }
+                } else {
+                    Vec::new()
+                };
+                return Ok(ChildEntry::Match {
+                    value,
+                    arms: vec![
+                        MatchArm {
+                            pattern,
+                            body: then_branch,
+                        },
+                        MatchArm {
+                            pattern: "_".to_string(),
+                            body: else_branch,
+                        },
+                    ],
+                });
+            }
             let condition = self.parse_control_expr_until('{')?;
             let then_branch = self.parse_child_block()?;
             self.skip_trivia();
@@ -711,7 +763,17 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    /// Parses one view expression, then lowers every owner-path chain inside a Rust expression to
+    /// its `__elwindui_owner_path!(..)` marker (Issue #138, `crate::owner_path`).
     fn parse_view_expr(&mut self) -> Result<ViewExpr, String> {
+        let mut expr = self.parse_view_expr_unlowered()?;
+        if let ViewExpr::Expr(inner) = &mut expr {
+            crate::owner_path::lower_owner_paths(inner);
+        }
+        Ok(expr)
+    }
+
+    fn parse_view_expr_unlowered(&mut self) -> Result<ViewExpr, String> {
         self.skip_trivia();
 
         if self.peek_char() == Some('|') {
@@ -914,9 +976,19 @@ impl<'a> Parser<'a> {
         // Dotted field path. `()` is no longer special-cased here — a trailing call like
         // `vm.close_tab(index)` only ever appears inside a closure body (`parse_closure_expr_body`
         // falls back to `syn::Expr` for it), never as a bare top-level attribute value.
+        let start = self.pos;
         let mut path = vec![self.parse_ident()?];
         while self.eat_str(".") {
             path.push(self.parse_ident()?);
+        }
+        // Issue #138: a dotted path continued by optional chaining (`vm.document?.title`) or a
+        // method call (`vm.count.to_string()`) is an ordinary Rust expression around an owner path.
+        if matches!(self.peek_char(), Some('?' | '(')) {
+            self.pos = start;
+            let expr_src = self.take_expr_until_line_end_or(&[',', '}'])?;
+            let expr = syn::parse_str::<syn::Expr>(expr_src.trim())
+                .map_err(|e| format!("invalid expression `{}`: {e}", expr_src.trim()))?;
+            return Ok(ViewExpr::Expr(expr));
         }
         Ok(ViewExpr::Path(path))
     }
@@ -1498,6 +1570,27 @@ fn split_top_level(source: &str, separator: char) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desugars_if_let_into_a_two_arm_match() {
+        let (_, _, _, _, root) = parse_view_body(
+            "VerticalLayout { if let Some(doc) = vm.document { TextBlock { text: doc.title } } else { TextBlock { text: \"none\" } } }",
+        )
+        .unwrap();
+        match &crate::codegen::resolve_view_root_element(&root, None, false)
+            .expect("an element root")
+            .children[0]
+        {
+            ChildEntry::Match { value, arms } => {
+                assert!(matches!(value, ViewExpr::Path(path) if path == &["vm", "document"]));
+                assert_eq!(arms.len(), 2);
+                assert_eq!(arms[0].pattern, "Some(doc)");
+                assert_eq!(arms[1].pattern, "_");
+                assert_eq!(arms[1].body.len(), 1);
+            }
+            other => panic!("expected a match, got {other:?}"),
+        }
+    }
 
     #[test]
     fn parses_dynamic_if_match_and_for_children() {

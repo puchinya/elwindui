@@ -1,0 +1,30 @@
+error[E0277]: the trait bound `NotAStore: StoreInstance` is not satisfied
+  --> tests/ui/owner_path_non_store.rs:26:1
+   |
+26 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `StoreInstance` is not implemented for `NotAStore`
+  --> tests/ui/owner_path_non_store.rs:7:1
+   |
+ 7 | pub struct NotAStore;
+   | ^^^^^^^^^^^^^^^^^^^^
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAStore: ObservableExt` is not satisfied
+  --> tests/ui/owner_path_non_store.rs:26:1
+   |
+26 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `ObservableExt` is not implemented for `NotAStore`
+  --> tests/ui/owner_path_non_store.rs:7:1
+   |
+ 7 | pub struct NotAStore;
+   | ^^^^^^^^^^^^^^^^^^^^
+help: the trait `ObservableExt` is implemented for `ReadsNonStore`
+  --> tests/ui/owner_path_non_store.rs:26:1
+   |
+26 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -2235,7 +2235,12 @@ fn generate_component_impl_real(
     // into a synthetic hidden Component/View pair *after* validation (which still needs to see
     // the original, unlowered `DeferredView` nodes in `name`'s own enclosing lexical scope) and
     // *before* `build_symbol_table` (which needs to see the newly synthesized hidden components).
-    lower_deferred_views_in_module(&mut module, &name, &implicit_owner_schema);
+    lower_deferred_views_and_binding_receivers(
+        &mut module,
+        &name,
+        &implicit_owner_schema,
+        Some(&pre_lowering_table),
+    );
     let all_modules: Vec<_> = std::iter::once(module.clone())
         .chain(all_modules.into_iter().skip(1))
         .collect();
@@ -2368,11 +2373,29 @@ pub fn generate_component_with_base_params(
 /// `DeferredView` reachable from this one call, at every nesting depth, receives the identical
 /// schema (see `lower_deferred_views_in_expr`'s own doc comment for why it must never be
 /// recomputed per nesting level).
+#[cfg(test)]
 pub(crate) fn lower_deferred_views_in_module(
     module: &mut ast::Module,
     outer_component_name: &str,
     implicit_owner_schema: &ast::ImplicitOwnerDef,
 ) {
+    lower_deferred_views_and_binding_receivers(
+        module,
+        outer_component_name,
+        implicit_owner_schema,
+        None,
+    );
+}
+
+/// `lower_deferred_views_in_module`, with `table` deciding which attributes are genuine fixed
+/// construction inputs (`#[bindable]`/`#[param]`) when a binding receiver is lowered.
+pub(crate) fn lower_deferred_views_and_binding_receivers(
+    module: &mut ast::Module,
+    outer_component_name: &str,
+    implicit_owner_schema: &ast::ImplicitOwnerDef,
+    table: Option<&codegen::SymbolTable>,
+) {
+    let from = module.clone();
     let Some(view) = module.items.iter_mut().find_map(|item| match item {
         ast::Item::View(v) if v.target == outer_component_name => Some(v),
         _ => None,
@@ -2390,12 +2413,14 @@ pub(crate) fn lower_deferred_views_in_module(
     );
     // Issue #138: after the deferred views (so their own lowering keeps the source as lexical
     // owner), give every binding receiver with child elements its own hidden Component.
+    let fixed_inputs = ReceiverInputs { from: &from, table };
     for binding in &mut view.lets {
         lower_binding_receivers_with_children(
             &mut binding.element.children,
             &[],
             outer_component_name,
             implicit_owner_schema,
+            &fixed_inputs,
             &mut ordinal,
             &mut new_items,
         );
@@ -2405,6 +2430,7 @@ pub(crate) fn lower_deferred_views_in_module(
         &[],
         outer_component_name,
         implicit_owner_schema,
+        &fixed_inputs,
         &mut ordinal,
         &mut new_items,
     );
@@ -2426,11 +2452,46 @@ pub(crate) const BINDING_RECEIVER_PREFIX: &str = "__ElwinduiBindingReceiverFor";
 /// bindings in scope, and the element is replaced by that childless hidden Component. Codegen then
 /// isolates it like any receiver (`codegen::isolate_binding_receivers`) and rebuilds it when the
 /// binding's identity changes.
+/// Which attributes of an element are genuine fixed construction inputs.
+struct ReceiverInputs<'a> {
+    from: &'a ast::Module,
+    table: Option<&'a codegen::SymbolTable>,
+}
+
+impl ReceiverInputs<'_> {
+    /// Whether `node` passes binding `name` itself to a `#[bindable]`/`#[param]` input. For a type
+    /// this compilation unit cannot see, any attribute whose value is exactly the bound value
+    /// counts (the receiver is then rebuilt, which is correct for any input kind).
+    fn receives(&self, node: &ast::ElementNode, name: &str) -> bool {
+        let info = self
+            .table
+            .and_then(|table| table.resolve(self.from, &node.type_path));
+        node.attributes.iter().any(|attribute| {
+            let bare = matches!(&attribute.value, ast::ViewExpr::Path(path)
+                if path.len() == 1 && path[0] == name);
+            if !bare {
+                return false;
+            }
+            match info {
+                Some(info) => {
+                    info.bindable_fields.contains(&attribute.name)
+                        || info
+                            .param_fields
+                            .iter()
+                            .any(|(field, _)| field == &attribute.name)
+                }
+                None => true,
+            }
+        })
+    }
+}
+
 fn lower_binding_receivers_with_children(
     entries: &mut Vec<ast::ChildEntry>,
     scope: &[(String, ast::ViewExpr, String)],
     owner_type_name: &str,
     implicit_owner_schema: &ast::ImplicitOwnerDef,
+    fixed_inputs: &ReceiverInputs<'_>,
     ordinal: &mut usize,
     new_items: &mut Vec<ast::Item>,
 ) {
@@ -2442,18 +2503,26 @@ fn lower_binding_receivers_with_children(
                     scope,
                     owner_type_name,
                     implicit_owner_schema,
+                    fixed_inputs,
                     ordinal,
                     new_items,
                 );
-                if node.children.is_empty() {
+                // A static subtree (elements only) is rebuilt in place as a lazily materialized
+                // unit by codegen; only a subtree with its own dynamic regions or `let` references
+                // needs a hidden Component.
+                fn static_subtree(element: &ast::ElementNode) -> bool {
+                    element.children.iter().all(|child| match child {
+                        ast::ChildEntry::Literal(child) => static_subtree(child),
+                        _ => false,
+                    })
+                }
+                if static_subtree(node) {
                     continue;
                 }
-                let receives = scope.iter().rev().find(|(name, _, _)| {
-                    node.attributes.iter().any(|attribute| {
-                        matches!(&attribute.value, ast::ViewExpr::Path(path)
-                            if path.len() == 1 && &path[0] == name)
-                    })
-                });
+                let receives = scope
+                    .iter()
+                    .rev()
+                    .find(|(name, _, _)| fixed_inputs.receives(node, name));
                 let Some((binding, _, _)) = receives else {
                     continue;
                 };
@@ -2462,24 +2531,29 @@ fn lower_binding_receivers_with_children(
                     format!("{BINDING_RECEIVER_PREFIX}{owner_type_name}_{ordinal}__{binding}");
                 let mut schema = implicit_owner_schema.clone();
                 schema.bindings = scope.to_vec();
-                let body = ast::DeferredViewBody {
-                    on_mount: None,
-                    on_unmount: None,
-                    on_update: None,
-                    lets: Vec::new(),
-                    root: ast::ViewBody {
-                        attributes: Vec::new(),
-                        attached: Vec::new(),
-                        attribute_shortcuts: Vec::new(),
-                        children: vec![ast::ChildEntry::Literal(node.clone())],
-                    },
-                };
+                // The element the parent holds keeps the receiver's parent-facing parts — attached
+                // properties and child modifiers; the hidden Component's content is the receiver
+                // with everything else.
+                let mut receiver = node.clone();
+                receiver.attached.clear();
+                receiver.modifiers.clear();
                 let (hidden_component, hidden_view) =
                     component_frontend::hidden_view_factory_component(
                         &hidden_name,
                         owner_type_name,
                         &schema,
-                        &body,
+                        &ast::DeferredViewBody {
+                            on_mount: None,
+                            on_unmount: None,
+                            on_update: None,
+                            lets: Vec::new(),
+                            root: ast::ViewBody {
+                                attributes: Vec::new(),
+                                attached: Vec::new(),
+                                attribute_shortcuts: Vec::new(),
+                                children: vec![ast::ChildEntry::Literal(receiver)],
+                            },
+                        },
                     );
                 new_items.push(ast::Item::Component(hidden_component));
                 new_items.push(ast::Item::View(hidden_view));
@@ -2501,9 +2575,7 @@ fn lower_binding_receivers_with_children(
                     kind: ast::AssignmentKind::Normal,
                     span,
                 }];
-                node.attached.clear();
                 node.attribute_shortcuts.clear();
-                node.modifiers.clear();
                 node.children.clear();
             }
             ast::ChildEntry::If {
@@ -2517,6 +2589,7 @@ fn lower_binding_receivers_with_children(
                         scope,
                         owner_type_name,
                         implicit_owner_schema,
+                        fixed_inputs,
                         ordinal,
                         new_items,
                     );
@@ -2533,6 +2606,7 @@ fn lower_binding_receivers_with_children(
                         &inner,
                         owner_type_name,
                         implicit_owner_schema,
+                        fixed_inputs,
                         ordinal,
                         new_items,
                     );
@@ -2543,6 +2617,7 @@ fn lower_binding_receivers_with_children(
                 scope,
                 owner_type_name,
                 implicit_owner_schema,
+                fixed_inputs,
                 ordinal,
                 new_items,
             ),

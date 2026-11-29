@@ -13,7 +13,7 @@
 
 use crate::reactive::Subscription;
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
@@ -243,45 +243,100 @@ impl EnvironmentContext {
     ///
     /// The subscription follows the *effective* value: besides changes of the cell `K` currently
     /// resolves to, a later first override of `K` on this context or an ancestor, and a `clear`,
-    /// move it to the newly effective cell and notify it (Issue #138). `elwindui-codegen` uses
-    /// this to re-run a `#[environment(name)]` field's dependents; DSL author code never calls it
-    /// (`docs/specs/dsl_spec.md` §4).
+    /// move it to the newly effective cell and notify it (Issue #138). Exactly one registration is
+    /// eligible at a time: each cell holds a guard that delivers only while the subscription is
+    /// active *and* that cell is still the subscription's current one, so a notification snapshot
+    /// taken on a cell the subscription has since left — or taken before a cancellation — is a
+    /// no-op. `elwindui-codegen` uses this to re-run a `#[environment(name)]` field's dependents;
+    /// DSL author code never calls it (`docs/specs/dsl_spec.md` §4).
     #[doc(hidden)]
     pub fn subscribe<K: EnvironmentKey>(&self, listener: impl Fn() + 'static) -> Subscription {
+        type CellOf<K> = Rc<EnvironmentCell<<K as EnvironmentKey>::Value>>;
+        /// The cell a subscription currently listens to and its guard registered there.
+        struct Registration<V> {
+            cell: Rc<EnvironmentCell<V>>,
+            guard: Rc<dyn Fn()>,
+        }
         let type_id = TypeId::of::<K>();
         let listener: Rc<dyn Fn()> = Rc::new(listener);
-        let current: Rc<RefCell<Rc<EnvironmentCell<K::Value>>>> =
-            Rc::new(RefCell::new(self.state.resolve_cell::<K>()));
-        current
-            .borrow()
-            .listeners
-            .borrow_mut()
-            .push(listener.clone());
+        let active: Rc<Cell<bool>> = Rc::new(Cell::new(true));
+        let registration: Rc<RefCell<Option<Registration<K::Value>>>> = Rc::new(RefCell::new(None));
+
+        // A guard delivers only for its own cell while that cell is the current registration.
+        let make_guard = {
+            let listener = listener.clone();
+            let active = active.clone();
+            let weak_registration = Rc::downgrade(&registration);
+            move |cell: &CellOf<K>| -> Rc<dyn Fn()> {
+                let listener = listener.clone();
+                let active = active.clone();
+                let weak_registration = weak_registration.clone();
+                let weak_cell: Weak<EnvironmentCell<K::Value>> = Rc::downgrade(cell);
+                Rc::new(move || {
+                    if !active.get() {
+                        return;
+                    }
+                    let registration: Option<Rc<RefCell<Option<Registration<K::Value>>>>> =
+                        weak_registration.upgrade();
+                    let Some(registration) = registration else {
+                        return;
+                    };
+                    let current = registration.borrow().as_ref().is_some_and(|current| {
+                        Weak::ptr_eq(&Rc::downgrade(&current.cell), &weak_cell)
+                    });
+                    if current {
+                        listener();
+                    }
+                })
+            }
+        };
+        let make_guard: Rc<dyn Fn(&CellOf<K>) -> Rc<dyn Fn()>> = Rc::new(make_guard);
+
+        let initial: CellOf<K> = self.state.resolve_cell::<K>();
+        let initial_guard = make_guard(&initial);
+        initial.listeners.borrow_mut().push(initial_guard.clone());
+        *registration.borrow_mut() = Some(Registration {
+            cell: initial,
+            guard: initial_guard,
+        });
 
         // Re-resolution hook, registered on this context and every ancestor.
         let weak_state = Rc::downgrade(&self.state);
-        let weak_current = Rc::downgrade(&current);
+        let weak_registration = Rc::downgrade(&registration);
+        let hook_active = active.clone();
         let hook_listener = listener.clone();
+        let hook_make_guard = make_guard.clone();
         let hook: Rc<dyn Fn()> = Rc::new(move || {
+            if !hook_active.get() {
+                return;
+            }
             let upgraded_state: Option<Rc<EnvironmentState>> = weak_state.upgrade();
-            let upgraded_current: Option<Rc<RefCell<Rc<EnvironmentCell<K::Value>>>>> =
-                weak_current.upgrade();
-            let (Some(state), Some(current)) = (upgraded_state, upgraded_current) else {
+            let upgraded_registration: Option<Rc<RefCell<Option<Registration<K::Value>>>>> =
+                weak_registration.upgrade();
+            let (Some(state), Some(registration)) = (upgraded_state, upgraded_registration) else {
                 return;
             };
-            let resolved: Rc<EnvironmentCell<K::Value>> = state.resolve_cell::<K>();
-            let previous: Rc<EnvironmentCell<K::Value>> = {
-                let mut slot: std::cell::RefMut<'_, Rc<EnvironmentCell<K::Value>>> =
-                    current.borrow_mut();
-                if Rc::ptr_eq(&slot, &resolved) {
-                    return;
-                }
-                std::mem::replace(&mut *slot, resolved.clone())
-            };
-            if let Ok(mut listeners) = previous.listeners.try_borrow_mut() {
-                listeners.retain(|registered| !Rc::ptr_eq(registered, &hook_listener));
+            let resolved: CellOf<K> = state.resolve_cell::<K>();
+            let unchanged = registration
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(&current.cell, &resolved));
+            if unchanged {
+                return;
             }
-            resolved.listeners.borrow_mut().push(hook_listener.clone());
+            // Commit the new registration first: from here on only the new cell's guard delivers.
+            let guard = hook_make_guard(&resolved);
+            let previous: Option<Registration<K::Value>> =
+                registration.borrow_mut().replace(Registration {
+                    cell: resolved.clone(),
+                    guard: guard.clone(),
+                });
+            if let Some(previous) = previous {
+                if let Ok(mut listeners) = previous.cell.listeners.try_borrow_mut() {
+                    listeners.retain(|registered| !Rc::ptr_eq(registered, &previous.guard));
+                }
+            }
+            resolved.listeners.borrow_mut().push(guard);
             hook_listener();
         });
         let mut chain: Vec<Weak<EnvironmentState>> = Vec::new();
@@ -296,6 +351,8 @@ impl EnvironmentContext {
         }
 
         Subscription::new(move || {
+            // Invalidate before detaching: a snapshot already taken can no longer deliver.
+            active.set(false);
             for state in &chain {
                 let state: Option<Rc<EnvironmentState>> = state.upgrade();
                 if let Some(state) = state {
@@ -304,9 +361,11 @@ impl EnvironmentContext {
                     }
                 }
             }
-            let cell = current.borrow().clone();
-            if let Ok(mut listeners) = cell.listeners.try_borrow_mut() {
-                listeners.retain(|registered| !Rc::ptr_eq(registered, &listener));
+            let current: Option<Registration<K::Value>> = registration.borrow_mut().take();
+            if let Some(current) = current {
+                if let Ok(mut listeners) = current.cell.listeners.try_borrow_mut() {
+                    listeners.retain(|registered| !Rc::ptr_eq(registered, &current.guard));
+                }
             }
         })
     }
@@ -594,6 +653,63 @@ mod tests {
         assert!(scope.state.topology.borrow().is_empty());
         scope.set::<LocaleKey>("ja-JP");
         root.set::<LocaleKey>("fr-FR");
+        assert!(seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_subscriber_migrated_during_a_notification_is_not_notified_again_by_the_old_snapshot() {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let scope = root.derive();
+        // First root listener: on the next root update, override the key on `scope`.
+        let override_scope = scope.clone();
+        let overridden_once = Rc::new(Cell::new(false));
+        let _first = root.subscribe::<LocaleKey>(move || {
+            if !overridden_once.replace(true) {
+                override_scope.set::<LocaleKey>("ja-JP");
+            }
+        });
+        // Second listener, on `scope`, still inheriting the root cell.
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _second = recorder(&scope, &seen);
+
+        root.set::<LocaleKey>("fr-FR");
+        assert_eq!(
+            *seen.borrow(),
+            ["ja-JP"],
+            "exactly one callback for the transition; the root snapshot's old guard is stale"
+        );
+        root.set::<LocaleKey>("de-DE");
+        assert_eq!(
+            seen.borrow().len(),
+            1,
+            "the old root cell no longer reaches the scope"
+        );
+        scope.set::<LocaleKey>("it-IT");
+        assert_eq!(*seen.borrow(), ["ja-JP", "it-IT"]);
+        scope.clear::<LocaleKey>();
+        assert_eq!(*seen.borrow(), ["ja-JP", "it-IT", "de-DE"]);
+        root.set::<LocaleKey>("es-ES");
+        assert_eq!(*seen.borrow(), ["ja-JP", "it-IT", "de-DE", "es-ES"]);
+    }
+
+    #[test]
+    fn a_subscription_cancelled_during_a_notification_is_not_called_by_that_snapshot() {
+        let root = EnvironmentContext::root();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let victim: Rc<RefCell<Option<Subscription>>> = Rc::new(RefCell::new(None));
+        let cancel = victim.clone();
+        let _first = root.subscribe::<LocaleKey>(move || {
+            let taken = cancel.borrow_mut().take();
+            drop(taken);
+        });
+        *victim.borrow_mut() = Some(recorder(&root, &seen));
+        root.set::<LocaleKey>("fr-FR");
+        assert!(
+            seen.borrow().is_empty(),
+            "cancelled before its snapshotted call ran"
+        );
+        root.set::<LocaleKey>("de-DE");
         assert!(seen.borrow().is_empty());
     }
 }

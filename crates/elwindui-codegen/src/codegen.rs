@@ -11661,15 +11661,26 @@ fn lazy_branch_plan(
     } else {
         None
     };
-    let eligible = branch
-        .iter()
-        .all(|entry| matches!(entry, ChildEntry::Literal(element) if element.children.is_empty()));
+    // Issue #138: a binding receiver's isolated region (`lazy_in_scope`) may hold a receiver with
+    // a static subtree of child elements; the whole subtree is a lazily materialized unit.
+    fn static_subtree(element: &ElementNode) -> bool {
+        element.children.iter().all(|child| match child {
+            ChildEntry::Literal(child) => static_subtree(child),
+            _ => false,
+        })
+    }
+    let eligible = branch.iter().all(|entry| match entry {
+        ChildEntry::Literal(element) if element.children.is_empty() => true,
+        ChildEntry::Literal(element) => lazy_in_scope && static_subtree(element),
+        _ => false,
+    });
     if !eligible {
         return None;
     }
     let mut leaves = Vec::new();
+    let mut roots = Vec::new();
     for entry in branch {
-        plan_child_entry(
+        roots.push(plan_child_entry(
             entry,
             parent_type_path,
             ctx,
@@ -11678,21 +11689,63 @@ fn lazy_branch_plan(
             &mut leaves,
             lets,
             leaf_scope,
-        );
+        ));
     }
     // Rename every leaf's binding to be unique across every branch of every `if`/`match` region in
     // this view — see this function's own doc comment on why the fresh, branch-local `leaves`
-    // above can't be trusted to already be unique. Leaves have no `child_bindings`/`element_attr_
-    // bindings` of their own to keep in sync with the rename (the eligibility check above already
-    // guarantees each is childless), so renaming just the node's own `binding` field is sufficient.
-    for (index, leaf) in leaves.iter_mut().enumerate() {
-        leaf.binding = format_ident!("{unique_prefix}_{index}");
-    }
-    let bindings = leaves
+    // above can't be trusted to already be unique — and keep a subtree's parent→child references
+    // in sync with the rename.
+    let renamed: HashMap<syn::Ident, syn::Ident> = leaves
         .iter()
-        .map(|leaf| (leaf.binding.clone(), leaf.type_path.clone()))
+        .enumerate()
+        .map(|(index, leaf)| {
+            (
+                leaf.binding.clone(),
+                format_ident!("{unique_prefix}_{index}"),
+            )
+        })
+        .collect();
+    for leaf in leaves.iter_mut() {
+        leaf.binding = renamed[&leaf.binding].clone();
+        for (child, _) in leaf.child_bindings.iter_mut() {
+            if let Some(new) = renamed.get(child) {
+                *child = new.clone();
+            }
+        }
+        for (child, _) in leaf.element_attr_bindings.values_mut() {
+            if let Some(new) = renamed.get(child) {
+                *child = new.clone();
+            }
+        }
+    }
+    let bindings = roots
+        .into_iter()
+        .map(|(binding, ty)| (renamed.get(&binding).cloned().unwrap_or(binding), ty))
         .collect();
     Some((bindings, leaves))
+}
+
+/// Issue #138: every leaf of a lazily materialized subtree below `root` (its descendants, in the
+/// plan's children-before-parents order).
+fn lazy_subtree_descendants<'a>(
+    root: &PlannedNode,
+    leaves: &'a [PlannedNode],
+) -> Vec<&'a PlannedNode> {
+    let mut wanted: HashSet<String> = HashSet::new();
+    let mut stack: Vec<syn::Ident> = root.child_bindings.iter().map(|(b, _)| b.clone()).collect();
+    stack.extend(root.element_attr_bindings.values().map(|(b, _)| b.clone()));
+    while let Some(binding) = stack.pop() {
+        if wanted.insert(binding.to_string()) {
+            if let Some(node) = leaves.iter().find(|leaf| leaf.binding == binding) {
+                stack.extend(node.child_bindings.iter().map(|(b, _)| b.clone()));
+                stack.extend(node.element_attr_bindings.values().map(|(b, _)| b.clone()));
+            }
+        }
+    }
+    leaves
+        .iter()
+        .filter(|leaf| wanted.contains(&leaf.binding.to_string()))
+        .collect()
 }
 
 /// The `RefCell<Option<Rc<..>>>` struct field name backing one lazily-materialized branch leaf —
@@ -11715,6 +11768,7 @@ fn lazy_branch_cache_ident(binding: &syn::Ident) -> syn::Ident {
 /// factories address the corresponding lexical cache binding.
 fn emit_lazy_leaf_value(
     leaf: &PlannedNode,
+    leaves: &[PlannedNode],
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
@@ -11740,14 +11794,34 @@ fn emit_lazy_leaf_value(
             });
         }
     }
-    emit_construction(
-        leaf,
-        ctx,
-        from,
-        table,
-        &mut construct,
-        std::slice::from_ref(leaf),
-    );
+    // Issue #138: a receiver subtree builds its descendants first, each kept in its own cache so
+    // `emit_lazy_branch_resync` re-synchronizes it like any lazily materialized leaf.
+    let descendants = lazy_subtree_descendants(leaf, leaves);
+    for descendant in &descendants {
+        emit_construction(descendant, ctx, from, table, &mut construct, leaves);
+        let descendant_binding = &descendant.binding;
+        let descendant_cache_field = lazy_branch_cache_ident(descendant_binding);
+        let descendant_cache = if ctx.is_template_storage() {
+            quote! { #descendant_cache_field }
+        } else {
+            quote! { self.#descendant_cache_field }
+        };
+        let mut descendant_wiring = TokenStream::new();
+        emit_wiring_with_widget(
+            descendant,
+            ctx,
+            from,
+            table,
+            &mut descendant_wiring,
+            false,
+            Some(quote! { #descendant_binding.clone() }),
+        );
+        construct.extend(lazy_leaf_wiring(descendant_wiring, ctx));
+        construct.extend(quote! {
+            *#descendant_cache.borrow_mut() = Some(#descendant_binding.clone());
+        });
+    }
+    emit_construction(leaf, ctx, from, table, &mut construct, leaves);
     // A lazy branch leaf is intentionally absent from the shared `plan`, so the ordinary
     // post-construction wiring pass cannot see it.  Wire it at the same moment it is first
     // materialized, while `#binding` is still the freshly-created concrete widget.  The cache
@@ -11762,30 +11836,7 @@ fn emit_lazy_leaf_value(
         false,
         Some(quote! { #binding.clone() }),
     );
-    let wiring = if wiring.is_empty() {
-        TokenStream::new()
-    } else if ctx.is_template_storage() {
-        wiring
-    } else if ctx.uses_weak_wiring() {
-        // Issue #166: also valid when this Component is embedded as another one's `base`.
-        quote! {
-            if let Some(this) = self.__elwindui_self_handle() {
-                #wiring
-            }
-        }
-    } else {
-        let target = &ctx.target;
-        quote! {
-            if let Some(this) = self
-                .__self_weak
-                .borrow()
-                .upgrade()
-                .and_then(|__rc| __rc.downcast::<#target>().ok())
-            {
-                #wiring
-            }
-        }
-    };
+    let wiring = lazy_leaf_wiring(wiring, ctx);
     quote! {
         {
             let mut __elwindui_lazy_cache = #cache.borrow_mut();
@@ -11892,6 +11943,38 @@ fn collect_lazy_leaves(plan: &[PlannedNode]) -> Vec<(syn::Ident, &PlannedNode)> 
 /// — this leaf is lazily materialized) or the unchanged `self.#child.clone()` field read (not
 /// found — either this whole branch stayed eager, or `child` is a `ChildEntry::Ref` naming some
 /// other, always-eager `#[id(...)]`-bound `let` that this branch merely borrows).
+/// A lazily materialized leaf's wiring, run against the component's own handle.
+fn lazy_leaf_wiring(wiring: TokenStream, ctx: &ViewCtx) -> TokenStream {
+    if wiring.is_empty() {
+        TokenStream::new()
+    } else if ctx.is_template_storage() {
+        wiring
+    } else if ctx.uses_weak_wiring() {
+        // Issue #166: also valid when this Component is embedded as another one's `base`.
+        quote! {
+            if let Some(this) = self.__elwindui_self_handle() {
+                #wiring
+            }
+        }
+    } else {
+        let target = &ctx.target;
+        quote! {
+            if let Some(this) = self
+                .__self_weak
+                .borrow()
+                .upgrade()
+                .and_then(|__rc| __rc.downcast::<#target>().ok())
+            {
+                #wiring
+            }
+        }
+    }
+}
+
+fn leaves_of(lazy: Option<&[PlannedNode]>) -> &[PlannedNode] {
+    lazy.unwrap_or_default()
+}
+
 fn lazy_leaf_or_field_value(
     lazy: Option<&[PlannedNode]>,
     child: &syn::Ident,
@@ -11900,7 +11983,7 @@ fn lazy_leaf_or_field_value(
     table: &SymbolTable,
 ) -> TokenStream {
     match lazy.and_then(|leaves| leaves.iter().find(|n| &n.binding == child)) {
-        Some(leaf) => emit_lazy_leaf_value(leaf, ctx, from, table),
+        Some(leaf) => emit_lazy_leaf_value(leaf, leaves_of(lazy), ctx, from, table),
         None if ctx.is_template_storage() => quote! { #child.clone() },
         None => quote! {
             self.#child
@@ -20715,8 +20798,15 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
     // `__refresh_dynamic_regions`, where `__build_view`'s bare owner locals do not exist; the
     // subject is always reachable through `self` there.
     let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
+    // A lowered binding receiver (which inherits the receiver's type) builds its composed root in
+    // `construct()`, before `self` exists; its subject is read through the constructor's own
+    // `__view_owner` input there.
+    let in_hidden_receiver = ctx
+        .target
+        .to_string()
+        .starts_with(crate::BINDING_RECEIVER_PREFIX);
     let subject_mode = match mode {
-        EmitMode::Construction => &self_mode,
+        EmitMode::Construction if !in_hidden_receiver => &self_mode,
         other => other,
     };
     let subject = emit_expr(&info.subject, ctx, subject_mode);
@@ -21274,8 +21364,7 @@ fn isolate_binding_receivers(
                     let already_isolated = matches!(
                         arm.body.as_slice(),
                         [ChildEntry::Literal(node)]
-                            if node.children.is_empty()
-                                && inner.last().is_some_and(|(name, _, _)| {
+                            if inner.last().is_some_and(|(name, _, _)| {
                                     element_receives_binding_as_fixed_input(node, name, from, table)
                                 })
                     );
@@ -21310,8 +21399,7 @@ fn is_binding_receiver_region(
         return false;
     };
     matches!(binding_arm.body.as_slice(), [ChildEntry::Literal(node)]
-        if node.children.is_empty()
-            && element_receives_binding_as_fixed_input(node, &name, from, table))
+        if element_receives_binding_as_fixed_input(node, &name, from, table))
 }
 
 fn receiver_placeholder(receiver: &ElementNode) -> ElementNode {
@@ -21467,15 +21555,19 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
             let Some(binding) = arm_pattern_binding(&quote! { #pattern }.to_string()) else {
                 continue;
             };
-            for leaf in lazy.iter().flatten() {
+            let leaves: &[PlannedNode] = lazy.as_deref().unwrap_or_default();
+            for leaf in leaves {
                 if lowered_receiver_binding(&leaf.type_path) == Some(binding.as_str())
                     || leaf.attributes.iter().any(|attribute| {
                         view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
                     })
                 {
-                    out.entry(binding.clone())
-                        .or_default()
-                        .push(lazy_branch_cache_ident(&leaf.binding));
+                    let caches = out.entry(binding.clone()).or_default();
+                    caches.push(lazy_branch_cache_ident(&leaf.binding));
+                    // A rebuilt receiver drops its whole materialized subtree.
+                    for descendant in lazy_subtree_descendants(leaf, leaves) {
+                        caches.push(lazy_branch_cache_ident(&descendant.binding));
+                    }
                 }
             }
         }

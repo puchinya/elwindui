@@ -150,6 +150,15 @@ Making that possible required one addition beyond CI-3/CI-4/CI-6's mechanisms �
 
 Setting a value through `EnvironmentContext::set` notifies only the components that hold a live subscription to that specific key's cell — not every component under a context that shares an ancestor. This is deliberately finer-grained than `ThemeContext`'s single monotonically-increasing revision (see "Alternatives considered"); the two invalidation mechanisms are independent and Environment does not reuse or extend the Theme revision counter.
 
+**Effective-value subscriptions and `clear` (Issue #138).** A subscription follows the key's *effective* value on its context, not only the cell it first resolved to:
+
+- `EnvironmentContext::subscribe::<K>` registers its listener on the currently resolved cell through a **guard**. It also registers one **re-resolution hook** for `K` on its own context and on every ancestor (`EnvironmentState::topology`).
+- A context's first `set::<K>` (a new own cell) and a `clear::<K>` (its own cell removed) run that context's hooks for `K`. Each hook re-resolves its subscription's context. If the effective cell changed, it commits the new registration first (new cell, new guard), detaches the old guard, then notifies once.
+  - Subscriptions of descendants are reached because they registered on every ancestor.
+  - Siblings are unaffected, and so are descendants that override `K` themselves (their effective cell does not change).
+- A guard delivers only while the subscription is active **and** its cell is still the subscription's current one. A notification snapshot taken on a cell the subscription has left is therefore a no-op, and so is one taken before a cancellation. Cancellation clears the active flag before it detaches anything.
+- `set` on a context that already owns `K` still mutates that cell in place; this is the ordinary path.
+
 ### Backend interaction
 
 Environment resolution is entirely an `elwindui-core`/`elwindui-codegen` concern. It does not read from or write to backend state and does not depend on backend helper/host nodes in the Visual Tree (`theme_environment_spec.md` §2). Backends observe only the already-resolved values a component reads — the same way they already observe an ordinary `#[prop]` value — never `EnvironmentContext` itself.
@@ -157,6 +166,20 @@ Environment resolution is entirely an `elwindui-core`/`elwindui-codegen` concern
 ### Ownership and lifetime
 
 `EnvironmentContext` and its cells are `Rc`-owned and shared. No per-`Control` allocation happens beyond the cells an `EnvironmentScope` override (or a root default) actually creates. A component that declares no `#[environment(..)]` field subscribes to nothing and pays no cost beyond holding the cloned context handle (`theme_environment_spec.md`/spec §35–36 memory policy).
+
+A subscription (Issue #138) owns its registration (current cell and guard) and its hook. Contexts hold the hooks only in their `topology` lists, cells hold only guards, and hooks and guards reach the subscription and context weakly. Dropping the `Subscription` deactivates it, then removes its hook from every context on its chain and its guard from its current cell. A borrowed list (a notification in progress) is skipped safely because the guard is already inactive.
+
+Cost: subscribing is O(depth) hook registrations. A topology change (a first override or a clear) runs the hooks registered on that one context for that key, each an O(depth) resolution. An in-place value change costs exactly what it did before.
+
+### Alternative: per-context effective-slot relays (approved design; not implemented)
+
+The design approved on Issue #138 described a per-context, per-key **effective slot**: a slot relays the context's own cell or its parent's slot, descendant slots chain to parent slots, and subscribers attach to their context's slot. The implementation uses the per-subscription hooks above instead. The two differ as follows:
+
+- **Ownership:** relays would be shared objects owned by contexts, lazily created per (context, key) and kept alive by their subscribers and child slots. Hooks are owned by each subscription, and contexts hold only removable references.
+- **Complexity:** a relay chain is O(depth) once per (context, key) and O(1) per extra subscriber. Hooks are O(depth) per subscriber. A topology change is proportional to the affected relays or hooks in either model.
+- **Stale delivery:** both models need the same liveness and current-cell guard on the relay or listener. The guard, not the topology structure, is what rules out stale notifications.
+
+The hook model was chosen because it adds no new long-lived objects to contexts and keeps release purely subscription-driven. If subscriber counts on deep chains become a measured cost, the relay model can replace the hooks without changing the public API or the delivery semantics.
 
 ### Test strategy
 

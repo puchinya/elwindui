@@ -144,9 +144,19 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   subject and pattern, so the receiver is a lazily materialized leaf of its own. The binding's rebind
   drops that leaf's cache on an identity change and the region refresh rebuilds it (unmounting the
   old one); enclosing layouts and siblings keep their identity.
-  - A receiver with child elements is first moved, with its subtree, into a hidden Component
-    (`lib.rs::lower_binding_receivers_with_children`, the deferred-view lowering) whose implicit
-    owner carries the bindings in scope; the remaining element is childless.
+  - A receiver with a static subtree of child elements is materialized in place as one lazy unit
+    (`lazy_branch_plan` with `lazy_in_scope`): the receiver itself is the element its parent holds,
+    so layout attributes, attached properties (`Grid::row`/`Grid::column`), modifiers and the
+    content destination keep their meaning. Every descendant gets its own lazy cache, so it is
+    re-synchronized like any lazy leaf, and the whole subtree's caches are dropped on rebuild.
+  - Only a receiver whose own subtree contains dynamic regions or `let` references is moved into a
+    hidden Component (`lib.rs::lower_binding_receivers_with_children`, the deferred-view lowering)
+    whose implicit owner carries the bindings in scope. Its attached properties and modifiers stay
+    on the element the parent holds, so its cell/placement is preserved, but that element is the
+    hidden wrapper.
+  - Only genuine fixed inputs (`#[bindable]`/`#[param]` of a type known here) make an element a
+    receiver; an ordinary mutable `#[prop]` fed by a binding is updated in place. For a type not
+    known here, passing the bound value itself counts.
   - Inside an `EnvironmentScope` the receiver region stays lazy (`lazy_branch_plan`'s
     `lazy_in_scope`); the leaf restores the scope's retained `EnvironmentContext` before mounting.
   - Under a single-content parent the region's other arm holds a UI-less placeholder.

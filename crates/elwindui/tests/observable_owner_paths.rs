@@ -1669,3 +1669,218 @@ fn every_receiver_shape_is_rebuilt_inside_a_control_template() {
     );
     host.unmount();
 }
+
+// --- parent-facing semantics of a rebuilt receiver -------------------------------------------------
+
+use elwindui::core::layout::GridLength;
+
+/// The Grid children that are a `T`, with their `Grid::row`/`Grid::column` attached values.
+fn grid_children_of<T: 'static>(grid: &dyn elwindui::core::ui::UIElementExt) -> Vec<(i32, i32)> {
+    use elwindui::core::ui::UIElementExt as _;
+    grid.visual_children()
+        .iter()
+        .filter(|child| child.as_any().downcast_ref::<T>().is_some())
+        .map(|child| {
+            let element = child.as_ui_element();
+            (
+                element.get_attached("Grid", "row", 0i32),
+                element.get_attached("Grid", "column", 0i32),
+            )
+        })
+        .collect()
+}
+
+fn grid_child<T: 'static>(
+    grid: &dyn elwindui::core::ui::UIElementExt,
+) -> Option<Rc<dyn elwindui::core::ui::UIElementExt>> {
+    grid.visual_children()
+        .into_iter()
+        .find(|child| child.as_any().downcast_ref::<T>().is_some())
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathGridReceiverView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        #[id("grid")]
+        let grid = Grid {
+            rows: [GridLength::Star(1.0), GridLength::Star(1.0)],
+            columns: [GridLength::Star(1.0), GridLength::Star(1.0)],
+
+            OwnerPathToolBar { Grid::row: 0, Grid::column: 0 }
+            if let Some(doc) = shell.selected {
+                OwnerPathFrame {
+                    doc: doc,
+                    Grid::row: 1,
+                    Grid::column: 1,
+                    OwnerPathRebuildCounter {}
+                    OwnerPathProbe { slot: 170, value: doc.title }
+                }
+            }
+        };
+
+        VerticalLayout { grid }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathGridReceiverView {}
+
+#[test]
+fn a_rebuilt_receiver_with_children_stays_the_direct_grid_child_in_its_cell() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathGridReceiverView(shell: Rc::clone(&shell)));
+    let grid = view.grid();
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(
+        grid_children_of::<OwnerPathFrame>(&*grid),
+        [(1, 1)],
+        "the receiver itself is the Grid child and carries its attached cell"
+    );
+    let toolbar = grid_child::<OwnerPathToolBar>(&*grid).expect("toolbar");
+    let before = grid_child::<OwnerPathFrame>(&*grid).expect("receiver");
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    let after = grid_child::<OwnerPathFrame>(&*grid).expect("rebuilt receiver");
+    assert!(!Rc::ptr_eq(&before, &after), "the receiver was rebuilt");
+    assert_eq!(
+        grid_children_of::<OwnerPathFrame>(&*grid),
+        [(1, 1)],
+        "still in row 1, column 1"
+    );
+    assert!(
+        Rc::ptr_eq(
+            &toolbar,
+            &grid_child::<OwnerPathToolBar>(&*grid).expect("toolbar")
+        ),
+        "the sibling keeps its identity"
+    );
+    assert_eq!(probe_value(170), "b");
+    drop(view);
+}
+
+#[elwindui::component(inherits ContentControl)]
+struct OwnerPathTemplatedGridReceiverHost {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    template: template_view!(|templated_parent: Self| {
+        Grid {
+            rows: [GridLength::Star(1.0), GridLength::Star(1.0)],
+            columns: [GridLength::Star(1.0), GridLength::Star(1.0)],
+
+            OwnerPathToolBar { Grid::row: 0, Grid::column: 0 }
+            if let Some(doc) = shell.selected {
+                OwnerPathFrame {
+                    doc: doc,
+                    Grid::row: 1,
+                    Grid::column: 1,
+                    OwnerPathProbe { slot: 171, value: doc.title }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnerPathTemplatedGridReceiverHost {}
+
+#[test]
+fn a_rebuilt_receiver_keeps_its_grid_cell_inside_a_control_template() {
+    let shell = OwnerPathShell::new();
+    let host = elwindui::new!(OwnerPathTemplatedGridReceiverHost(shell: Rc::clone(&shell)));
+    assert!(elwindui::core::ui::UIElementExt::apply_template(&*host));
+    let grid = elwindui::core::ui::UIElementExt::visual_children(&*host)
+        .into_iter()
+        .find(|child| {
+            child
+                .as_any()
+                .downcast_ref::<elwindui::ui::Grid>()
+                .is_some()
+        })
+        .expect("the template root is the Grid");
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(grid_children_of::<OwnerPathFrame>(&*grid), [(1, 1)]);
+    let before = grid_child::<OwnerPathFrame>(&*grid).expect("receiver");
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    let after = grid_child::<OwnerPathFrame>(&*grid).expect("rebuilt receiver");
+    assert!(!Rc::ptr_eq(&before, &after));
+    assert_eq!(grid_children_of::<OwnerPathFrame>(&*grid), [(1, 1)]);
+    assert_eq!(probe_value(171), "b");
+    host.unmount();
+}
+
+// --- an ordinary mutable prop is not a fixed input ------------------------------------------------
+
+thread_local! {
+    static PROP_RECEIVER_MOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathPropReceiver {
+    #[prop(default = OwnerPathDocument::new())]
+    doc: Rc<OwnerPathDocument>,
+
+    body: view! {
+        on_mount {
+            PROP_RECEIVER_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        TextBlock { text: "prop receiver" }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathPropReceiver {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathPropReceiverView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        #[id("receiver")]
+        let receiver = OwnerPathPropReceiver { doc: doc };
+
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                VerticalLayout { receiver }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathPropReceiverView {}
+
+#[test]
+fn a_binding_passed_to_an_ordinary_mutable_prop_updates_it_without_rebuilding() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathPropReceiverView(shell: Rc::clone(&shell)));
+    let receiver = view.receiver();
+    let mounts = || PROP_RECEIVER_MOUNTS.with(Cell::get);
+    let a = OwnerPathDocument::new();
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert!(Rc::ptr_eq(&receiver.doc(), &a));
+    let b = OwnerPathDocument::new();
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert!(
+        Rc::ptr_eq(&receiver.doc(), &b),
+        "the prop follows the binding"
+    );
+    assert!(
+        Rc::ptr_eq(&receiver, &view.receiver()),
+        "the element is not rebuilt"
+    );
+    assert_eq!(mounts(), 1);
+    drop(view);
+}

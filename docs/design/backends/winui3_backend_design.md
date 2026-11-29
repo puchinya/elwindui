@@ -100,6 +100,8 @@ Win2D handles retained primitive replay for paths, images, gradients, brushes, c
 
 Native XAML children and Win2D/Composition islands are reconciled from the same active visual tree. A non-selected hosted subtree keeps UI/native control state but releases render resources.
 
+A render group's `clip_to_bounds` clip brackets the group's own commands and all of its descendants while the render tree is flattened ([#350](https://github.com/puchinya/elwindui/issues/350)). Composition nodes are clipped exactly through the island clip stack, together with command-level clips. A projected `Text`/`NativeControl` child cannot join a clipped island, so it is clipped to the axis-aligned intersection of the active clips (a rounded or path clip contributes its bounding box), mapped into the element's local space through its render transform. A partly visible child gets a rectangular clip on its handout visual. A fully clipped child gets an empty clip and loses hit testing and tab stop. It is never collapsed or detached: native measurement uses XAML `Measure()`, which a collapsed element answers with zero, and Canvas child structure stays owned by `set_tree`.
+
 When a Composition node recreates its visual (for example, a vector image whose
 destination changes), the island reconnects its child visuals even if stable node
 IDs and their order are unchanged. The attached visual must match the retained

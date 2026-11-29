@@ -116,6 +116,13 @@ pub(crate) struct CustomTabStripPresenter {
     // or drag, and reserves its width before the headers share the rest (Issue #334).
     #[prop(default = false)]
     show_add_button: bool,
+    // Accessible name of the add button (the owning CustomTabView's `add_button_label`).
+    #[prop(default = String::from("Add tab"))]
+    add_button_label: String,
+    // The CustomTabView the add button is exposed under: its logical parent, so accessibility
+    // traversal treats it as public content of that control rather than private template chrome.
+    #[state(default = None)]
+    semantic_owner: Option<std::rc::Weak<dyn UIElementExt>>,
     #[state(default = None)]
     add_button: Option<Rc<CustomTabCloseButton>>,
     #[state(default = None)]
@@ -136,7 +143,7 @@ pub(crate) struct CustomTabStripPresenter {
         on_mount {
             this.reconcile_items();
         }
-        on_update(items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button) {
+        on_update(items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label) {
             this.sync_property_update();
             this.sync_add_button();
         }
@@ -154,6 +161,52 @@ impl CustomTabStripPresenter {
             if let Some(button) = self.add_button() {
                 button.set_connected_chrome(connected);
             }
+            if self.show_add_button() {
+                // The reserved add-button width depends on the chrome.
+                self.invalidate_measure();
+            }
+        }
+    }
+
+    /// Sets the control the add button is exposed under (see `semantic_owner`).
+    pub(crate) fn set_add_button_semantic_owner(&self, owner: std::rc::Weak<dyn UIElementExt>) {
+        self.set_semantic_owner(Some(owner));
+        if let Some(button) = self.add_button() {
+            self.expose_add_button(&button);
+        }
+    }
+
+    /// Requests one add, as a pointer click or an accessibility Activate does.
+    fn request_add(&self) {
+        if let Some(callback) = self.add_callback() {
+            callback();
+        }
+    }
+
+    /// Accessibility of the add button: a Button named by `add_button_label` that advertises
+    /// Activate, logically owned by the CustomTabView so it is not suppressed as template chrome.
+    fn expose_add_button(&self, button: &Rc<CustomTabCloseButton>) {
+        use super::core::accessibility::{
+            AccessibilityActionKind, AccessibilityRole, AccessibilitySemantics,
+        };
+        let label = self.add_button_label();
+        let current = button.intrinsic_accessibility_semantics();
+        if current.as_ref().and_then(|s| s.label.as_deref()) != Some(label.as_str()) {
+            let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Button);
+            semantics.label = Some(label);
+            semantics.actions = vec![AccessibilityActionKind::Activate];
+            button.set_intrinsic_accessibility_semantics(semantics);
+        }
+        let owner = self.semantic_owner();
+        let base = button.as_ui_element();
+        let same_owner = match (base.parent.borrow().as_ref(), owner.as_ref()) {
+            (Some(current), Some(owner)) => current.ptr_eq(owner),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_owner {
+            *base.parent.borrow_mut() = owner;
+            button.request_accessibility_update();
         }
     }
 
@@ -196,16 +249,25 @@ impl CustomTabStripPresenter {
                 let weak_self = super::weak_self_from_visual_owner::<Self>(self);
                 button.set_on_close(Some(Rc::new(move || {
                     let presenter: Option<Rc<CustomTabStripPresenter>> = weak_self.upgrade();
-                    if let Some(callback) = presenter.and_then(|presenter| presenter.add_callback())
-                    {
-                        callback();
+                    if let Some(presenter) = presenter {
+                        presenter.request_add();
                     }
                 })));
+                let weak_self = super::weak_self_from_visual_owner::<Self>(self);
+                button.set_on_accessibility_action(Box::new(move |action| {
+                    if action == super::core::accessibility::AccessibilityAction::Activate {
+                        let presenter: Option<Rc<CustomTabStripPresenter>> = weak_self.upgrade();
+                        if let Some(presenter) = presenter {
+                            presenter.request_add();
+                        }
+                    }
+                }));
                 self.set_add_button(Some(button.clone()));
                 button
             }
             None => return,
         };
+        self.expose_add_button(&button);
         let visual: Rc<dyn UIElementExt> = button;
         let children = LayoutExt::children(self);
         let current = children.to_vec();
@@ -221,7 +283,8 @@ impl CustomTabStripPresenter {
         } else if present {
             children.remove(&visual);
         }
-        self.invalidate_measure();
+        // Adding or removing the child already invalidates measure. Unchanged structure (a
+        // selection-only update, an equal assignment) leaves the measured strip valid.
     }
 
     fn effective_max_width(&self, available: f32, count: usize) -> f32 {
@@ -674,6 +737,45 @@ mod tests {
         let mut fitting = vec![70.0, 50.0];
         CustomTabStripPresenter::fit_compact_widths(&mut fitting, 188.0);
         assert_eq!(fitting, vec![70.0, 50.0]);
+    }
+
+    /// Issue #334 review: with the add button shown, a selection-only update or an equal
+    /// re-sync leaves the measured strip valid; only a real show/hide changes it.
+    #[test]
+    fn unchanged_add_button_does_not_invalidate_the_strip_measure() {
+        let presenter = CustomTabStripPresenter::new();
+        let items = vec![CustomTabViewItem::new_item(), CustomTabViewItem::new_item()];
+        presenter.set_items(items);
+        presenter.reconcile_items();
+        presenter.set_show_add_button(true);
+        presenter.sync_add_button();
+        let available = Size {
+            width: 640.0,
+            height: TAB_STRIP_HEIGHT,
+        };
+        presenter.measure(available);
+        assert!(presenter.measured_size().is_some());
+
+        presenter.sync_add_button();
+        presenter.set_show_add_button(true);
+        assert!(
+            presenter.measured_size().is_some(),
+            "an unchanged add button keeps the measured strip"
+        );
+        presenter.set_selected_index(1);
+        presenter.sync_property_update();
+        presenter.sync_add_button();
+        assert!(
+            presenter.measured_size().is_some(),
+            "a selection-only update keeps the measured strip"
+        );
+
+        presenter.set_show_add_button(false);
+        presenter.sync_add_button();
+        assert!(
+            presenter.measured_size().is_none(),
+            "hiding the add button invalidates the strip"
+        );
     }
 
     #[test]

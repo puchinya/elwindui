@@ -357,6 +357,7 @@ application control と同じ `#[component]` authoring で提供され、標準�
 | `tab_strip_position` | `TabStripPosition` | OneWay | `Top` / `Bottom`、既定値 `Top` |
 | `close_button_presentation` | `CloseButtonPresentation` | OneWay | `Always` / `OnPointerOver` / `Never`、既定値 `Always` |
 | `show_add_button` | `bool` | OneWay | 最後のタブの後に追加ボタンを表示するか。既定値 `false` |
+| `add_button_label` | `String` | OneWay | 追加ボタンのアクセシビリティ名。既定値 `"Add tab"`。アプリが翻訳済みの文字列を渡す |
 | `on_add_request` | `fn()` | — | 追加ボタンの操作で 1 回通知する。子リスト・選択は変更しない |
 | `on_close_request` | `fn(usize)` | — | closable な項目のクローズ要求を index で通知する。項目は削除しない |
 

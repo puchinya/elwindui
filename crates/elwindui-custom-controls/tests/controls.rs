@@ -3328,3 +3328,56 @@ fn rejected_close_request_keeps_the_item() {
     assert_eq!(*requests.borrow(), [1]);
     assert_eq!(view.children().len(), 2);
 }
+
+fn find_button(
+    nodes: &[elwindui_custom_controls::core::accessibility::AccessibilitySnapshotNode],
+    label: &str,
+) -> Option<elwindui_custom_controls::core::accessibility::AccessibilityId> {
+    use elwindui_custom_controls::core::accessibility::AccessibilityRole;
+    nodes.iter().find_map(|node| {
+        (node.semantics.role == AccessibilityRole::Button
+            && node.semantics.label.as_deref() == Some(label))
+        .then_some(node.id)
+        .or_else(|| find_button(&node.children, label))
+    })
+}
+
+/// Issue #334 review: the shown add button is an accessible Button named by `add_button_label`
+/// that advertises Activate; one Activate requests one add without touching tabs or selection,
+/// and the hidden button is not exposed.
+#[test]
+fn add_button_is_an_accessible_button_only_while_shown() {
+    use elwindui_custom_controls::core::accessibility::{
+        AccessibilityAction, AccessibilityActionKind, AccessibilityRuntime,
+    };
+    let (view, adds, selections) = add_view(2);
+    view.set_add_button_label("タブを追加".to_string());
+    view.set_show_add_button(true);
+    view.set_selected_index(1);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let size = Size {
+        width: 600.0,
+        height: 120.0,
+    };
+    layout_root(&root, size);
+    let runtime = AccessibilityRuntime::new();
+    let snapshot = runtime.rebuild(&root);
+    let id = find_button(&snapshot.roots, "タブを追加").expect("the add button is exposed");
+    let button = view.add_button().expect("shown");
+    let semantics = button.accessibility_semantics().expect("semantics");
+    assert_eq!(semantics.actions, [AccessibilityActionKind::Activate]);
+
+    assert!(runtime.dispatch_action(id, AccessibilityAction::Activate));
+    assert_eq!(*adds.borrow(), 1, "one Activate requests one add");
+    assert_eq!(view.children().len(), 2);
+    assert_eq!(view.selected_index(), 1);
+    assert!(selections.borrow().is_empty());
+
+    view.set_show_add_button(false);
+    layout_root(&root, size);
+    let snapshot = runtime.rebuild(&root);
+    assert!(
+        find_button(&snapshot.roots, "タブを追加").is_none(),
+        "the hidden add button is not exposed"
+    );
+}

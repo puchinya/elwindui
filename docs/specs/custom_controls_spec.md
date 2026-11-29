@@ -41,7 +41,9 @@ are not exposed as writable construction properties.
 - `tab_strip_position: TabStripPosition`, default `Top`;
 - `compact: bool`, default `false`;
 - `close_button_presentation: CloseButtonPresentation`, default `Always`;
-- `show_add_button: bool`, default `false`.
+- `show_add_button: bool`, default `false`;
+- `add_button_label: String`, default `"Add tab"`: the add button's accessible name. The
+  library has no translations of its own, so applications pass localized text.
 
 Its declarative request callbacks are `on_add_request: fn()` and
 `on_close_request: fn(usize)`. The programmatic equivalents are
@@ -78,6 +80,12 @@ and the same hover/pressed backgrounds as the close button. Its width and gap
 are reserved before the remaining strip width is distributed among the headers;
 when hidden it reserves nothing. It is shown with zero items. A Bottom view with
 exactly one item keeps its strip when the add button is shown.
+
+While shown, the add button is exposed to accessibility as a Button named by
+`add_button_label` that advertises Activate, as public content of the
+`CustomTabView` rather than private template chrome; one Activate emits one
+`on_add_request` with the same no-implicit-change rule. A hidden add button is
+not exposed.
 
 Tab drag callbacks use `TabDragStartedEventArgs`, `TabDragMovedEventArgs`, and
 `TabDragCompletedEventArgs`. Each carries the current child index, root-relative

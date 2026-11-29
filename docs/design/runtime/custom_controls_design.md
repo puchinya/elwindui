@@ -110,7 +110,11 @@ The add button (Issue #334) is a private `CustomTabCloseButton` with the `Add` c
 strip presenter keeps as its last visual child exactly while `show_add_button` is true. It is not a
 tab: the presenter's item list, the content presenter, selection, drag and insertion positions never
 include it. Measure and Arrange subtract its gap and slot width from the strip before the headers
-share the rest, then place it after the last header's logical edge. A click forwards through the
+share the rest, then place it after the last header's logical edge. Its logical parent is the
+owning `CustomTabView`, so template accessibility traversal exposes it (a Button named by
+`add_button_label`, Activate forwarding to the same request) while it is a visual child; a
+hidden button is not a visual child and is not exposed. Unchanged add-button state never
+invalidates the strip's measure. A click forwards through the
 presenter to `CustomTabView`'s add callback, which only notifies. The `on_add_request` and
 `on_close_request` event fields are exported in the component's class shape (no generated storage),
 so `view!` callers in other crates wire them to `set_on_add_request`/`set_on_close_request`.

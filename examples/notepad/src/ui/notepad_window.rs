@@ -80,6 +80,7 @@ struct NotepadWindow {
             elwindui_custom_controls::CustomTabView {
                 Grid::row: 1
                 show_add_button: true
+                add_button_label: t!("notepad-add-tab")
                 for doc in vm.documents {
                     elwindui_custom_controls::CustomTabViewItem {
                         header: doc.file_name

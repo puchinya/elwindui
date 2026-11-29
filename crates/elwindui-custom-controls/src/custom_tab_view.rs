@@ -282,6 +282,10 @@ pub struct CustomTabView {
     // Shows the add button after the last tab header (default hidden, Issue #334).
     #[prop(default = false)]
     show_add_button: bool,
+    // Accessible name of the add button. A library has no translations of its own, so the
+    // application passes its localized text (`t!(..)`); the default is English.
+    #[prop(default = String::from("Add tab"))]
+    add_button_label: String,
     // Add-button request. Advisory: the control never changes its list or selection.
     on_add_request: fn(),
     // Close request for a closable item, by index. Advisory: the item is never removed here.
@@ -349,7 +353,7 @@ pub struct CustomTabView {
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
-        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, palette_foreground) {
+        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
             this.sync_palette();
             this.reconcile_children();
         }
@@ -384,6 +388,7 @@ pub struct CustomTabView {
                 compact: compact
                 close_button_presentation: close_button_presentation
                 show_add_button: show_add_button
+                add_button_label: add_button_label
                 Grid::column: 1
             }
         };
@@ -911,6 +916,8 @@ impl CustomTabView {
         let strip_presenter: Option<Rc<CustomTabStripPresenter>> =
             strip.as_ref().and_then(|presenter| presenter.upgrade());
         if let Some(presenter) = strip_presenter {
+            let owner: std::rc::Weak<dyn UIElementExt> = self.weak_self();
+            presenter.set_add_button_semantic_owner(owner);
             let weak_view: std::rc::Weak<CustomTabView> = self.weak_self();
             presenter.set_on_add(Some(Rc::new(move || {
                 let view: Option<Rc<CustomTabView>> = weak_view.upgrade();

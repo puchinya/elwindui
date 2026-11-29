@@ -9,3 +9,4 @@ notepad-status-chars = { $count ->
     [one] {$count} character
    *[other] {$count} characters
 }
+notepad-add-tab = New document

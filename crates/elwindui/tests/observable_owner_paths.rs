@@ -20,6 +20,9 @@ mod owner_path_store {
 
         #[observable(default = 0i32)]
         unrelated: i32,
+
+        #[observable(default = 0.0f32)]
+        volume: f32,
     }
 }
 
@@ -801,4 +804,509 @@ fn rebinding_rebuilds_only_the_fixed_input_receiver_and_keeps_its_siblings() {
         "switching the arm away and back re-materializes only what was dropped"
     );
     drop(view);
+}
+
+// --- nested fixed-input receivers ------------------------------------------------------------------
+
+thread_local! {
+    static NESTED_TOOLBAR_MOUNTS: Cell<u32> = const { Cell::new(0) };
+    static NESTED_EDITOR_MOUNTS: Cell<u32> = const { Cell::new(0) };
+    static NESTED_EDITOR_UNMOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathToolBar {
+    body: view! {
+        on_mount {
+            NESTED_TOOLBAR_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        TextBlock { text: "toolbar" }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathToolBar {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathDocumentEditor {
+    #[bindable]
+    document: Rc<OwnerPathDocument>,
+
+    body: view! {
+        on_mount {
+            NESTED_EDITOR_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        on_unmount {
+            NESTED_EDITOR_UNMOUNTS.with(|unmounts| unmounts.set(unmounts.get() + 1));
+        }
+        OwnerPathProbe { slot: 90, value: document.title }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathDocumentEditor {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathNestedReceiverView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                VerticalLayout {
+                    OwnerPathToolBar {}
+                    OwnerPathDocumentEditor { document: doc }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathNestedReceiverView {}
+
+#[test]
+fn a_nested_fixed_input_receiver_is_rebuilt_while_its_layout_and_siblings_stay() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathNestedReceiverView(shell: Rc::clone(&shell)));
+    let toolbars = || NESTED_TOOLBAR_MOUNTS.with(Cell::get);
+    let editors = || NESTED_EDITOR_MOUNTS.with(Cell::get);
+    let unmounted = || NESTED_EDITOR_UNMOUNTS.with(Cell::get);
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!((toolbars(), editors(), unmounted()), (1, 1, 0));
+    assert_eq!(probe_value(90), "a");
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(
+        (toolbars(), editors(), unmounted()),
+        (1, 2, 1),
+        "only the nested receiver is rebuilt; the old one is unmounted, the toolbar kept"
+    );
+    assert_eq!(
+        probe_value(90),
+        "b",
+        "the new receiver is initialized from the new binding"
+    );
+
+    let before = probe_updates(90);
+    a.set_title("stale".to_string());
+    assert_eq!(
+        probe_updates(90),
+        before,
+        "the old receiver no longer observes the old owner"
+    );
+    b.set_title("b, edited".to_string());
+    assert_eq!(probe_value(90), "b, edited");
+
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(editors(), 2, "the same Rc does not rebuild");
+    drop(view);
+}
+
+// --- TwoWay at runtime -----------------------------------------------------------------------------
+//
+// A Core `Slider` driven through accessibility (`SetValue`) runs the very widget→model callback
+// codegen installed for `<=>`, without a native host; `Button` `Activate` dispatches `on_click`.
+
+#[elwindui::viewmodel]
+mod owner_path_level {
+    pub struct OwnerPathLevel {
+        #[observable(default = 0.0f32)]
+        level: f32,
+    }
+}
+
+#[elwindui::viewmodel]
+mod owner_path_levels {
+    pub struct OwnerPathLevels {
+        #[observable(default = OwnerPathLevel::new())]
+        current: std::rc::Rc<OwnerPathLevel>,
+
+        #[observable(default = None)]
+        selected: Option<std::rc::Rc<OwnerPathLevel>>,
+    }
+}
+
+#[elwindui::environment_key(
+    name = owner_path_level_key,
+    value = std::rc::Rc<OwnerPathLevel>,
+    default = OwnerPathLevel::new()
+)]
+pub struct OwnerPathLevelKey;
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathTwoWayView {
+    #[bindable]
+    levels: Rc<OwnerPathLevels>,
+    #[environment(owner_path_level_key)]
+    injected: Rc<OwnerPathLevel>,
+
+    body: view! {
+        #[id("store_slider")]
+        let store_slider = Slider { min: 0.0, max: 100.0, value <=> OwnerPathStore::instance().volume };
+        #[id("env_slider")]
+        let env_slider = Slider { min: 0.0, max: 100.0, value <=> injected.level };
+        #[id("nested_slider")]
+        let nested_slider = Slider { min: 0.0, max: 100.0, value <=> levels.current.level };
+        #[id("bound_slider")]
+        let bound_slider = Slider { min: 0.0, max: 100.0, value <=> chosen.level };
+        #[id("bump")]
+        let bump = Button { text: "bump", on_click: || chosen.set_level(99.0) };
+        #[id("store_probe")]
+        let store_probe = OwnerPathProbe { slot: 101, value: format!("{}", OwnerPathStore::instance().volume) };
+
+        VerticalLayout {
+            store_slider
+            env_slider
+            nested_slider
+            store_probe
+            if let Some(chosen) = levels.selected {
+                VerticalLayout { bound_slider bump }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathTwoWayView {}
+
+fn user_sets(slider: &Rc<elwindui::ui::Slider>, value: f32) {
+    use elwindui::core::accessibility::AccessibilityAction;
+    assert!(
+        elwindui::core::ui::UIElementExt::perform_accessibility_action(
+            &**slider,
+            AccessibilityAction::SetValue(value as f64)
+        )
+    );
+}
+
+/// The slider's displayed value, read through its public accessibility semantics.
+fn shown(slider: &Rc<elwindui::ui::Slider>) -> f32 {
+    elwindui::core::ui::UIElementExt::intrinsic_accessibility_semantics(&**slider)
+        .and_then(|semantics| semantics.state.value_range)
+        .expect("a slider publishes its value range")
+        .value as f32
+}
+
+#[test]
+fn two_way_writes_reach_only_the_current_owner_on_every_root() {
+    let environment = elwindui::core::environment::application_environment();
+    let env_a = OwnerPathLevel::new();
+    environment.set::<OwnerPathLevelKey>(Rc::clone(&env_a));
+    let levels = OwnerPathLevels::new();
+    let nested_a = levels.current();
+    let view = elwindui::new!(OwnerPathTwoWayView(levels: Rc::clone(&levels)));
+
+    // Store: a user write reaches the store, and the model→widget echo re-evaluates the probe once.
+    let store = OwnerPathStore::instance();
+    let before = probe_updates(101);
+    user_sets(&view.store_slider(), 10.0);
+    assert_eq!(store.volume(), 10.0);
+    assert_eq!(
+        probe_updates(101),
+        before + 1,
+        "one setter notification, no extra resync"
+    );
+    store.set_volume(20.0);
+    assert_eq!(shown(&view.store_slider()), 20.0);
+
+    // Environment: writes reach A, then B after the effective value is replaced; A goes stale.
+    user_sets(&view.env_slider(), 11.0);
+    assert_eq!(env_a.level(), 11.0);
+    let env_b = OwnerPathLevel::new();
+    env_b.set_level(40.0);
+    environment.set::<OwnerPathLevelKey>(Rc::clone(&env_b));
+    assert_eq!(
+        shown(&view.env_slider()),
+        40.0,
+        "the replacement is displayed"
+    );
+    user_sets(&view.env_slider(), 12.0);
+    assert_eq!(
+        (env_a.level(), env_b.level()),
+        (11.0, 12.0),
+        "only B is written"
+    );
+    env_a.set_level(77.0);
+    assert_eq!(
+        shown(&view.env_slider()),
+        12.0,
+        "stale A does not reach the widget"
+    );
+
+    // Nested owner.
+    user_sets(&view.nested_slider(), 13.0);
+    assert_eq!(nested_a.level(), 13.0);
+    let nested_b = OwnerPathLevel::new();
+    nested_b.set_level(50.0);
+    levels.set_current(Rc::clone(&nested_b));
+    assert_eq!(shown(&view.nested_slider()), 50.0);
+    user_sets(&view.nested_slider(), 14.0);
+    assert_eq!((nested_a.level(), nested_b.level()), (13.0, 14.0));
+    nested_a.set_level(88.0);
+    assert_eq!(shown(&view.nested_slider()), 14.0);
+
+    // Arm binding, including a closure dispatched after rebinding.
+    let bound_a = OwnerPathLevel::new();
+    levels.set_selected(Some(Rc::clone(&bound_a)));
+    user_sets(&view.bound_slider(), 15.0);
+    assert_eq!(bound_a.level(), 15.0);
+    let bound_b = OwnerPathLevel::new();
+    bound_b.set_level(60.0);
+    levels.set_selected(Some(Rc::clone(&bound_b)));
+    assert_eq!(shown(&view.bound_slider()), 60.0);
+    user_sets(&view.bound_slider(), 16.0);
+    assert_eq!((bound_a.level(), bound_b.level()), (15.0, 16.0));
+    bound_a.set_level(66.0);
+    assert_eq!(shown(&view.bound_slider()), 16.0);
+    use elwindui::core::accessibility::AccessibilityAction;
+    assert!(
+        elwindui::core::ui::UIElementExt::perform_accessibility_action(
+            &*view.bump(),
+            AccessibilityAction::Activate
+        )
+    );
+    assert_eq!(
+        (bound_a.level(), bound_b.level()),
+        (66.0, 99.0),
+        "the click closure acts on the current binding"
+    );
+
+    drop(view);
+}
+
+// --- ControlTemplate optional parent property ---------------------------------------------------
+
+#[elwindui::component(inherits ContentControl)]
+struct OwnerPathOptionalTemplatedHost {
+    #[prop]
+    selected: Option<Rc<OwnerPathDocument>>,
+
+    template: template_view!(|templated_parent: Self| {
+        VerticalLayout {
+            OwnerPathProbe {
+                slot: 110,
+                value: templated_parent.selected?.title.unwrap_or_else(|| "none".to_string())
+            }
+            OwnerPathProbe {
+                slot: 111,
+                value: selected?.title.unwrap_or_else(|| "none".to_string())
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnerPathOptionalTemplatedHost {}
+
+#[test]
+fn an_optional_templated_parent_property_is_an_owner_path() {
+    let host = OwnerPathOptionalTemplatedHost::new();
+    assert!(elwindui::core::ui::UIElementExt::apply_template(&*host));
+    let both = || (probe_value(110), probe_value(111));
+    assert_eq!(both(), ("none".to_string(), "none".to_string()));
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    host.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(both(), ("a".to_string(), "a".to_string()));
+    a.set_title("a, edited".to_string());
+    assert_eq!(both(), ("a, edited".to_string(), "a, edited".to_string()));
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    host.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(both(), ("b".to_string(), "b".to_string()));
+    let before = (probe_updates(110), probe_updates(111));
+    a.set_title("stale".to_string());
+    assert_eq!(
+        (probe_updates(110), probe_updates(111)),
+        before,
+        "stale A is ignored"
+    );
+
+    host.set_selected(None);
+    assert_eq!(both(), ("none".to_string(), "none".to_string()));
+    let before = (probe_updates(110), probe_updates(111));
+    b.set_title("detached".to_string());
+    assert_eq!(
+        (probe_updates(110), probe_updates(111)),
+        before,
+        "B is released on None"
+    );
+    assert_eq!(Rc::strong_count(&b), 1);
+
+    host.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(probe_value(110), "stale");
+    // A template's observers are owned by the template instance and released by its unmount hook.
+    host.unmount();
+    host.set_selected(None);
+    assert_eq!(
+        Rc::strong_count(&a),
+        1,
+        "unmounting the template releases every observer"
+    );
+}
+
+// --- nested receiver inside a ControlTemplate ------------------------------------------------------
+
+#[elwindui::component(inherits ContentControl)]
+struct OwnerPathTemplatedNestedReceiverHost {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    template: template_view!(|templated_parent: Self| {
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                VerticalLayout {
+                    OwnerPathToolBar {}
+                    OwnerPathDocumentEditor { document: doc }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnerPathTemplatedNestedReceiverHost {}
+
+#[test]
+fn a_nested_fixed_input_receiver_is_rebuilt_inside_a_control_template() {
+    let shell = OwnerPathShell::new();
+    let host = elwindui::new!(OwnerPathTemplatedNestedReceiverHost(shell: Rc::clone(&shell)));
+    assert!(elwindui::core::ui::UIElementExt::apply_template(&*host));
+    let toolbars = || NESTED_TOOLBAR_MOUNTS.with(Cell::get);
+    let editors = || NESTED_EDITOR_MOUNTS.with(Cell::get);
+    let unmounted = || NESTED_EDITOR_UNMOUNTS.with(Cell::get);
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!((toolbars(), editors(), unmounted()), (1, 1, 0));
+    assert_eq!(probe_value(90), "a");
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!((toolbars(), editors(), unmounted()), (1, 2, 1));
+    assert_eq!(probe_value(90), "b");
+    let before = probe_updates(90);
+    a.set_title("stale".to_string());
+    assert_eq!(probe_updates(90), before);
+    host.unmount();
+}
+
+// --- EnvironmentScope override --------------------------------------------------------------------
+
+thread_local! {
+    static SCOPED_SLIDERS: std::cell::RefCell<std::collections::HashMap<usize, Rc<elwindui::ui::Slider>>> =
+        Default::default();
+}
+
+fn scoped_slider(slot: usize) -> Rc<elwindui::ui::Slider> {
+    SCOPED_SLIDERS.with(|sliders| sliders.borrow()[&slot].clone())
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathScopedReader {
+    #[param(default = 0usize)]
+    slot: usize,
+    #[environment(owner_path_level_key)]
+    injected: Rc<OwnerPathLevel>,
+
+    body: view! {
+        on_mount {
+            let slider = self.slider();
+            SCOPED_SLIDERS.with(|sliders| sliders.borrow_mut().insert(slot, slider));
+        }
+        #[id("slider")]
+        let slider = Slider { min: 0.0, max: 100.0, value <=> injected.level };
+
+        VerticalLayout {
+            slider
+            OwnerPathProbe { slot: slot, value: format!("{}", injected.level) }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathScopedReader {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathScopeHost {
+    #[prop(default = OwnerPathLevel::new())]
+    local: Rc<OwnerPathLevel>,
+
+    body: view! {
+        VerticalLayout {
+            EnvironmentScope {
+                owner_path_level_key: local
+
+                OwnerPathScopedReader { slot: 120 }
+            }
+            OwnerPathScopedReader { slot: 121 }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathScopeHost {}
+
+#[test]
+fn an_environment_scope_override_is_followed_separately_from_the_inherited_value() {
+    let environment = elwindui::core::environment::application_environment();
+    let inherited = OwnerPathLevel::new();
+    inherited.set_level(1.0);
+    environment.set::<OwnerPathLevelKey>(Rc::clone(&inherited));
+    let host = OwnerPathScopeHost::new();
+    let local_a = host.local();
+    local_a.set_level(2.0);
+    assert_eq!(
+        (probe_value(120), probe_value(121)),
+        ("2".to_string(), "1".to_string())
+    );
+
+    // A change of the inherited value reaches only the subtree that does not override it.
+    let inherited_b = OwnerPathLevel::new();
+    inherited_b.set_level(3.0);
+    environment.set::<OwnerPathLevelKey>(Rc::clone(&inherited_b));
+    assert_eq!(
+        (probe_value(120), probe_value(121)),
+        ("2".to_string(), "3".to_string())
+    );
+
+    // Replacing the local override rebinds the overridden subtree; the old local owner goes stale.
+    let local_b = OwnerPathLevel::new();
+    local_b.set_level(4.0);
+    host.set_local(Rc::clone(&local_b));
+    assert_eq!(probe_value(120), "4");
+    let before = probe_updates(120);
+    local_a.set_level(9.0);
+    assert_eq!(
+        probe_updates(120),
+        before,
+        "the old override no longer reaches the subtree"
+    );
+
+    // TwoWay writes go to each subtree's current owner.
+    user_sets(&scoped_slider(120), 5.0);
+    user_sets(&scoped_slider(121), 6.0);
+    assert_eq!(
+        (local_b.level(), inherited_b.level(), local_a.level()),
+        (5.0, 6.0, 9.0)
+    );
+
+    SCOPED_SLIDERS.with(|sliders| sliders.borrow_mut().clear());
+    drop(host);
+    assert_eq!(
+        Rc::strong_count(&local_b),
+        1,
+        "destroying the host releases its subscriptions"
+    );
 }

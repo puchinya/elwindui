@@ -44,6 +44,9 @@ pub struct OwnerSegment {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnerPath {
     pub root: OwnerRoot,
+    /// `true` when the source wrote `?` right after the root itself (`selected?.title`): the root
+    /// yields `Option<Rc<U>>`. Only a ControlTemplate's templated parent property is such a root.
+    pub root_optional: bool,
     pub segments: Vec<OwnerSegment>,
 }
 
@@ -56,6 +59,7 @@ impl OwnerPath {
         }
         Some(Self {
             root: OwnerRoot::Name(root.clone()),
+            root_optional: false,
             segments: rest
                 .iter()
                 .map(|name| OwnerSegment {
@@ -75,7 +79,7 @@ impl OwnerPath {
 
     /// Whether any segment is followed by `?`.
     pub fn is_optional(&self) -> bool {
-        self.segments.iter().any(|segment| segment.optional)
+        self.root_optional || self.segments.iter().any(|segment| segment.optional)
     }
 
     pub fn last_property(&self) -> &str {
@@ -92,6 +96,9 @@ impl OwnerPath {
             OwnerRoot::Name(name) => name.clone(),
             OwnerRoot::Store(path) => format!("{path}::instance()"),
         };
+        if self.root_optional {
+            out.push('?');
+        }
         for segment in &self.segments {
             out.push('.');
             out.push_str(&segment.name);
@@ -108,7 +115,11 @@ impl OwnerPath {
         let root = match &self.root {
             OwnerRoot::Name(name) => {
                 let ident = format_ident!("{}", name);
-                quote! { name #ident }
+                if self.root_optional {
+                    quote! { name #ident ? }
+                } else {
+                    quote! { name #ident }
+                }
             }
             OwnerRoot::Store(path) => {
                 let path: syn::Path = syn::parse_str(path).expect("store root path re-parses");
@@ -157,6 +168,10 @@ impl OwnerPath {
             }
             _ => return None,
         };
+        let root_optional = tokens.get(index).is_some_and(|tree| is_punct(tree, '?'));
+        if root_optional {
+            index += 1;
+        }
         let mut segments = Vec::new();
         while index < tokens.len() {
             if !is_punct(&tokens[index], '.') {
@@ -174,13 +189,20 @@ impl OwnerPath {
             }
             segments.push(OwnerSegment { name, optional });
         }
-        (!segments.is_empty()).then_some(Self { root, segments })
+        (!segments.is_empty()).then_some(Self {
+            root,
+            root_optional,
+            segments,
+        })
     }
 
     /// The original Rust expression this path was lowered from, used when its root turns out not
     /// to be an owner (`root` is then emitted exactly as written).
     pub fn original_rust(&self, root: TokenStream) -> TokenStream {
         let mut value = root;
+        if self.root_optional {
+            value = quote! { #value? };
+        }
         for segment in &self.segments {
             let ident = format_ident!("{}", segment.name);
             value = quote! { #value.#ident };
@@ -231,6 +253,7 @@ fn match_chain(expr: &syn::Expr) -> Option<OwnerPath> {
                 syn::Expr::Try(try_expr) => (try_expr.expr.as_ref(), true),
                 other => (other, false),
             };
+            let mut root_optional = false;
             let mut path = match base {
                 syn::Expr::Field(_) => match_chain(base)?,
                 syn::Expr::Path(path) if path.qself.is_none() && path.attrs.is_empty() => {
@@ -238,8 +261,10 @@ fn match_chain(expr: &syn::Expr) -> Option<OwnerPath> {
                     if ident == "self" {
                         return None;
                     }
+                    root_optional = optional_before;
                     OwnerPath {
                         root: OwnerRoot::Name(ident.to_string()),
+                        root_optional: false,
                         segments: Vec::new(),
                     }
                 }
@@ -266,12 +291,15 @@ fn match_chain(expr: &syn::Expr) -> Option<OwnerPath> {
                     }
                     OwnerPath {
                         root: OwnerRoot::Store(normalized_path(&type_path)),
+                        root_optional: false,
                         segments: Vec::new(),
                     }
                 }
                 _ => return None,
             };
-            if optional_before {
+            if root_optional {
+                path.root_optional = true;
+            } else if optional_before {
                 path.segments.last_mut()?.optional = true;
             }
             path.segments.push(OwnerSegment {
@@ -476,6 +504,7 @@ fn match_token_chain(trees: &[TokenTree], start: usize) -> Option<(OwnerPath, us
     };
     let mut path = OwnerPath {
         root,
+        root_optional: false,
         segments: Vec::new(),
     };
     let mut consumed_until = index;

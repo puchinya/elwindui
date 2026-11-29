@@ -964,7 +964,7 @@ body: view! {
 - 束縛名は分岐内だけで有効なownerになる。payloadが`Rc<T>`なら、分岐内で`name.property`のOneWay・TwoWay・さらなるネスト・入れ子の`if`/`match`/`for`・子componentの`#[bindable]`への受け渡しに使える。payloadが`Rc`でない場合は値の読み取り(OneWay)だけに使え、`<=>`のtargetにはできない。束縛名は自componentのfield名・owner名・外側の束縛名・`for`の束縛名と衝突してはならない。
 - **identityは構造位置で決まる**: 分岐(arm)が切り替わるのは`None`⇔`Some`の変化、またはvariantの変化のときだけである。同じ分岐のまま値だけが別の`Rc`(または別の値)に変わった場合は、分岐内の要素を維持したまま束縛だけを張り替え、束縛に依存する属性・動的領域だけを再同期する。同一`Rc`(ポインタ同一)での再通知では何もしない。
 - 分岐内のclosure(`on_click`等)とTwoWayの書き戻しは、束縛を構築時の値で捕捉せず、**呼び出し時点の現在の束縛**に作用する。張り替え前の旧ownerのproperty変化はUIへ影響せず、旧ownerへ書き戻すこともない。
-- 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。作り直すため、このような子要素は分岐(arm)の直下に置き、その分岐の要素はすべて子を持たない要素でなければならない(それ以外はコンパイルエラー)。
+- 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。受け手は分岐内のどの深さ(レイアウトの内側など)にあってもよく、受け手だけが作り直され、囲むレイアウト・兄弟要素はそのまま維持される(作り直される旧い受け手はunmountされる)。ただし受け手自身が子要素を持つ場合、`EnvironmentScope`の内側にある場合(§5`EnvironmentScope`: その内側の分岐は常に即時構築される)、単一の子要素しか持てない親(`ContentControl`の`content`等)の唯一の子である場合は作り直しができないため、コンパイルエラーになる。
 - 束縛名は同一`view!`内で一意でなければならない(`if let`/`match`ごとに別の名前を付ける)。
 
 ### 子要素の格納先フィールドによる制約
@@ -1176,7 +1176,7 @@ impl VolumeSlider {}
 - **ネスト**: property pathは任意段数書ける(`vm.document.title`、`CounterStore::instance().selection.item.name`)。中間のpropertyは`Rc<U>`(Observableな`U`)を返さなければならない。中間propertyの値が別の`Rc`に変わると、それより下流の購読を旧インスタンスから解除して新インスタンスへ張り直し、依存する箇所を現在値へ再同期する。旧インスタンスのproperty変化はUIへ影響しない。
 - **Optional chaining**: 中間propertyが`Option<Rc<U>>`の場合はRustの`?`で連鎖する(`vm.document?.title`)。`?`を含むowner pathの値は`Option<T>`になり、その外側に通常のRust式を続けてよい(`vm.document?.title.unwrap_or_default()`、`vm.document?.title.map(|t| t.len())`)。値が`None`の間はその先を購読せず、`Some`になった時点で購読する。`?`による書き換えはowner pathの範囲だけに適用され、それ以外の`?`(`Result`等)は通常のRust式のままである。
 - 依存はowner pathごと・propertyごとに区別される。無関係なpropertyの変化では再評価しない。1つの式に複数のowner pathがあれば、そのすべてに依存する。
-- **適用範囲**: owner pathと`if let`/`match`の束縛はcomponent自身の`view!`(`if`/`match`/`if let`/`for`を含む)、deferred view(`context_popup: view! { .. }`等。enclosing componentのfieldを起点とするowner pathはenclosing component経由で追従する)、置換可能なControlTemplate(`template_view!`。templated parentのproperty(`templated_parent.shell.document.title`、既定テンプレートでは裸の`shell.document.title`)を起点にできる)で使える。ControlTemplate内では、参照しているpropertyが変化したときにだけ、テンプレート本体の通常の再同期が行われる。templated parentのproperty自体を`?`で連鎖する形(`templated_parent.selected?.title`)は通常のRust式として扱う。
+- **適用範囲**: owner pathと`if let`/`match`の束縛はcomponent自身の`view!`(`if`/`match`/`if let`/`for`を含む)、deferred view(`context_popup: view! { .. }`等。enclosing componentのfieldを起点とするowner pathはenclosing component経由で追従する)、置換可能なControlTemplate(`template_view!`。templated parentのproperty(`templated_parent.shell.document.title`、既定テンプレートでは裸の`shell.document.title`)を起点にできる)で使える。ControlTemplate内では、参照しているpropertyが変化したときにだけ、テンプレート本体の通常の再同期が行われる。templated parentのproperty自体が`Option<Rc<U>>`の場合も`?`で連鎖できる(`templated_parent.selected?.title`、既定テンプレートでは`selected?.title`)。
 - 型の検証は生成コードを通じてRustの型検査に委ねる。同一コンパイル単位で宣言が見える`viewmodel`/`store`については、codegenが未知property等を先に検出する(§13ルール12)。
 
 ### 式の走査とマクロ

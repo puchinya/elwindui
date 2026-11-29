@@ -136,10 +136,18 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   refreshes its region). `BindingValue` autoref binds an `Rc` payload by identity and observes it;
   a plain payload always counts as changed. `OwnerSlot::begin_rebind` makes the resync → refresh →
   rebind re-entry a no-op.
-- Identity is structural: the arm stays while the variant stays. Lazily materialized arm leaves that
-  receive the binding value itself (a fixed `#[bindable]`/`#[param]` input) have their cache dropped
-  on an identity change and are rebuilt by the region refresh; an eager element receiving a binding
-  as a fixed input is a compile error.
+- Identity is structural: the arm stays while the variant stays. Before planning,
+  `isolate_binding_receivers` replaces every element receiving a binding as a fixed
+  `#[bindable]`/`#[param]` input — at any depth of the arm — with a single-arm region on the same
+  subject and pattern, so the receiver is a lazily materialized leaf of its own. The binding's rebind
+  drops that leaf's cache on an identity change and the region refresh rebuilds it (unmounting the
+  old one); enclosing layouts and siblings keep their identity. A receiver that cannot be lazy (it
+  has child elements, sits inside an `EnvironmentScope`, or is the single content of its parent) is a
+  compile error.
+- `OwnerSlot::rebind` commits the new binding before releasing the old subscription and owner; a
+  re-entrant rebind/clear during those releases or during `subscribe` wins (the most recently started
+  call), and the outer call leaves the slot as the nested call left it. `begin_rebind` records a
+  re-entered request and the generated pass repeats, so no subject change is dropped.
 
 ## 9. Other lowering contexts
 
@@ -156,7 +164,8 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   the macro arguments; dependency analysis treats them like markers, and the rewriter replaces each
   resolved one with its read (other tokens untouched).
 - **Replaceable ControlTemplates:** a templated parent property is a root of kind
-  `TemplateParent` (read through the existing `TemplateProperty` bridge). `template_owner_observers`
+  `TemplateParent` (read through the existing `TemplateProperty` bridge; a property that is itself
+  `Option<Rc<U>>` may be optional-chained, `OwnerPath::root_optional` for the bare default-template form). `template_owner_observers`
   gives every template instance one `OwnerSlot` per owner node, rebound by
   `__elwindui_owner_rebind` (identity-checked through `BindingValue`; lazy arm leaves that receive a
   re-bound binding as a fixed input are dropped). A notification for a property the template reads

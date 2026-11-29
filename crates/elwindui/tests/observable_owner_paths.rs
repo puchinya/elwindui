@@ -1310,3 +1310,74 @@ fn an_environment_scope_override_is_followed_separately_from_the_inherited_value
         "destroying the host releases its subscriptions"
     );
 }
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathOptionalScopeHost {
+    #[prop]
+    local: Option<Rc<OwnerPathLevel>>,
+
+    body: view! {
+        VerticalLayout {
+            EnvironmentScope {
+                owner_path_level_key?: local
+
+                OwnerPathScopedReader { slot: 130 }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathOptionalScopeHost {}
+
+#[test]
+fn an_optional_environment_scope_override_can_be_added_and_cleared_live() {
+    let environment = elwindui::core::environment::application_environment();
+    let inherited = OwnerPathLevel::new();
+    inherited.set_level(1.0);
+    environment.set::<OwnerPathLevelKey>(Rc::clone(&inherited));
+    let host = OwnerPathOptionalScopeHost::new();
+    assert_eq!(probe_value(130), "1", "no override: the inherited value");
+
+    // First override after the subtree subscribed.
+    let local = OwnerPathLevel::new();
+    local.set_level(2.0);
+    host.set_local(Some(Rc::clone(&local)));
+    assert_eq!(probe_value(130), "2");
+    user_sets(&scoped_slider(130), 3.0);
+    assert_eq!(
+        (local.level(), inherited.level()),
+        (3.0, 1.0),
+        "TwoWay writes the override"
+    );
+    let before = probe_updates(130);
+    inherited.set_level(9.0);
+    assert_eq!(
+        probe_updates(130),
+        before,
+        "the shadowed inherited value does not reach it"
+    );
+
+    // Clearing returns to the inherited value, which is followed again; the override goes stale.
+    host.set_local(None);
+    assert_eq!(probe_value(130), "9");
+    let before = probe_updates(130);
+    local.set_level(5.0);
+    assert_eq!(
+        probe_updates(130),
+        before,
+        "the cleared override no longer reaches it"
+    );
+    inherited.set_level(4.0);
+    assert_eq!(probe_value(130), "4");
+    user_sets(&scoped_slider(130), 6.0);
+    assert_eq!(
+        (inherited.level(), local.level()),
+        (6.0, 5.0),
+        "TwoWay writes the inherited owner"
+    );
+
+    SCOPED_SLIDERS.with(|sliders| sliders.borrow_mut().clear());
+    drop(host);
+    assert_eq!(Rc::strong_count(&local), 1);
+}

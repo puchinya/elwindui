@@ -15613,6 +15613,36 @@ fn emit_external_attribute_sets(
 /// unresolvable qualified name: `rustc` itself reports "cannot find macro" once the generated code
 /// is compiled (see `environment_key_type_by_name`'s own doc comment) — a type mismatch still
 /// surfaces as an ordinary `rustc` type error on `.set::<Key>(value)`, same as the bare form.
+/// Issue #138: an `EnvironmentScope` key written `key?:` is optional (`(name, true)`).
+fn environment_scope_key_name(name: &str) -> (&str, bool) {
+    match name.strip_suffix('?') {
+        Some(key) => (key, true),
+        None => (name, false),
+    }
+}
+
+/// One `EnvironmentScope` write: `set` for `key: value`; for `key?: optional`, `set` while the value
+/// is `Some` and `clear` while it is `None` (the scope then inherits the key again).
+fn environment_scope_write(
+    environment: TokenStream,
+    key_type: &syn::Type,
+    value: TokenStream,
+    optional: bool,
+) -> TokenStream {
+    if !optional {
+        return quote! { #environment.set::<#key_type>((#value).into()); };
+    }
+    quote! {
+        match ::core::convert::Into::<
+            ::core::option::Option<<#key_type as elwindui::core::environment::EnvironmentKey>::Value>,
+        >::into(#value)
+        {
+            ::core::option::Option::Some(__elwindui_value) => #environment.set::<#key_type>(__elwindui_value),
+            ::core::option::Option::None => #environment.clear::<#key_type>(),
+        }
+    }
+}
+
 fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &mut TokenStream) {
     let binding = &node.binding;
     let outer = match &node.environment_scope {
@@ -15636,7 +15666,8 @@ fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &
         // installed only by `ContextMenuService::open_custom_popup` — a DSL author must not be able
         // to overwrite the active `PopupDismissAction` this way (`lookup_writable_environment_key`'s
         // own doc comment).
-        match crate::component_frontend::lookup_writable_environment_key(&attribute.name) {
+        let (key_name, optional) = environment_scope_key_name(&attribute.name);
+        match crate::component_frontend::lookup_writable_environment_key(key_name) {
             Some((key_type_name, _value_type)) => {
                 let key_type: syn::Type = syn::parse_str(&key_type_name)
                     .expect("registered environment key type name must parse");
@@ -15647,9 +15678,12 @@ fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &
                 // convention for a `String`-typed property/Brush/Color) — `EnvironmentContext::set`
                 // needs an owned `K::Value`, and `Into` covers both this coercion and the
                 // reflexive already-typed case for free.
-                sets.extend(quote! {
-                    #binding.set::<#key_type>((#value).into());
-                });
+                sets.extend(environment_scope_write(
+                    quote! { #binding },
+                    &key_type,
+                    value,
+                    optional,
+                ));
             }
             None => {
                 let name = &attribute.name;
@@ -15670,13 +15704,15 @@ fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &
         // `EnvironmentScope` block could otherwise reference same-named keys from two different
         // crates (`crate_a::locale`, `crate_b::locale`) and collide on the local type alias
         // `environment_key_type_by_name` generates (see its own doc comment).
+        let (field, optional) = environment_scope_key_name(field);
         let alias_seed = format!("{owner}_{field}");
         let (key_type_preamble, key_type) =
             environment_key_type_by_name(field, Some(owner), &alias_seed);
         let value = emit_expr(value_expr, ctx, &EmitMode::Construction);
+        let write = environment_scope_write(quote! { #binding }, &key_type, value, optional);
         sets.extend(quote! {
             #key_type_preamble
-            #binding.set::<#key_type>((#value).into());
+            #write
         });
     }
     out.extend(quote! {
@@ -15704,26 +15740,32 @@ fn emit_environment_scope_resync(node: &PlannedNode, ctx: &ViewCtx, out: &mut To
     for attribute in &node.attributes {
         // Writable resolver — see `emit_environment_scope_construction`'s matching call for why
         // (this is the same `EnvironmentScope` write path, just re-run on resync).
+        let (key_name, optional) = environment_scope_key_name(&attribute.name);
         let Some((key_type_name, _value_type)) =
-            crate::component_frontend::lookup_writable_environment_key(&attribute.name)
+            crate::component_frontend::lookup_writable_environment_key(key_name)
         else {
             continue;
         };
         let key_type: syn::Type = syn::parse_str(&key_type_name)
             .expect("registered environment key type name must parse");
         let value = emit_expr(&attribute.value, ctx, &self_mode);
-        out.extend(quote! {
-            #environment.set::<#key_type>((#value).into());
-        });
+        out.extend(environment_scope_write(
+            environment.clone(),
+            &key_type,
+            value,
+            optional,
+        ));
     }
     for (owner, field, value_expr) in &node.attached {
+        let (field, optional) = environment_scope_key_name(field);
         let alias_seed = format!("{owner}_{field}");
         let (key_type_preamble, key_type) =
             environment_key_type_by_name(field, Some(owner), &alias_seed);
         let value = emit_expr(value_expr, ctx, &self_mode);
+        let write = environment_scope_write(environment.clone(), &key_type, value, optional);
         out.extend(quote! {
             #key_type_preamble
-            #environment.set::<#key_type>((#value).into());
+            #write
         });
     }
 }

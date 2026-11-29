@@ -452,12 +452,31 @@ impl<'a> Parser<'a> {
                 // single-`:` attribute case below (`eat_str("::")` only matches the literal 2-char
                 // sequence, so plain `ident:` is unaffected).
                 self.skip_trivia();
-                let field = self.parse_ident()?;
+                let mut field = self.parse_ident()?;
+                // Issue #138: `EnvironmentScope { crate::key?: optional }` (see below).
+                if self.peek_str("?:") {
+                    self.eat_char('?');
+                    field.push('?');
+                }
                 self.skip_trivia();
                 self.expect_char(':')?;
                 self.skip_trivia();
                 let value = self.parse_view_expr()?;
                 attached.push((ident, field, value));
+            } else if self.peek_str("?:") {
+                // Issue #138: `EnvironmentScope { key?: optional }` — an override that is present
+                // while `optional` is `Some` and cleared while it is `None`
+                // (docs/specs/dsl_spec.md §5). The name keeps the `?` marker.
+                self.eat_char('?');
+                self.expect_char(':')?;
+                self.skip_trivia();
+                let value = self.parse_view_expr()?;
+                attributes.push(ViewAttribute {
+                    name: format!("{ident}?"),
+                    value,
+                    kind: AssignmentKind::Normal,
+                    span: self.source_span(ident_start, self.pos),
+                });
             } else if self.eat_str("<=>") {
                 if pending_shortcut.is_some() {
                     return Err(self.err(

@@ -36,7 +36,12 @@ Native control properties are synchronized from local, text-style, and Theme rev
 
 `NSSecureTextField` uses the system secure-entry font cascade. Ordinary text-style synthesis is not applied when it can break secure mask glyphs.
 
-AppKit `TabView` keeps a custom embedded tab strip rather than `NSTabView`, because the shared `TabView` contract includes per-item close and new-tab affordances that a real `NSTabView`/`NSWindow` tab bar does not expose with the right ownership boundary. Each chip is a layerless `NSStackView` subclass that draws its own selection/hover state with semantic AppKit colors and uses an `NSTrackingArea` for internal hover state, adjacent to its neighbors (Safari/Xcode-style, not spaced pills). When the strip's own combined natural width would exceed the available space, every chip shrinks together (down to a minimum floor) rather than either scrolling or clipping past the window edge — matching how Safari/Xcode actually handle tab overflow. Tab content remains in persistent, independently activated `TreeHost`s.
+AppKit `TabView` is a standard `NSTabView` with the embedded top-tab bezel appearance (Issue #334, replacing the custom chip strip adopted by #167). Native TabView is page switching only, so the add/close affordances that motivated the custom strip no longer exist; documents use `CustomTabView`. `NSWindow` window tabs and drawn imitations are not used, and tab appearance, truncation and overflow are AppKit's.
+
+- **Content area.** `NSTabView` removes an unselected item's `view` from the window, which would detach and reattach a page `TreeHost` on every switch. Each `NSTabViewItem` therefore carries an empty placeholder view, and a content container is laid over the `NSTabView` as a sibling inside a root view. The root's `layout`/`resizeSubviewsWithOldSize:` keep the container's frame equal to `NSTabView.contentRect`, the size authority for the pages. Every page keeps its persistent `TreeHost` in that container. Only the selected host is unhidden and active; the others stay hidden and suppressed. `measure` is `NSTabView.minimumSize`.
+- **Selection.** `NSTabView` selects on its own when an item is inserted into an empty control, when the selected item is removed, and on reinsertion, and its delegate callbacks fire synchronously. While the peer makes a structural change (insert, remove, reorder via remove+insert, since there is no move) or a programmatic selection, `tabView:shouldSelectTabViewItem:` vetoes every selection except the one item the peer permits. Core's selection is therefore the only one shown, and `didSelect` reports only user selections (show the page, then notify). `selectTabViewItem(nil)` is ignored. An empty or out-of-range index is shown as no selection by reinserting the selected item with selection vetoed, so the native control is left with nothing selected.
+- **Lifetime.** The delegate holds only a `Weak` to the peer state and is owned by the peer, because `NSTabView.delegate` does not retain it. `dispose` and drop detach the delegate and the user-selection callback.
+- The AppKit `unmount_content` is still a no-op (unchanged since #313); replacing the strip did not add hosted-content retirement.
 
 ## Rendering and cache lifetime
 
@@ -56,6 +61,8 @@ During exit, the island remains visible for rendering but suppresses pointer,
 default-action, accessibility, and focus participation. Suppression is
 synchronous; if the native suppression operation fails, the host removes the
 island immediately rather than leaving an interactive outgoing control.
+
+A native control whose visible rect is empty in a replay pass (for example an unselected `CustomTabView` page arranged to `0 x 0`) is not live in that pass: its island is detached immediately rather than left at its previous frame. Native islands always stack above paint: when paint containers are reordered, each island is re-added and its backing layer is moved back to the top of the host layer, because `addSubview:` of an existing subview does not reorder that layer (Issue #334).
 
 Each native island is a stable backend-owned `NativeIslandView` object for the
 whole Active -> Exiting -> removed lifetime. It remains the transform/input/native

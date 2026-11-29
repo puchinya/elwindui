@@ -855,6 +855,7 @@ name = "notepad"
 version = "0.1.0"
 dependencies = [
  "elwindui",
+ "elwindui-custom-controls",
 ]
 
 [[package]]

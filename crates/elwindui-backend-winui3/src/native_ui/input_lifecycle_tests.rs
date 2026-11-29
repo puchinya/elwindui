@@ -144,8 +144,6 @@ pub(crate) fn container_peers_release_every_registration() {
         let scroll_view = WinUi3ScrollViewPeer::new();
         let tab_view = WinUi3TabViewPeer::new();
         tab_view.set_on_select(Some(Box::new(|_| {})));
-        tab_view.set_on_close(Some(Box::new(|_| {})));
-        tab_view.set_on_new_tab(Some(Box::new(|| {})));
         let item: Rc<dyn MenuItemPeer> = Rc::new(WinUi3MenuItemPeer::new());
         item.set_on_select(Some(Box::new(|| {})));
         let menu: Rc<dyn MenuPeer> = Rc::new(WinUi3MenuPeer::new());

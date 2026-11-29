@@ -3317,8 +3317,16 @@ mod component_impl_tests {
             .to_string();
         let out = format!("{struct_out} {impl_out}");
 
+        // Issue #334: the event field is exported only as a setter-less class shape declaration
+        // (so a `view!` caller can wire it to the component's own `set_on_custom`), never as
+        // generated storage.
         assert!(
-            !out.contains("on_custom : fn ()") || !out.contains("fn new"),
+            out.contains("# [prop (on_custom : fn ())]"),
+            "the event field must be declared in the exported class shape: {out}"
+        );
+        assert!(
+            !out.replace("# [prop (on_custom : fn ())]", "")
+                .contains("on_custom : fn ()"),
             "sanity: on_custom must not appear as a typed struct/shadow field storage entry: {out}"
         );
         // Neither the real `construct(..)`/`new(..)` positional list nor the shadow's own `new(..)`

@@ -2135,13 +2135,13 @@ fn build_props_macro(
         .map(|p| {
             let name = &p.name;
             let selected = match attach_kind(&p.ty) {
-                AttachKind::Collection | AttachKind::VecProperty => {
-                    quote! { #framework_path::ui::DynamicChildSlot<$item> }
-                }
+                // The caller names the collection slot type in its own crate's framework path: an
+                // exported macro cannot know how the consuming crate reaches `elwindui-core`.
+                AttachKind::Collection | AttachKind::VecProperty => quote! { $slot },
                 AttachKind::SingleSlot => quote! { () },
             };
             quote! {
-                (@content_slot_type_into $origin:ident, #name, $item:ty) => {
+                (@content_slot_type_into $origin:ident, #name, $item:ty, $slot:ty) => {
                     #selected
                 };
             }
@@ -2173,8 +2173,8 @@ fn build_props_macro(
     });
     let content_slot_type_entry = shape.content_field().map(|content| {
         quote! {
-            (@content_slot_type $item:ty) => {
-                $crate::#macro_ident!(@content_slot_type_into #bare_ident, #content, $item)
+            (@content_slot_type $item:ty, $slot:ty) => {
+                $crate::#macro_ident!(@content_slot_type_into #bare_ident, #content, $item, $slot)
             };
         }
     });
@@ -2393,11 +2393,11 @@ fn build_props_macro(
                     };
                 },
                 quote! {
-                    (@content_slot_type $item:ty) => {
-                        #parent_macro!(@content_slot_type $item)
+                    (@content_slot_type $item:ty, $slot:ty) => {
+                        #parent_macro!(@content_slot_type $item, $slot)
                     };
-                    (@content_slot_type_into $origin:ident, $name:ident, $item:ty) => {
-                        #parent_macro!(@content_slot_type_into $origin, $name, $item)
+                    (@content_slot_type_into $origin:ident, $name:ident, $item:ty, $slot:ty) => {
+                        #parent_macro!(@content_slot_type_into $origin, $name, $item, $slot)
                     };
                 },
             )
@@ -2535,12 +2535,12 @@ fn build_props_macro(
                 };
             },
             quote! {
-                (@content_slot_type $item:ty) => {
+                (@content_slot_type $item:ty, $slot:ty) => {
                     compile_error!(
                         "cannot resolve the effective #[content(..)] destination for this element"
                     );
                 };
-                (@content_slot_type_into $origin:ident, $name:ident, $item:ty) => {
+                (@content_slot_type_into $origin:ident, $name:ident, $item:ty, $slot:ty) => {
                     compile_error!(concat!(
                         "#[content(",
                         stringify!($name),
@@ -3076,7 +3076,7 @@ fn wrap_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
         return quote! { (#value).to_vec() };
     }
     // A plain (non-`#[routed]`) `fn(..)`-sugared callback prop's real setter takes a
-    // `Box<dyn Fn(..)>` (`TabView.on_select`/`on_new_tab`, etc.) — `elwindui-codegen`'s
+    // `Box<dyn Fn(..)>` (`TabView.on_select`, a component event field, etc.) — `elwindui-codegen`'s
     // `emit_wiring`/`emit_external_construction` (both `#[routed]` and plain paths alike) hand this
     // arm a bare closure/callable value, matching what it already builds for a `#[routed]`
     // property's own `@routed_from`-bound handler (see this fn's own module-level context — the

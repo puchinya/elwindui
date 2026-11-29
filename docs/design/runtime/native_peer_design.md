@@ -234,7 +234,7 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
 - **Reentrancy:** Core never holds a `RefCell` borrow across a peer call or a user callback, including a
   temporary borrow inside the condition that guards the call: a comparison against cached state is
   computed in its own statement first. Peer callbacks borrow, clone what they need, release the borrow,
-  then dispatch. The existing TabView close/select discipline applies to all peers.
+  then dispatch. The existing TabView select discipline applies to all peers.
 - **Last write wins (reentrant setters).** A peer may synchronously re-enter a Core setter while a push
   is in flight (outer push of A, inner push of B). Core guarantees the following without assuming in
   which order the two native calls complete:
@@ -438,7 +438,8 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   `Rc::as_ptr` identity: removed tabs retire their content (popup, unmount, native detach) before their
   native tab is removed, new tabs get a content host for the item's content, kept tabs are **moved** to
   their pushed position with their own content host (a reorder never retires or re-hosts content), and
-  every tab's header and closable state are refreshed. After the list, Core pushes the stored selection.
+  every tab's header is refreshed. After the list, Core pushes the stored selection. Native TabView
+  has no add/close affordance (Issue #334); `CustomTabView` owns those requests.
   - A list change made reentrantly from inside `set_items` (a content `on_unmount` hook) only updates
     Core's list and the peer's pending list; the peer repeats its diff until no newer list arrived, and
     only the **outermost** Core push applies the final selection (§6 last-write-wins).
@@ -446,9 +447,9 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
     exactly once, after the change completes, by comparing with the last reported index. A programmatic
     `set_selected_index` updates that index and is not reported.
   - A user selection is shown by the peer first (it activates that tab's content host), then reported;
-    an echo of the stored index is dropped. A close request runs the item's own `on_close`, or else the
-    TabView's `on_close(index)`. Header and closable changes of a displayed item are forwarded through
-    a `Weak` listener to `set_tab_header`/`set_tab_closable`.
+    an echo of the stored index is dropped. A peer never reports a selection its own structural or
+    programmatic change made the native control choose. Header changes of a displayed item are
+    forwarded through a `Weak` listener to `set_tab_header`.
   - Core installs the same kind of unmount hook as ScrollView, calling `peer.unmount_content()`.
 - **Menus:** `MenuItemPeer`, `MenuPeer`, `MenuBarItemPeer` and `MenuBarPeer` are not `NativePeer`s (no
   measure or handle). A menu object is realized on demand, the first time a backend presents it

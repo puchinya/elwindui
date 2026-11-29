@@ -13,6 +13,8 @@ Snapshot: 2026-09-22. Durable backend architecture is indexed in [`../design/REA
 
 ## AppKit current state
 
+- Native `TabView` is an `NSTabView` (standard embedded tabs, no add/close affordance) whose page hosts live in a content container kept on `contentRect`; native self-selection is vetoed so only Core's selection is shown and only user selections are reported ([#334](https://github.com/puchinya/elwindui/issues/334), `native_peer_runtime` regression). Hosted-content retirement on TabView unmount (`unmount_content`) is still a no-op.
+
 - Core/native input, screen-coordinate conversion, pointer cancellation, retained rendering, Window lifecycle, transparency, popup/context-menu behavior, and semantic environment/brush paths are implemented.
 - Animation/transition projection uses the per-host Core runtime and stable AppKit native islands. Two clean-launch AppKit animation-demo E2E runs pass width interpolation, focused NativeControl exit visibility with recursive `AXTextField` suppression, completion removal, and Reduce Motion checks.
 - `ContextMenu`/`PopupSurface` uses child-window ownership, dynamic visible-frame placement, deferred `ViewFactory` content, popup-scoped environment, and synchronous subtree teardown before ElwindUI host detach. AppKit unit and focused runtime evidence cover the supported paths.

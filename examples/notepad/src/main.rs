@@ -62,17 +62,18 @@ mod notepad_view_model {
             active_tab = documents.len() - 1;
         }
 
+        // Closes the requested document (Issue #334: `CustomTabView` only requests it). The last
+        // document is kept. A surviving selected document stays selected by identity; closing the
+        // selected one selects the document now at its index, or the new last one.
         fn close_tab(&self, index: usize) {
-            if documents.len() > 1 {
+            if documents.len() > 1 && index < documents.len() {
                 documents.remove(index);
-                if active_tab >= documents.len() {
+                if index < active_tab {
+                    active_tab = active_tab - 1;
+                } else if active_tab >= documents.len() {
                     active_tab = documents.len() - 1;
                 }
             }
-        }
-
-        fn close_active_tab(&self) {
-            self.close_tab(active_tab);
         }
 
         async fn save(&self) {
@@ -139,6 +140,55 @@ mod tests {
 
     // Regression test for the `content` binding: model mutations must publish a typed
     // PropertyChanged event to every view that depends on the property.
+    fn names(vm: &NotepadViewModel) -> Vec<String> {
+        vm.documents().iter().map(|doc| doc.file_name()).collect()
+    }
+
+    fn vm_with(count: usize) -> std::rc::Rc<NotepadViewModel> {
+        let vm = NotepadViewModel::new();
+        for _ in 0..count {
+            vm.new_tab();
+        }
+        for (index, doc) in vm.documents().iter().enumerate() {
+            doc.set_file_name(format!("d{index}"));
+        }
+        vm
+    }
+
+    // Issue #334: the requested document closes, not the active one.
+    #[test]
+    fn closing_an_unselected_document_keeps_the_selected_one() {
+        let vm = vm_with(3);
+        vm.set_active_tab(2);
+        vm.close_tab(0);
+        assert_eq!(names(&vm), ["d1", "d2"]);
+        assert_eq!(vm.active_tab(), 1, "d2 stays selected");
+        vm.close_tab(1);
+        assert_eq!(names(&vm), ["d1"]);
+        assert_eq!(vm.active_tab(), 0);
+    }
+
+    #[test]
+    fn closing_the_selected_document_selects_the_next_or_the_last() {
+        let vm = vm_with(3);
+        vm.set_active_tab(1);
+        vm.close_tab(1);
+        assert_eq!(names(&vm), ["d0", "d2"]);
+        assert_eq!(vm.active_tab(), 1, "the following document");
+        vm.close_tab(1);
+        assert_eq!(names(&vm), ["d0"]);
+        assert_eq!(vm.active_tab(), 0, "the previous document when it was last");
+    }
+
+    #[test]
+    fn the_last_document_is_kept() {
+        let vm = vm_with(1);
+        vm.close_tab(0);
+        assert_eq!(names(&vm), ["d0"]);
+        vm.close_tab(5);
+        assert_eq!(names(&vm), ["d0"]);
+    }
+
     #[test]
     fn observable_setter_notifies_subscribers() {
         let doc = DocumentViewModel::new();

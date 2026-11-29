@@ -123,3 +123,88 @@ fn declarative_bare_children_preserve_content_and_template_ownership() {
     assert!(texts.iter().any(|text| text == "Document"));
     assert!(texts.iter().any(|text| text == "Page body"));
 }
+
+thread_local! {
+    static DECLARED_ADDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DECLARED_CLOSES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Issue #334: `show_add_button`, `on_add_request` and `on_close_request` are declarative.
+#[component(inherits VerticalLayout)]
+struct DeclarativeRequestHost {
+    body: view! {
+        #[id("tabs")]
+        let tabs = elwindui_custom_controls::CustomTabView {
+            show_add_button: true
+            on_add_request: || { DECLARED_ADDS.with(|adds| adds.set(adds.get() + 1)); }
+            on_close_request: |index| { DECLARED_CLOSES.with(|closes| closes.borrow_mut().push(index)); }
+            elwindui_custom_controls::CustomTabViewItem { header: "A" }
+            elwindui_custom_controls::CustomTabViewItem { header: "B" }
+        };
+
+        tabs
+    },
+}
+
+#[component]
+impl DeclarativeRequestHost {}
+
+#[test]
+fn declarative_add_and_close_requests_reach_the_view_model() {
+    use elwindui::core::base::Point;
+    use elwindui::core::input::{KeyModifiers, MouseButton, RawPointerEvent, RawPointerEventKind};
+
+    let host = DeclarativeRequestHost::new();
+    let tabs = host.tabs();
+    assert!(<CustomTabView as CustomTabViewExt>::show_add_button(&*tabs));
+    let root: Rc<dyn UIElementExt> = host.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 600.0,
+            height: 160.0,
+        },
+    );
+    let click = |target: Rc<dyn UIElementExt>| {
+        let mut origin = target.arranged_offset().unwrap_or(Point { x: 0.0, y: 0.0 });
+        let mut parent = target.visual_parent();
+        while let Some(node) = parent {
+            let offset = node.arranged_offset().unwrap_or(Point { x: 0.0, y: 0.0 });
+            origin.x += offset.x;
+            origin.y += offset.y;
+            parent = node.visual_parent();
+        }
+        let position = Point {
+            x: origin.x + target.arranged_width().unwrap_or(0.0) / 2.0,
+            y: origin.y + target.arranged_height().unwrap_or(0.0) / 2.0,
+        };
+        let dispatcher = elwindui::core::input::PointerDispatcher::new();
+        let focus = elwindui::core::focus::FocusTracker::new();
+        for (kind, timestamp_ms) in [
+            (RawPointerEventKind::Pressed(MouseButton::Left), 0.0),
+            (RawPointerEventKind::Released(MouseButton::Left), 1.0),
+        ] {
+            dispatcher.handle(
+                &root,
+                &focus,
+                RawPointerEvent {
+                    kind,
+                    position,
+                    screen_position: Some(position),
+                    modifiers: KeyModifiers::default(),
+                    timestamp_ms,
+                },
+            );
+        }
+    };
+    click(tabs.add_button().expect("declared add button"));
+    let second = <CustomTabView as CustomTabViewExt>::children(&*tabs)[1].clone();
+    click(second.close_button());
+    assert_eq!(DECLARED_ADDS.with(|adds| adds.get()), 1);
+    assert_eq!(DECLARED_CLOSES.with(|closes| closes.borrow().clone()), [1]);
+    assert_eq!(
+        <CustomTabView as CustomTabViewExt>::children(&*tabs).len(),
+        2,
+        "requests never edit the list"
+    );
+}

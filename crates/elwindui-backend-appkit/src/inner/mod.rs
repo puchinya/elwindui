@@ -24,7 +24,7 @@ pub use popup::{AppKitPopupHandle, AppKitPopupHost};
 pub(crate) use radio_button::InnerRadioButton;
 pub(crate) use scroll_view::InnerScrollView;
 pub(crate) use slider::InnerSlider;
-pub(crate) use tab_view::{InnerTabView, TabChipImpl};
+pub(crate) use tab_view::InnerTabView;
 pub(crate) use text::{InnerPasswordBox, InnerTextArea, InnerTextBox};
 pub(crate) use toggle_switch::InnerToggleSwitch;
 pub(crate) use window::InnerWindow;

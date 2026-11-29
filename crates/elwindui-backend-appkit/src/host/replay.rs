@@ -877,8 +877,6 @@ pub(crate) fn replay_commands(
                     continue;
                 };
                 let identity = view.identity();
-                live_native_controls.insert(identity);
-                new_native_order.push(identity);
                 // `rect`/`clip` are in this call's own local space (see `group_origin`'s own doc
                 // comment) — the culled/visible portion is computed there, exactly as before, and
                 // only the final `NSView` frame is translated into real absolute screen
@@ -894,9 +892,16 @@ pub(crate) fn replay_commands(
                     .and_then(|clip| local_rect.intersect(clip))
                     .unwrap_or(local_rect);
                 if visible_local.width <= 0.0 || visible_local.height <= 0.0 {
+                    // A wholly culled control (e.g. an unselected `CustomTabView` page arranged
+                    // to `0 x 0`) is not live this pass. Counting it live without updating its
+                    // frame left its island on screen at the last full-size frame, over the
+                    // visible page, until a later pass dropped it (Issue #334). A cache-hit pass
+                    // already omits it, so this pass now agrees and detaches it immediately.
                     idx += 1;
                     continue;
                 }
+                live_native_controls.insert(identity);
+                new_native_order.push(identity);
                 native_control_rects.push((identity, *owner_id, visible_local, transform, opacity));
                 let visible_rect = elwindui_core::base::Rect {
                     x: group_origin.x + visible_local.x,

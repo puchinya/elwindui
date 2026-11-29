@@ -112,8 +112,6 @@ impl ScrollViewPeer for MockScrollView {
 struct MockTabView {
     log: Log,
     on_select: Slot<usize>,
-    on_close: Slot<usize>,
-    on_new_tab: Slot<()>,
     /// Runs inside the next `set_items`, like a content `on_unmount` hook re-entering Core.
     reenter: RefCell<Option<Box<dyn FnOnce()>>>,
     /// When set, behaves like WinUI 3's `TabViewState::rebuild`: a `set_items` that arrives while
@@ -157,22 +155,8 @@ impl TabViewPeer for MockTabView {
             .borrow_mut()
             .push(format!("header:{index}:{header}"));
     }
-    fn set_tab_closable(&self, index: usize, closable: bool) {
-        self.log
-            .borrow_mut()
-            .push(format!("closable:{index}:{closable}"));
-    }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         store(&self.on_select, callback);
-    }
-    fn set_on_close(&self, callback: Option<Box<dyn Fn(usize)>>) {
-        store(&self.on_close, callback);
-    }
-    fn set_on_new_tab(&self, callback: Option<Box<dyn Fn()>>) {
-        store(
-            &self.on_new_tab,
-            callback.map(|callback| Box::new(move |()| callback()) as Box<dyn Fn(())>),
-        );
     }
     fn unmount_content(&self) {
         self.log.borrow_mut().push("unmount_content".to_string());
@@ -312,8 +296,6 @@ impl NativePeerFactory for MockFactory {
         let peer = Rc::new(MockTabView {
             log: self.log.clone(),
             on_select: RefCell::new(None),
-            on_close: RefCell::new(None),
-            on_new_tab: RefCell::new(None),
             reenter: RefCell::new(None),
             queue_nested: Cell::new(false),
             rebuilding: Cell::new(false),
@@ -526,55 +508,29 @@ fn tab_view_owns_the_selection_policy_and_reports_each_change_once() {
     assert_eq!(factory.take_log(), ["selected:0"]);
     assert_eq!(seen.borrow().len(), 4);
 
-    // Header and closable changes of a displayed item reach its tab by index.
+    // A header change of a displayed item reaches its tab by index; an equal one is a no-op.
     let e = tab_view.to_vec()[1].clone();
     e.set_header("E");
-    e.set_closable(false);
-    assert_eq!(
-        factory.take_log(),
-        [
-            "header:1:E",
-            "closable:1:true",
-            "header:1:E",
-            "closable:1:false"
-        ]
-    );
+    e.set_header("E");
+    assert_eq!(factory.take_log(), ["header:1:E"]);
     clear_native_peer_factory();
 }
 
+/// Native TabView has no add/close affordance (Issue #334): its peer only reports selection, and
+/// a selection event arriving after the TabView is gone is a no-op.
 #[test]
-fn tab_view_close_prefers_the_item_handler_and_new_tab_is_forwarded() {
+fn tab_view_stale_native_selection_is_a_no_op() {
     let factory = install_mock();
     let tab_view = TabView::new();
-    let own = TabViewItem::new();
-    let own_closed = Rc::new(Cell::new(0));
-    let counter = own_closed.clone();
-    own.set_on_close(Box::new(move || counter.set(counter.get() + 1)));
-    tab_view.add(own);
-    tab_view.add(tab("plain"));
-    let (closed, sink) = recorder();
-    tab_view.set_on_close(sink);
-    let new_tabs = Rc::new(Cell::new(0));
-    let counter = new_tabs.clone();
-    tab_view.set_on_new_tab(Box::new(move || counter.set(counter.get() + 1)));
+    tab_view.add(tab("a"));
+    tab_view.add(tab("b"));
+    let (seen, sink) = recorder();
+    tab_view.set_on_select(sink);
     realize(tab_view.as_ref());
     let peer = factory.tab_views.borrow()[0].clone();
-
-    fire(&peer.on_close, 0);
-    fire(&peer.on_close, 1);
-    fire(&peer.on_new_tab, ());
-    assert_eq!(own_closed.get(), 1, "the tab's own handler wins");
-    assert_eq!(
-        *closed.borrow(),
-        [1],
-        "the fallback gets the other tab's index"
-    );
-    assert_eq!(new_tabs.get(), 1);
-
     drop(tab_view);
-    fire(&peer.on_close, 1);
     fire(&peer.on_select, 1);
-    assert_eq!(*closed.borrow(), [1], "stale native events are no-ops");
+    assert!(seen.borrow().is_empty(), "stale native events are no-ops");
     clear_native_peer_factory();
 }
 
@@ -1023,7 +979,7 @@ fn tab_view_item_belongs_to_one_tab_view() {
     );
     // A's listener still reaches A's peer, and the rejected fresh tab got none.
     shared.set_header("Shared2");
-    assert_eq!(factory.take_log(), ["header:1:Shared2", "closable:1:true"]);
+    assert_eq!(factory.take_log(), ["header:1:Shared2"]);
     assert_eq!(a.selected_index(), 1);
     fresh.set_header("Fresh");
     assert!(factory.take_log().is_empty());
@@ -1044,7 +1000,7 @@ fn tab_view_item_belongs_to_one_tab_view() {
     assert!(detach < attach, "A's detach precedes B's attach: {log:?}");
     // The listener now points at B only.
     shared.set_header("Shared3");
-    assert_eq!(factory.take_log(), ["header:2:Shared3", "closable:2:true"]);
+    assert_eq!(factory.take_log(), ["header:2:Shared3"]);
 
     // set_children that drops a tab releases it and clears its listener; kept tabs keep theirs.
     b.set_children(vec![other.clone(), fresh.clone()]);
@@ -1055,7 +1011,7 @@ fn tab_view_item_belongs_to_one_tab_view() {
         "a removed tab notifies nobody"
     );
     other.set_header("Other2");
-    assert_eq!(factory.take_log(), ["header:0:Other2", "closable:0:true"]);
+    assert_eq!(factory.take_log(), ["header:0:Other2"]);
     a.add(shared.clone());
 
     // clear releases every tab.

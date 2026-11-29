@@ -5,7 +5,8 @@
 //! recreating it on every resync would reset a document's `TextArea` (lost cursor/focus) on every
 //! keystroke — so tabs are reconciled by item identity and only the selected tab's host takes
 //! part in layout/render. Core owns the item list, the selected index and the selection policy;
-//! this peer owns the hosts, their order and which one is active.
+//! this peer owns the hosts, their order and which one is active. Native tabs have no add/close
+//! affordance (Issue #334).
 
 use super::control::HandlePeer;
 use crate::host::TreeHost;
@@ -47,8 +48,6 @@ pub(crate) struct TabViewState {
     rebuilding: Cell<bool>,
     selected_index: Cell<usize>,
     on_select: CallbackSlot<usize>,
-    on_close: CallbackSlot<usize>,
-    on_new_tab: CallbackSlot<()>,
 }
 
 fn item_key(item: &Rc<dyn TabViewItemExt>) -> usize {
@@ -70,8 +69,6 @@ impl WinUi3TabViewPeer {
             rebuilding: Cell::new(false),
             selected_index: Cell::new(0),
             on_select: new_slot(),
-            on_close: new_slot(),
-            on_new_tab: new_slot(),
         });
         let weak = Rc::downgrade(&state);
         state
@@ -96,20 +93,6 @@ impl WinUi3TabViewPeer {
             state.selected_index.set(index);
             state.sync_active_content_host();
             invoke_slot(&state.on_select, index);
-        })));
-        let weak = Rc::downgrade(&state);
-        state.inner.set_on_close(Some(Rc::new(move |index| {
-            let state: Option<Rc<TabViewState>> = weak.upgrade();
-            if let Some(state) = state {
-                invoke_slot(&state.on_close, index);
-            }
-        })));
-        let weak = Rc::downgrade(&state);
-        state.inner.set_on_new_tab(Some(Rc::new(move |()| {
-            let state: Option<Rc<TabViewState>> = weak.upgrade();
-            if let Some(state) = state {
-                invoke_slot(&state.on_new_tab, ());
-            }
         })));
         Self { base, state }
     }
@@ -191,7 +174,7 @@ impl TabViewState {
     /// Keyed diff (pointer identity): retires and removes displayed tabs whose item is gone,
     /// inserts a real XAML tab (+ a content host for the item's content) for each new item,
     /// moves kept tabs into the pushed order (keeping their hosts), and refreshes every tab's
-    /// header and closable state. Repeats until no list was pushed reentrantly meanwhile.
+    /// header. Repeats until no list was pushed reentrantly meanwhile.
     fn rebuild(&self) {
         if self.rebuilding.replace(true) {
             return;
@@ -260,9 +243,7 @@ impl TabViewState {
             }
             let item = entry.as_ui_element();
             let insertion_index = target_index.min(self.displayed.borrow().len());
-            let content_host =
-                self.inner
-                    .insert_tab(insertion_index, &item.header(), item.closable());
+            let content_host = self.inner.insert_tab(insertion_index, &item.header());
             self.content_hosts
                 .borrow_mut()
                 .insert(insertion_index, content_host.clone());
@@ -290,7 +271,6 @@ impl TabViewState {
             if let Some(position) = position {
                 let item = entry.as_ui_element();
                 self.inner.set_tab_title(position, &item.header());
-                self.inner.set_tab_closable(position, item.closable());
             }
         }
     }
@@ -317,8 +297,6 @@ impl NativePeer for WinUi3TabViewPeer {
     }
     fn dispose(&self) {
         *self.state.on_select.borrow_mut() = None;
-        *self.state.on_close.borrow_mut() = None;
-        *self.state.on_new_tab.borrow_mut() = None;
     }
 }
 
@@ -343,22 +321,8 @@ impl TabViewPeer for WinUi3TabViewPeer {
             self.state.inner.set_tab_title(position, header);
         }
     }
-    fn set_tab_closable(&self, index: usize, closable: bool) {
-        if let Some(position) = self.state.displayed_position(index) {
-            self.state.inner.set_tab_closable(position, closable);
-        }
-    }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         *self.state.on_select.borrow_mut() = callback.map(Rc::from);
-    }
-    fn set_on_close(&self, callback: Option<Box<dyn Fn(usize)>>) {
-        *self.state.on_close.borrow_mut() = callback.map(Rc::from);
-    }
-    fn set_on_new_tab(&self, callback: Option<Box<dyn Fn()>>) {
-        *self.state.on_new_tab.borrow_mut() = callback.map(|callback| {
-            let callback: Rc<dyn Fn(())> = Rc::new(move |()| callback());
-            callback
-        });
     }
     /// Tab content lives in nested hosts outside the Visual tree, so it is retired (popups
     /// first) when the TabView unmounts — see `TreeHost::unmount_hosted_tree`.
@@ -545,6 +509,23 @@ pub(crate) mod hosted_lifecycle_tests {
                 .inner
                 .keyboard_accelerator_placement_mode_for_test(),
             KeyboardAcceleratorPlacementMode::Hidden
+        );
+    }
+
+    /// Issue #334: native TabView is page switching only — no add button, no closable item, no
+    /// tab drag or reorder, for tabs present at realization and tabs added afterwards.
+    pub(crate) fn native_tab_view_has_no_add_close_or_drag_affordance() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (tab_view, _contents) = tab_view_with(&log, &["a", "b"]);
+        let item = TabViewItem::new();
+        item.set_header("c");
+        tab_view.insert(0, item as Rc<dyn TabViewItemExt>);
+        assert_eq!(
+            winui(&peer_of(&tab_view))
+                .state
+                .inner
+                .affordances_for_test(),
+            (false, false, false, vec![false, false, false])
         );
     }
 

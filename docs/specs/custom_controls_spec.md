@@ -40,7 +40,15 @@ are not exposed as writable construction properties.
 - `selected_index: usize`, default `0`, TwoWay;
 - `tab_strip_position: TabStripPosition`, default `Top`;
 - `compact: bool`, default `false`;
-- `close_button_presentation: CloseButtonPresentation`, default `Always`.
+- `close_button_presentation: CloseButtonPresentation`, default `Always`;
+- `show_add_button: bool`, default `false`;
+- `add_button_label: String`, default `"Add tab"`: the add button's accessible name. The
+  library has no translations of its own, so applications pass localized text.
+
+Its declarative request callbacks are `on_add_request: fn()` and
+`on_close_request: fn(usize)`. The programmatic equivalents are
+`set_on_add_request(Box<dyn Fn()>)` and the existing `set_on_close_request` /
+`set_on_close_requested`; each pair shares one callback slot.
 
 The ordered-list surface is `children(&self) -> &dyn
 ListExt<dyn CustomTabViewItemExt>`, with the established `ListExt` mutation
@@ -59,6 +67,25 @@ is `false` is rejected. `CloseButtonPresentation::Never` hides the pointer
 affordance; it does not disable an application-issued close notification.
 Accepted requests emit one `TabCloseRequestedEventArgs`/index notification;
 the control never removes a child automatically.
+
+`show_add_button = true` shows an add button after the last tab header. It is
+an independent template element, not a tab: it has no index, never changes the
+selection or the child list, is not a drag source, and is excluded from tab
+insertion positions. One completed primary click on it (press and release
+inside the button) emits one `on_add_request`; the application decides whether
+and what to add. The default presentation uses a 32×24 logical-pixel button
+(24×24 in Docking's connected presentation) placed 4 logical pixels after the
+last header and vertically centered in the strip, drawn with a vector plus glyph
+and the same hover/pressed backgrounds as the close button. Its width and gap
+are reserved before the remaining strip width is distributed among the headers;
+when hidden it reserves nothing. It is shown with zero items. A Bottom view with
+exactly one item keeps its strip when the add button is shown.
+
+While shown, the add button is exposed to accessibility as a Button named by
+`add_button_label` that advertises Activate, as public content of the
+`CustomTabView` rather than private template chrome; one Activate emits one
+`on_add_request` with the same no-implicit-change rule. A hidden add button is
+not exposed.
 
 Tab drag callbacks use `TabDragStartedEventArgs`, `TabDragMovedEventArgs`, and
 `TabDragCompletedEventArgs`. Each carries the current child index, root-relative

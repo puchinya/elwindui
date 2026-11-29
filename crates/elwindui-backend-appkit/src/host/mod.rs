@@ -1655,6 +1655,14 @@ impl TreeHost {
                 if let Some(container) = containers.get(identity) {
                     crate::render::stats::bump(|s| s.subview_added += 1);
                     self.addSubview(container);
+                    // `addSubview:` of a view that is already a subview does not reorder its
+                    // backing layer, so a paint container re-added above stays on top of it
+                    // (a white page over a TextArea after a tab close, Issue #334). Moving the
+                    // island's own backing layer back to the top restores paint order without
+                    // detaching the view (which would resign its first responder).
+                    if let Some(island_layer) = container.layer() {
+                        layer.addSublayer(&island_layer);
+                    }
                 }
             }
         }

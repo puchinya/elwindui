@@ -10,7 +10,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSButton, NSPopUpButton, NSScrollView, NSSecureTextField, NSSlider, NSStackView, NSSwitch,
-    NSTextField, NSTextView, NSUserInterfaceLayoutOrientation, NSView,
+    NSTextField, NSTextView, NSView,
 };
 use objc2_foundation::{NSRect, NSString};
 use std::rc::Rc;
@@ -282,16 +282,4 @@ impl<T: AppKitHandle + 'static> From<T> for AnyView {
     fn from(v: T) -> Self {
         AnyView(Rc::new(v))
     }
-}
-
-pub(crate) fn new_stack(
-    children: Vec<AnyView>,
-    orientation: NSUserInterfaceLayoutOrientation,
-) -> Retained<NSStackView> {
-    let m = mtm();
-    let views: Vec<Retained<NSView>> = children.iter().map(AnyView::as_nsview).collect();
-    let ns =
-        NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_retained_slice(&views), m);
-    ns.setOrientation(orientation);
-    ns
 }

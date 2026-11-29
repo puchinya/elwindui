@@ -41,3 +41,9 @@ fn removed_class_modes_are_rejected_by_name() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/removed_class_modes.rs");
 }
+
+#[test]
+fn native_tab_view_add_and_close_surface_is_removed() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/native_tab_view_add_close_removed.rs");
+}

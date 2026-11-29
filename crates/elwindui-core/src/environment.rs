@@ -281,11 +281,20 @@ impl EnvironmentContext {
                     let Some(registration) = registration else {
                         return;
                     };
-                    let current = registration.borrow().as_ref().is_some_and(
-                        |current: &Registration<K::Value>| {
-                            Weak::ptr_eq(&Rc::downgrade(&current.cell), &weak_cell)
-                        },
-                    );
+                    let current = {
+                        let registered: std::cell::Ref<'_, Option<Registration<K::Value>>> =
+                            RefCell::borrow(&registration);
+                        let registered: Option<&Registration<K::Value>> =
+                            Option::as_ref(&*registered);
+                        match registered {
+                            Some(current) => {
+                                let current_cell: *const EnvironmentCell<K::Value> =
+                                    Rc::as_ptr(&current.cell);
+                                std::ptr::eq(current_cell, weak_cell.as_ptr())
+                            }
+                            None => false,
+                        }
+                    };
                     if current {
                         listener();
                     }

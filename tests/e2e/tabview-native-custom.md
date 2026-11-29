@@ -67,9 +67,14 @@ evidence. A driver `success: true` alone is never PASS.
   groups are CustomTabViews with `show_add_button` off, PASS: no add button is visible in any group
   and UIA `search` for an add button in the window finds none.
 - **CT-04 palette and layout (#349).** Capture the CustomTabView in the default Windows appearance.
-  PASS: tab strip, selected/unselected tab, close glyph and page text are legible with the same
-  layout as before #349 (WinUI 3 has no appearance provider; it is expected to keep the existing
-  light palette).
+  PASS: the demo's light theme foreground selects the dark tab palette on its dark backdrop, and the
+  tab strip, selected/unselected tabs, close glyphs and page text are legible and unclipped. Notepad
+  and docking-demo CustomTabViews (platform default foreground) keep their existing palette. WinUI 3
+  has no appearance provider, so nothing follows a live system appearance switch.
+- **CT-05 non-selected pages stay hidden.** In notepad with two documents holding different text,
+  and in custom-controls-demo, PASS: only the selected page's content (text, native editors, status
+  lines) is visible; nothing of a non-selected page paints over it or receives clicks, and after
+  switching tabs and typing, the text goes to the selected document only.
 
 ### Notepad
 

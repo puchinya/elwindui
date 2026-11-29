@@ -210,6 +210,13 @@ impl CustomTabStripPresenter {
         }
     }
 
+    /// Re-evaluates the add button's palette and glyph on an explicit theme refresh (#347).
+    pub(crate) fn refresh_theme(&self) {
+        if let Some(button) = self.add_button() {
+            button.refresh_palette();
+        }
+    }
+
     /// Installs, or with `None` removes, the add-button click callback.
     pub(crate) fn set_on_add(&self, callback: Option<Rc<dyn Fn()>>) {
         self.set_add_callback(callback);

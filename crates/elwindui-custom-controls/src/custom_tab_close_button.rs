@@ -1,10 +1,9 @@
 use super::core;
 use super::core::base::Point;
-use super::core::environment::application_environment;
 use super::core::graphics::Brush;
 use super::core::input::{MouseButton, PointerEventArgs};
 use super::core::layout::Visibility;
-use super::core::theme::{BrushStyle, ResolvedValue};
+use super::core::theme::BrushStyle;
 use super::core::ui::{ControlExt, Grid, LayoutExt, UIElementExt};
 use super::weak_self_from_visual_owner;
 use super::{ChromeIcon, chrome_icon};
@@ -58,7 +57,7 @@ pub(crate) struct CustomTabCloseButton {
             this.bind_pointer_handlers();
             this.sync_glyph_paint();
         }
-        on_update(glyph_visible, palette_foreground) {
+        on_update(glyph_visible, palette_foreground, palette_dark) {
             this.sync_palette();
             this.sync_glyph_paint();
         }
@@ -89,6 +88,20 @@ impl CustomTabCloseButton {
             self.set_palette_dark(dark);
         }
     }
+
+    /// Re-evaluates the palette (the platform appearance may have changed while the foreground
+    /// stayed the platform default) and repaints the glyph with it. Explicit theme refresh only.
+    pub(crate) fn refresh_palette(&self) {
+        self.sync_palette();
+        self.sync_glyph_paint();
+    }
+
+    /// The glyph brush last painted, if a glyph is shown.
+    #[cfg(test)]
+    pub(crate) fn painted_glyph_brush_for_test(&self) -> Option<Brush> {
+        self.last_glyph_signature()
+            .and_then(|signature| signature.2)
+    }
 }
 
 #[elwindui::component]
@@ -109,14 +122,11 @@ impl CustomTabCloseButton {
 
 impl CustomTabCloseButton {
     pub(crate) fn sync_glyph_paint(&self) {
-        let foreground = if self.glyph_visible() {
-            match BrushStyle::Foreground.resolve(&application_environment()) {
-                ResolvedValue::Value(brush) => Some(brush),
-                ResolvedValue::PlatformDefault => None,
-            }
-        } else {
-            None
-        };
+        // A concrete glyph color that matches the tab palette, never the text backend's fixed
+        // default, which the platform's dynamic text color does not follow (Issue #347).
+        let foreground = self
+            .glyph_visible()
+            .then(|| super::support::chrome_glyph_brush(self.palette_dark()));
         let Some(slot_node) = core::visual_tree::find_all::<Grid>(self).into_iter().nth(1) else {
             return;
         };
@@ -269,5 +279,44 @@ impl CustomTabCloseButton {
 
     fn weak_self(&self) -> std::rc::Weak<Self> {
         weak_self_from_visual_owner(self)
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    use crate::core::base::Size;
+    use crate::core::theme::set_platform_appearance_provider;
+    use crate::core::ui::layout_root;
+    use std::cell::Cell;
+
+    /// Issue #347 review: the pin glyph (Docking document tabs) follows the platform appearance on
+    /// an explicit refresh exactly like the close glyph, through the same `refresh_palette` path.
+    #[test]
+    fn pin_glyph_follows_a_platform_appearance_change_on_refresh() {
+        let dark = Rc::new(Cell::new(false));
+        let provider_dark = Rc::clone(&dark);
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+        let button = CustomTabCloseButton::new();
+        button.set_glyph_kind(ChromeIcon::Pin);
+        button.set_connected_chrome(true);
+        button.set_glyph_visible(true);
+        let root: Rc<dyn UIElementExt> = button.clone();
+        layout_root(
+            &root,
+            Size {
+                width: 24.0,
+                height: 24.0,
+            },
+        );
+        button.refresh_palette();
+        let light = button.painted_glyph_brush_for_test();
+        assert!(light.is_some(), "the pin glyph is painted");
+
+        dark.set(true);
+        button.refresh_palette();
+        let after = button.painted_glyph_brush_for_test();
+        assert_ne!(after, light, "the pin glyph follows the appearance");
+        set_platform_appearance_provider(None);
     }
 }

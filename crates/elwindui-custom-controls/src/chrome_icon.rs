@@ -21,6 +21,9 @@ pub enum ChromeIcon {
     /// Re-dock affordance of an open auto-hide pane: a plain push-pin, like the reference's
     /// `E840` button.
     Pinned,
+    /// `CustomTabView`'s add-tab affordance: a plus, like the standard WinUI 3 TabView add button
+    /// (Issue #334).
+    Add,
 }
 
 impl ChromeIcon {
@@ -30,6 +33,7 @@ impl ChromeIcon {
             Self::Pin => 1,
             Self::Float => 2,
             Self::Pinned => 1,
+            Self::Add => 3,
         }
     }
 }
@@ -76,9 +80,17 @@ fn float_path() -> Path {
     path.build().expect("static float icon geometry is valid")
 }
 
-fn chrome_geometry() -> &'static [Path; 3] {
-    static CACHE: OnceLock<[Path; 3]> = OnceLock::new();
-    CACHE.get_or_init(|| [close_path(), pin_path(), float_path()])
+fn add_path() -> Path {
+    let mut path = PathBuilder::new();
+    // A 10-pixel plus centered in the 16-pixel box, matching the close cross's visible size.
+    path.add_line(point(8.0, 3.0), point(8.0, 13.0));
+    path.add_line(point(3.0, 8.0), point(13.0, 8.0));
+    path.build().expect("static add icon geometry is valid")
+}
+
+fn chrome_geometry() -> &'static [Path; 4] {
+    static CACHE: OnceLock<[Path; 4]> = OnceLock::new();
+    CACHE.get_or_init(|| [close_path(), pin_path(), float_path(), add_path()])
 }
 
 fn badge_path() -> &'static Path {
@@ -194,5 +206,6 @@ mod tests {
                 .any(|command| matches!(command, PathCommand::Close))
         );
         assert_eq!(first[ChromeIcon::Float.index()].commands().len(), 10);
+        assert_eq!(first[ChromeIcon::Add.index()].commands().len(), 4);
     }
 }

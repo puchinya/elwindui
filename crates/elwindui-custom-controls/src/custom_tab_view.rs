@@ -250,8 +250,9 @@ pub struct CustomTabView {
     palette_foreground: elwindui::core::theme::BrushStyle,
     #[state(default = false)]
     palette_dark: bool,
+    // `crate::`-qualified: the exported shape macro names this item type in consuming crates.
     #[prop(default = Vec::new())]
-    children: Vec<Rc<CustomTabViewItem>>,
+    children: Vec<Rc<crate::CustomTabViewItem>>,
     #[prop(default = 0)]
     #[two_way]
     selected_index: usize,
@@ -278,6 +279,19 @@ pub struct CustomTabView {
     strip_item_row: i32,
     #[prop(default = CloseButtonPresentation::Always)]
     close_button_presentation: CloseButtonPresentation,
+    // Shows the add button after the last tab header (default hidden, Issue #334).
+    #[prop(default = false)]
+    show_add_button: bool,
+    // Accessible name of the add button. A library has no translations of its own, so the
+    // application passes its localized text (`t!(..)`); the default is English.
+    #[prop(default = String::from("Add tab"))]
+    add_button_label: String,
+    // Add-button request. Advisory: the control never changes its list or selection.
+    on_add_request: fn(),
+    // Close request for a closable item, by index. Advisory: the item is never removed here.
+    on_close_request: fn(usize),
+    #[state(default = None)]
+    add_requested_callback: Option<Rc<dyn Fn()>>,
     #[state(default = None)]
     selected_index_callback: Option<Rc<dyn Fn(usize)>>,
     #[state(default = None)]
@@ -304,8 +318,9 @@ pub struct CustomTabView {
     content_row: i32,
     #[state(default = Vec::new())]
     template_items: Vec<Rc<CustomTabViewItem>>,
-    // A lone bottom tab hides its strip (as `sync_grid_rows` does), so a re-applied binding keeps it.
-    #[computed(expr = strip_tracks(tab_strip_position, if tab_strip_position == TabStripPosition::Bottom && template_items.len() == 1 { 0.0 } else if connected_chrome_internal { 32.0 } else { TAB_STRIP_HEIGHT }))]
+    // A lone bottom tab hides its strip unless the add button is shown (as `sync_grid_rows` does),
+    // so a re-applied binding keeps it.
+    #[computed(expr = strip_tracks(tab_strip_position, if tab_strip_position == TabStripPosition::Bottom && template_items.len() == 1 && !show_add_button { 0.0 } else if connected_chrome_internal { 32.0 } else { TAB_STRIP_HEIGHT }))]
     grid_rows: Vec<elwindui::core::layout::GridLength>,
     #[computed(expr = if tab_strip_position == TabStripPosition::Top {
         elwindui::core::layout::VerticalAlignment::Bottom
@@ -338,7 +353,7 @@ pub struct CustomTabView {
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
-        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, palette_foreground) {
+        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
             this.sync_palette();
             this.reconcile_children();
         }
@@ -372,6 +387,8 @@ pub struct CustomTabView {
                 tab_strip_position: tab_strip_position
                 compact: compact
                 close_button_presentation: close_button_presentation
+                show_add_button: show_add_button
+                add_button_label: add_button_label
                 Grid::column: 1
             }
         };
@@ -680,6 +697,20 @@ impl CustomTabView {
         self.set_on_close_request(Box::new(move |index| callback(TabCloseRequested { index })));
     }
 
+    /// Registers the add-button request callback. A request never adds an item or changes the
+    /// selection; the application decides what, if anything, to add.
+    pub fn set_on_add_request(&self, callback: Box<dyn Fn()>) {
+        self.set_add_requested_callback(Some(Rc::from(callback)));
+    }
+
+    /// Returns the add affordance while `show_add_button` shows it (mounted template only).
+    pub fn add_button(&self) -> Option<Rc<dyn UIElementExt>> {
+        let (strip, _) = self.presenters();
+        strip
+            .and_then(|strip| strip.shown_add_button())
+            .map(|button| button as Rc<dyn UIElementExt>)
+    }
+
     /// Requests closure of a tab if its capability permits user closure.
     pub fn request_close(&self, index: usize) -> bool {
         let children = self.children_values();
@@ -746,9 +777,19 @@ impl CustomTabView {
 
     /// Reapplies runtime-owned tab chrome that is resolved from the application theme.
     pub fn refresh_theme(&self) {
+        // The view's own palette (content background, frame) and the add button follow the same
+        // re-evaluation as the items: the platform appearance may have changed while the
+        // foreground stayed the platform default (Issue #347).
+        self.sync_palette();
         let children = self.children_values();
         for item in &children {
             item.refresh_theme();
+        }
+        let strip: Option<Rc<CustomTabStripPresenter>> = self
+            .strip_presenter()
+            .and_then(|presenter| presenter.upgrade());
+        if let Some(strip) = strip {
+            strip.refresh_theme();
         }
         // Theme changes can refresh a template before the next normal property pass. Reapply the
         // retained selection presentation immediately so the visible header/content pair cannot
@@ -882,6 +923,19 @@ impl CustomTabView {
                     .is::<CustomTabContentPresenter>()
                     .then(|| Rc::downgrade(&concrete_element::<CustomTabContentPresenter>(node)))
             });
+        let strip_presenter: Option<Rc<CustomTabStripPresenter>> =
+            strip.as_ref().and_then(|presenter| presenter.upgrade());
+        if let Some(presenter) = strip_presenter {
+            let owner: std::rc::Weak<dyn UIElementExt> = self.weak_self();
+            presenter.set_add_button_semantic_owner(owner);
+            let weak_view: std::rc::Weak<CustomTabView> = self.weak_self();
+            presenter.set_on_add(Some(Rc::new(move || {
+                let view: Option<Rc<CustomTabView>> = weak_view.upgrade();
+                if let Some(callback) = view.and_then(|view| view.add_requested_callback()) {
+                    callback();
+                }
+            })));
+        }
         self.set_strip_presenter(strip);
         self.set_content_presenter(content);
     }
@@ -1053,7 +1107,7 @@ impl CustomTabView {
                 elwindui::core::layout::GridLength::Fixed(strip_height),
                 elwindui::core::layout::GridLength::Star(1.0),
             ]
-        } else if self.children_values().len() == 1 {
+        } else if self.children_values().len() == 1 && !self.show_add_button() {
             vec![
                 elwindui::core::layout::GridLength::Star(1.0),
                 elwindui::core::layout::GridLength::Fixed(0.0),
@@ -1067,6 +1121,7 @@ impl CustomTabView {
         grid.set_rows(rows);
         let strip_visibility = if self.tab_strip_position() == TabStripPosition::Bottom
             && self.children_values().len() == 1
+            && !self.show_add_button()
         {
             elwindui::core::layout::Visibility::Collapsed
         } else {
@@ -1410,6 +1465,63 @@ mod tests {
     use crate::core::ui::{ContentControlExt, UIElement, UIElementExt, layout_root};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// Issue #347 review: with the foreground left at the platform default, an explicit
+    /// `refresh_theme` after the platform appearance changes repaints the view's content
+    /// background, the tab header background and the close and add glyphs, keeping the same
+    /// items.
+    #[test]
+    fn refresh_theme_follows_a_platform_appearance_change() {
+        use crate::core::theme::set_platform_appearance_provider;
+        use crate::{CustomTabCloseButton, CustomTabViewItemExt};
+        let dark = Rc::new(Cell::new(false));
+        let provider_dark = Rc::clone(&dark);
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+
+        let first = CustomTabViewItem::new_item();
+        let view = CustomTabView::new_view();
+        view.set_children(vec![first.clone(), CustomTabViewItem::new_item()]);
+        view.set_show_add_button(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        let size = Size {
+            width: 600.0,
+            height: 200.0,
+        };
+        layout_root(&root, size);
+        let glyph = |node: Rc<dyn UIElementExt>| {
+            node.as_any()
+                .downcast_ref::<CustomTabCloseButton>()
+                .expect("close-slot button")
+                .painted_glyph_brush_for_test()
+        };
+        let snapshot = || {
+            (
+                view.content_background(),
+                first.chrome_background(),
+                glyph(first.close_button()),
+                glyph(view.add_button().expect("shown add button")),
+            )
+        };
+        let light = snapshot();
+        assert!(light.2.is_some() && light.3.is_some(), "glyphs are painted");
+
+        dark.set(true);
+        view.refresh_theme();
+        layout_root(&root, size);
+        let after = snapshot();
+        assert!(
+            Rc::ptr_eq(&view.children_values()[0], &first),
+            "same item identity"
+        );
+        assert_ne!(
+            after.0, light.0,
+            "content background follows the appearance"
+        );
+        assert_ne!(after.1, light.1, "header background follows the appearance");
+        assert_ne!(after.2, light.2, "close glyph follows the appearance");
+        assert_ne!(after.3, light.3, "add glyph follows the appearance");
+        set_platform_appearance_provider(None);
+    }
 
     #[test]
     fn connected_strip_draws_the_content_frame_open_on_its_side() {

@@ -234,7 +234,8 @@ pub trait ScrollViewPeer: NativePeer {
 /// The native tab container behind `elwindui::ui::TabView`.
 ///
 /// Core owns the ordered item list, the selected index and the selection policy after a removal
-/// (`docs/specs/ui_spec.md` TabView). The peer owns each tab's nested content host, keyed by item
+/// (`docs/specs/ui_spec.md` TabView). Native tabs expose no add/close affordance (Issue #334). The
+/// peer owns each tab's nested content host, keyed by item
 /// identity (`Rc::as_ptr`), and shows/hides them.
 ///
 /// A user selection is shown by the peer itself (it activates the selected tab's content) before
@@ -243,26 +244,19 @@ pub trait ScrollViewPeer: NativePeer {
 /// index, which Core drops.
 pub trait TabViewPeer: NativePeer {
     /// Reconciles the displayed tabs with `items` by identity: removed tabs retire their content
-    /// first, new tabs get a content host for the item's content, and every tab's header and
-    /// closable state are refreshed. `owner` is the TabView itself (the hosted content's logical
+    /// first, new tabs get a content host for the item's content, and every tab's header is
+    /// refreshed. `owner` is the TabView itself (the hosted content's logical
     /// parent). May re-enter Core synchronously (content unmount hooks); a reentrant call only
     /// replaces the pending list.
     ///
-    /// Each item is Core's `TabViewItem` (`item.as_ui_element()` gives its header, closable state
-    /// and content).
+    /// Each item is Core's `TabViewItem` (`item.as_ui_element()` gives its header and content).
     fn set_items(&self, items: &[Rc<dyn TabViewItemExt>], owner: Option<Rc<dyn UIElementExt>>);
     /// Selects `index` and activates its content host. Programmatic.
     fn set_selected_index(&self, index: usize);
     /// Updates the header of the tab at `index`.
     fn set_tab_header(&self, index: usize, header: &str);
-    /// Updates whether the tab at `index` shows a close affordance.
-    fn set_tab_closable(&self, index: usize, closable: bool);
     /// Installs, or with `None` removes, the user-selection callback.
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>);
-    /// Installs, or with `None` removes, the tab close-request callback.
-    fn set_on_close(&self, callback: Option<Box<dyn Fn(usize)>>);
-    /// Installs, or with `None` removes, the new-tab request callback.
-    fn set_on_new_tab(&self, callback: Option<Box<dyn Fn()>>);
     /// Retires every tab's hosted content. Called when the TabView unmounts.
     fn unmount_content(&self);
     /// The concrete peer, for backend-internal downcasts (tests, hosts).

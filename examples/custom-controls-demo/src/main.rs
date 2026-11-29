@@ -272,6 +272,29 @@ struct CustomControlsDemoSurface {
                 ));
             });
 
+            // Issue #334: the add button only requests; this host decides to append a page.
+            let status_for_add = this.status();
+            let tabs_for_add = Rc::downgrade(&tabs);
+            let added = Rc::new(std::cell::Cell::new(0_usize));
+            tabs.set_on_add_request(Box::new(move || {
+                let tabs: Option<Rc<elwindui_custom_controls::CustomTabView>> = tabs_for_add.upgrade();
+                let Some(tabs) = tabs else { return };
+                added.set(added.get() + 1);
+                let header = format!("New {}", added.get());
+                let page = TextBlock::new();
+                page.set_text(&format!("{header}: added by the host on an add request"));
+                let item = elwindui_custom_controls::CustomTabViewItem::new_item();
+                item.set_header(header.clone());
+                elwindui::core::ui::ContentControlExt::set_content(
+                    &*item,
+                    page as Rc<dyn UIElementExt>,
+                );
+                tabs.append_child(item);
+                status_for_add.set_text(&format!(
+                    "Add requested · the host appended \"{header}\" (the control never adds tabs itself)"
+                ));
+            }));
+
             let status_for_close = this.status();
             tabs.set_on_close_request(Box::new(move |index| {
                 status_for_close.set_text(&format!(
@@ -412,13 +435,14 @@ struct CustomControlsDemoSurface {
 
         #[id("status")]
         let status = TextBlock {
-            text: "Selected tab: Overview · click a header, close affordance, or divider to exercise callbacks"
+            text: "Selected tab: Overview · click a header, the add or close affordance, or the divider to exercise callbacks"
             font_size: 13.0
             foreground: "#abb7c4"
         };
 
         #[id("tabs")]
         let tabs = elwindui_custom_controls::CustomTabView {
+            show_add_button: true
             elwindui_custom_controls::CustomTabViewItem {
                 header: "Overview"
                 closable: false
@@ -574,8 +598,21 @@ struct CustomControlsDemoWindow {
 #[elwindui::component]
 impl CustomControlsDemoWindow {}
 
+// The demo surface paints its own fixed dark backdrop (`#1e2228`), so its foreground is set to
+// match: the reusable controls then pick their dark palette under either system appearance
+// instead of following a light system appearance onto a dark backdrop (Issue #347 review).
+#[elwindui::theme]
+struct DemoSurfaceTheme {
+    #[theme(value = elwindui::core::theme::BrushStyle::Value(
+        elwindui::core::graphics::Brush::Solid(elwindui::core::graphics::Color::rgb(238, 242, 247))
+    ))]
+    foreground: elwindui::core::theme::BrushStyle,
+}
+
 #[elwindui::main]
 fn main() {
+    use elwindui::core::theme::Theme;
+    DemoSurfaceTheme.apply(&elwindui::core::environment::application_environment());
     let window = CustomControlsDemoWindow::new();
     window.show();
 }

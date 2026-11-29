@@ -280,9 +280,10 @@ fn menu_order_follows_core_list() {
     eprintln!("native_peer_runtime: PASS menu_order (Menu, MenuBar: insert(0) and reorder)");
 }
 
-/// `TabView::set_children` reorder: the native chip order follows the list, every tab keeps its
-/// content host, and the visible host is the one of `selected_index` (PR #320 review fix). A
-/// realized TabView is released when its last owner drops (chip callbacks hold it weakly).
+/// `TabView::set_children` reorder: the native `NSTabView` order follows the list, every tab keeps
+/// its content host, and the visible host and the native selection are the ones of
+/// `selected_index` (PR #320 review fix, Issue #334). A realized TabView is released when its last
+/// owner drops (the native delegate holds it weakly).
 fn tab_view_reorder_keeps_hosts_and_selection() {
     let tab = |header: &str| {
         let item = TabViewItem::new();
@@ -301,7 +302,7 @@ fn tab_view_reorder_keeps_hosts_and_selection() {
             .expect("AppKit TabView peer")
             .regression_snapshot()
     };
-    let before = snapshot();
+    let (before, before_selected) = snapshot();
     let titles = |s: &[(String, usize, bool)]| s.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
     let host_of =
         |s: &[(String, usize, bool)], title: &str| s.iter().find(|c| c.0 == title).expect("chip").1;
@@ -313,9 +314,10 @@ fn tab_view_reorder_keeps_hosts_and_selection() {
     };
     assert_eq!(titles(&before), ["T1", "T2", "T3"]);
     assert_eq!(visible(&before), ["T2"]);
+    assert_eq!(before_selected, Some(1));
 
     tab_view.set_children(vec![t3.clone(), t1.clone(), t2.clone()]);
-    let after = snapshot();
+    let (after, after_selected) = snapshot();
     assert_eq!(
         titles(&after),
         ["T3", "T1", "T2"],
@@ -335,13 +337,18 @@ fn tab_view_reorder_keeps_hosts_and_selection() {
         [selected_header],
         "the only visible host is the tab at selected_index"
     );
+    assert_eq!(
+        after_selected,
+        Some(selected),
+        "the native selection follows"
+    );
 
     drop(peer);
     let weak = Rc::downgrade(&tab_view);
     drop(tab_view);
     assert!(weak.upgrade().is_none(), "a realized TabView is released");
     eprintln!(
-        "native_peer_runtime: PASS tab_view_reorder (chips {:?}, hosts kept, visible {:?}, released)",
+        "native_peer_runtime: PASS tab_view_reorder (tabs {:?}, hosts kept, visible {:?}, released)",
         titles(&after),
         visible(&after)
     );
@@ -681,89 +688,231 @@ fn default_button_answers_return_from_tree_host() {
     );
 }
 
-/// Issue #338: when the tab chips' preferred 70pt floors no longer fit in the strip, every chip
-/// shrinks to the same width instead of one chip collapsing; with room, chips keep at least the
-/// preferred floor.
-fn tab_chips_shrink_together_when_they_overflow() {
+/// Issue #334: the native `NSTabView` shows only Core's selection. Structural and programmatic
+/// changes report nothing; a user selection shows its page and reports once; an empty or
+/// out-of-range index leaves the native control with no selection and no visible page; the page
+/// area always matches the native `contentRect`; `dispose` detaches the delegate.
+fn native_tab_view_follows_core_selection_only() {
     use crate::host::TreeHost;
     use objc2::MainThreadOnly;
     use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    let headers = [
-        "TextBox",
-        "PasswordBox",
-        "ScrollView",
-        "Button",
-        "Selection",
-        "Dropdown",
-        "Slider",
-        "Context Menu",
-        "Popup Hosts",
-        "Regression (TextArea/Button)",
-    ];
-    let widths_for = |count: usize| -> Vec<f64> {
-        let mtm = crate::ffi::mtm();
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 300.0)),
-                NSWindowStyleMask::Titled,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
-        unsafe { window.setReleasedWhenClosed(false) };
-        let host = TreeHost::new();
-        window.setContentView(Some(&host));
-        let tab_view = TabView::new();
-        tab_view.set_children(
-            headers[..count]
-                .iter()
-                .map(|header| {
-                    let item = TabViewItem::new();
-                    item.set_header(header);
-                    item.set_closable(false);
-                    item.set_content(VerticalLayout::new() as Rc<dyn UIElementExt>);
-                    item
-                })
-                .collect(),
-        );
-        host.set_tree(tab_view.clone() as Rc<dyn UIElementExt>);
+    let mtm = crate::ffi::mtm();
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(480.0, 300.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    let tab = |header: &str| {
+        let item = TabViewItem::new();
+        item.set_header(header);
+        item.set_content(VerticalLayout::new() as Rc<dyn UIElementExt>);
+        item
+    };
+    let tab_view = TabView::new();
+    let reported = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&reported);
+    tab_view.set_on_select(Box::new(move |index| sink.borrow_mut().push(index)));
+    host.set_tree(tab_view.clone() as Rc<dyn UIElementExt>);
+    let settle = || {
         for _ in 0..3 {
             host.setNeedsLayout(true);
             host.layoutSubtreeIfNeeded();
         }
-        let widths = tab_view
-            .__tab_view_peer()
-            .as_any()
+    };
+    settle();
+    let peer = tab_view.__tab_view_peer();
+    let appkit = || {
+        peer.as_any()
             .downcast_ref::<AppKitTabViewPeer>()
             .expect("AppKit TabView peer")
-            .regression_chip_widths();
-        window.close();
-        widths
+    };
+    let visible = || {
+        let (rows, selected) = appkit().regression_snapshot();
+        let shown: Vec<String> = rows.iter().filter(|r| r.2).map(|r| r.0.clone()).collect();
+        (shown, selected)
     };
 
-    let crowded = widths_for(headers.len());
-    let (min, max) = crowded
-        .iter()
-        .fold((f64::MAX, 0.0_f64), |(lo, hi), w| (lo.min(*w), hi.max(*w)));
+    // Empty: nothing selected natively, nothing reported.
+    assert_eq!(visible(), (Vec::<String>::new(), None));
+    // Inserting tabs never lets NSTabView auto-select the first one behind Core's back.
+    let list: &dyn ListExt<dyn TabViewItemExt> = &*tab_view;
+    list.add(tab("A") as Rc<dyn TabViewItemExt>);
+    list.add(tab("B") as Rc<dyn TabViewItemExt>);
+    list.insert(0, tab("C") as Rc<dyn TabViewItemExt>);
+    assert_eq!(tab_view.selected_index(), 0);
+    assert_eq!(visible(), (vec!["C".to_string()], Some(0)));
+
+    // A programmatic selection is shown, not reported.
+    tab_view.set_selected_index(2);
+    assert_eq!(visible(), (vec!["B".to_string()], Some(2)));
+    // Out of range: kept by Core, no native selection, no page.
+    tab_view.set_selected_index(7);
+    assert_eq!(tab_view.selected_index(), 7);
+    assert_eq!(visible(), (Vec::<String>::new(), None));
+    tab_view.set_selected_index(1);
     assert!(
-        min > 0.0 && max < 70.0,
-        "ten chips overflow the 70pt floors: {crowded:?}"
-    );
-    assert!(
-        max - min <= 1.0,
-        "overflowing chips shrink together: {crowded:?}"
+        reported.borrow().is_empty(),
+        "programmatic selection is not reported"
     );
 
-    let roomy = widths_for(3);
-    assert!(
-        roomy.iter().all(|w| *w >= 69.5),
-        "chips that fit keep the preferred floor: {roomy:?}"
+    // A user selection shows the page, then reports once.
+    appkit().regression_user_select(2);
+    assert_eq!(tab_view.selected_index(), 2);
+    assert_eq!(visible(), (vec!["B".to_string()], Some(2)));
+    assert_eq!(*reported.borrow(), [2]);
+
+    // Removing the selected (last) tab selects the new last one and reports it once; NSTabView's
+    // own replacement choice never reaches Core.
+    list.remove_at(2);
+    assert_eq!(tab_view.selected_index(), 1);
+    assert_eq!(visible(), (vec!["A".to_string()], Some(1)));
+    assert_eq!(*reported.borrow(), [2, 1]);
+    // Removing an unselected tab keeps the selected tab by identity.
+    list.remove_at(0);
+    assert_eq!(visible(), (vec!["A".to_string()], Some(0)));
+    assert_eq!(*reported.borrow(), [2, 1, 0]);
+
+    // The page area is exactly the native content rect, also after a resize.
+    let (container, content) = appkit().regression_content_frames();
+    assert_eq!(container, content);
+    assert!(content.size.width > 0.0 && content.size.height > 0.0);
+    window.setContentSize(NSSize::new(320.0, 220.0));
+    settle();
+    let (container, resized) = appkit().regression_content_frames();
+    assert_eq!(container, resized);
+    assert!(resized.size.width < content.size.width);
+
+    list.clear();
+    assert_eq!(visible(), (Vec::<String>::new(), None));
+    assert_eq!(
+        *reported.borrow(),
+        [2, 1, 0],
+        "an emptied list reports nothing"
     );
+
+    assert!(appkit().regression_has_delegate());
+    peer.dispose();
+    assert!(
+        !appkit().regression_has_delegate(),
+        "dispose detaches the delegate"
+    );
+    window.close();
     eprintln!(
-        "native_peer_runtime: PASS tab_chip_overflow (10 chips {min:.1}..{max:.1}pt, 3 chips {roomy:?})"
+        "native_peer_runtime: PASS native_tab_view_selection (no auto-select, out-of-range none, user select once, contentRect {:?})",
+        resized.size
+    );
+}
+
+/// Issue #334: a native control culled to `0 x 0` (an unselected `CustomTabView` page) is detached
+/// in the same pass instead of staying on screen at its last frame, and after paint containers are
+/// reordered every native island's backing layer is above every paint container again.
+fn native_islands_follow_culling_and_paint_reorder() {
+    use crate::host::TreeHost;
+    use objc2::{DefinedClass, MainThreadOnly};
+    use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let mtm = crate::ffi::mtm();
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 240.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    let settle = || {
+        for _ in 0..3 {
+            host.setNeedsLayout(true);
+            host.layoutSubtreeIfNeeded();
+            window.displayIfNeeded();
+        }
+    };
+    let rect = |height: f32| {
+        let r = Rectangle::new();
+        r.set_height(height);
+        r.set_fill(Some(elwindui_core::graphics::Color::rgb(200, 0, 0).into()));
+        r
+    };
+    let text_box = TextBox::new();
+    text_box.set_height(40.0);
+    let first = rect(30.0);
+    let root = VerticalLayout::new();
+    root.children().add(first.clone() as Rc<dyn UIElementExt>);
+    root.children()
+        .add(text_box.clone() as Rc<dyn UIElementExt>);
+    root.children().add(rect(30.0) as Rc<dyn UIElementExt>);
+    host.set_tree(root.clone() as Rc<dyn UIElementExt>);
+    settle();
+    let islands = || host.ivars().native_containers.borrow().len();
+    assert_eq!(islands(), 1, "the TextBox has an island");
+
+    // Paint reorder: move the first rectangle to the end, then every island layer must be above
+    // every paint container.
+    root.children()
+        .remove(&(first.clone() as Rc<dyn UIElementExt>));
+    root.children().add(first.clone() as Rc<dyn UIElementExt>);
+    settle();
+    let layer = host.layer().expect("layer-backed host");
+    let sublayers: Vec<Retained<objc2_quartz_core::CALayer>> = unsafe { layer.sublayers() }
+        .map(|array| array.iter().collect())
+        .unwrap_or_default();
+    let index_of = |target: &objc2_quartz_core::CALayer| {
+        sublayers
+            .iter()
+            .position(|candidate| std::ptr::eq(&**candidate, target))
+    };
+    let lowest_island = host
+        .ivars()
+        .native_containers
+        .borrow()
+        .values()
+        .filter_map(|island| island.layer())
+        .filter_map(|island_layer| index_of(&island_layer))
+        .min()
+        .expect("the island has a backing layer among the host sublayers");
+    let highest_paint = host
+        .ivars()
+        .replay_state
+        .borrow()
+        .group_layers
+        .values()
+        .filter_map(|container| index_of(container))
+        .max()
+        .expect("paint containers are host sublayers");
+    assert!(
+        lowest_island > highest_paint,
+        "island layer {lowest_island} must be above paint container {highest_paint}"
+    );
+
+    // Culling: arranged to 0 x 0, the island is detached in that same pass.
+    text_box.set_height(0.0);
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    assert_eq!(
+        islands(),
+        0,
+        "a culled control's island is detached in the same pass"
+    );
+    text_box.set_height(40.0);
+    settle();
+    assert_eq!(islands(), 1, "it comes back when visible again");
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS native_island_cull_and_order (island above paint {lowest_island}>{highest_paint}, culled island detached)"
     );
 }
 
@@ -1212,7 +1361,8 @@ pub(crate) fn run_all() {
     programmatic_focus_moves_the_native_first_responder();
     nested_native_arrow_does_not_reach_the_outer_host();
     focus_bounce_through_the_window_is_not_a_focus_change();
-    tab_chips_shrink_together_when_they_overflow();
+    native_tab_view_follows_core_selection_only();
+    native_islands_follow_culling_and_paint_reorder();
     nested_hosted_trees_are_spliced_into_the_owner();
     default_button_answers_return_from_tree_host();
 }

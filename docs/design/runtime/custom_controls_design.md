@@ -64,7 +64,15 @@ presentations retain their separate radii and seam dimensions. Docking installs
 a weak document pin callback on each stable item; generic hosts hide that action,
 and close/pin input is consumed before the tab gesture route. Application
 foreground environment changes select the light/dark palette through component
-notification rather than replacing items or retaining stale colors. Collapsed
+notification rather than replacing items or retaining stale colors. A concrete
+application foreground decides the palette by its brightness; a platform-default
+foreground follows `core::theme::platform_prefers_dark()`, falling back to the
+text backend's default foreground only when no backend provides it. Close, add and
+pin glyphs are painted with the palette's concrete text color rather than the
+text backend's fixed default (Issue #347). An explicit `CustomTabView::refresh_theme` re-evaluates
+the view's own palette, every item and its close/pin buttons, and the add button,
+so a platform appearance change is picked up on refresh even when the foreground
+style is unchanged. Collapsed
 presentation subtrees do not invalidate a measured strip pass merely because
 their unmeasured descendants have no metrics; making them visible still
 invalidates measurement through the normal visibility setter.
@@ -101,10 +109,23 @@ shows the baseline after compact headers. The private
 `CustomTabContentPresenter` owns the visual presentation of every current item
 content, and a rounded frame composes its outer border with the selected tab's
 top outline. Top uses `Fixed(32)` then `Star(1)`; Bottom uses `Star(1)` then
-`Fixed(32)`, except a Bottom view with exactly one item uses `Fixed(0)` for the
-strip row. The presenters’ attached `Grid::row` values are updated together,
+`Fixed(32)`, except a Bottom view with exactly one item and no add button uses
+`Fixed(0)` for the strip row. The presenters’ attached `Grid::row` values are updated together,
 leaving the selected content in the full available rectangle when that strip
 collapses.
+
+The add button (Issue #334) is a private `CustomTabCloseButton` with the `Add` chrome glyph that the
+strip presenter keeps as its last visual child exactly while `show_add_button` is true. It is not a
+tab: the presenter's item list, the content presenter, selection, drag and insertion positions never
+include it. Measure and Arrange subtract its gap and slot width from the strip before the headers
+share the rest, then place it after the last header's logical edge. Its logical parent is the
+owning `CustomTabView`, so template accessibility traversal exposes it (a Button named by
+`add_button_label`, Activate forwarding to the same request) while it is a visual child; a
+hidden button is not a visual child and is not exposed. Unchanged add-button state never
+invalidates the strip's measure. A click forwards through the
+presenter to `CustomTabView`'s add callback, which only notifies. The `on_add_request` and
+`on_close_request` event fields are exported in the component's class shape (no generated storage),
+so `view!` callers in other crates wire them to `set_on_add_request`/`set_on_close_request`.
 
 The strip presenter derives each pass's item width from that pass's available or final width and
 passes the result to child `measure`/`arrange`. It does not write persistent item `min_width` or

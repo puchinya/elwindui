@@ -754,6 +754,11 @@ struct ItemPicker {
 impl ItemPicker {}
 ```
 
+`on_*`の通知コールバックフィールドは、そのcomponentの公開形状(別クレートの`view!`から見える
+プロパティ)に宣言として含まれる。フィールドの保存先は生成されず、component自身が
+`set_<名前>(Box<dyn Fn(..)>)`を実装して保持・発火する(builtinの`TabView::set_on_select`と同じ形)。
+呼び出し側の`on_x: |..| ..`はそのsetterへ配線される(Issue #334)。
+
 ### コールバック型フィールドへのクロージャ値構文
 
 `fn(...)`型のフィールドに実際の値を渡す際の構文。パラメータは型注釈なしの識別子のみ(分解パターン不可)— 実際の型は宣言側の`fn(T0, T1, ...)`から**位置対応**で決まる。パラメータを取らない場合(`fn()`)は、クロージャを書かずベアパスの糖衣構文でも書ける:
@@ -768,7 +773,7 @@ impl ItemPicker {}
 ```
 
 ```rust
-#[elwindui::component(inherits ContentControl)]
+#[elwindui::component(inherits VerticalLayout)]
 struct DocumentTabs {
     #[bindable]
     vm: std::rc::Rc<DocumentViewModel>,
@@ -776,11 +781,13 @@ struct DocumentTabs {
     body: view! {
         TabView {
             on_select: |index| vm.select_tab(index)     // 1引数、式1つ
-            on_close: |index| {                          // 1引数、複数文ブロック
+        }
+        elwindui_custom_controls::CustomTabView {
+            on_close_request: |index| {                  // 1引数、複数文ブロック
                 vm.log_close(index);
                 vm.close_tab(index);
             }
-            on_new_tab: vm.new_tab                        // 0引数、ベアパスの糖衣
+            on_add_request: vm.new_tab                    // 0引数、ベアパスの糖衣
         }
     }
 }

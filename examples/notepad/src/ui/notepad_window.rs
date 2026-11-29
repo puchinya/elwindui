@@ -75,18 +75,21 @@ struct NotepadWindow {
                 Grid::row: 0
                 CustomCheckBox { label: t!("notepad-demo-checkbox") }
             }
-            TabView {
+            // Documents need add and close requests, which native TabView does not offer
+            // (Issue #334): the templated CustomTabView requests them, the view model decides.
+            elwindui_custom_controls::CustomTabView {
                 Grid::row: 1
+                show_add_button: true
+                add_button_label: t!("notepad-add-tab")
                 for doc in vm.documents {
-                    TabViewItem {
+                    elwindui_custom_controls::CustomTabViewItem {
                         header: doc.file_name
-                        closable: true
-                        on_close: vm.close_active_tab
                         DocumentView { doc: doc }
                     }
                 }
                 selected_index <=> vm.active_tab
-                on_new_tab: vm.new_tab
+                on_add_request: vm.new_tab
+                on_close_request: |index| vm.close_tab(index)
             }
         }
     },

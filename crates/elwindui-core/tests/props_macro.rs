@@ -574,10 +574,12 @@ fn content_shape_dispatch_selects_scalar_or_collection_lowering() {
 #[test]
 fn content_slot_type_dispatch_selects_scalar_or_collection_storage() {
     let _scalar: elwindui_core::__elwindui_props_Window!(@content_slot_type
-        dyn elwindui_core::ui::UIElementExt
+        dyn elwindui_core::ui::UIElementExt,
+        elwindui_core::ui::DynamicChildSlot<dyn elwindui_core::ui::UIElementExt>
     ) = ();
     let _collection: elwindui_core::__elwindui_props_VerticalLayout!(@content_slot_type
-        dyn elwindui_core::ui::UIElementExt
+        dyn elwindui_core::ui::UIElementExt,
+        elwindui_core::ui::DynamicChildSlot<dyn elwindui_core::ui::UIElementExt>
     ) = elwindui_core::ui::DynamicChildSlot::default();
 }
 

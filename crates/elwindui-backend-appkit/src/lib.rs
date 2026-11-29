@@ -43,6 +43,18 @@ pub fn init() -> Result<(), std::convert::Infallible> {
     // Self-drawn accent chrome falls back to the system control accent when the app Theme leaves
     // `Primary` unset (`docs/specs/docking_spec.md`). Queried on demand so theme refreshes see
     // accent changes.
+    // Self-drawn chrome left at the platform foreground picks its palette from the effective app
+    // appearance, which also drives the dynamic label color that foreground is drawn in (#347).
+    elwindui_core::theme::set_platform_appearance_provider(Some(std::rc::Rc::new(|| {
+        use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication};
+        let mtm = crate::ffi::mtm();
+        let appearance = NSApplication::sharedApplication(mtm).effectiveAppearance();
+        let names = unsafe {
+            objc2_foundation::NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua])
+        };
+        let best = appearance.bestMatchFromAppearancesWithNames(&names)?;
+        Some(unsafe { best.isEqualToString(NSAppearanceNameDarkAqua) })
+    })));
     elwindui_core::theme::set_platform_accent_provider(Some(std::rc::Rc::new(|| {
         use objc2_app_kit::{NSColor, NSColorSpace};
         #[allow(unused_unsafe)]

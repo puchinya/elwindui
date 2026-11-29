@@ -1,0 +1,23 @@
+error: `TabView` (or any of its ancestors) has no such property: on_new_tab
+  --> tests/ui/native_tab_view_add_close_removed.rs:16:1
+   |
+16 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `TabViewItem` (or any of its ancestors) has no such property: closable
+  --> tests/ui/native_tab_view_add_close_removed.rs:32:1
+   |
+32 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_TabViewItem` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `TabViewItem` (or any of its ancestors) has no such property: on_close
+  --> tests/ui/native_tab_view_add_close_removed.rs:32:1
+   |
+32 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_TabViewItem` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

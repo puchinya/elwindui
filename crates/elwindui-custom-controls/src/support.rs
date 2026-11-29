@@ -19,21 +19,53 @@ pub(crate) fn accent_style() -> super::core::theme::BrushStyle {
     }
 }
 
-/// Native TabView palette fallback, selected from the live platform/application foreground.
-/// Semantic application foreground also identifies explicitly authored light/dark themes.
+/// Tab chrome palette: dark or light. A concrete application foreground (an authored theme)
+/// decides by its brightness. A platform-default foreground is drawn in the platform's dynamic
+/// text color, so the platform appearance decides (Issue #347); without an appearance provider
+/// the text backend's default foreground is the last resort.
 pub(crate) fn native_tab_dark(foreground_style: super::core::theme::BrushStyle) -> bool {
-    use super::core::{
-        environment::application_environment, graphics::Brush, theme::ResolvedValue,
-    };
-    let foreground = match foreground_style.resolve(&application_environment()) {
-        ResolvedValue::Value(value) => value,
+    use super::core::{environment::application_environment, theme::ResolvedValue};
+    match foreground_style.resolve(&application_environment()) {
+        ResolvedValue::Value(value) => light_brush(&value),
         ResolvedValue::PlatformDefault => {
-            super::core::graphics::text_backend()
-                .default_text_style()
-                .foreground
+            palette_dark_for_platform_default(super::core::theme::platform_prefers_dark())
         }
+    }
+}
+
+/// `native_tab_dark` for a platform-default foreground, given the platform appearance query.
+pub(crate) fn palette_dark_for_platform_default(prefers_dark: Option<bool>) -> bool {
+    prefers_dark.unwrap_or_else(|| {
+        light_brush(
+            &super::core::graphics::text_backend()
+                .default_text_style()
+                .foreground,
+        )
+    })
+}
+
+fn light_brush(brush: &super::core::graphics::Brush) -> bool {
+    matches!(brush, super::core::graphics::Brush::Solid(color) if u16::from(color.r) + u16::from(color.g) + u16::from(color.b) > 384)
+}
+
+/// The concrete glyph color for tab chrome icons (close, add, pin): the application foreground
+/// when it is concrete, otherwise the palette's text color, so a glyph never falls back to a
+/// fixed color that the platform's dynamic text would not use (Issue #347).
+pub(crate) fn chrome_glyph_brush(dark: bool) -> super::core::graphics::Brush {
+    use super::core::{
+        environment::application_environment,
+        graphics::Color,
+        theme::{BrushStyle, ResolvedValue},
     };
-    matches!(foreground, Brush::Solid(color) if u16::from(color.r) + u16::from(color.g) + u16::from(color.b) > 384)
+    match BrushStyle::Foreground.resolve(&application_environment()) {
+        ResolvedValue::Value(brush) => brush,
+        ResolvedValue::PlatformDefault => if dark {
+            Color::rgba(255, 255, 255, 230)
+        } else {
+            Color::rgba(0, 0, 0, 228)
+        }
+        .into(),
+    }
 }
 
 pub(crate) fn native_tab_background(selected: bool, dark: bool) -> super::core::theme::BrushStyle {
@@ -346,5 +378,72 @@ mod tests {
 
         assert!(original.upgrade().is_none());
         assert!(returned.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    use crate::core::graphics::{Brush, Color};
+    use crate::core::theme::{BrushStyle, set_platform_appearance_provider};
+    use std::rc::Rc;
+
+    fn with_appearance<R>(prefers_dark: Option<bool>, f: impl FnOnce() -> R) -> R {
+        set_platform_appearance_provider(Some(Rc::new(move || prefers_dark)));
+        let result = f();
+        set_platform_appearance_provider(None);
+        result
+    }
+
+    /// Issue #347: a platform-default foreground follows the platform appearance, not the text
+    /// backend's fixed default color.
+    #[test]
+    fn platform_default_foreground_follows_the_platform_appearance() {
+        assert!(palette_dark_for_platform_default(Some(true)));
+        assert!(!palette_dark_for_platform_default(Some(false)));
+        assert!(with_appearance(Some(true), || native_tab_dark(
+            BrushStyle::PlatformDefault
+        )));
+        assert!(!with_appearance(Some(false), || native_tab_dark(
+            BrushStyle::PlatformDefault
+        )));
+    }
+
+    /// Without an appearance provider the previous text-backend estimate still applies.
+    #[test]
+    fn missing_appearance_provider_falls_back_to_the_text_backend() {
+        let fallback = light_brush(
+            &crate::core::graphics::text_backend()
+                .default_text_style()
+                .foreground,
+        );
+        assert_eq!(palette_dark_for_platform_default(None), fallback);
+        assert_eq!(
+            with_appearance(None, || native_tab_dark(BrushStyle::PlatformDefault)),
+            fallback
+        );
+    }
+
+    /// An authored (concrete) foreground keeps deciding by its own brightness, whatever the
+    /// platform appearance says.
+    #[test]
+    fn concrete_foreground_decides_regardless_of_the_platform() {
+        let white = BrushStyle::Value(Brush::Solid(Color::rgb(250, 250, 250)));
+        let black = BrushStyle::Value(Brush::Solid(Color::rgb(10, 10, 10)));
+        assert!(with_appearance(Some(false), || native_tab_dark(
+            white.clone()
+        )));
+        assert!(!with_appearance(Some(true), || native_tab_dark(
+            black.clone()
+        )));
+    }
+
+    /// Glyphs left at the platform foreground take the palette's text color.
+    #[test]
+    fn chrome_glyphs_follow_the_palette() {
+        let light_on_dark = chrome_glyph_brush(true);
+        let dark_on_light = chrome_glyph_brush(false);
+        assert!(light_brush(&light_on_dark));
+        assert!(!light_brush(&dark_on_light));
     }
 }

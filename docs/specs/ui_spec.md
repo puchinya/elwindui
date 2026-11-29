@@ -356,6 +356,10 @@ application control と同じ `#[component]` authoring で提供され、標準�
 | `selected_index` | `usize` | TwoWay | 選択中の index。source setter は echo せず、範囲外値は保持する |
 | `tab_strip_position` | `TabStripPosition` | OneWay | `Top` / `Bottom`、既定値 `Top` |
 | `close_button_presentation` | `CloseButtonPresentation` | OneWay | `Always` / `OnPointerOver` / `Never`、既定値 `Always` |
+| `show_add_button` | `bool` | OneWay | 最後のタブの後に追加ボタンを表示するか。既定値 `false` |
+| `add_button_label` | `String` | OneWay | 追加ボタンのアクセシビリティ名。既定値 `"Add tab"`。アプリが翻訳済みの文字列を渡す |
+| `on_add_request` | `fn()` | — | 追加ボタンの操作で 1 回通知する。子リスト・選択は変更しない |
+| `on_close_request` | `fn(usize)` | — | closable な項目のクローズ要求を index で通知する。項目は削除しない |
 
 `CustomTabViewItem` は `ContentControl` を継承し、`header: String`、
 `icon: Option<IconSource>`、`closable: bool`（既定値 `true`）を持つ。
@@ -365,7 +369,8 @@ item の authored visual subtree は tab header（header `TextBlock`、optional
 icon、fixed close slot、selected indicator）であり、logical `content` は
 private `CustomTabContentPresenter` が安定した visual owner として表示する。
 
-`CustomTabView` の close request は通知だけであり、item を自動削除しない。
+`CustomTabView` の close request・add request は通知だけであり、item を自動で追加・削除せず、
+選択も変更しない。Native `TabView` と異なり、ドキュメントのように追加・クローズが必要なタブはこちらを使う。
 `closable == false` または `Never` の close target は request を発生させない。
 tab drag は左ボタンの移動が 4 logical px に達してから開始し、開始・移動・
 完了 payload は root-relative position と optional `screen_position` を保持する。
@@ -939,7 +944,7 @@ pub enum IconSource {
 
 ### `elwindui::ui::TabView`
 
-複数のタブページを切り替えて表示するコンテナ。
+複数のタブページを切り替えて表示するコンテナ。OS 標準のタブ外観（AppKit は `NSTabView` の埋め込みタブ、WinUI 3 は `TabView`）でページ切替だけを提供し、外観は各 OS に委ねる。タブの追加ボタン・クローズボタン・関連するアクセシビリティ操作・ネイティブのクローズショートカット（中クリック・`Ctrl+F4` 等）・ドラッグによる並べ替えは提供しない。追加・クローズ操作が必要な場合は `elwindui_custom_controls::CustomTabView` を使う。
 
 #### Properties
 
@@ -953,7 +958,6 @@ pub enum IconSource {
 | Name | Type | Description |
 |---|---|---|
 | `on_select` | `fn(usize)` | アクティブタブ切り替え時に発火 |
-| `on_new_tab` | `fn()` | 新規タブ追加ボタンが押された際に発火 |
 
 #### 選択の規則
 
@@ -963,7 +967,8 @@ pub enum IconSource {
 - いずれの場合も、ネイティブの選択・`selected_index`・表示される内容は一致し、index が変わったときは `on_select`（TwoWay バインド）に新しい index を 1 回通知する。
 - 削除の前後で index が変わらない場合（選択中のタブが削除され、同じ index のタブが選ばれた場合など）は通知しない。プログラムから `selected_index` を設定した場合も通知しない。
 - タブの削除によって実行される `on_unmount` などのハンドラーの中でさらにタブを追加・削除した場合も、選択は最後の変更の結果で決まり、通知は最終的な index について 1 回だけ行う。
-- 表示中のタブの `header` や `closable` を後から変更すると、そのタブの表示にも反映される。
+- 表示中のタブの `header` を後から変更すると、そのタブの表示にも反映される。
+- 選択 index がリストの範囲外（空のリストを含む）の場合、どのタブも選択されず、内容も表示しない。この値は正規化せず保持し、通知もしない。
 - タブのリストは「9. Menu」の項目リストの共通規則に従う（表示順はリストと一致し、同じタブを 2 回入れる、または別の `TabView` に所属中のタブを入れると panic する）。既存のタブを並べ替えても、各タブの内容は作り直さない。
 
 ### `elwindui::ui::TabViewItem`
@@ -976,13 +981,6 @@ pub enum IconSource {
 |---|---|---|---|
 | `header` | `String` | OneWay | タブタイトル |
 | `content` | `UIElement` | OneWay | タブ選択時に表示される子UI |
-| `closable` | `Option<bool>` | OneWay | 閉じボタンを表示するか否か |
-
-#### Events
-
-| Name | Type | Description |
-|---|---|---|
-| `on_close` | `fn()` | タブ閉じるボタンが押された際に発火 |
 
 ---
 

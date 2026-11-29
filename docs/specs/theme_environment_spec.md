@@ -123,6 +123,7 @@ pub enum ResolvedValue<T> {
 - semantic Brush propertyを含むmount済みComponentは組み込みsemantic Keyの変更を購読し、同じeffective Environmentからpropertyを再解決する。`EnvironmentScope`内ではその派生Contextを用いる。
 - 既存の`Brush`、`Color`、16進文字列カラー指定は`BrushStyle::Value`相当として引き続き利用できる。
 - Rust setterの既存concrete `Brush` contractは変更しない。Semantic Styleからconcrete setter/clearへの変換はDSL codegen境界で行う。
+- `core::theme::platform_prefers_dark() -> Option<bool>` は、プラットフォームの外観がダークかどうかを返す問い合わせであり、解決手順ではない（`PlatformDefault` を materialize しない）。backend が判定を提供しない場合は `None` を返す。`PlatformDefault` の前景で描かれる self-drawn chrome（`CustomTabView` のタブ・グリフ）は、これに合わせてライト/ダークの配色を選ぶ（Issue #347）。現時点で提供するのは AppKit のみで、実行中の外観変更への自動追従は行わない。
 
 ## 9. 使用例
 

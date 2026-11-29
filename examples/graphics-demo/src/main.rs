@@ -934,47 +934,32 @@ struct GraphicsDemoWindow {
             TabViewItem {
                 header: "Fills"
                 content: fills_canvas
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Strokes"
                 content: strokes_canvas
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Paths"
                 content: paths_canvas
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Path Combine"
                 content: path_combine_canvas
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Compositing"
                 content: compositing_canvas
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Images"
                 content: images_canvas
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "SVG"
                 content: svg_canvas
-                closable: false
-                on_close: || {}
             }
             selected_index <=> vm.selected_tab
-            on_new_tab: || {}
         }
     },
 }
@@ -989,9 +974,7 @@ struct ZeroTabMemoryWindow {
         title: "Graphics Demo Memory: 0 tabs"
         width: 860.0
         height: 460.0
-        content: TabView {
-            on_new_tab: || {}
-        }
+        content: TabView {}
     },
 }
 
@@ -1012,10 +995,7 @@ struct OneEmptyTabMemoryWindow {
             TabViewItem {
                 header: "Empty 1"
                 content: content
-                closable: false
-                on_close: || {}
             }
-            on_new_tab: || {}
         }
     },
 }
@@ -1049,46 +1029,31 @@ struct SevenEmptyTabsMemoryWindow {
             TabViewItem {
                 header: "Empty 1"
                 content: first
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Empty 2"
                 content: second
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Empty 3"
                 content: third
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Empty 4"
                 content: fourth
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Empty 5"
                 content: fifth
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Empty 6"
                 content: sixth
-                closable: false
-                on_close: || {}
             }
             TabViewItem {
                 header: "Empty 7"
                 content: seventh
-                closable: false
-                on_close: || {}
             }
-            on_new_tab: || {}
         }
     },
 }

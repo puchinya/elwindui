@@ -929,6 +929,8 @@ mod hosted_xaml_regression_tests {
                 crate::native_ui::tab_view::hosted_lifecycle_tests::
                     native_tab_view_hides_its_accelerator_tooltip();
                 crate::native_ui::tab_view::hosted_lifecycle_tests::
+                    native_tab_view_has_no_add_close_or_drag_affordance();
+                crate::native_ui::tab_view::hosted_lifecycle_tests::
                     outer_accessibility_splices_only_the_selected_tab_host();
                 crate::app::reset_window_lifecycle_test_state();
                 // Issue #254: `InnerWindow` stores only the final owner's `Weak<dyn WindowExt>`;

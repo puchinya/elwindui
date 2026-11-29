@@ -1,7 +1,10 @@
 use super::core::base::{Point, Rect, Size};
 use super::core::layout::Visibility;
 use super::core::ui::{LayoutExt, UIElementExt};
-use super::{CloseButtonPresentation, CustomTabViewItem, TabStripPosition};
+use super::{
+    ChromeIcon, CloseButtonPresentation, CustomTabCloseButton, CustomTabCloseButtonExt,
+    CustomTabViewItem, TabStripPosition,
+};
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -12,6 +15,11 @@ const TAB_STRIP_FRAME_INSET: f32 = 0.0;
 const TAB_HEADER_MAX_WIDTH: f32 = 200.0;
 /// Natural-width ceiling of a generic compact header.
 const GENERIC_COMPACT_MAX_WIDTH: f32 = 240.0;
+/// Gap between the last tab header and the add button (Issue #334).
+const ADD_BUTTON_GAP: f32 = 4.0;
+/// Add-button slot width: the standard WinUI 3 TabView's 32×24 button, 24×24 in connected chrome.
+const ADD_BUTTON_WIDTH: f32 = 32.0;
+const CONNECTED_ADD_BUTTON_WIDTH: f32 = 24.0;
 
 /// Inputs that decide a tab header's natural width. The available strip width is deliberately not
 /// one of them: compact headers are measured against the fixed canonical ceiling, so a strip-width
@@ -104,6 +112,21 @@ pub(crate) struct CustomTabStripPresenter {
     connected_chrome: bool,
     #[prop(default = CloseButtonPresentation::Always)]
     close_button_presentation: CloseButtonPresentation,
+    // Shows the add button after the last header. It is not a tab: it takes no index, selection
+    // or drag, and reserves its width before the headers share the rest (Issue #334).
+    #[prop(default = false)]
+    show_add_button: bool,
+    // Accessible name of the add button (the owning CustomTabView's `add_button_label`).
+    #[prop(default = String::from("Add tab"))]
+    add_button_label: String,
+    // The CustomTabView the add button is exposed under: its logical parent, so accessibility
+    // traversal treats it as public content of that control rather than private template chrome.
+    #[state(default = None)]
+    semantic_owner: Option<std::rc::Weak<dyn UIElementExt>>,
+    #[state(default = None)]
+    add_button: Option<Rc<CustomTabCloseButton>>,
+    #[state(default = None)]
+    add_callback: Option<Rc<dyn Fn()>>,
     #[state(default = Vec::new())]
     bound_items: Vec<std::rc::Weak<CustomTabViewItem>>,
     #[state(default = None)]
@@ -120,8 +143,9 @@ pub(crate) struct CustomTabStripPresenter {
         on_mount {
             this.reconcile_items();
         }
-        on_update(items, selected_index, tab_strip_position, compact, close_button_presentation) {
+        on_update(items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label) {
             this.sync_property_update();
+            this.sync_add_button();
         }
     },
 }
@@ -134,7 +158,140 @@ impl CustomTabStripPresenter {
             for item in self.items() {
                 item.apply_connected_chrome(connected);
             }
+            if let Some(button) = self.add_button() {
+                button.set_connected_chrome(connected);
+            }
+            if self.show_add_button() {
+                // The reserved add-button width depends on the chrome.
+                self.invalidate_measure();
+            }
         }
+    }
+
+    /// Sets the control the add button is exposed under (see `semantic_owner`).
+    pub(crate) fn set_add_button_semantic_owner(&self, owner: std::rc::Weak<dyn UIElementExt>) {
+        self.set_semantic_owner(Some(owner));
+        if let Some(button) = self.add_button() {
+            self.expose_add_button(&button);
+        }
+    }
+
+    /// Requests one add, as a pointer click or an accessibility Activate does.
+    fn request_add(&self) {
+        if let Some(callback) = self.add_callback() {
+            callback();
+        }
+    }
+
+    /// Accessibility of the add button: a Button named by `add_button_label` that advertises
+    /// Activate, logically owned by the CustomTabView so it is not suppressed as template chrome.
+    fn expose_add_button(&self, button: &Rc<CustomTabCloseButton>) {
+        use super::core::accessibility::{
+            AccessibilityActionKind, AccessibilityRole, AccessibilitySemantics,
+        };
+        let label = self.add_button_label();
+        let current = button.intrinsic_accessibility_semantics();
+        if current.as_ref().and_then(|s| s.label.as_deref()) != Some(label.as_str()) {
+            let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Button);
+            semantics.label = Some(label);
+            semantics.actions = vec![AccessibilityActionKind::Activate];
+            button.set_intrinsic_accessibility_semantics(semantics);
+        }
+        let owner = self.semantic_owner();
+        let base = button.as_ui_element();
+        let same_owner = match (base.parent.borrow().as_ref(), owner.as_ref()) {
+            (Some(current), Some(owner)) => current.ptr_eq(owner),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_owner {
+            *base.parent.borrow_mut() = owner;
+            button.request_accessibility_update();
+        }
+    }
+
+    /// Re-evaluates the add button's palette and glyph on an explicit theme refresh (#347).
+    pub(crate) fn refresh_theme(&self) {
+        if let Some(button) = self.add_button() {
+            button.refresh_palette();
+        }
+    }
+
+    /// Installs, or with `None` removes, the add-button click callback.
+    pub(crate) fn set_on_add(&self, callback: Option<Rc<dyn Fn()>>) {
+        self.set_add_callback(callback);
+    }
+
+    /// The add button, while it is shown.
+    pub(crate) fn shown_add_button(&self) -> Option<Rc<CustomTabCloseButton>> {
+        self.show_add_button().then(|| self.add_button()).flatten()
+    }
+
+    /// Width the add button reserves before the headers share the strip, or zero when hidden.
+    fn add_button_reserve(&self) -> f32 {
+        if !self.show_add_button() {
+            return 0.0;
+        }
+        ADD_BUTTON_GAP + self.add_button_width()
+    }
+
+    fn add_button_width(&self) -> f32 {
+        if self.connected_chrome() {
+            CONNECTED_ADD_BUTTON_WIDTH
+        } else {
+            ADD_BUTTON_WIDTH
+        }
+    }
+
+    /// Keeps the add button as the last visual child exactly while it is shown. Created once and
+    /// reused; a click forwards to the current callback, so it requests and never edits the list.
+    fn sync_add_button(&self) {
+        let button = match self.add_button() {
+            Some(button) => button,
+            None if self.show_add_button() => {
+                let button = CustomTabCloseButton::new();
+                button.set_glyph_kind(ChromeIcon::Add);
+                button.set_glyph_visible(true);
+                button.set_connected_chrome(self.connected_chrome());
+                let weak_self = super::weak_self_from_visual_owner::<Self>(self);
+                button.set_on_close(Some(Rc::new(move || {
+                    let presenter: Option<Rc<CustomTabStripPresenter>> = weak_self.upgrade();
+                    if let Some(presenter) = presenter {
+                        presenter.request_add();
+                    }
+                })));
+                let weak_self = super::weak_self_from_visual_owner::<Self>(self);
+                button.set_on_accessibility_action(Box::new(move |action| {
+                    if action == super::core::accessibility::AccessibilityAction::Activate {
+                        let presenter: Option<Rc<CustomTabStripPresenter>> = weak_self.upgrade();
+                        if let Some(presenter) = presenter {
+                            presenter.request_add();
+                        }
+                    }
+                }));
+                self.set_add_button(Some(button.clone()));
+                button
+            }
+            None => return,
+        };
+        self.expose_add_button(&button);
+        let visual: Rc<dyn UIElementExt> = button;
+        let children = LayoutExt::children(self);
+        let current = children.to_vec();
+        let at_end = current.last().is_some_and(|last| Rc::ptr_eq(last, &visual));
+        let present = current.iter().any(|child| Rc::ptr_eq(child, &visual));
+        if self.show_add_button() {
+            if !at_end {
+                if present {
+                    children.remove(&visual);
+                }
+                children.add(visual);
+            }
+        } else if present {
+            children.remove(&visual);
+        }
+        // Adding or removing the child already invalidates measure. Unchanged structure (a
+        // selection-only update, an equal assignment) leaves the measured strip valid.
     }
 
     fn effective_max_width(&self, available: f32, count: usize) -> f32 {
@@ -383,6 +540,7 @@ impl CustomTabStripPresenter {
             }
             self.set_bound_items(items.iter().map(Rc::downgrade).collect());
         }
+        self.sync_add_button();
         self.sync_items(&items);
     }
 
@@ -432,13 +590,24 @@ impl CustomTabStripPresenter {
     #[overrides]
     fn measure_override(&self, available: Size) -> Size {
         let items = self.items();
+        let reserve = self.add_button_reserve();
+        if let Some(button) = self.shown_add_button() {
+            button.measure(Size {
+                width: self.add_button_width(),
+                height: available.height,
+            });
+        }
         if items.is_empty() {
             self.last_measurement_pass().borrow_mut().take();
             return Size {
-                width: TAB_STRIP_FRAME_INSET * 2.0,
+                width: TAB_STRIP_FRAME_INSET * 2.0 + reserve,
                 height: TAB_STRIP_HEIGHT,
             };
         }
+        let available = Size {
+            width: (available.width - reserve).max(0.0),
+            height: available.height,
+        };
         let max_width = self.effective_max_width(available.width, visible_count(&items));
         let inputs = self.measure_inputs(max_width, available.height);
         let cache = self.last_measurement_pass();
@@ -464,7 +633,7 @@ impl CustomTabStripPresenter {
                 .sum::<f32>()
         });
         Size {
-            width: content_width + TAB_STRIP_FRAME_INSET * 2.0,
+            width: content_width + TAB_STRIP_FRAME_INSET * 2.0 + reserve,
             height: TAB_STRIP_HEIGHT,
         }
     }
@@ -474,11 +643,14 @@ impl CustomTabStripPresenter {
     #[overrides]
     fn arrange_override(&self, final_size: Size) -> Size {
         let items = self.items();
+        let reserve = self.add_button_reserve();
+        let tabs_width = (final_size.width - reserve).max(0.0);
         if items.is_empty() {
+            self.arrange_add_button(TAB_STRIP_FRAME_INSET, final_size.height);
             return final_size;
         }
         let compact = self.compact();
-        let max_width = self.effective_max_width(final_size.width, visible_count(&items));
+        let max_width = self.effective_max_width(tabs_width, visible_count(&items));
         let natural_widths = self
             .last_measurement_pass()
             .borrow()
@@ -501,7 +673,7 @@ impl CustomTabStripPresenter {
         let mut widths = Self::allocated_widths(&items, &natural_widths, compact, max_width);
         let frame_inset = TAB_STRIP_FRAME_INSET;
         if compact {
-            Self::fit_compact_widths(&mut widths, (final_size.width - frame_inset * 2.0).max(0.0));
+            Self::fit_compact_widths(&mut widths, (tabs_width - frame_inset * 2.0).max(0.0));
         }
         let mut x = frame_inset;
         for (item, width) in items.iter().zip(widths) {
@@ -514,7 +686,22 @@ impl CustomTabStripPresenter {
             });
             x += width;
         }
+        self.arrange_add_button(x, final_size.height);
         final_size
+    }
+}
+
+impl CustomTabStripPresenter {
+    /// Places the shown add button `ADD_BUTTON_GAP` after `tabs_end`, the last header's edge.
+    fn arrange_add_button(&self, tabs_end: f32, height: f32) {
+        if let Some(button) = self.shown_add_button() {
+            button.arrange(Rect {
+                x: tabs_end + ADD_BUTTON_GAP,
+                y: 0.0,
+                width: self.add_button_width(),
+                height,
+            });
+        }
     }
 }
 
@@ -557,6 +744,45 @@ mod tests {
         let mut fitting = vec![70.0, 50.0];
         CustomTabStripPresenter::fit_compact_widths(&mut fitting, 188.0);
         assert_eq!(fitting, vec![70.0, 50.0]);
+    }
+
+    /// Issue #334 review: with the add button shown, a selection-only update or an equal
+    /// re-sync leaves the measured strip valid; only a real show/hide changes it.
+    #[test]
+    fn unchanged_add_button_does_not_invalidate_the_strip_measure() {
+        let presenter = CustomTabStripPresenter::new();
+        let items = vec![CustomTabViewItem::new_item(), CustomTabViewItem::new_item()];
+        presenter.set_items(items);
+        presenter.reconcile_items();
+        presenter.set_show_add_button(true);
+        presenter.sync_add_button();
+        let available = Size {
+            width: 640.0,
+            height: TAB_STRIP_HEIGHT,
+        };
+        presenter.measure(available);
+        assert!(presenter.measured_size().is_some());
+
+        presenter.sync_add_button();
+        presenter.set_show_add_button(true);
+        assert!(
+            presenter.measured_size().is_some(),
+            "an unchanged add button keeps the measured strip"
+        );
+        presenter.set_selected_index(1);
+        presenter.sync_property_update();
+        presenter.sync_add_button();
+        assert!(
+            presenter.measured_size().is_some(),
+            "a selection-only update keeps the measured strip"
+        );
+
+        presenter.set_show_add_button(false);
+        presenter.sync_add_button();
+        assert!(
+            presenter.measured_size().is_none(),
+            "hiding the add button invalidates the strip"
+        );
     }
 
     #[test]

@@ -3,10 +3,7 @@
 use super::{CallbackSlot, invoke_slot, new_callback_slot};
 use crate::bindings;
 use crate::bindings::Microsoft::UI::Xaml::Controls::SelectionChangedEventHandler;
-use crate::bindings::Microsoft::UI::Xaml::Controls::{
-    TabView as XamlTabView, TabViewCloseButtonOverlayMode, TabViewItem,
-    TabViewTabCloseRequestedEventArgs,
-};
+use crate::bindings::Microsoft::UI::Xaml::Controls::{TabView as XamlTabView, TabViewItem};
 use crate::bindings::Microsoft::UI::Xaml::Input::KeyboardAcceleratorPlacementMode;
 use crate::bindings::Microsoft::UI::Xaml::SizeChangedEventHandler;
 use crate::ffi::{
@@ -14,22 +11,22 @@ use crate::ffi::{
 };
 use crate::host::{TreeHost, TreeHostViewport};
 use std::rc::Rc;
-use windows::Foundation::{PropertyValue, TypedEventHandler};
+use windows::Foundation::PropertyValue;
 use windows::core::{HSTRING, Interface};
 
-/// See docs/specs/ui_spec.md#tabs. `Microsoft.UI.Xaml.Controls.TabView` is a real native
-/// tabbed-document control (unlike AppKit, which has none — `elwindui_backend_appkit::inner`'s
-/// `TabStripImpl`/`TabChipImpl` hand-roll one from `Button`s), so this wraps it directly instead of
-/// assembling a strip from scratch. Each tab's `TabViewItem.Content` is a `TreeHost` holding
+/// See docs/specs/ui_spec.md#tabs. This wraps the native `Microsoft.UI.Xaml.Controls.TabView`
+/// directly, as the AppKit backend wraps `NSTabView`. Each tab's `TabViewItem.Content` is a `TreeHost` holding
 /// that tab's whole widget tree — composed by the TabView peer (`native_ui::tab_view`), which owns the mapping from
 /// `items_source`/static `TabViewItem`s to entries; this type only knows about "N tabs, each with a
 /// title and a content host", the same division AppKit's `InnerTabView` keeps.
+///
+/// Native TabView is page switching only (Issue #334): the add button is hidden, every item is
+/// non-closable, and tab drag/reorder is off, so no native affordance (close button, middle click,
+/// `Ctrl+F4`, drag) can add, close or reorder a tab. `CustomTabView` owns those requests.
 pub(crate) struct InnerTabView {
     handle: AnyView,
     xaml: XamlTabView,
     on_select: CallbackSlot<usize>,
-    on_close: CallbackSlot<usize>,
-    on_new_tab: CallbackSlot<()>,
     /// Delivers the current content viewport to the TabView peer, which owns the ordered host
     /// collection and can therefore resize only its active host. Keeping that ownership above this
     /// raw-toolkit layer is what lets close remove the matching host deterministically.
@@ -52,13 +49,15 @@ impl InnerTabView {
         let _ = xaml.SetTabWidthMode(
             bindings::Microsoft::UI::Xaml::Controls::TabViewWidthMode::SizeToContent,
         );
-        let _ = xaml.SetCloseButtonOverlayMode(TabViewCloseButtonOverlayMode::Always);
-        let _ = xaml.SetIsAddTabButtonVisible(true);
-        // WinUI's TabView registers its own `Ctrl+F4` close-tab accelerator. With the default
-        // `Auto` placement it shows that accelerator as a tooltip whenever the pointer rests
-        // anywhere over the TabView -- i.e. over the whole tab content -- and the tooltip then
-        // lingers after a context menu/popup opened there closes (Issue #304). `Hidden` only hides
-        // the tooltip; the accelerator keeps working, and descendants do not inherit the mode.
+        let _ = xaml.SetIsAddTabButtonVisible(false);
+        let _ = xaml.SetCanDragTabs(false);
+        let _ = xaml.SetCanReorderTabs(false);
+        // WinUI's TabView registers its own `Ctrl+F4` close-tab accelerator. Every item is
+        // non-closable, so it closes nothing, but with the default `Auto` placement it still shows
+        // that accelerator as a tooltip whenever the pointer rests anywhere over the TabView --
+        // i.e. over the whole tab content -- and the tooltip then lingers after a context
+        // menu/popup opened there closes (Issue #304). `Hidden` hides the tooltip; descendants do
+        // not inherit the mode.
         let _ = xaml.SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
 
         let handle = AnyView::from(xaml.clone());
@@ -66,8 +65,6 @@ impl InnerTabView {
             handle,
             xaml,
             on_select: new_callback_slot(),
-            on_close: new_callback_slot(),
-            on_new_tab: new_callback_slot(),
             on_content_size_changed: new_callback_slot(),
             callback_owner: UiCallbackRegistryOwner::default(),
         };
@@ -107,48 +104,6 @@ impl InnerTabView {
                 }));
         }
 
-        {
-            let on_close = this.on_close.clone();
-            let callback_id = this
-                .callback_owner
-                .register_index(Rc::new(move |index| invoke_slot(&on_close, index)));
-            let _ = this.xaml.TabCloseRequested(&TypedEventHandler::<
-                XamlTabView,
-                TabViewTabCloseRequestedEventArgs,
-            >::new(move |sender, args| {
-                if let (Some(sender), Some(args)) = (
-                    sender
-                        .cloned()
-                        .and_then(|sender| sender.cast::<XamlTabView>().ok()),
-                    args.cloned(),
-                ) {
-                    if let Ok(items) = sender.TabItems() {
-                        if let Ok(item) = args.Tab() {
-                            let mut index = 0;
-                            let item: windows::core::IInspectable = item.into();
-                            if items.IndexOf(&item, &mut index).unwrap_or(false) {
-                                invoke_ui_index_event_callback(callback_id, index as usize);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }));
-        }
-
-        {
-            let on_new_tab = this.on_new_tab.clone();
-            let callback_id = this
-                .callback_owner
-                .register_event(Rc::new(move || invoke_slot(&on_new_tab, ())));
-            let _ = this
-                .xaml
-                .AddTabButtonClick(&TypedEventHandler::new(move |_, _| {
-                    invoke_ui_event_callback(callback_id);
-                    Ok(())
-                }));
-        }
-
         this
     }
 
@@ -166,6 +121,29 @@ impl InnerTabView {
         self.xaml.SelectedIndex().unwrap_or(-1)
     }
 
+    /// `(IsAddTabButtonVisible, CanDragTabs, CanReorderTabs, every item's IsClosable)` (Issue #334).
+    #[cfg(test)]
+    pub(crate) fn affordances_for_test(&self) -> (bool, bool, bool, Vec<bool>) {
+        let closable = self
+            .xaml
+            .TabItems()
+            .ok()
+            .map(|items| {
+                (0..items.Size().unwrap_or(0))
+                    .filter_map(|index| items.GetAt(index).ok())
+                    .filter_map(|item| item.cast::<TabViewItem>().ok())
+                    .map(|item| item.IsClosable().unwrap_or(true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (
+            self.xaml.IsAddTabButtonVisible().unwrap_or(true),
+            self.xaml.CanDragTabs().unwrap_or(true),
+            self.xaml.CanReorderTabs().unwrap_or(true),
+            closable,
+        )
+    }
+
     /// The native `KeyboardAcceleratorPlacementMode` (Issue #304).
     #[cfg(test)]
     pub(crate) fn keyboard_accelerator_placement_mode_for_test(
@@ -180,14 +158,6 @@ impl InnerTabView {
     #[cfg(test)]
     pub(crate) fn emit_select_for_test(&self, index: usize) {
         invoke_slot(&self.on_select, index);
-    }
-
-    pub(crate) fn set_on_close(&self, callback: Option<Rc<dyn Fn(usize)>>) {
-        *self.on_close.borrow_mut() = callback;
-    }
-
-    pub(crate) fn set_on_new_tab(&self, callback: Option<Rc<dyn Fn(())>>) {
-        *self.on_new_tab.borrow_mut() = callback;
     }
 
     /// Installs the native-ui owner callback that receives each new content viewport size. Only
@@ -213,7 +183,7 @@ impl InnerTabView {
         });
     }
 
-    pub(crate) fn insert_tab(&self, index: usize, title: &str, closable: bool) -> TreeHost {
+    pub(crate) fn insert_tab(&self, index: usize, title: &str) -> TreeHost {
         let content_host = TreeHost::new();
         // A tab host must be suppressed before the TabView peer's rebuild attaches its tree;
         // otherwise `set_tree` would build a full RenderTree for every never-selected tab once.
@@ -222,7 +192,7 @@ impl InnerTabView {
         if let Ok(value) = PropertyValue::CreateString(&HSTRING::from(title)) {
             let _ = item.SetHeader(&value);
         }
-        let _ = item.SetIsClosable(closable);
+        let _ = item.SetIsClosable(false);
         let _ = item.SetContent(&content_host.as_element());
         // `content_host` is a plain `Canvas`, and nothing else here ever gives it an explicit
         // `Width`/`Height` — unlike `Window.Content`, a `TabViewItem`'s own `ContentPresenter` does
@@ -293,16 +263,6 @@ impl InnerTabView {
                     if let Ok(value) = PropertyValue::CreateString(&HSTRING::from(title)) {
                         let _ = item.SetHeader(&value);
                     }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn set_tab_closable(&self, index: usize, closable: bool) {
-        if let Ok(items) = self.xaml.TabItems() {
-            if let Ok(item) = items.GetAt(index as u32) {
-                if let Ok(item) = item.cast::<TabViewItem>() {
-                    let _ = item.SetIsClosable(closable);
                 }
             }
         }

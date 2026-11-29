@@ -12,7 +12,9 @@ use super::native_clip::NativeClip;
 use crate::bindings::Microsoft::UI::Xaml::Automation::AutomationProperties;
 use crate::bindings::Microsoft::UI::Xaml::Automation::Peers::AccessibilityView;
 use crate::bindings::Microsoft::UI::Xaml::Controls::{Canvas, Control, TextBlock};
-use crate::bindings::Microsoft::UI::Xaml::Media::{CompositeTransform, Transform};
+use crate::bindings::Microsoft::UI::Xaml::Media::{
+    CompositeTransform, RectangleGeometry, Transform,
+};
 use crate::bindings::Microsoft::UI::Xaml::{FrameworkElement, RoutedEventHandler, UIElement};
 use crate::render::composition::IslandId;
 use elwindui_core::input::{FocusState, KeyboardDispatcher};
@@ -340,13 +342,12 @@ fn apply_visual_projection(
     let _ = element.SetRenderTransform(Some(&composite));
 }
 
-/// Applies `clip_to_bounds` to a projected XAML child (see `native_clip`). `applied` remembers
-/// the last clip so an unclipped child that was never clipped never touches its handout visual,
-/// and an unchanged clip is not rebuilt on every relayout pass; `None` means unknown (a native
-/// view handle can be re-projected after its entry was dropped, still carrying an old clip).
-/// A hidden child keeps its layout (it is clipped to nothing, not collapsed) so native
-/// measurement stays valid; its hit testing is disabled by the caller through
-/// `apply_visual_projection`.
+/// Applies `clip_to_bounds` to a projected XAML child (see `native_clip`) as its XAML
+/// `UIElement.Clip`, which clips XAML hit testing as well as rendering. `applied` remembers the
+/// last clip so an unchanged clip is not rebuilt on every relayout pass; `None` means unknown (a
+/// native view handle can be re-projected after its entry was dropped, still carrying an old
+/// clip). A hidden child gets an empty clip rather than being collapsed, so native measurement
+/// (XAML `Measure()`) stays valid; the caller also disables its hit testing and tab stop.
 fn apply_native_clip(
     element: &FrameworkElement,
     applied: &Cell<Option<NativeClip>>,
@@ -358,7 +359,7 @@ fn apply_native_clip(
     let Ok(ui) = element.clone().cast::<UIElement>() else {
         return;
     };
-    let clip = match wanted {
+    let rect = match wanted {
         NativeClip::Unclipped => None,
         NativeClip::Partial(rect) => Some(rect),
         NativeClip::Hidden => Some(elwindui_core::base::Rect {
@@ -368,7 +369,19 @@ fn apply_native_clip(
             height: 0.0,
         }),
     };
-    match crate::render::composition::set_element_visual_clip(&ui, clip) {
+    let result = match rect {
+        None => ui.SetClip(None::<&RectangleGeometry>),
+        Some(rect) => RectangleGeometry::new().and_then(|geometry| {
+            geometry.SetRect(windows::Foundation::Rect {
+                X: rect.x,
+                Y: rect.y,
+                Width: rect.width.max(0.0),
+                Height: rect.height.max(0.0),
+            })?;
+            ui.SetClip(&geometry)
+        }),
+    };
+    match result {
         Ok(()) => applied.set(Some(wanted)),
         Err(error) => {
             if std::env::var_os("ELWINDUI_WINUI3_DIAGNOSTICS").is_some() {
@@ -444,6 +457,10 @@ pub(crate) fn reconcile_native_children(
     emit_diagnostic_native_rects(host_id, &wanted);
     let mut still_wanted: std::collections::HashSet<NativeChildKey> =
         std::collections::HashSet::new();
+    // Set when a native control holding XAML keyboard focus becomes fully clipped. Its empty clip
+    // and disabled tab stop do not release that focus, so keyboard input would keep reaching a
+    // control the user cannot see; the focus moves to the host Canvas once reconciliation ends.
+    let mut release_focus: Vec<u64> = Vec::new();
     for (key, wanted_child) in wanted {
         still_wanted.insert(key);
         match (existing.get(&key), wanted_child) {
@@ -504,6 +521,12 @@ pub(crate) fn reconcile_native_children(
                 let mut view = state.view.clone();
                 view.arrange(rect);
                 let element = view.as_element();
+                if clip == NativeClip::Hidden
+                    && state.clip.get() != Some(NativeClip::Hidden)
+                    && holds_keyboard_focus(&element, key.0, keyboard)
+                {
+                    release_focus.push(key.0);
+                }
                 apply_visual_projection(
                     &element,
                     transform,
@@ -793,6 +816,44 @@ pub(crate) fn reconcile_native_children(
         }
         false
     });
+    // Release the map before XAML focus moves: the native LostFocus bridge reports the change to
+    // Core, which may synchronously request another relayout of this host.
+    drop(existing);
+    if !release_focus.is_empty() {
+        if let Ok(canvas) = canvas.clone().cast::<UIElement>() {
+            let _ = canvas.Focus(crate::bindings::Microsoft::UI::Xaml::FocusState::Programmatic);
+        }
+        // The XAML move normally reaches Core through the native LostFocus bridge; clear Core
+        // focus directly when its owner was focused only on the Core side.
+        let focused_owner = keyboard
+            .focus
+            .focused()
+            .map(|focused| focused.render_group_id());
+        if focused_owner.is_some_and(|owner| release_focus.contains(&owner)) {
+            keyboard.focus.clear_focus();
+        }
+    }
+}
+
+/// Whether the native control projected for Core owner `owner_id` holds keyboard focus, either
+/// as XAML focus on the control itself or as Core focus on its owner (a native control's focus is
+/// bridged to Core through GotFocus/LostFocus, so either side may be observed first).
+fn holds_keyboard_focus(
+    element: &FrameworkElement,
+    owner_id: u64,
+    keyboard: &KeyboardDispatcher,
+) -> bool {
+    let xaml_focused = element
+        .clone()
+        .cast::<UIElement>()
+        .ok()
+        .and_then(|ui| ui.FocusState().ok())
+        .is_some_and(|state| state != crate::bindings::Microsoft::UI::Xaml::FocusState::Unfocused);
+    xaml_focused
+        || keyboard
+            .focus
+            .focused()
+            .is_some_and(|focused| focused.render_group_id() == owner_id)
 }
 
 /// One `RenderCommand::Text`/`NativeControl`, resolved to absolute (origin-adjusted) coordinates —

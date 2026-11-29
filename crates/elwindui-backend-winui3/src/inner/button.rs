@@ -245,6 +245,82 @@ mod hosted_xaml_regression_tests {
         }
     }
 
+    /// Issue #350 live clip regression results (see `run_live_clip_regression`).
+    #[derive(Clone, Debug, Default)]
+    struct LiveClipResult {
+        focused_before: bool,
+        partial_clip: Option<(f32, f32, f32, f32)>,
+        partial_tab_stop: bool,
+        partial_same_element: bool,
+        hidden_clip: Option<(f32, f32, f32, f32)>,
+        hidden_hit_test_visible: bool,
+        hidden_tab_stop: bool,
+        hidden_xaml_focused: bool,
+        hidden_core_focused: bool,
+        hidden_same_element: bool,
+        restored_clip: Option<(f32, f32, f32, f32)>,
+        restored_hit_test_visible: bool,
+        restored_tab_stop: bool,
+        restored_same_element: bool,
+    }
+
+    thread_local! {
+        static LIVE_CLIP_RESULT: RefCell<Option<LiveClipResult>> = const { RefCell::new(None) };
+    }
+
+    /// Issue #350: the focused native TextBox of the live focus-regression host, under its root
+    /// made a `clip_to_bounds` container. Partly clipped, its XAML `UIElement.Clip` is the visible
+    /// local rect (XAML input outside it is checked by real clicks in
+    /// `tests/e2e/tabview-native-custom.md`, because `FindElementsInHostCoordinates` reports no
+    /// element at all in this test process). Fully clipped (the CustomTabView non-selected page
+    /// shape), it releases XAML and Core focus, hit testing and tab stop while staying the same
+    /// parented element, and regains input once unclipped. Runs synchronously so the global
+    /// relayout history used by the later scheduler probes sees none of it.
+    fn run_live_clip_regression(
+        host: &crate::host::TreeHost,
+        text_box: &Rc<elwindui_core::ui::TextBox>,
+    ) -> LiveClipResult {
+        use crate::host::native_clip_tests::projected_native;
+        let root = host.hosted_tree_for_test().expect("focus host tree");
+        let owner = text_box.render_group_id();
+        let core_focused = || {
+            host.focus_tracker_for_test()
+                .focused()
+                .is_some_and(|focused| focused.render_group_id() == owner)
+        };
+        let mut result = LiveClipResult::default();
+        let original = projected_native(host, owner).element;
+        result.focused_before = projected_native(host, owner).xaml_focused && core_focused();
+
+        root.set_clip_to_bounds(Some(true));
+        root.set_height(12.0);
+        root.flush_interactive_relayout();
+        let partial = projected_native(host, owner);
+        result.partial_clip = partial.clip;
+        result.partial_tab_stop = partial.tab_stop;
+        result.partial_same_element = partial.element == original;
+
+        root.set_height(0.0);
+        root.flush_interactive_relayout();
+        let hidden = projected_native(host, owner);
+        result.hidden_clip = hidden.clip;
+        result.hidden_hit_test_visible = hidden.hit_test_visible;
+        result.hidden_tab_stop = hidden.tab_stop;
+        result.hidden_xaml_focused = hidden.xaml_focused;
+        result.hidden_core_focused = core_focused();
+        result.hidden_same_element = hidden.element == original;
+
+        root.set_height(120.0);
+        root.set_clip_to_bounds(None);
+        root.flush_interactive_relayout();
+        let restored = projected_native(host, owner);
+        result.restored_clip = restored.clip;
+        result.restored_hit_test_visible = restored.hit_test_visible;
+        result.restored_tab_stop = restored.tab_stop;
+        result.restored_same_element = restored.element == original;
+        result
+    }
+
     fn enqueue_test_callback(callback: Rc<dyn Fn()>) {
         let owner = crate::ffi::UiCallbackRegistryOwner::default();
         let callback_id = owner.register_one_shot_event(callback);
@@ -812,6 +888,12 @@ mod hosted_xaml_regression_tests {
                                             result.first_focus_core_programmatic = text_box_for_finish
                                                 .focus_state()
                                                 == elwindui_core::input::FocusState::Programmatic;
+                                            let clip_result = run_live_clip_regression(
+                                                &focus_host_for_finish,
+                                                &text_box_for_finish,
+                                            );
+                                            LIVE_CLIP_RESULT
+                                                .with(|slot| *slot.borrow_mut() = Some(clip_result));
                                             // Consume any focus-host relayout queued by the native focus
                                             // notification before the later readiness-history probe resets its
                                             // global diagnostic history.
@@ -1407,6 +1489,41 @@ mod hosted_xaml_regression_tests {
             let _ = window.Activate();
         });
         TEST_CALLBACK_OWNERS.with(|owners| owners.borrow_mut().clear());
+
+        let clip = LIVE_CLIP_RESULT
+            .with(|slot| slot.borrow().clone())
+            .expect("the live clip regression should have completed");
+        assert!(
+            clip.focused_before,
+            "the TextBox starts XAML- and Core-focused: {clip:?}"
+        );
+        assert!(
+            clip.partial_clip
+                .is_some_and(|(x, y, width, height)| x == 0.0
+                    && y == 0.0
+                    && width > 0.0
+                    && height == 12.0),
+            "a partly clipped control carries its visible local rect: {clip:?}"
+        );
+        assert!(
+            clip.partial_tab_stop,
+            "a partly visible control stays a tab stop"
+        );
+        assert!(clip.partial_same_element);
+        assert_eq!(clip.hidden_clip, Some((0.0, 0.0, 0.0, 0.0)));
+        assert!(!clip.hidden_hit_test_visible);
+        assert!(!clip.hidden_tab_stop);
+        assert!(
+            !clip.hidden_xaml_focused && !clip.hidden_core_focused,
+            "a fully clipped control releases XAML and Core focus: {clip:?}"
+        );
+        assert!(
+            clip.hidden_same_element,
+            "hiding never replaces the native element"
+        );
+        assert_eq!(clip.restored_clip, None);
+        assert!(clip.restored_hit_test_visible && clip.restored_tab_stop);
+        assert!(clip.restored_same_element);
 
         let focus_result = PROGRAMMATIC_FOCUS_RESULT
             .with(|slot| slot.borrow().clone())

@@ -296,6 +296,10 @@ fn main() {
         "Microsoft.UI.Xaml.Media.GeneralTransform".to_owned(),
         "Microsoft.UI.Xaml.Media.Transform".to_owned(),
         "Microsoft.UI.Xaml.Media.CompositeTransform".to_owned(),
+        // `clip_to_bounds` for projected Text/NativeControl children (Issue #350): a
+        // `UIElement.Clip` clips XAML hit testing as well as rendering, unlike a Composition clip.
+        "Microsoft.UI.Xaml.Media.Geometry".to_owned(),
+        "Microsoft.UI.Xaml.Media.RectangleGeometry".to_owned(),
         "Microsoft.UI.Xaml.Controls.Primitives.Popup".to_owned(),
         // Secondary-click re-dispatch resolves the host under the pointer (Issue #157).
         "Microsoft.UI.Xaml.Media.VisualTreeHelper".to_owned(),

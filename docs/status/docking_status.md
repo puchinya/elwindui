@@ -25,6 +25,8 @@ Snapshot: 2026-10-07. Desired behavior is defined by the docking specification; 
 
 - Windows DNP-01 repeatability (#282) on master `a445183`: 10/10 fresh sessions and 200/200 real tab clicks PASS on one RDP host, so the intermittent #279 mismatch was not reproduced in that scope. Two unclassified anomalies (the historical #279 click 18 and one session on `0366fc8`) remain in the [#282 evidence index](../issues/282-dnp01-windows-mismatch/evidence/README.md).
 
+- On Windows the tab context actions Close Others, Close Tabs to Left and Close Tabs to Right currently end the process with a WinUI 3 callback-registry reentrancy panic ([#356](https://github.com/puchinya/elwindui/issues/356)); single Close works. The Splitter long-run timed drags (DNP-18/19) wait on a winapp build that accepts `--duration-ms` ([#353](https://github.com/puchinya/elwindui/issues/353)).
+
 ## Platform boundaries
 
 - WinUI 3 acceptance covers all WDF rows on the pinned example, including Escape dismissal from a focused field inside an open auto-hide pane.

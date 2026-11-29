@@ -343,9 +343,10 @@ fn apply_visual_projection(
 /// Applies `clip_to_bounds` to a projected XAML child (see `native_clip`). `applied` remembers
 /// the last clip so an unclipped child that was never clipped never touches its handout visual,
 /// and an unchanged clip is not rebuilt on every relayout pass; `None` means unknown (a native
-/// view handle can be re-projected after its entry was dropped, still carrying an old clip). A hidden child keeps its layout
-/// (it is clipped to nothing, not collapsed) so native measurement stays valid; its hit testing
-/// is disabled by the caller through `apply_visual_projection`.
+/// view handle can be re-projected after its entry was dropped, still carrying an old clip).
+/// A hidden child keeps its layout (it is clipped to nothing, not collapsed) so native
+/// measurement stays valid; its hit testing is disabled by the caller through
+/// `apply_visual_projection`.
 fn apply_native_clip(
     element: &FrameworkElement,
     applied: &Cell<Option<NativeClip>>,

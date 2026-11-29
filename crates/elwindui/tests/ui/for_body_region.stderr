@@ -1,0 +1,47 @@
+error: IfInForItem: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item
+  --> tests/ui/for_body_region.rs:20:1
+   |
+20 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: IfInForItem: no `#[elwindui::component] struct IfInForItem { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/for_body_region.rs:38:1
+   |
+38 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: IfLetInForItem: `match`/`if let` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the branch into a component used as the item
+  --> tests/ui/for_body_region.rs:41:1
+   |
+41 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: IfLetInForItem: no `#[elwindui::component] struct IfLetInForItem { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/for_body_region.rs:59:1
+   |
+59 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: IfInTemplateForItem: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item
+  --> tests/ui/for_body_region.rs:62:1
+   |
+62 | #[elwindui::component(inherits ContentControl)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: IfInTemplateForItem: no `#[elwindui::component] struct IfInTemplateForItem { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/for_body_region.rs:80:1
+   |
+80 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

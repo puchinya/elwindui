@@ -557,6 +557,10 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                                     &mut errors,
                                 );
                                 check_arm_bindings(&resolved_root, c, &mut errors);
+                                check_for_body_regions(&resolved_root, c, &mut errors);
+                                for binding in &view.lets {
+                                    check_for_body_regions(&binding.element, c, &mut errors);
+                                }
                                 check_param_owner_references(c, &mut errors);
                             }
                             None => errors.registry_dependent(format!(
@@ -1565,6 +1569,66 @@ fn check_arm_bindings(node: &ElementNode, component: &ComponentDef, errors: &mut
     }
     let mut seen = HashSet::new();
     visit_node(node, component, &mut seen, errors);
+}
+
+/// `docs/specs/dsl_spec.md` §5: a `for` body is a template of literal elements; no `if`/`match`
+/// may appear anywhere inside it (an item has no persistent state for a conditional region).
+fn check_for_body_regions(
+    node: &ElementNode,
+    component: &ComponentDef,
+    errors: &mut ValidationErrors,
+) {
+    fn visit(
+        entry: &ChildEntry,
+        in_for: bool,
+        component: &ComponentDef,
+        errors: &mut ValidationErrors,
+    ) {
+        match entry {
+            ChildEntry::Literal(node) => {
+                for child in &node.children {
+                    visit(child, in_for, component, errors);
+                }
+            }
+            ChildEntry::Ref(_) => {}
+            ChildEntry::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if in_for {
+                    errors.item_local(format!(
+                        "{}: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item",
+                        component.name
+                    ));
+                    return;
+                }
+                for child in then_branch.iter().chain(else_branch) {
+                    visit(child, in_for, component, errors);
+                }
+            }
+            ChildEntry::Match { arms, .. } => {
+                if in_for {
+                    errors.item_local(format!(
+                        "{}: `match`/`if let` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the branch into a component used as the item",
+                        component.name
+                    ));
+                    return;
+                }
+                for child in arms.iter().flat_map(|arm| &arm.body) {
+                    visit(child, in_for, component, errors);
+                }
+            }
+            ChildEntry::For { body, .. } => {
+                for child in body {
+                    visit(child, true, component, errors);
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        visit(child, false, component, errors);
+    }
 }
 
 fn check_match_exhaustiveness(

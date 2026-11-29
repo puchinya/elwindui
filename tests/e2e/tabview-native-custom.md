@@ -16,7 +16,7 @@ close accelerator. Add and close are CustomTabView requests that the host decide
 |---|---|
 | `examples/controls-demo`, main window `TabView` (one tab per area) | TV-01..TV-05 |
 | `examples/controls-demo`, popup-host section "6. Tab removal" (tabs `Tab L1`..`Tab L6`, `Remove first tab`, `Remove selected tab`) | TV-06 |
-| `examples/controls-demo`, popup-host section "8. Clip probe" | CL-01 |
+| `examples/controls-demo`, popup-host section "0. Clip probe" (first on the tab) | CL-01 |
 | `examples/custom-controls-demo`, `CustomTabView` (Overview / Inspector / Activity, add button, status line) | CT-01..CT-04 |
 | `examples/notepad`, documents in a `CustomTabView` | NP-01..NP-03 |
 | `examples/docking-demo`, dock groups rendered by `CustomTabView` | CT-03, DK-01 |
@@ -56,13 +56,15 @@ evidence. A driver `success: true` alone is never PASS.
 
 - **TV-06 insert/remove/selection consistency.** Select `Tab L3`, press `Remove selected tab`, then
   `Remove first tab`. PASS: after each press the tab count drops by one, exactly one tab is
-  selected, its page content is shown and is the only page in the UIA tree, and an open popup on a
-  removed tab is dismissed (no orphaned popup on screen).
+  selected, its page content is shown and is the only page in the UIA tree. With a tab's popup
+  open, a primary click only light-dismisses the popup (the press is consumed, as in
+  [`context-menu-popup-surface.md`](context-menu-popup-surface.md) CMP-32); click the button again
+  to remove the tab.
 
-### Clip (controls-demo popup-host section 8)
+### Clip (controls-demo popup-host section 0)
 
 - **CL-01 a partly clipped native control takes input only where visible.** On the `Popup Hosts`
-  tab, section 8 shows the top 20 px of the 40 px `Clip probe button` above the line
+  tab, section 0 shows the top 20 px of the 40 px `Clip probe button` above the line
   `Clip probe clicks: N`. Real-click the button 10 px below its top edge, then 30 px below its top
   edge (over the counter line, inside the button's clipped half). PASS: the first click shows
   `Clip probe clicks: 1`, the second leaves it at 1, and nothing of the button paints below the

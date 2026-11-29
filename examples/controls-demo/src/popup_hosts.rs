@@ -238,7 +238,7 @@ fn clip_probe_section() -> Vec<Rc<dyn UIElementExt>> {
     clipper.set_height(20.0);
     clipper.set_clip_to_bounds(Some(true));
     vec![
-        text("8. Clip probe (the button below shows only its top 20 px):") as Rc<dyn UIElementExt>,
+        text("0. Clip probe (the button below shows only its top 20 px):") as Rc<dyn UIElementExt>,
         clipper as Rc<dyn UIElementExt>,
         counter as Rc<dyn UIElementExt>,
     ]
@@ -246,11 +246,12 @@ fn clip_probe_section() -> Vec<Rc<dyn UIElementExt>> {
 
 /// Fills `layout` (the tab's `PopupHostsPanel`) with the fixture sections.
 pub(crate) fn populate(layout: &dyn LayoutExt) {
-    for child in cross_host_section()
+    // The clip probe comes first so it is on screen without scrolling (real clicks need it).
+    for child in clip_probe_section()
         .into_iter()
+        .chain(cross_host_section())
         .chain(tab_removal_section())
         .chain(content_replacement_section())
-        .chain(clip_probe_section())
     {
         layout.children().add(child);
     }

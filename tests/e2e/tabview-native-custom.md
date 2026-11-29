@@ -1,0 +1,93 @@
+# Native TabView / CustomTabView
+
+Durable product E2E case for the Native / Custom TabView split of Issue
+[#334](https://github.com/puchinya/elwindui/issues/334) and the CustomTabView palette of
+[#347](https://github.com/puchinya/elwindui/issues/347). Windows execution is owned by
+[#350](https://github.com/puchinya/elwindui/issues/350). The expected results are backend-neutral
+unless a row says otherwise; AppKit may reuse the rows (the WinUI 3 `Ctrl+F4` accelerator row has
+no AppKit counterpart).
+
+Native TabView is page switching only: no add button, no close button, no drag or reorder, and no
+close accelerator. Add and close are CustomTabView requests that the host decides on.
+
+## Fixtures
+
+| Fixture | Used by |
+|---|---|
+| `examples/controls-demo`, main window `TabView` (one tab per area) | TV-01..TV-05 |
+| `examples/controls-demo`, popup-host section "6. Tab removal" (tabs `Tab L1`..`Tab L6`, `Remove first tab`, `Remove selected tab`) | TV-06 |
+| `examples/custom-controls-demo`, `CustomTabView` (Overview / Inspector / Activity, add button, status line) | CT-01..CT-04 |
+| `examples/notepad`, documents in a `CustomTabView` | NP-01..NP-03 |
+| `examples/docking-demo`, dock groups rendered by `CustomTabView` | CT-03, DK-01 |
+
+Use `tools/windows-ui-driver/windows-ui-driver.ps1` and the tester procedure in
+[`docs/agents/winui3-e2e.md`](../../docs/agents/winui3-e2e.md). Coordinates are window-relative and
+recomputed from a fresh `list-windows`/`search` before every real-input action. Tooltips and flyouts
+are captured with `capture-window --capture-screen`.
+
+## Rows
+
+Every row records PASS / FAIL / NOT RUN / BLOCKED with a screenshot and the named UIA/status
+evidence. A driver `success: true` alone is never PASS.
+
+### Native TabView (controls-demo)
+
+- **TV-01 no add/close affordance.** Capture the main window. PASS: the tab strip shows no `+`
+  button and no per-tab close (`×`) button, on the selected tab, on a non-selected tab and while
+  hovering a tab. UIA `search` under the TabView finds no add or close button.
+- **TV-02 selection by real input and UIA.** Click a non-selected tab header (real input), then
+  select another tab through UIA. PASS: each time the page content changes to the chosen tab, the
+  previously selected page's elements are no longer in the UIA tree, and the newly selected page's
+  elements are (#332).
+- **TV-03 `Ctrl+F4` does nothing.** With a tab selected and keyboard focus inside the TabView,
+  `send-keys --via send-input` `Ctrl+F4`. PASS: the tab count and selected tab are unchanged and the
+  window stays open. No `Ctrl+F4` accelerator tooltip is shown over the tab content (#304), also
+  after opening and closing a context menu on the tab content.
+- **TV-04 middle click does nothing.** `point-click --button middle` on a non-selected and on the
+  selected tab header. PASS: tab count and order unchanged.
+- **TV-05 drag does nothing.** Drag a tab header horizontally past its neighbour and release, then
+  drag one vertically out of the strip. PASS: tab order unchanged, no new window, no drag visual
+  left behind.
+
+### Native TabView mutation (controls-demo popup-host section)
+
+- **TV-06 insert/remove/selection consistency.** Select `Tab L3`, press `Remove selected tab`, then
+  `Remove first tab`. PASS: after each press the tab count drops by one, exactly one tab is
+  selected, its page content is shown and is the only page in the UIA tree, and an open popup on a
+  removed tab is dismissed (no orphaned popup on screen).
+
+### CustomTabView (custom-controls-demo)
+
+- **CT-01 add button UIA.** UIA `search` the CustomTabView add button. PASS: it is exposed as
+  control type `Button` with a non-empty name; `invoke` on it makes the status line read
+  `Add requested · the host appended "New 1" ...` and a `New 1` tab appears and is selectable.
+- **CT-02 close request is advisory.** Click a tab's close button (real input). PASS: the status
+  line reads `Close requested for tab <index> ...` and the tab is still present.
+- **CT-03 hidden add button is not exposed.** In `examples/docking-demo`, whose document/tool
+  groups are CustomTabViews with `show_add_button` off, PASS: no add button is visible in any group
+  and UIA `search` for an add button in the window finds none.
+- **CT-04 palette and layout (#349).** Capture the CustomTabView in the default Windows appearance.
+  PASS: tab strip, selected/unselected tab, close glyph and page text are legible with the same
+  layout as before #349 (WinUI 3 has no appearance provider; it is expected to keep the existing
+  light palette).
+
+### Notepad
+
+- **NP-01 edit and add.** Type text into the first document, add a document. PASS: two tabs, the
+  new one selected and empty, the first one still holds its text after selecting it again.
+- **NP-02 close non-selected and selected.** With three documents and the middle one selected,
+  close the first, then close the selected one. PASS: closing the first keeps the same document
+  selected; closing the selected one selects the document now at its index or the new last one.
+- **NP-03 last document is kept.** Close the only remaining document. PASS: it stays open and
+  selected, the window stays open.
+
+### Docking
+
+- **DK-01 existing docking operations.** Run the docking rows of
+  [`docking-native-parity.md`](docking-native-parity.md) that use tab groups (select, close, drag
+  out, re-dock). PASS: they behave as that case expects; this row only guards against a regression
+  from the TabView change.
+
+## Cleanup
+
+`terminate --pid <pid> --timeout 5` for every launched demo, recording whether force was needed.

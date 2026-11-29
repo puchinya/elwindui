@@ -521,6 +521,7 @@ mod hosted_xaml_regression_tests {
                 live_input_surface_creation_persistence_viewport_and_source_classification();
             crate::host::live_input_surface_tests::live_set_active_discards_layout_reflow();
             crate::host::accessibility_tests::bridge_binding_and_core_snapshot();
+            crate::host::native_clip_tests::clip_to_bounds_hides_and_restores_projected_children();
 
             // A bare, unparented `FrameworkElement` never resolves real text metrics (no
             // `XamlRoot`) — attach it to a real `Window.Content` first, exactly like

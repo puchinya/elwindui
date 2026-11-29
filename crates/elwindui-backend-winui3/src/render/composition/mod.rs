@@ -83,6 +83,37 @@ pub(crate) fn create_drawing_surface(
     }
 }
 
+/// Clips a projected XAML element's own (handout) visual to `clip`, in the element's local
+/// coordinates; `None` removes the clip. XAML owns the handout visual's offset, size and
+/// transform but leaves its `Clip` to the app, so this never fights the XAML layout of the
+/// element, and an empty rect hides the element without collapsing it (a collapsed element would
+/// measure as zero).
+#[cfg(not(rust_analyzer))]
+pub(crate) fn set_element_visual_clip(element: &UIElement, clip: Option<Rect>) -> Result<()> {
+    let visual = ElementCompositionPreview::GetElementVisual(element)?;
+    let Some(rect) = clip else {
+        return visual
+            .SetClip(None::<&crate::bindings::Microsoft::UI::Composition::CompositionClip>);
+    };
+    let compositor = visual.Compositor()?;
+    let geometry = compositor.CreateRectangleGeometry()?;
+    geometry.SetOffset(vector2(rect.x, rect.y))?;
+    geometry.SetSize(vector2(rect.width.max(0.0), rect.height.max(0.0)))?;
+    let geometry: crate::bindings::Microsoft::UI::Composition::CompositionGeometry =
+        geometry.cast()?;
+    let clip: crate::bindings::Microsoft::UI::Composition::CompositionClip = compositor
+        .CreateGeometricClipWithGeometry(&geometry)?
+        .cast()?;
+    visual.SetClip(&clip)
+}
+
+// rust-analyzer cannot solve some generic `windows-core::Param` calls in the generated WinRT
+// bindings (see `GeometryState::create`'s shadow); real builds compile the implementation above.
+#[cfg(rust_analyzer)]
+pub(crate) fn set_element_visual_clip(_element: &UIElement, _clip: Option<Rect>) -> Result<()> {
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CompositionClipSpec {
     Rect {
@@ -103,7 +134,7 @@ pub(crate) enum CompositionClipSpec {
 }
 
 impl CompositionClipSpec {
-    fn world_bounds(&self) -> Rect {
+    pub(crate) fn world_bounds(&self) -> Rect {
         match self {
             Self::Rect { rect, transform }
             | Self::RoundedRect {

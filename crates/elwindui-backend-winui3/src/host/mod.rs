@@ -6,6 +6,7 @@
 
 mod accessibility;
 mod event;
+mod native_clip;
 mod replay;
 
 use crate::ffi::{
@@ -2711,13 +2712,12 @@ impl TreeHost {
         // doc comment — so `reconcile_native_children` can tell a `Text`/`NativeControl` command
         // that's merely being updated in place apart from one that's genuinely new or gone,
         // without ever needing to `Clear()`/rebuild `canvas.Children()` wholesale.
-        fn collect_commands<'a>(
-            group: &'a elwindui_core::graphics::RenderGroup,
-            origin: elwindui_core::base::Point,
-            parent_transform: elwindui_core::base::AffineTransform,
-            parent_opacity: f32,
-            parent_input_enabled: bool,
-            out: &mut Vec<(
+        /// One entry of the flattened render tree, in paint order. A group's own `clip` (from
+        /// `clip_to_bounds`) brackets that group's commands *and* its descendants, so it is
+        /// emitted as a push before the group's first command and a pop after its last
+        /// descendant, even for a group that records no commands itself.
+        enum Collected<'a> {
+            Command(
                 u64,
                 usize,
                 &'a elwindui_core::graphics::RenderCommand,
@@ -2725,7 +2725,20 @@ impl TreeHost {
                 elwindui_core::base::AffineTransform,
                 f32,
                 bool,
-            )>,
+            ),
+            PushGroupClip {
+                rect: elwindui_core::base::Rect,
+                transform: elwindui_core::base::AffineTransform,
+            },
+            PopGroupClip,
+        }
+        fn collect_commands<'a>(
+            group: &'a elwindui_core::graphics::RenderGroup,
+            origin: elwindui_core::base::Point,
+            parent_transform: elwindui_core::base::AffineTransform,
+            parent_opacity: f32,
+            parent_input_enabled: bool,
+            out: &mut Vec<Collected<'a>>,
         ) {
             let origin = elwindui_core::base::Point {
                 x: origin.x + group.offset.x,
@@ -2734,8 +2747,19 @@ impl TreeHost {
             let transform = parent_transform.concat(&group.transform);
             let opacity = parent_opacity * group.opacity;
             let input_enabled = parent_input_enabled && group.input_enabled;
+            if let Some(clip) = group.clip {
+                out.push(Collected::PushGroupClip {
+                    rect: elwindui_core::base::Rect {
+                        x: origin.x + clip.x,
+                        y: origin.y + clip.y,
+                        width: clip.width,
+                        height: clip.height,
+                    },
+                    transform,
+                });
+            }
             for (index, command) in group.commands.iter().enumerate() {
-                out.push((
+                out.push(Collected::Command(
                     group.id,
                     index,
                     command,
@@ -2747,6 +2771,9 @@ impl TreeHost {
             }
             for child in &group.children {
                 collect_commands(child, origin, transform, opacity, input_enabled, out);
+            }
+            if group.clip.is_some() {
+                out.push(Collected::PopGroupClip);
             }
         }
         let mut commands = Vec::new();
@@ -2763,6 +2790,9 @@ impl TreeHost {
         let mut composition_nodes = Vec::<DesiredCompositionNode>::new();
         let mut layer_order = Vec::<RenderLayerKey>::new();
         let mut clip_stack = Vec::<CompositionClipSpec>::new();
+        // World-space bounds of every entry of `clip_stack`, for the projected XAML children
+        // that cannot join a clipped Composition island (see `native_clip`).
+        let mut native_clip_stack = Vec::<elwindui_core::base::Rect>::new();
 
         fn flush_composition_island(
             nodes: &mut Vec<DesiredCompositionNode>,
@@ -2780,16 +2810,57 @@ impl TreeHost {
 
         // Composition handles every custom-drawn node. XAML controls and text remain normal
         // children of the host Canvas and are reconciled in place afterward.
-        for (
-            group_id,
-            command_index,
-            command,
-            origin,
-            group_transform,
-            group_opacity,
-            group_input_enabled,
-        ) in commands
-        {
+        for entry in commands {
+            let (
+                group_id,
+                command_index,
+                command,
+                origin,
+                group_transform,
+                group_opacity,
+                group_input_enabled,
+            ) = match entry {
+                Collected::Command(
+                    group_id,
+                    command_index,
+                    command,
+                    origin,
+                    group_transform,
+                    group_opacity,
+                    group_input_enabled,
+                ) => (
+                    group_id,
+                    command_index,
+                    command,
+                    origin,
+                    group_transform,
+                    group_opacity,
+                    group_input_enabled,
+                ),
+                Collected::PushGroupClip { rect, transform } => {
+                    flush_composition_island(
+                        &mut composition_nodes,
+                        &mut composition_islands,
+                        &mut layer_order,
+                        &clip_stack,
+                    );
+                    let spec = CompositionClipSpec::Rect { rect, transform };
+                    native_clip_stack.push(spec.world_bounds());
+                    clip_stack.push(spec);
+                    continue;
+                }
+                Collected::PopGroupClip => {
+                    flush_composition_island(
+                        &mut composition_nodes,
+                        &mut composition_islands,
+                        &mut layer_order,
+                        &clip_stack,
+                    );
+                    clip_stack.pop();
+                    native_clip_stack.pop();
+                    continue;
+                }
+            };
             replay_state.begin_group_command(group_id, group_transform, group_opacity);
             match command {
                 elwindui_core::graphics::RenderCommand::PushTransform { transform } => {
@@ -2843,6 +2914,7 @@ impl TreeHost {
                             }
                         }
                     };
+                    native_clip_stack.push(spec.world_bounds());
                     clip_stack.push(spec);
                     continue;
                 }
@@ -2854,6 +2926,7 @@ impl TreeHost {
                         &clip_stack,
                     );
                     clip_stack.pop();
+                    native_clip_stack.pop();
                     continue;
                 }
                 elwindui_core::graphics::RenderCommand::PopOpacity => {
@@ -3112,40 +3185,42 @@ impl TreeHost {
                     alignment,
                     wrapping,
                 } => {
+                    let rect = absolute_rect(rect);
                     native_wanted.push((
                         (group_id, command_index),
                         RenderedNativeChild::Text {
                             content: content.clone(),
-                            rect: elwindui_core::base::Rect {
-                                x: origin.x + rect.x,
-                                y: origin.y + rect.y,
-                                width: rect.width,
-                                height: rect.height,
-                            },
+                            rect,
                             style: style.clone(),
                             foreground: foreground.clone(),
                             alignment: *alignment,
                             wrapping: *wrapping,
                             transform,
                             opacity,
+                            clip: native_clip::classify(
+                                native_clip::WorldClip::of(&native_clip_stack),
+                                rect,
+                                transform,
+                            ),
                         },
                     ));
                 }
                 elwindui_core::graphics::RenderCommand::NativeControl { handle, rect, .. } => {
                     if let Some(view) = handle.downcast_ref::<AnyView>().cloned() {
+                        let rect = absolute_rect(rect);
                         native_wanted.push((
                             (group_id, command_index),
                             RenderedNativeChild::Native {
                                 view,
-                                rect: elwindui_core::base::Rect {
-                                    x: origin.x + rect.x,
-                                    y: origin.y + rect.y,
-                                    width: rect.width,
-                                    height: rect.height,
-                                },
+                                rect,
                                 transform,
                                 opacity,
                                 input_enabled: group_input_enabled,
+                                clip: native_clip::classify(
+                                    native_clip::WorldClip::of(&native_clip_stack),
+                                    rect,
+                                    transform,
+                                ),
                             },
                         ));
                     }
@@ -3754,6 +3829,107 @@ pub(crate) fn close_active_popup_slot(
     let popup = slot.borrow_mut().take();
     if let Some(popup) = popup {
         popup.close();
+    }
+}
+
+/// Issue #350: hosted `clip_to_bounds` regressions for projected XAML children. Called by the
+/// existing single-Application XAML regression test in `inner::button`.
+#[cfg(test)]
+pub(crate) mod native_clip_tests {
+    use super::*;
+    use crate::bindings::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
+    use elwindui_core::ui::{ButtonExt, LayoutExt, TextBlockExt, UIElementExt, VerticalLayout};
+
+    /// `(has a visual clip, is hit-test visible)` of every projected child, text first.
+    fn projected_clip_state(panel: &TreeHost) -> (Vec<bool>, Vec<(bool, bool)>) {
+        let children = panel.native_children.borrow();
+        let mut texts = Vec::new();
+        let mut natives = Vec::new();
+        for child in children.values() {
+            let element: UIElement = child
+                .framework_element()
+                .cast()
+                .expect("projected child is a UIElement");
+            let clipped = ElementCompositionPreview::GetElementVisual(&element)
+                .expect("GetElementVisual")
+                .Clip()
+                .is_ok();
+            match child {
+                NativeChildElement::Text(..) => texts.push(clipped),
+                NativeChildElement::Native(_) => natives.push((
+                    clipped,
+                    element.IsHitTestVisible().expect("IsHitTestVisible"),
+                )),
+            }
+        }
+        (texts, natives)
+    }
+
+    /// A text and a native control under a `clip_to_bounds` container arranged to nothing are
+    /// clipped away (the native control also stops hit testing) yet stay parented, and both are
+    /// unclipped again once the container has room — the CustomTabView non-selected page shape.
+    pub(crate) fn clip_to_bounds_hides_and_restores_projected_children() {
+        let panel = TreeHost::new();
+        panel
+            .set_viewport(TreeHostViewport {
+                width: Some(320.0),
+                height: Some(240.0),
+            })
+            .expect("set constrained viewport");
+        let root = VerticalLayout::new();
+        let clipper = VerticalLayout::new();
+        clipper.set_clip_to_bounds(Some(true));
+        clipper.set_height(0.0);
+        let text = elwindui_core::ui::TextBlock::new();
+        text.set_text("clipped text");
+        let button = elwindui_core::ui::Button::new();
+        button.set_text("clipped button");
+        // `clip_to_bounds` is inherited, so the button clips to its own bounds too: give it a
+        // size that does not depend on native measurement (this host has no XamlRoot).
+        button.set_width(120.0);
+        button.set_height(32.0);
+        clipper.children().add(text as Rc<dyn UIElementExt>);
+        clipper.children().add(button as Rc<dyn UIElementExt>);
+        root.children().add(clipper.clone() as Rc<dyn UIElementExt>);
+        let root: Rc<dyn UIElementExt> = root;
+        panel.set_tree(Rc::clone(&root));
+
+        let canvas_children = panel.canvas().Children().expect("Canvas.Children");
+        let attached = canvas_children.Size().expect("Children.Size");
+        let (texts, natives) = projected_clip_state(&panel);
+        assert_eq!(texts, vec![true], "the text is clipped away");
+        assert_eq!(
+            natives,
+            vec![(true, false)],
+            "the native control is clipped away and not hit-testable"
+        );
+
+        clipper.set_height(200.0);
+        root.flush_interactive_relayout();
+        let (texts, natives) = projected_clip_state(&panel);
+        assert_eq!(texts, vec![false], "the text is unclipped again");
+        assert_eq!(
+            natives,
+            vec![(false, true)],
+            "the native control is unclipped and hit-testable again"
+        );
+        assert_eq!(
+            panel
+                .canvas()
+                .Children()
+                .expect("Canvas.Children")
+                .Size()
+                .expect("Children.Size"),
+            attached,
+            "clipping never adds or removes Canvas children"
+        );
+
+        clipper.set_height(0.0);
+        root.flush_interactive_relayout();
+        let (texts, natives) = projected_clip_state(&panel);
+        assert_eq!(texts, vec![true]);
+        assert_eq!(natives, vec![(true, false)]);
+        drop(canvas_children);
     }
 }
 

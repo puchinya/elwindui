@@ -281,3 +281,42 @@ impl CustomTabCloseButton {
         weak_self_from_visual_owner(self)
     }
 }
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    use crate::core::base::Size;
+    use crate::core::theme::set_platform_appearance_provider;
+    use crate::core::ui::layout_root;
+    use std::cell::Cell;
+
+    /// Issue #347 review: the pin glyph (Docking document tabs) follows the platform appearance on
+    /// an explicit refresh exactly like the close glyph, through the same `refresh_palette` path.
+    #[test]
+    fn pin_glyph_follows_a_platform_appearance_change_on_refresh() {
+        let dark = Rc::new(Cell::new(false));
+        let provider_dark = Rc::clone(&dark);
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+        let button = CustomTabCloseButton::new();
+        button.set_glyph_kind(ChromeIcon::Pin);
+        button.set_connected_chrome(true);
+        button.set_glyph_visible(true);
+        let root: Rc<dyn UIElementExt> = button.clone();
+        layout_root(
+            &root,
+            Size {
+                width: 24.0,
+                height: 24.0,
+            },
+        );
+        button.refresh_palette();
+        let light = button.painted_glyph_brush_for_test();
+        assert!(light.is_some(), "the pin glyph is painted");
+
+        dark.set(true);
+        button.refresh_palette();
+        let after = button.painted_glyph_brush_for_test();
+        assert_ne!(after, light, "the pin glyph follows the appearance");
+        set_platform_appearance_provider(None);
+    }
+}

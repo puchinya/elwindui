@@ -598,8 +598,21 @@ struct CustomControlsDemoWindow {
 #[elwindui::component]
 impl CustomControlsDemoWindow {}
 
+// The demo surface paints its own fixed dark backdrop (`#1e2228`), so its foreground is set to
+// match: the reusable controls then pick their dark palette under either system appearance
+// instead of following a light system appearance onto a dark backdrop (Issue #347 review).
+#[elwindui::theme]
+struct DemoSurfaceTheme {
+    #[theme(value = elwindui::core::theme::BrushStyle::Value(
+        elwindui::core::graphics::Brush::Solid(elwindui::core::graphics::Color::rgb(238, 242, 247))
+    ))]
+    foreground: elwindui::core::theme::BrushStyle,
+}
+
 #[elwindui::main]
 fn main() {
+    use elwindui::core::theme::Theme;
+    DemoSurfaceTheme.apply(&elwindui::core::environment::application_environment());
     let window = CustomControlsDemoWindow::new();
     window.show();
 }

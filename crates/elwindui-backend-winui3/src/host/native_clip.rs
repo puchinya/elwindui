@@ -10,10 +10,10 @@
 //! (`Text` / `NativeControl`) cannot join a Composition island, so [`NativeClipStack`] keeps the
 //! axis-aligned world bounds of every active clip (a rounded, path or rotated clip contributes its
 //! bounding box; a clip with no area is empty however it is transformed). [`classify`] then decides
-//! per child: fully inside means no clip, partly inside means a rectangular clip on the element's
-//! own visual, fully outside means an empty clip with input disabled. The element is never
-//! collapsed or detached, so native measurement stays valid and the visual-tree structure is still
-//! owned by `set_tree`.
+//! per child: fully inside means no clip, partly inside means a rectangular XAML `UIElement.Clip`
+//! (which clips XAML hit testing too), fully outside means an empty clip with input disabled and
+//! keyboard focus released. The element is never collapsed or detached, so native measurement
+//! stays valid and the visual-tree structure is still owned by `set_tree`.
 
 use elwindui_core::base::{AffineTransform, Point, Rect};
 use elwindui_core::graphics::{RenderCommand, RenderGroup};

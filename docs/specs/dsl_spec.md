@@ -964,7 +964,7 @@ body: view! {
 - 束縛名は分岐内だけで有効なownerになる。payloadが`Rc<T>`なら、分岐内で`name.property`のOneWay・TwoWay・さらなるネスト・入れ子の`if`/`match`/`for`・子componentの`#[bindable]`への受け渡しに使える。payloadが`Rc`でない場合は値の読み取り(OneWay)だけに使え、`<=>`のtargetにはできない。束縛名は自componentのfield名・owner名・外側の束縛名・`for`の束縛名と衝突してはならない。
 - **identityは構造位置で決まる**: 分岐(arm)が切り替わるのは`None`⇔`Some`の変化、またはvariantの変化のときだけである。同じ分岐のまま値だけが別の`Rc`(または別の値)に変わった場合は、分岐内の要素を維持したまま束縛だけを張り替え、束縛に依存する属性・動的領域だけを再同期する。同一`Rc`(ポインタ同一)での再通知では何もしない。
 - 分岐内のclosure(`on_click`等)とTwoWayの書き戻しは、束縛を構築時の値で捕捉せず、**呼び出し時点の現在の束縛**に作用する。張り替え前の旧ownerのproperty変化はUIへ影響せず、旧ownerへ書き戻すこともない。
-- 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。受け手は分岐内のどの深さ(レイアウトの内側など)にあってもよく、受け手だけが作り直され、囲むレイアウト・兄弟要素はそのまま維持される(作り直される旧い受け手はunmountされる)。ただし受け手自身が子要素を持つ場合、`EnvironmentScope`の内側にある場合(§5`EnvironmentScope`: その内側の分岐は常に即時構築される)、単一の子要素しか持てない親(`ContentControl`の`content`等)の唯一の子である場合は作り直しができないため、コンパイルエラーになる。
+- 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。受け手は分岐内のどの深さ(レイアウトの内側など)にあってもよく、受け手だけが作り直され、囲むレイアウト・兄弟要素はそのまま維持される(作り直される旧い受け手はunmountされる)。受け手自身が子要素を持つ場合はその子要素ごと作り直され、`EnvironmentScope`の内側にある場合は作り直した受け手もscopeのEnvironmentでmountされ、単一の子要素しか持てない親(`ContentControl`の`content`等)の唯一の子である場合もその位置で置き換えられる。ControlTemplate内でも同じである。
 - 束縛名は同一`view!`内で一意でなければならない(`if let`/`match`ごとに別の名前を付ける)。
 
 ### 子要素の格納先フィールドによる制約
@@ -999,10 +999,11 @@ body: view! {
 
 ただしこちらは`key: value`が付属プロパティ構文(`Owner::field: value`、§3)の構文をそのまま流用しているため、`#[environment(name)]`の完全修飾形式(任意の深さの`syn::Path`を受け付ける)と異なり、**必ずちょうど1個の`::`**(クレート名/エイリアス + キー名)でなければならない——多段モジュールパスは書けない(`docs/design/tools/environment_key_macro_design.md`参照)。
 
+- `key?: value`(Issue #138)と書くと、`value`は`Option<K::Value>`になり、`Some(v)`の間だけ`v`で上書きし、`None`の間は上書きせず親の値を継承する。値が`Some`から`None`に変わるとoverrideがclearされ、scope内で既に購読しているcomponentも親の値へ戻って再同期される(逆に`None`から`Some`に変わった場合も、既存の購読者は新しいoverrideへ移る)。完全修飾形式でも`crate_name::key?: value`と書ける
 - `EnvironmentScope`自身はUI要素・Render nodeを生成しない——親のEnvironmentをderiveし、指定したKeyだけを上書きした派生Environmentをchildrenの`mount`に渡すだけである(構築時ではない——`docs/design/runtime/component_lifecycle_design.md`参照)
 - 上書きされなかったKeyは親のEnvironment値をそのまま参照する(`docs/specs/theme_environment_spec.md`の継承規則を参照)
 - `EnvironmentScope`は入れ子にできる——内側の`EnvironmentScope`は自身を囲む(外側の)`EnvironmentScope`の派生Environmentからさらにderiveする(コンポーネント自身の`__mount_environment`から直接deriveするわけではない)
-- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`if`/`match`分岐が(分岐内が子要素を持たない単一の裸要素のみで構成されるなど)本来ならlazy-once化(初回到達時まで構築を遅延)の対象になる形であっても、`EnvironmentScope`の内側にある場合は常に即時(eager)構築される——lazy化された枝は`__build_view()`とは別の生成メソッド(`__refresh_dynamic_regions`)から後で構築されるため、scopeが導出した`EnvironmentContext`を保持するローカル変数を参照できないための制約であり、mount先のEnvironmentが誤る(scopeが適用されない)ことはない
+- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`if`/`match`分岐が(分岐内が子要素を持たない単一の裸要素のみで構成されるなど)本来ならlazy-once化(初回到達時まで構築を遅延)の対象になる形であっても、`EnvironmentScope`の内側にある場合は常に即時(eager)構築される(例外: `if let`/`match`の束縛を固定入力として受け取る要素の作り直し用の領域は、scopeが保持するEnvironmentContextでmountされるlazy要素になる、§5「`if let` / `match`の束縛」)——lazy化された枝は`__build_view()`とは別の生成メソッド(`__refresh_dynamic_regions`)から後で構築されるため、scopeが導出した`EnvironmentContext`を保持するローカル変数を参照できないための制約であり、mount先のEnvironmentが誤る(scopeが適用されない)ことはない
 - `EnvironmentScope`の直下に`for`を直接書いた場合もscope付きmountの対象になる。初回構築時の各itemと、collectionの後続refreshで追加される各itemは、scopeがderiveした同じEnvironmentContextにmountされる。rendererはscopeの保持済みcontextを後から取得するため、scope overrideの値が変化した後に追加されたitemも現在の値を観測する
 
 ---

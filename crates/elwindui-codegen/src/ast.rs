@@ -501,6 +501,11 @@ pub struct ImplicitOwnerDef {
     /// ordinary Component with its own physical `#[bindable]` field already gets — see
     /// `codegen::implicit_bind_owners`.
     pub bindable_fields: std::collections::HashSet<String>,
+    /// Issue #138: `if let`/`match` bindings of the source view that are in scope where this
+    /// implicit owner's body was written — `(name, subject, arm pattern)`. Only a binding receiver
+    /// lowered into its own hidden Component (`lib.rs`, `lower_binding_receivers_with_children`)
+    /// carries any; a read of `name` re-matches `subject` through the implicit owner.
+    pub bindings: Vec<(String, ViewExpr, String)>,
 }
 
 /// `view Name { attrs...; children... }`'s own body — the same shape as `ElementNode` minus a

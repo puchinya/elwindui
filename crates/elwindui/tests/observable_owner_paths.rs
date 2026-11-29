@@ -1381,3 +1381,291 @@ fn an_optional_environment_scope_override_can_be_added_and_cleared_live() {
     drop(host);
     assert_eq!(Rc::strong_count(&local), 1);
 }
+
+// --- receivers: with children, inside an EnvironmentScope, as a single content --------------------
+
+thread_local! {
+    static REBUILD_COUNTER_MOUNTS: Cell<u32> = const { Cell::new(0) };
+    static SCOPED_EDITOR_MOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathRebuildCounter {
+    body: view! {
+        on_mount {
+            REBUILD_COUNTER_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        TextBlock { text: "counter" }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathRebuildCounter {}
+
+/// A receiver whose content is authored by its user (it has child elements).
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathFrame {
+    #[bindable]
+    doc: Rc<OwnerPathDocument>,
+}
+
+#[elwindui::component]
+impl OwnerPathFrame {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathReceiverWithChildrenView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                VerticalLayout {
+                    OwnerPathToolBar {}
+                    OwnerPathFrame {
+                        doc: doc
+                        OwnerPathRebuildCounter {}
+                        OwnerPathProbe { slot: 140, value: doc.title }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathReceiverWithChildrenView {}
+
+#[test]
+fn a_receiver_with_child_elements_is_rebuilt_with_its_subtree() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathReceiverWithChildrenView(shell: Rc::clone(&shell)));
+    let counters = || REBUILD_COUNTER_MOUNTS.with(Cell::get);
+    let toolbars = || NESTED_TOOLBAR_MOUNTS.with(Cell::get);
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!((toolbars(), counters()), (1, 1));
+    assert_eq!(probe_value(140), "a");
+    a.set_title("a, edited".to_string());
+    assert_eq!(
+        probe_value(140),
+        "a, edited",
+        "the subtree reads the binding live"
+    );
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(
+        (toolbars(), counters()),
+        (1, 2),
+        "the receiver and its own subtree are rebuilt; the sibling toolbar is kept"
+    );
+    assert_eq!(probe_value(140), "b");
+    let before = probe_updates(140);
+    a.set_title("stale".to_string());
+    assert_eq!(probe_updates(140), before);
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(counters(), 2, "the same Rc does not rebuild");
+    drop(view);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathScopedEditor {
+    #[bindable]
+    document: Rc<OwnerPathDocument>,
+    #[environment(owner_path_level_key)]
+    injected: Rc<OwnerPathLevel>,
+
+    body: view! {
+        on_mount {
+            SCOPED_EDITOR_MOUNTS.with(|mounts| mounts.set(mounts.get() + 1));
+        }
+        OwnerPathProbe { slot: 150, value: format!("{}@{}", document.title, injected.level) }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathScopedEditor {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathScopedReceiverView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+    #[prop(default = OwnerPathLevel::new())]
+    local: Rc<OwnerPathLevel>,
+
+    body: view! {
+        VerticalLayout {
+            EnvironmentScope {
+                owner_path_level_key: local
+
+                VerticalLayout {
+                    if let Some(doc) = shell.selected {
+                        OwnerPathToolBar {}
+                        OwnerPathScopedEditor { document: doc }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathScopedReceiverView {}
+
+#[test]
+fn a_receiver_inside_an_environment_scope_is_rebuilt_and_keeps_the_scope() {
+    let environment = elwindui::core::environment::application_environment();
+    let inherited = OwnerPathLevel::new();
+    inherited.set_level(1.0);
+    environment.set::<OwnerPathLevelKey>(Rc::clone(&inherited));
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathScopedReceiverView(shell: Rc::clone(&shell)));
+    view.local().set_level(7.0);
+    let editors = || SCOPED_EDITOR_MOUNTS.with(Cell::get);
+    let toolbars = || NESTED_TOOLBAR_MOUNTS.with(Cell::get);
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(
+        probe_value(150),
+        "a@7",
+        "the receiver mounts against the scope's Environment"
+    );
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!((toolbars(), editors()), (1, 2));
+    assert_eq!(
+        probe_value(150),
+        "b@7",
+        "the rebuilt receiver keeps the scope's Environment"
+    );
+    view.local().set_level(8.0);
+    assert_eq!(probe_value(150), "b@8");
+    drop(view);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathScalarReceiverView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                OwnerPathToolBar {}
+                ContentControl {
+                    OwnerPathDocumentEditor { document: doc }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathScalarReceiverView {}
+
+#[test]
+fn a_receiver_that_is_the_single_content_of_its_parent_is_rebuilt() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathScalarReceiverView(shell: Rc::clone(&shell)));
+    let editors = || NESTED_EDITOR_MOUNTS.with(Cell::get);
+    let unmounted = || NESTED_EDITOR_UNMOUNTS.with(Cell::get);
+    let toolbars = || NESTED_TOOLBAR_MOUNTS.with(Cell::get);
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!((toolbars(), editors(), unmounted()), (1, 1, 0));
+    assert_eq!(probe_value(90), "a");
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!((toolbars(), editors(), unmounted()), (1, 2, 1));
+    assert_eq!(probe_value(90), "b");
+    drop(view);
+}
+
+#[elwindui::component(inherits ContentControl)]
+struct OwnerPathTemplatedReceiversHost {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+    #[prop(default = OwnerPathLevel::new())]
+    local: Rc<OwnerPathLevel>,
+
+    template: template_view!(|templated_parent: Self| {
+        VerticalLayout {
+            if let Some(doc) = shell.selected {
+                VerticalLayout {
+                    OwnerPathToolBar {}
+                    OwnerPathFrame {
+                        doc: doc
+                        OwnerPathRebuildCounter {}
+                        OwnerPathProbe { slot: 160, value: doc.title }
+                    }
+                    ContentControl {
+                        OwnerPathDocumentEditor { document: doc }
+                    }
+                }
+            }
+            EnvironmentScope {
+                owner_path_level_key: local
+
+                VerticalLayout {
+                    if let Some(scoped) = shell.selected {
+                        OwnerPathScopedEditor { document: scoped }
+                    }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnerPathTemplatedReceiversHost {}
+
+#[test]
+fn every_receiver_shape_is_rebuilt_inside_a_control_template() {
+    let shell = OwnerPathShell::new();
+    let host = elwindui::new!(OwnerPathTemplatedReceiversHost(shell: Rc::clone(&shell)));
+    host.local().set_level(3.0);
+    assert!(elwindui::core::ui::UIElementExt::apply_template(&*host));
+    let counters = || REBUILD_COUNTER_MOUNTS.with(Cell::get);
+    let editors = || NESTED_EDITOR_MOUNTS.with(Cell::get);
+    let scoped = || SCOPED_EDITOR_MOUNTS.with(Cell::get);
+    let toolbars = || NESTED_TOOLBAR_MOUNTS.with(Cell::get);
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!((toolbars(), counters(), editors(), scoped()), (1, 1, 1, 1));
+    assert_eq!(
+        (probe_value(160), probe_value(90)),
+        ("a".to_string(), "a".to_string())
+    );
+    assert_eq!(probe_value(150), "a@3");
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    assert_eq!(
+        (toolbars(), counters(), editors(), scoped()),
+        (1, 2, 2, 2),
+        "every receiver is rebuilt; the toolbar sibling is kept"
+    );
+    assert_eq!(
+        (probe_value(160), probe_value(90)),
+        ("b".to_string(), "b".to_string())
+    );
+    assert_eq!(
+        probe_value(150),
+        "b@3",
+        "the scoped receiver keeps the scope's Environment"
+    );
+    host.unmount();
+}

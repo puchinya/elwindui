@@ -2388,7 +2388,167 @@ pub(crate) fn lower_deferred_views_in_module(
         &mut ordinal,
         &mut new_items,
     );
+    // Issue #138: after the deferred views (so their own lowering keeps the source as lexical
+    // owner), give every binding receiver with child elements its own hidden Component.
+    for binding in &mut view.lets {
+        lower_binding_receivers_with_children(
+            &mut binding.element.children,
+            &[],
+            outer_component_name,
+            implicit_owner_schema,
+            &mut ordinal,
+            &mut new_items,
+        );
+    }
+    lower_binding_receivers_with_children(
+        &mut view.root.children,
+        &[],
+        outer_component_name,
+        implicit_owner_schema,
+        &mut ordinal,
+        &mut new_items,
+    );
     module.items.extend(new_items);
+}
+
+/// The marker a lowered binding receiver's `__view_owner` argument is written as; codegen emits
+/// the enclosing source Component's `Weak` handle for it.
+pub(crate) const VIEW_OWNER_WEAK_MARKER: &str = "__elwindui_view_owner_weak";
+
+/// The type-name prefix of a binding receiver lowered into its own hidden Component; the bound
+/// name follows the final `__`.
+pub(crate) const BINDING_RECEIVER_PREFIX: &str = "__ElwinduiBindingReceiverFor";
+
+/// Issue #138 (`docs/specs/dsl_spec.md` §5): a child element that receives an `if let`/`match`
+/// binding itself as an attribute value (`Editor { doc: doc, .. }`) and has child elements of its
+/// own cannot be a lazily rebuilt leaf. Its whole subtree is moved into a hidden Component (the
+/// deferred-view lowering's `hidden_view_factory_component`), whose implicit owner carries the
+/// bindings in scope, and the element is replaced by that childless hidden Component. Codegen then
+/// isolates it like any receiver (`codegen::isolate_binding_receivers`) and rebuilds it when the
+/// binding's identity changes.
+fn lower_binding_receivers_with_children(
+    entries: &mut Vec<ast::ChildEntry>,
+    scope: &[(String, ast::ViewExpr, String)],
+    owner_type_name: &str,
+    implicit_owner_schema: &ast::ImplicitOwnerDef,
+    ordinal: &mut usize,
+    new_items: &mut Vec<ast::Item>,
+) {
+    for entry in entries.iter_mut() {
+        match entry {
+            ast::ChildEntry::Literal(node) => {
+                lower_binding_receivers_with_children(
+                    &mut node.children,
+                    scope,
+                    owner_type_name,
+                    implicit_owner_schema,
+                    ordinal,
+                    new_items,
+                );
+                if node.children.is_empty() {
+                    continue;
+                }
+                let receives = scope.iter().rev().find(|(name, _, _)| {
+                    node.attributes.iter().any(|attribute| {
+                        matches!(&attribute.value, ast::ViewExpr::Path(path)
+                            if path.len() == 1 && &path[0] == name)
+                    })
+                });
+                let Some((binding, _, _)) = receives else {
+                    continue;
+                };
+                *ordinal += 1;
+                let hidden_name =
+                    format!("{BINDING_RECEIVER_PREFIX}{owner_type_name}_{ordinal}__{binding}");
+                let mut schema = implicit_owner_schema.clone();
+                schema.bindings = scope.to_vec();
+                let body = ast::DeferredViewBody {
+                    on_mount: None,
+                    on_unmount: None,
+                    on_update: None,
+                    lets: Vec::new(),
+                    root: ast::ViewBody {
+                        attributes: Vec::new(),
+                        attached: Vec::new(),
+                        attribute_shortcuts: Vec::new(),
+                        children: vec![ast::ChildEntry::Literal(node.clone())],
+                    },
+                };
+                let (hidden_component, hidden_view) =
+                    component_frontend::hidden_view_factory_component(
+                        &hidden_name,
+                        owner_type_name,
+                        &schema,
+                        &body,
+                    );
+                new_items.push(ast::Item::Component(hidden_component));
+                new_items.push(ast::Item::View(hidden_view));
+                let marker = quote::format_ident!("{}", VIEW_OWNER_WEAK_MARKER);
+                let span = node
+                    .attributes
+                    .first()
+                    .map(|attribute| attribute.span)
+                    .unwrap_or(ast::SourceSpan {
+                        start: 0,
+                        end: 0,
+                        line: 1,
+                        column: 1,
+                    });
+                node.type_path = hidden_name;
+                node.attributes = vec![ast::ViewAttribute {
+                    name: "__view_owner".to_string(),
+                    value: ast::ViewExpr::Expr(syn::parse_quote! { #marker!() }),
+                    kind: ast::AssignmentKind::Normal,
+                    span,
+                }];
+                node.attached.clear();
+                node.attribute_shortcuts.clear();
+                node.modifiers.clear();
+                node.children.clear();
+            }
+            ast::ChildEntry::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                for branch in [then_branch, else_branch] {
+                    lower_binding_receivers_with_children(
+                        branch,
+                        scope,
+                        owner_type_name,
+                        implicit_owner_schema,
+                        ordinal,
+                        new_items,
+                    );
+                }
+            }
+            ast::ChildEntry::Match { value, arms } => {
+                for arm in arms.iter_mut() {
+                    let mut inner = scope.to_vec();
+                    if let Some(name) = codegen::arm_pattern_binding(&arm.pattern) {
+                        inner.push((name, value.clone(), arm.pattern.clone()));
+                    }
+                    lower_binding_receivers_with_children(
+                        &mut arm.body,
+                        &inner,
+                        owner_type_name,
+                        implicit_owner_schema,
+                        ordinal,
+                        new_items,
+                    );
+                }
+            }
+            ast::ChildEntry::For { body, .. } => lower_binding_receivers_with_children(
+                body,
+                scope,
+                owner_type_name,
+                implicit_owner_schema,
+                ordinal,
+                new_items,
+            ),
+            ast::ChildEntry::Ref(_) => {}
+        }
+    }
 }
 
 fn lower_deferred_views_in_view(

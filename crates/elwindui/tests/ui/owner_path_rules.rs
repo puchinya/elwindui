@@ -129,43 +129,4 @@ struct PlainBindingTwoWay {
 #[elwindui::component]
 impl PlainBindingTwoWay {}
 
-#[elwindui::environment_key(name = rules_scope_key, value = i32, default = 0)]
-pub struct RulesScopeKey;
-
-#[elwindui::component(inherits VerticalLayout)]
-struct RulesDocumentEditor {
-    #[bindable]
-    document: std::rc::Rc<RulesDocument>,
-
-    body: view! {
-        TextBlock { text: document.title }
-    },
-}
-
-#[elwindui::component]
-impl RulesDocumentEditor {}
-
-#[elwindui::component(inherits VerticalLayout)]
-struct ReceiverInsideEnvironmentScope {
-    #[bindable]
-    shell: std::rc::Rc<RulesShell>,
-
-    body: view! {
-        VerticalLayout {
-            EnvironmentScope {
-                rules_scope_key: 1
-
-                VerticalLayout {
-                    if let Some(doc) = shell.selected {
-                        RulesDocumentEditor { document: doc }
-                    }
-                }
-            }
-        }
-    },
-}
-
-#[elwindui::component]
-impl ReceiverInsideEnvironmentScope {}
-
 fn main() {}

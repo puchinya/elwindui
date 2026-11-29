@@ -2162,6 +2162,7 @@ pub(crate) fn implicit_owner_schema(
         writable_fields,
         reactive_fields,
         bindable_fields: info.bindable_fields.clone(),
+        bindings: Vec::new(),
     }
 }
 
@@ -5798,7 +5799,13 @@ fn generate_view(
 ) -> TokenStream {
     // Issue #138: give every element that receives an arm binding as a fixed input its own
     // rebuildable region (`isolate_binding_receivers`).
-    let isolated_view = isolate_binding_receivers_in_view(view, from, table);
+    // A component-default ControlTemplate body is isolated (and rebuilt) by `lower_template_body`,
+    // which is what its template instances run.
+    let isolated_view = if view.is_template {
+        view.clone()
+    } else {
+        isolate_binding_receivers_in_view(view, from, table)
+    };
     let view = &isolated_view;
     let target_name = view.target.clone();
     let target = format_ident!("{}", target_name);
@@ -6376,8 +6383,25 @@ fn generate_view(
         .iter()
         .map(|field| field.name.clone())
         .collect();
-    ctx.bindings = Rc::new(collect_view_bindings(view));
-    ctx.owner_graph = Rc::new(build_owner_graph(view, &ctx));
+    let mut bindings = collect_view_bindings(view);
+    if let Some(implicit) = &view.implicit_owner {
+        for (name, subject, pattern) in &implicit.bindings {
+            if let Ok(pattern) = syn::parse::Parser::parse_str(syn::Pat::parse_single, pattern) {
+                bindings.entry(name.clone()).or_insert(BindingInfo {
+                    subject: subject.clone(),
+                    pattern,
+                });
+            }
+        }
+    }
+    ctx.bindings = Rc::new(bindings);
+    // A component-default ControlTemplate's body is observed by its template instances
+    // (`template_owner_observers`, `lower_template_body`); the component itself owns none of it.
+    ctx.owner_graph = Rc::new(if view.is_template {
+        OwnerGraph::default()
+    } else {
+        build_owner_graph(view, &ctx)
+    });
     // PR #165 post-final rereview remediation, A9 (§10): a source-Component `#[bindable]` field
     // (e.g. `vm`) referenced directly inside a lowered `DeferredView` (`vm.label`) is never a
     // physical field of the hidden Component — it can never become a real `bind_owners` entry,
@@ -11619,6 +11643,9 @@ fn lazy_branch_plan(
     lets: &HashMap<String, (syn::Ident, String)>,
     unique_prefix: &str,
     environment_scope: Option<&syn::Ident>,
+    // Issue #138: a binding receiver's isolated region stays lazy inside an `EnvironmentScope`; its
+    // leaf mounts against the scope's retained context (`emit_lazy_leaf_value`).
+    lazy_in_scope: bool,
 ) -> Option<(Vec<(syn::Ident, String)>, Vec<PlannedNode>)> {
     // Ordinary generated views store lazy branch caches as component fields; template factories
     // store the same caches as lexical `Rc<RefCell<Option<Rc<_>>>>` bindings.  The branch planner
@@ -11626,9 +11653,14 @@ fn lazy_branch_plan(
     if branch.is_empty() {
         return None;
     }
-    if environment_scope.is_some() {
+    if environment_scope.is_some() && !lazy_in_scope {
         return None;
     }
+    let leaf_scope = if lazy_in_scope {
+        environment_scope
+    } else {
+        None
+    };
     let eligible = branch
         .iter()
         .all(|entry| matches!(entry, ChildEntry::Literal(element) if element.children.is_empty()));
@@ -11645,7 +11677,7 @@ fn lazy_branch_plan(
             table,
             &mut leaves,
             lets,
-            None,
+            leaf_scope,
         );
     }
     // Rename every leaf's binding to be unique across every branch of every `if`/`match` region in
@@ -11695,6 +11727,19 @@ fn emit_lazy_leaf_value(
         quote! { self.#cache_field }
     };
     let mut construct = TokenStream::new();
+    // Issue #138: a leaf inside an `EnvironmentScope` mounts against the scope's context, retained
+    // on the component (template bodies keep it as a lexical binding already).
+    if let Some(scope) = &leaf.environment_scope {
+        if !ctx.is_template_storage() {
+            construct.extend(quote! {
+                let #scope = self
+                    .#scope
+                    .get()
+                    .expect("EnvironmentScope: scope is not yet mounted")
+                    .clone();
+            });
+        }
+    }
     emit_construction(
         leaf,
         ctx,
@@ -14289,6 +14334,7 @@ fn plan_dynamic_entry(
                 lets,
                 &then_lazy_prefix,
                 environment_scope,
+                false,
             ) {
                 Some((bindings, leaves)) => (bindings, Some(leaves)),
                 None => (
@@ -14320,6 +14366,7 @@ fn plan_dynamic_entry(
                 lets,
                 &else_lazy_prefix,
                 environment_scope,
+                false,
             ) {
                 Some((bindings, leaves)) => (bindings, Some(leaves)),
                 None => (
@@ -14368,6 +14415,7 @@ fn plan_dynamic_entry(
             // See the `If` arm's matching comment: fixed before any arm is planned, stable across
             // however many of them do or don't end up lazy.
             let marker_index = out.len();
+            let receiver_region = is_binding_receiver_region(arms, from, table);
             let arms = arms
                 .iter()
                 .enumerate()
@@ -14387,6 +14435,7 @@ fn plan_dynamic_entry(
                         lets,
                         &lazy_prefix,
                         environment_scope,
+                        receiver_region,
                     ) {
                         Some((bindings, leaves)) => (bindings, Some(leaves)),
                         None => (
@@ -18451,6 +18500,11 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         // Issue #138: an owner-path marker (`crate::owner_path`) reads through its owner chain when
         // its root names an owner here; otherwise it is the original Rust field access again.
         if let syn::Expr::Macro(mac) = node {
+            if is_view_owner_weak_marker(mac) {
+                let value = view_owner_weak_tokens(self.ctx);
+                *node = syn::parse2(quote! { (#value) }).expect("view owner handle parses");
+                return;
+            }
             if let Some(path) = OwnerPath::from_marker(mac) {
                 let resolved = match path.root_name() {
                     Some(root) if self.is_shadowed(root) => None,
@@ -19053,6 +19107,9 @@ fn collect_view_expr_owner_properties(
                 }
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+                    if is_view_owner_weak_marker(node) {
+                        return;
+                    }
                     if let Some(root) = owner_path_marker_root(node) {
                         self.visit_expr_path(&root);
                         return;
@@ -19265,6 +19322,37 @@ fn two_way_owner_path(expr: &ViewExpr, ctx: &ViewCtx) -> Option<ResolvedOwnerPat
     }
 }
 
+/// Issue #138: `__elwindui_view_owner_weak!()`, a lowered binding receiver's `__view_owner` argument
+/// (`lib.rs`, `lower_binding_receivers_with_children`).
+pub(crate) fn is_view_owner_weak_marker(node: &syn::ExprMacro) -> bool {
+    node.mac
+        .path
+        .get_ident()
+        .is_some_and(|ident| ident == crate::VIEW_OWNER_WEAK_MARKER)
+}
+
+/// The `Weak` handle of the source Component a lowered binding receiver's hidden Component takes:
+/// the current implicit owner when already inside a hidden Component, the template parent inside
+/// a ControlTemplate, otherwise this Component itself.
+fn view_owner_weak_tokens(ctx: &ViewCtx) -> TokenStream {
+    if let Some(owner) = &ctx.implicit_owner {
+        let field = format_ident!("{}", owner.field_name);
+        return quote! { self.#field.clone() };
+    }
+    if let Some(parent) = &ctx.template_parent {
+        return quote! { std::rc::Rc::downgrade(&#parent) };
+    }
+    let target = &ctx.target;
+    quote! {
+        self.__self_weak
+            .borrow()
+            .upgrade()
+            .and_then(|__rc| __rc.downcast::<#target>().ok())
+            .map(|__rc| std::rc::Rc::downgrade(&__rc))
+            .unwrap_or_else(std::rc::Weak::new)
+    }
+}
+
 /// Issue #138: the root of an owner-path marker as a 1-segment path expression (`None` for a
 /// non-marker macro or a store root). Dependency collectors visit it so an *unresolved* marker —
 /// the original Rust field access — keeps depending on its root exactly as before lowering.
@@ -19324,6 +19412,9 @@ fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
                 }
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+                    if is_view_owner_weak_marker(node) {
+                        return;
+                    }
                     if let Some(root) = owner_path_marker_root(node) {
                         self.visit_expr_path(&root);
                         return;
@@ -19591,6 +19682,9 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
                 }
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+                    if is_view_owner_weak_marker(node) {
+                        return;
+                    }
                     if let Some(root) = owner_path_marker_root(node) {
                         // Resolved owner paths are matched above; an unresolved one is the
                         // original Rust field access, which depends on its root like any path.
@@ -21124,17 +21218,17 @@ fn isolate_binding_receivers(
     from: &Module,
     table: &SymbolTable,
 ) {
-    let parent_is_scalar = table
-        .resolve(from, parent_type)
-        .is_some_and(|info| effective_content_shape(info) == EffectiveContentShape::Scalar);
+    // A parent whose content shape is not known here (a builtin or external type) may be scalar
+    // too, so it gets the placeholder arm as well; it is never shown while the outer arm is active.
+    let parent_is_scalar = !parent_type.is_empty()
+        && table
+            .resolve(from, parent_type)
+            .is_none_or(|info| effective_content_shape(info) != EffectiveContentShape::Collection);
     for entry in entries.iter_mut() {
         match entry {
             ChildEntry::Literal(node) => {
                 let node_type = node.type_path.clone();
                 isolate_binding_receivers(&mut node.children, &node_type, scope, from, table);
-                if parent_is_scalar {
-                    continue;
-                }
                 let receiver = scope.iter().rev().find(|(name, _, _)| {
                     element_receives_binding_as_fixed_input(node, name, from, table)
                 });
@@ -21149,7 +21243,14 @@ fn isolate_binding_receivers(
                             },
                             crate::ast::MatchArm {
                                 pattern: "_".to_string(),
-                                body: Vec::new(),
+                                // A single (scalar) content needs an element in every arm: an
+                                // empty, UI-less placeholder, never shown while the outer arm
+                                // (which matches the same pattern) is active.
+                                body: if parent_is_scalar {
+                                    vec![ChildEntry::Literal(receiver_placeholder(node))]
+                                } else {
+                                    Vec::new()
+                                },
                             },
                         ],
                     };
@@ -21192,6 +21293,38 @@ fn isolate_binding_receivers(
     }
 }
 
+/// Whether a `match` is a binding receiver's isolated region (`isolate_binding_receivers`): one
+/// binding arm holding exactly one receiver of that binding, and a `_` arm.
+fn is_binding_receiver_region(
+    arms: &[crate::ast::MatchArm],
+    from: &Module,
+    table: &SymbolTable,
+) -> bool {
+    let [binding_arm, other] = arms else {
+        return false;
+    };
+    if other.pattern.trim() != "_" {
+        return false;
+    }
+    let Some(name) = arm_pattern_binding(&binding_arm.pattern) else {
+        return false;
+    };
+    matches!(binding_arm.body.as_slice(), [ChildEntry::Literal(node)]
+        if node.children.is_empty()
+            && element_receives_binding_as_fixed_input(node, &name, from, table))
+}
+
+fn receiver_placeholder(receiver: &ElementNode) -> ElementNode {
+    let mut placeholder = receiver.clone();
+    placeholder.type_path = "VerticalLayout".to_string();
+    placeholder.attributes.clear();
+    placeholder.attached.clear();
+    placeholder.attribute_shortcuts.clear();
+    placeholder.modifiers.clear();
+    placeholder.children.clear();
+    placeholder
+}
+
 /// Whether `node` passes binding `name` itself, or a path through it, to a fixed construction
 /// input (`#[bindable]`/`#[param]` of a type known here; for a type not known here, any attribute
 /// whose value is exactly the bound value).
@@ -21201,6 +21334,9 @@ fn element_receives_binding_as_fixed_input(
     from: &Module,
     table: &SymbolTable,
 ) -> bool {
+    if lowered_receiver_binding(&node.type_path) == Some(name) {
+        return true;
+    }
     let info = table.resolve(from, &node.type_path);
     node.attributes.iter().any(|attribute| {
         let ViewExpr::Path(path) = &attribute.value else {
@@ -21220,6 +21356,14 @@ fn element_receives_binding_as_fixed_input(
             None => path.len() == 1,
         }
     })
+}
+
+/// The binding a lowered receiver hidden Component (`lib.rs::BINDING_RECEIVER_PREFIX`) receives.
+fn lowered_receiver_binding(type_path: &str) -> Option<&str> {
+    type_path
+        .strip_prefix(crate::BINDING_RECEIVER_PREFIX)?
+        .rsplit_once("__")
+        .map(|(_, binding)| binding)
 }
 
 fn isolate_binding_receivers_in_view(
@@ -21249,6 +21393,17 @@ fn emit_binding_free_construction(
     out: &mut TokenStream,
     plan: &[PlannedNode],
 ) {
+    // A lowered binding receiver's hidden Component exists only while its binding is bound (it is
+    // rebuilt on every identity change), so its own body reads the binding at construction.
+    if ctx.default_template_parent
+        || ctx
+            .target
+            .to_string()
+            .starts_with(crate::BINDING_RECEIVER_PREFIX)
+    {
+        emit_construction(node, ctx, from, table, out, plan);
+        return;
+    }
     let binding_free = binding_free_node(node, ctx);
     let mut unrebuildable_receiver = false;
     if binding_free.is_some() {
@@ -21264,7 +21419,7 @@ fn emit_binding_free_construction(
                     .any(|(owner, _)| owner.starts_with("__bind_"));
                 if fixed_input && reads_binding {
                     let message = format!(
-                        "`{}.{}` receives an `if let`/`match` binding as a fixed construction input, but `{}` cannot be rebuilt when the binding changes here: a receiver must have no child elements of its own, must not be inside an `EnvironmentScope`, and must not be the single content of its parent (docs/specs/dsl_spec.md §5)",
+                        "`{}.{}` receives an `if let`/`match` binding as a fixed construction input, but `{}` could not be given its own rebuildable region here (docs/specs/dsl_spec.md §5)",
                         node.type_path, attribute.name, node.type_path
                     );
                     out.extend(quote! { compile_error!(#message); });
@@ -21313,9 +21468,11 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                 continue;
             };
             for leaf in lazy.iter().flatten() {
-                if leaf.attributes.iter().any(|attribute| {
-                    view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
-                }) {
+                if lowered_receiver_binding(&leaf.type_path) == Some(binding.as_str())
+                    || leaf.attributes.iter().any(|attribute| {
+                        view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
+                    })
+                {
                     out.entry(binding.clone())
                         .or_default()
                         .push(lazy_branch_cache_ident(&leaf.binding));
@@ -21547,6 +21704,13 @@ fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
 }
 
 fn owner_graph_visit_node(node: &ElementNode, ctx: &ViewCtx, graph: &mut OwnerGraph) {
+    // A lowered binding receiver reads its binding only inside its hidden Component; the binding
+    // still needs its node here so its identity change rebuilds the receiver.
+    if let Some(binding) = lowered_receiver_binding(&node.type_path) {
+        if ctx.bindings.contains_key(binding) {
+            graph.add_binding_value(binding);
+        }
+    }
     for attribute in &node.attributes {
         if attribute.kind == AssignmentKind::Once {
             continue;

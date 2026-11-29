@@ -117,11 +117,3 @@ error: PlainBindingTwoWay: no `#[elwindui::component] struct PlainBindingTwoWay 
     | ^^^^^^^^^^^^^^^^^^^^^^
     |
     = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: `RulesDocumentEditor.document` receives an `if let`/`match` binding as a fixed construction input, but `RulesDocumentEditor` cannot be rebuilt when the binding changes here: a receiver must have no child elements of its own, must not be inside an `EnvironmentScope`, and must not be the single content of its parent (docs/specs/dsl_spec.md §5)
-   --> tests/ui/owner_path_rules.rs:168:1
-    |
-168 | #[elwindui::component]
-    | ^^^^^^^^^^^^^^^^^^^^^^
-    |
-    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

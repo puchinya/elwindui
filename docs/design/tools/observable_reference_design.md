@@ -143,9 +143,14 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   `#[bindable]`/`#[param]` input — at any depth of the arm — with a single-arm region on the same
   subject and pattern, so the receiver is a lazily materialized leaf of its own. The binding's rebind
   drops that leaf's cache on an identity change and the region refresh rebuilds it (unmounting the
-  old one); enclosing layouts and siblings keep their identity. A receiver that cannot be lazy (it
-  has child elements, sits inside an `EnvironmentScope`, or is the single content of its parent) is a
-  compile error.
+  old one); enclosing layouts and siblings keep their identity.
+  - A receiver with child elements is first moved, with its subtree, into a hidden Component
+    (`lib.rs::lower_binding_receivers_with_children`, the deferred-view lowering) whose implicit
+    owner carries the bindings in scope; the remaining element is childless.
+  - Inside an `EnvironmentScope` the receiver region stays lazy (`lazy_branch_plan`'s
+    `lazy_in_scope`); the leaf restores the scope's retained `EnvironmentContext` before mounting.
+  - Under a single-content parent the region's other arm holds a UI-less placeholder.
+  - A component-default ControlTemplate's body is isolated by `lower_template_body` only.
 - `OwnerSlot::rebind` commits the new binding before releasing the old subscription and owner; a
   re-entrant rebind/clear during those releases or during `subscribe` wins (the most recently started
   call), and the outer call leaves the slot as the nested call left it. `begin_rebind` records a

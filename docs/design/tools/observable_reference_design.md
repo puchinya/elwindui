@@ -144,16 +144,25 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   subject and pattern, so the receiver is a lazily materialized leaf of its own. The binding's rebind
   drops that leaf's cache on an identity change and the region refresh rebuilds it (unmounting the
   old one); enclosing layouts and siblings keep their identity.
-  - A receiver with a static subtree of child elements is materialized in place as one lazy unit
+  - A receiver is materialized in place with its whole subtree as one **receiver unit**
     (`lazy_branch_plan` with `lazy_in_scope`): the receiver itself is the element its parent holds,
     so layout attributes, attached properties (`Grid::row`/`Grid::column`), modifiers and the
-    content destination keep their meaning. Every descendant gets its own lazy cache, so it is
-    re-synchronized like any lazy leaf, and the whole subtree's caches are dropped on rebuild.
-  - Only a receiver whose own subtree contains dynamic regions or `let` references is moved into a
-    hidden Component (`lib.rs::lower_binding_receivers_with_children`, the deferred-view lowering)
-    whose implicit owner carries the bindings in scope. Its attached properties and modifiers stay
-    on the element the parent holds, so its cell/placement is preserved, but that element is the
-    hidden wrapper.
+    content destination keep their meaning, and no wrapper element exists. Every element of the
+    unit has its own lazy cache, so it is re-synchronized like any lazy leaf; on rebuild every cache
+    of the unit is dropped (its nested regions' branches and inner receiver units included).
+  - Dynamic regions inside the subtree stay markers of the unit. Their slots and one cell per host
+    element (the cached element they were last refreshed against) are stored beside the view's own
+    slots — component fields, or template-local bindings (`receiver_unit_storage`). After the
+    view's own regions, every refresh walks each unit host (`emit_receiver_unit_refreshes`, outer
+    units first): when the cached host is a different element than last time (the receiver was
+    rebuilt or went away), every region of that host is first released from the old element
+    through its own slot, then every region is built into the new one. Releasing all regions
+    before building any keeps each region's insertion point correct, since it counts the current
+    spans of its preceding siblings. An unmaterialized host is skipped.
+  - A `let` reference among the subtree's element children is planned as a one-child region
+    (`desugar_receiver_refs`), so the single `let` instance keeps its identity and accessor: the
+    old host releases it before the new receiver takes it. A host whose content may be scalar
+    gives it back by showing an empty placeholder.
   - Only genuine fixed inputs (`#[bindable]`/`#[param]` of a type known here) make an element a
     receiver; an ordinary mutable `#[prop]` fed by a binding is updated in place. For a type not
     known here, passing the bound value itself counts.

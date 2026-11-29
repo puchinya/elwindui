@@ -1309,9 +1309,7 @@ fn unsupported_dependency_macro(expr: &ViewExpr, component: &ComponentDef) -> Op
                         .last()
                         .map(|segment| segment.ident.to_string())
                         .unwrap_or_default();
-                    if crate::owner_path::is_owner_path_marker(node)
-                        || codegen::is_view_owner_weak_marker(node)
-                    {
+                    if crate::owner_path::is_owner_path_marker(node) {
                         return;
                     }
                     // Issue #138: an opaque macro is analyzable when its arguments name at least
@@ -2153,7 +2151,6 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
     fn allowed(expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::Macro(marker) if crate::owner_path::is_owner_path_marker(marker) => true,
-            syn::Expr::Macro(marker) if codegen::is_view_owner_weak_marker(marker) => true,
             // An opaque macro whose arguments name owner paths: its dependencies are those paths
             // (`check_binding_assignments` rejects one whose paths name no owner).
             syn::Expr::Macro(opaque)

@@ -2162,7 +2162,6 @@ pub(crate) fn implicit_owner_schema(
         writable_fields,
         reactive_fields,
         bindable_fields: info.bindable_fields.clone(),
-        bindings: Vec::new(),
     }
 }
 
@@ -6129,6 +6128,7 @@ fn generate_view(
         storage: ViewStorage::Component,
         environment_scope_bindings_are_lexical: false,
         dynamic_slots_are_lexical: false,
+        receiver_unit: None,
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),
         bindings: Rc::new(HashMap::new()),
@@ -6383,18 +6383,7 @@ fn generate_view(
         .iter()
         .map(|field| field.name.clone())
         .collect();
-    let mut bindings = collect_view_bindings(view);
-    if let Some(implicit) = &view.implicit_owner {
-        for (name, subject, pattern) in &implicit.bindings {
-            if let Ok(pattern) = syn::parse::Parser::parse_str(syn::Pat::parse_single, pattern) {
-                bindings.entry(name.clone()).or_insert(BindingInfo {
-                    subject: subject.clone(),
-                    pattern,
-                });
-            }
-        }
-    }
-    ctx.bindings = Rc::new(bindings);
+    ctx.bindings = Rc::new(collect_view_bindings(view));
     // A component-default ControlTemplate's body is observed by its template instances
     // (`template_owner_observers`, `lower_template_body`); the component itself owns none of it.
     ctx.owner_graph = Rc::new(if view.is_template {
@@ -7828,6 +7817,10 @@ fn generate_view(
     // `emit_lazy_branch_resync`, the field's only other readers) — declared unconditionally here
     // (not gated by `is_list`/`is_inherited_view_composition` above, since a lazy leaf's own field is
     // never part of `plan` itself and so isn't touched by anything else in this function).
+    for (field, ty) in receiver_unit_storage(&plan, &ctx, from, table) {
+        struct_fields.extend(quote! { #field: #ty, });
+        field_inits.extend(quote! { #field: <#ty as ::std::default::Default>::default(), });
+    }
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
         let type_ident = concrete_type_ident(&leaf.type_path, table.resolve(from, &leaf.type_path));
         struct_fields.extend(quote! {
@@ -8392,8 +8385,9 @@ fn generate_view(
             quote! { self.#rebind(true); }
         })
         .collect();
+    let receiver_unit_refreshes = emit_receiver_unit_refreshes(&plan, &ctx, from, table);
     let dynamic_region_refresh_method: TokenStream =
-        quote! { #binding_rebinds #dynamic_region_refresh_method };
+        quote! { #binding_rebinds #dynamic_region_refresh_method #receiver_unit_refreshes };
     let dynamic_region_refresh_method = if dynamic_region_refresh_method.is_empty() {
         quote! { fn __refresh_dynamic_regions(&self) {} }
     } else {
@@ -9235,9 +9229,11 @@ fn generate_view(
     // unrelated ancestor property change does no work at all.
     let inherited_dependency_names: Vec<String> = if ctx.inherited_props_macro.is_some() {
         let mut candidates = std::collections::BTreeSet::new();
+        let unit_markers = receiver_unit_all_markers(&plan);
         for node in plan
             .iter()
             .chain(lazy_leaves_for_own_resync.iter().map(|(_, leaf)| *leaf))
+            .chain(unit_markers.iter().map(|(_, marker)| *marker))
         {
             for attribute in &node.attributes {
                 if attribute.kind != AssignmentKind::Once && !attribute.name.starts_with("on_") {
@@ -9289,18 +9285,22 @@ fn generate_view(
                 &mut statements,
             );
         }
-        let drives_dynamic_region = plan.iter().any(|node| match node.dynamic.as_ref() {
-            Some(DynamicPlan::If { condition, .. }) => {
-                view_expr_depends_on(condition, &ctx, "", property_name)
-            }
-            Some(DynamicPlan::Match { value, .. }) => {
-                view_expr_depends_on(value, &ctx, "", property_name)
-            }
-            Some(DynamicPlan::For { collection, .. }) => {
-                view_expr_depends_on(collection, &ctx, "", property_name)
-            }
-            None => false,
-        });
+        let unit_markers = receiver_unit_all_markers(&plan);
+        let drives_dynamic_region = plan
+            .iter()
+            .chain(unit_markers.iter().map(|(_, marker)| *marker))
+            .any(|node| match node.dynamic.as_ref() {
+                Some(DynamicPlan::If { condition, .. }) => {
+                    view_expr_depends_on(condition, &ctx, "", property_name)
+                }
+                Some(DynamicPlan::Match { value, .. }) => {
+                    view_expr_depends_on(value, &ctx, "", property_name)
+                }
+                Some(DynamicPlan::For { collection, .. }) => {
+                    view_expr_depends_on(collection, &ctx, "", property_name)
+                }
+                None => false,
+            });
         if statements.is_empty() && !drives_dynamic_region {
             continue;
         }
@@ -10580,6 +10580,10 @@ struct ViewCtx {
     /// slots alongside the renderer-local item plan and retains them through the item's existing
     /// subscription ownership.
     dynamic_slots_are_lexical: bool,
+    /// Issue #138: while emitting a dynamic region inside a binding receiver's lazily materialized
+    /// unit (`lazy_branch_plan`), the unit's nodes — every one of them is cache-backed, so a branch
+    /// child found here is materialized from its cache rather than read from a `self` field.
+    receiver_unit: Option<Rc<Vec<PlannedNode>>>,
     /// The concrete target type represented by a typed template parent alias, when one is known.
     /// This is used only by the shared static collection resolver.
     template_parent_type: Option<ResolvedTypeRef>,
@@ -10602,6 +10606,12 @@ impl ViewCtx {
     fn with_closure_param_type(&self, item_type: Option<ResolvedTypeRef>) -> ViewCtx {
         let mut ctx = self.clone();
         ctx.closure_param_type = item_type;
+        ctx
+    }
+
+    fn with_receiver_unit(&self, unit: &[PlannedNode]) -> ViewCtx {
+        let mut ctx = self.clone();
+        ctx.receiver_unit = Some(Rc::new(unit.to_vec()));
         ctx
     }
 
@@ -10692,7 +10702,12 @@ impl ViewCtx {
         if self_is_node {
             return self.semantic_receiver();
         }
-        if self.is_template_storage() {
+        // Issue #138: a receiver unit's host element is bound as a local by its refresh.
+        let unit_local = self
+            .receiver_unit
+            .as_ref()
+            .is_some_and(|unit| unit.iter().any(|node| &node.binding == binding));
+        if self.is_template_storage() || unit_local {
             quote! { #binding.clone() }
         } else {
             quote! {
@@ -10887,6 +10902,7 @@ pub(crate) fn lower_template_body(
         },
         environment_scope_bindings_are_lexical: true,
         dynamic_slots_are_lexical: true,
+        receiver_unit: None,
         template_parent_type: Some(template_parent_type),
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),
@@ -11017,6 +11033,11 @@ pub(crate) fn lower_template_body(
     // lazy branch.  Keep the let-binding construction in a separate prelude until the complete
     // plan is known, then emit caches, lets, and the ordinary post-order construction in that
     // source order.
+    for (field, ty) in receiver_unit_storage(&plan, &ctx, from, table) {
+        statements.extend(quote! {
+            let #field: #ty = <#ty as ::std::default::Default>::default();
+        });
+    }
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
         let type_ident = concrete_type_ident(
             &leaf.type_path,
@@ -11127,6 +11148,8 @@ pub(crate) fn lower_template_body(
     statements.extend(wiring.clone());
     statements.extend(resync.clone());
     statements.extend(dynamic_regions.clone());
+    let receiver_unit_refreshes = emit_receiver_unit_refreshes(&plan, &ctx, from, table);
+    statements.extend(receiver_unit_refreshes.clone());
 
     let (root_binding, root_type) = root;
     let root_is_dynamic = root_type == DYNAMIC_CHILD_SLOT_MARKER;
@@ -11166,6 +11189,7 @@ pub(crate) fn lower_template_body(
         #resync
         #dynamic_regions
         #root_refresh
+        #receiver_unit_refreshes
     };
 
     let mut writable_properties = BTreeSet::new();
@@ -11329,7 +11353,11 @@ fn emit_template_dynamic_regions(
 
 fn collect_template_iterable_properties(plan: &[PlannedNode], parent_alias: &str) -> BTreeSet<u64> {
     let mut keys = BTreeSet::new();
-    for node in plan {
+    let unit_markers = receiver_unit_all_markers(plan);
+    for node in plan
+        .iter()
+        .chain(unit_markers.iter().map(|(_, marker)| *marker))
+    {
         if let Some(DynamicPlan::For { collection, .. }) = &node.dynamic {
             collect_template_property_keys(collection, parent_alias, &mut keys);
         }
@@ -11342,7 +11370,11 @@ fn constrain_template_dynamic_selectors(
     bounds: &Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
     parent_alias: &str,
 ) {
-    for node in plan {
+    let unit_markers = receiver_unit_all_markers(plan);
+    for node in plan
+        .iter()
+        .chain(unit_markers.iter().map(|(_, marker)| *marker))
+    {
         let Some(dynamic) = &node.dynamic else {
             continue;
         };
@@ -11625,6 +11657,13 @@ enum DynamicPlan {
 ///   correct without a deeper, field-backed storage mechanism for the derived context.
 /// Any of these falls back to eager construction, unchanged from before lazy-once existed.
 ///
+/// Issue #138: a binding receiver's isolated region (`lazy_in_scope`) is the exception — its one
+/// receiver is a receiver unit with any subtree. Every node of the unit is cache-backed; the nested
+/// regions' markers stay in the unit with slots of their own (`receiver_unit_storage`), refreshed
+/// against the unit's cached host elements (`emit_receiver_unit_refreshes`); a `let` reference in
+/// the subtree is planned as a one-child region (`desugar_receiver_refs`) so it moves to a rebuilt
+/// receiver.
+///
 /// `unique_prefix` disambiguates this branch's own leaf bindings from every other branch's: each
 /// call plans into its own fresh, branch-local `Vec` (starting its own binding-name counter back
 /// at 0 — unlike the shared `plan` every *other* planning path threads through), so a `then`
@@ -11661,22 +11700,25 @@ fn lazy_branch_plan(
     } else {
         None
     };
-    // Issue #138: a binding receiver's isolated region (`lazy_in_scope`) may hold a receiver with
-    // a static subtree of child elements; the whole subtree is a lazily materialized unit.
-    fn static_subtree(element: &ElementNode) -> bool {
-        element.children.iter().all(|child| match child {
-            ChildEntry::Literal(child) => static_subtree(child),
-            _ => false,
-        })
-    }
+    // Issue #138: a binding receiver's isolated region (`lazy_in_scope`) holds one receiver with
+    // any subtree; the whole subtree is a lazily materialized unit (a "receiver unit"). Its nested
+    // dynamic regions are planned into the unit as markers whose slots live beside the view's own
+    // and whose host is the unit's cached element (`emit_receiver_unit_refreshes`).
     let eligible = branch.iter().all(|entry| match entry {
         ChildEntry::Literal(element) if element.children.is_empty() => true,
-        ChildEntry::Literal(element) => lazy_in_scope && static_subtree(element),
+        ChildEntry::Literal(_) => lazy_in_scope,
         _ => false,
     });
     if !eligible {
         return None;
     }
+    let desugared;
+    let branch = if lazy_in_scope {
+        desugared = desugar_receiver_refs(branch, from, table);
+        desugared.as_slice()
+    } else {
+        branch
+    };
     let mut leaves = Vec::new();
     let mut roots = Vec::new();
     for entry in branch {
@@ -11690,6 +11732,18 @@ fn lazy_branch_plan(
             lets,
             leaf_scope,
         ));
+    }
+    if lazy_in_scope {
+        // Every node defined in the unit — including those of its nested regions' own branch
+        // plans — is renamed under this region's unique prefix; `let` references stay untouched.
+        let mut defined = HashSet::new();
+        unit_defined_bindings(&leaves, &mut defined);
+        rename_unit_nodes(&mut leaves, &defined, unique_prefix);
+        let bindings = roots
+            .into_iter()
+            .map(|(binding, ty)| (rename_unit_binding(&binding, &defined, unique_prefix), ty))
+            .collect();
+        return Some((bindings, leaves));
     }
     // Rename every leaf's binding to be unique across every branch of every `if`/`match` region in
     // this view — see this function's own doc comment on why the fresh, branch-local `leaves`
@@ -11725,6 +11779,496 @@ fn lazy_branch_plan(
     Some((bindings, leaves))
 }
 
+/// Issue #138: the condition of the one-child region a `let` reference inside a receiver unit is
+/// planned as (`desugar_receiver_refs`) — always true; recognizable so a rebuild can release the
+/// reference from a scalar host (`emit_receiver_unit_host_body`).
+const RECEIVER_REF_CONDITION: &str =
+    "{ let __elwindui_receiver_ref = true; __elwindui_receiver_ref }";
+
+fn is_receiver_ref_region(node: &PlannedNode) -> bool {
+    matches!(&node.dynamic, Some(DynamicPlan::If { condition: ViewExpr::Expr(expr), .. })
+        if expr.to_token_stream().to_string()
+            == syn::parse_str::<syn::Expr>(RECEIVER_REF_CONDITION)
+                .expect("valid condition")
+                .to_token_stream()
+                .to_string())
+}
+
+/// Issue #138: a `let` reference placed among a receiver subtree's element children becomes a
+/// one-child dynamic region, so a rebuilt receiver releases the (single, identity-stable) `let`
+/// instance from its old host before the new receiver takes it. A host that may be scalar gets an
+/// empty placeholder as the other branch, shown only by the old host once it gave the reference
+/// back.
+fn desugar_receiver_refs(
+    entries: &[ChildEntry],
+    from: &Module,
+    table: &SymbolTable,
+) -> Vec<ChildEntry> {
+    fn element(node: &ElementNode, from: &Module, table: &SymbolTable) -> ElementNode {
+        let mut node = node.clone();
+        // A host whose shape is decided by its props macro may be scalar too; a collection host
+        // never shows the placeholder (it is released through its slot instead).
+        let scalar = table
+            .resolve(from, &node.type_path)
+            .is_none_or(|info| effective_content_shape(info) != EffectiveContentShape::Collection);
+        let placeholder = receiver_placeholder(&node);
+        node.children = node
+            .children
+            .iter()
+            .map(|child| match child {
+                ChildEntry::Ref(name) => ChildEntry::If {
+                    condition: ViewExpr::Expr(
+                        syn::parse_str(RECEIVER_REF_CONDITION).expect("valid condition"),
+                    ),
+                    then_branch: vec![ChildEntry::Ref(name.clone())],
+                    else_branch: if scalar {
+                        vec![ChildEntry::Literal(placeholder.clone())]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                other => entry(other, from, table),
+            })
+            .collect();
+        node
+    }
+    fn entry(child: &ChildEntry, from: &Module, table: &SymbolTable) -> ChildEntry {
+        match child {
+            ChildEntry::Literal(node) => ChildEntry::Literal(element(node, from, table)),
+            ChildEntry::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => ChildEntry::If {
+                condition: condition.clone(),
+                then_branch: then_branch.iter().map(|e| entry(e, from, table)).collect(),
+                else_branch: else_branch.iter().map(|e| entry(e, from, table)).collect(),
+            },
+            ChildEntry::Match { value, arms } => ChildEntry::Match {
+                value: value.clone(),
+                arms: arms
+                    .iter()
+                    .map(|arm| crate::ast::MatchArm {
+                        pattern: arm.pattern.clone(),
+                        body: arm.body.iter().map(|e| entry(e, from, table)).collect(),
+                    })
+                    .collect(),
+            },
+            other => other.clone(),
+        }
+    }
+    entries.iter().map(|e| entry(e, from, table)).collect()
+}
+
+/// The branch plans a dynamic marker keeps of its own (lazily materialized branches/arms).
+fn dynamic_lazy_lists(dynamic: &DynamicPlan) -> Vec<&Vec<PlannedNode>> {
+    match dynamic {
+        DynamicPlan::If {
+            then_lazy,
+            else_lazy,
+            ..
+        } => [then_lazy, else_lazy].into_iter().flatten().collect(),
+        DynamicPlan::Match { arms, .. } => arms
+            .iter()
+            .filter_map(|(_, _, lazy)| lazy.as_ref())
+            .collect(),
+        DynamicPlan::For { .. } => Vec::new(),
+    }
+}
+
+fn unit_defined_bindings(nodes: &[PlannedNode], out: &mut HashSet<String>) {
+    for node in nodes {
+        out.insert(node.binding.to_string());
+        if let Some(dynamic) = &node.dynamic {
+            for list in dynamic_lazy_lists(dynamic) {
+                unit_defined_bindings(list, out);
+            }
+        }
+    }
+}
+
+fn rename_unit_binding(
+    binding: &syn::Ident,
+    defined: &HashSet<String>,
+    prefix: &str,
+) -> syn::Ident {
+    if defined.contains(&binding.to_string()) {
+        format_ident!("{prefix}_{}", binding.to_string().trim_start_matches('_'))
+    } else {
+        binding.clone()
+    }
+}
+
+fn rename_unit_nodes(nodes: &mut [PlannedNode], defined: &HashSet<String>, prefix: &str) {
+    let rename =
+        |binding: &mut syn::Ident| *binding = rename_unit_binding(binding, defined, prefix);
+    for node in nodes.iter_mut() {
+        rename(&mut node.binding);
+        for (child, _) in node.child_bindings.iter_mut() {
+            rename(child);
+        }
+        for (child, _) in node.element_attr_bindings.values_mut() {
+            rename(child);
+        }
+        if let Some(scope) = node.environment_scope.as_mut() {
+            rename(scope);
+        }
+        match node.dynamic.as_mut() {
+            Some(DynamicPlan::If {
+                then_bindings,
+                else_bindings,
+                then_lazy,
+                else_lazy,
+                ..
+            }) => {
+                for (child, _) in then_bindings.iter_mut().chain(else_bindings.iter_mut()) {
+                    rename(child);
+                }
+                for list in [then_lazy, else_lazy].into_iter().flatten() {
+                    rename_unit_nodes(list, defined, prefix);
+                }
+            }
+            Some(DynamicPlan::Match { arms, .. }) => {
+                for (_, children, lazy) in arms.iter_mut() {
+                    for (child, _) in children.iter_mut() {
+                        rename(child);
+                    }
+                    if let Some(list) = lazy.as_mut() {
+                        rename_unit_nodes(list, defined, prefix);
+                    }
+                }
+            }
+            Some(DynamicPlan::For { .. }) | None => {}
+        }
+    }
+}
+
+/// Issue #138: every `(unit, marker)` pair for a dynamic marker hosted directly by an element of a
+/// receiver unit, outer units first (an outer unit's refresh rebuilds the regions that hold the
+/// inner units). Markers nested in another marker's branches are refreshed through it.
+fn receiver_unit_markers(plan: &[PlannedNode]) -> Vec<(&[PlannedNode], &PlannedNode)> {
+    fn walk<'a>(nodes: &'a [PlannedNode], out: &mut Vec<(&'a [PlannedNode], &'a PlannedNode)>) {
+        for node in nodes {
+            let Some(dynamic) = &node.dynamic else {
+                continue;
+            };
+            for list in dynamic_lazy_lists(dynamic) {
+                for marker in list.iter().filter(|candidate| candidate.dynamic.is_some()) {
+                    if list.iter().any(|anchor| {
+                        anchor
+                            .child_bindings
+                            .iter()
+                            .any(|(child, _)| child == &marker.binding)
+                    }) {
+                        out.push((list.as_slice(), marker));
+                    }
+                }
+                walk(list, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(plan, &mut out);
+    out
+}
+
+/// Issue #138: every dynamic marker inside a receiver unit (hosted directly or nested), with its
+/// unit — for slot declarations and dependency scans.
+fn receiver_unit_all_markers(plan: &[PlannedNode]) -> Vec<(&[PlannedNode], &PlannedNode)> {
+    fn walk<'a>(nodes: &'a [PlannedNode], out: &mut Vec<(&'a [PlannedNode], &'a PlannedNode)>) {
+        for node in nodes {
+            let Some(dynamic) = &node.dynamic else {
+                continue;
+            };
+            for list in dynamic_lazy_lists(dynamic) {
+                for marker in list.iter().filter(|candidate| candidate.dynamic.is_some()) {
+                    out.push((list.as_slice(), marker));
+                }
+                walk(list, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(plan, &mut out);
+    out
+}
+
+/// The cell remembering which cached element a receiver-unit host was last refreshed as.
+fn receiver_unit_host_ident(anchor: &syn::Ident) -> syn::Ident {
+    format_ident!(
+        "__receiver_host_{}",
+        anchor.to_string().trim_start_matches('_')
+    )
+}
+
+/// Issue #138: resolves a receiver unit element's type with the storage policy's own lookup.
+fn receiver_unit_type_info<'a>(
+    type_path: &str,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &'a SymbolTable,
+) -> Option<&'a TypeInfo> {
+    if ctx.is_template_storage() {
+        resolve_template_info(from, table, type_path)
+    } else {
+        table.resolve(from, type_path)
+    }
+}
+
+fn receiver_unit_item_ext(
+    type_path: &str,
+    info: Option<&TypeInfo>,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> (TokenStream, ItemTraitTokens) {
+    if ctx.is_template_storage() {
+        let props = template_dynamic_props_macro_path(type_path, info);
+        let item_ext = dynamic_collection_item_trait_for_type_with_props_macro_template(
+            type_path,
+            from,
+            table,
+            props.clone(),
+        );
+        (props, item_ext)
+    } else {
+        let props = dynamic_content_props_macro_path(type_path, info);
+        let item_ext = dynamic_collection_item_trait_for_type_with_props_macro(
+            type_path,
+            from,
+            table,
+            props.clone(),
+        );
+        (props, item_ext)
+    }
+}
+
+/// Issue #138: `(slot, slot type)` and `(host cell, cell type)` declarations for the dynamic
+/// markers inside receiver units — the same slot types the view's own regions use, plus one cell
+/// per directly hosted marker recording the cached element it was last refreshed against.
+fn receiver_unit_storage(
+    plan: &[PlannedNode],
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> Vec<(syn::Ident, TokenStream)> {
+    let mut out = Vec::new();
+    for (unit, marker) in receiver_unit_all_markers(plan) {
+        let anchor = find_dynamic_region_anchor(unit, &marker.binding);
+        let info = receiver_unit_type_info(&anchor.type_path, ctx, from, table);
+        let shape = info.map(effective_content_shape);
+        if shape == Some(EffectiveContentShape::Scalar) {
+            continue;
+        }
+        let (props, item_ext) = receiver_unit_item_ext(&anchor.type_path, info, ctx, from, table);
+        let slot_type = if shape == Some(EffectiveContentShape::Collection) {
+            quote! { elwindui::core::ui::DynamicChildSlot<#item_ext> }
+        } else {
+            quote! { #props!(@content_slot_type #item_ext) }
+        };
+        out.push((dynamic_slot_ident(&marker.binding), slot_type));
+    }
+    for (anchor, _) in receiver_unit_hosts(plan) {
+        let info = receiver_unit_type_info(&anchor.type_path, ctx, from, table);
+        let type_ident = concrete_type_ident(&anchor.type_path, info);
+        out.push((
+            receiver_unit_host_ident(&anchor.binding),
+            quote! { std::cell::RefCell<Option<std::rc::Rc<#type_ident>>> },
+        ));
+    }
+    out
+}
+
+/// Issue #138: every receiver-unit element that directly hosts dynamic regions, with its unit and
+/// those regions in authored order (outer units first).
+fn receiver_unit_hosts(
+    plan: &[PlannedNode],
+) -> Vec<(&PlannedNode, (&[PlannedNode], Vec<&PlannedNode>))> {
+    let mut out: Vec<(&PlannedNode, (&[PlannedNode], Vec<&PlannedNode>))> = Vec::new();
+    for (unit, marker) in receiver_unit_markers(plan) {
+        let anchor = find_dynamic_region_anchor(unit, &marker.binding);
+        match out
+            .iter_mut()
+            .find(|(candidate, _)| candidate.binding == anchor.binding)
+        {
+            Some((_, (_, markers))) => markers.push(marker),
+            None => out.push((anchor, (unit, vec![marker]))),
+        }
+    }
+    for (anchor, (_, markers)) in out.iter_mut() {
+        let order = |marker: &&PlannedNode| {
+            anchor
+                .child_bindings
+                .iter()
+                .position(|(child, _)| child == &marker.binding)
+        };
+        markers.sort_by_key(order);
+    }
+    out
+}
+
+/// Issue #138: refreshes (or, with `clear`, releases) one receiver-unit marker against the cached
+/// element bound to the local `anchor.binding`. Releasing empties the marker's slot through the old
+/// host itself, so its children — including a `let` reference — leave that host and the slot
+/// tracks nothing stale; a scalar host only needs to give back a `let` reference.
+fn emit_receiver_unit_host_body(
+    unit: &[PlannedNode],
+    marker: &PlannedNode,
+    anchor: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    clear: bool,
+) -> TokenStream {
+    let anchor_binding = &anchor.binding;
+    let info = receiver_unit_type_info(&anchor.type_path, ctx, from, table);
+    let ext_path = dsl_ext_path(&anchor.type_path, info);
+    let (props, item_ext) = receiver_unit_item_ext(&anchor.type_path, info, ctx, from, table);
+    let scalar_item_ext = ItemTraitTokens::KnownIdent(format_ident!("UIElementExt"));
+    let scalar_body = {
+        let setter = info
+            .and_then(|info| info.content_field.as_deref())
+            .map(|field| format_ident!("set_{field}"));
+        if clear {
+            if is_receiver_ref_region(marker) {
+                let mut released = marker.clone();
+                if let Some(DynamicPlan::If { condition, .. }) = released.dynamic.as_mut() {
+                    *condition = ViewExpr::Expr(syn::parse_quote! { false });
+                }
+                emit_scalar_dynamic_node_refresh(
+                    unit,
+                    &released,
+                    anchor_binding,
+                    setter.as_ref(),
+                    false,
+                    &anchor.type_path,
+                    &scalar_item_ext,
+                    ctx,
+                    from,
+                    table,
+                    false,
+                )
+            } else {
+                TokenStream::new()
+            }
+        } else {
+            emit_scalar_dynamic_node_refresh(
+                unit,
+                marker,
+                anchor_binding,
+                setter.as_ref(),
+                false,
+                &anchor.type_path,
+                &scalar_item_ext,
+                ctx,
+                from,
+                table,
+                false,
+            )
+        }
+    };
+    let collection_body = |host: TokenStream| {
+        if clear {
+            emit_clear_dynamic_node(unit, marker, &host, ctx)
+        } else {
+            emit_dynamic_node_refresh(unit, marker, &host, &item_ext, ctx, from, table)
+        }
+    };
+    let body = match info.map(effective_content_shape) {
+        Some(EffectiveContentShape::Collection) => {
+            let info = info.expect("content shape came from metadata");
+            collection_body(dynamic_collection_host_for_info(
+                info,
+                quote! { #anchor_binding },
+                false,
+            ))
+        }
+        Some(EffectiveContentShape::Scalar) => scalar_body,
+        Some(EffectiveContentShape::External) | None => {
+            let collection = collection_body(dynamic_collection_host_query_for_shape(
+                &anchor.type_path,
+                info,
+                props.clone(),
+                quote! { #anchor_binding },
+                false,
+            ));
+            quote! { #props!(@content_shape { #scalar_body }, { #collection }); }
+        }
+    };
+    let layout_children_use = if info.is_some_and(|info| info.is_virtual_builtin) {
+        quote! { #[allow(unused_imports)] use elwindui::core::ui::LayoutExt as _; }
+    } else if info.is_none() {
+        quote! { #[allow(unused_imports)] use elwindui::core::ui::LayoutExt as _; }
+    } else {
+        TokenStream::new()
+    };
+    quote! {
+        {
+            #[allow(unused_imports)]
+            use #ext_path as _;
+            #layout_children_use
+            #body
+        }
+    }
+}
+
+/// Issue #138: refreshes every receiver unit's directly hosted dynamic regions against the unit's
+/// cached element. When a rebuilt receiver replaced that element, the region is first released
+/// from the old one (`emit_receiver_unit_host_body`), then built into the new one; a unit that is
+/// not materialized is skipped.
+fn emit_receiver_unit_refreshes(
+    plan: &[PlannedNode],
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> TokenStream {
+    let mut out = TokenStream::new();
+    for (anchor, (unit, markers)) in receiver_unit_hosts(plan) {
+        let unit_ctx = ctx.with_receiver_unit(unit);
+        let anchor_binding = &anchor.binding;
+        let cache_field = lazy_branch_cache_ident(anchor_binding);
+        let host_field = receiver_unit_host_ident(anchor_binding);
+        let (cache, host) = if ctx.is_template_storage() || ctx.dynamic_slots_are_lexical {
+            (quote! { #cache_field }, quote! { #host_field })
+        } else {
+            (quote! { self.#cache_field }, quote! { self.#host_field })
+        };
+        // Every region leaves the old element before any is built into the new one: a region's
+        // insertion point counts its preceding siblings' current spans.
+        let release: TokenStream = markers
+            .iter()
+            .map(|marker| {
+                emit_receiver_unit_host_body(unit, marker, anchor, &unit_ctx, from, table, true)
+            })
+            .collect();
+        let refresh: TokenStream = markers
+            .iter()
+            .map(|marker| {
+                emit_receiver_unit_host_body(unit, marker, anchor, &unit_ctx, from, table, false)
+            })
+            .collect();
+        out.extend(quote! {
+            {
+                let __elwindui_current = #cache.borrow().clone();
+                let __elwindui_previous = #host.borrow_mut().take();
+                if let Some(#anchor_binding) = __elwindui_previous {
+                    if !__elwindui_current
+                        .as_ref()
+                        .is_some_and(|current| std::rc::Rc::ptr_eq(current, &#anchor_binding))
+                    {
+                        #release
+                    }
+                }
+                *#host.borrow_mut() = __elwindui_current.clone();
+                if let Some(#anchor_binding) = __elwindui_current {
+                    #refresh
+                }
+            }
+        });
+    }
+    out
+}
+
 /// Issue #138: every leaf of a lazily materialized subtree below `root` (its descendants, in the
 /// plan's children-before-parents order).
 fn lazy_subtree_descendants<'a>(
@@ -11742,9 +12286,11 @@ fn lazy_subtree_descendants<'a>(
             }
         }
     }
+    // Dynamic markers inside the subtree are not constructed with it: their content is placed by
+    // the unit's region refresh (`emit_receiver_unit_refreshes`).
     leaves
         .iter()
-        .filter(|leaf| wanted.contains(&leaf.binding.to_string()))
+        .filter(|leaf| leaf.dynamic.is_none() && wanted.contains(&leaf.binding.to_string()))
         .collect()
 }
 
@@ -11906,35 +12452,23 @@ fn emit_lazy_branch_resync(
 /// component, regardless of which region/branch/arm it belongs to" — walking `plan` once here
 /// keeps that one flat list the single source of truth for all storage adapters.
 fn collect_lazy_leaves(plan: &[PlannedNode]) -> Vec<(syn::Ident, &PlannedNode)> {
-    let mut out = Vec::new();
-    for node in plan {
-        let Some(dynamic) = &node.dynamic else {
-            continue;
-        };
-        match dynamic {
-            DynamicPlan::If {
-                then_lazy,
-                else_lazy,
-                ..
-            } => {
-                for leaves in [then_lazy, else_lazy].into_iter().flatten() {
-                    for leaf in leaves {
-                        out.push((lazy_branch_cache_ident(&leaf.binding), leaf));
-                    }
+    // Issue #138: a receiver unit's nested markers keep branch plans of their own, so the walk
+    // recurses; the markers themselves have no cache.
+    fn walk<'a>(nodes: &'a [PlannedNode], out: &mut Vec<(syn::Ident, &'a PlannedNode)>) {
+        for node in nodes {
+            let Some(dynamic) = &node.dynamic else {
+                continue;
+            };
+            for leaves in dynamic_lazy_lists(dynamic) {
+                for leaf in leaves.iter().filter(|leaf| leaf.dynamic.is_none()) {
+                    out.push((lazy_branch_cache_ident(&leaf.binding), leaf));
                 }
+                walk(leaves, out);
             }
-            DynamicPlan::Match { arms, .. } => {
-                for (_, _, lazy) in arms {
-                    for leaves in lazy.iter() {
-                        for leaf in leaves {
-                            out.push((lazy_branch_cache_ident(&leaf.binding), leaf));
-                        }
-                    }
-                }
-            }
-            DynamicPlan::For { .. } => {}
         }
     }
+    let mut out = Vec::new();
+    walk(plan, &mut out);
     out
 }
 
@@ -11984,6 +12518,19 @@ fn lazy_leaf_or_field_value(
 ) -> TokenStream {
     match lazy.and_then(|leaves| leaves.iter().find(|n| &n.binding == child)) {
         Some(leaf) => emit_lazy_leaf_value(leaf, leaves_of(lazy), ctx, from, table),
+        // Issue #138: an eagerly planned branch child inside a receiver unit is cache-backed too.
+        None if ctx
+            .receiver_unit
+            .as_ref()
+            .is_some_and(|unit| unit.iter().any(|n| &n.binding == child)) =>
+        {
+            let unit = ctx.receiver_unit.clone().expect("checked above");
+            let leaf = unit
+                .iter()
+                .find(|n| &n.binding == child)
+                .expect("checked above");
+            emit_lazy_leaf_value(leaf, &unit, ctx, from, table)
+        }
         None if ctx.is_template_storage() => quote! { #child.clone() },
         None => quote! {
             self.#child
@@ -18583,11 +19130,6 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         // Issue #138: an owner-path marker (`crate::owner_path`) reads through its owner chain when
         // its root names an owner here; otherwise it is the original Rust field access again.
         if let syn::Expr::Macro(mac) = node {
-            if is_view_owner_weak_marker(mac) {
-                let value = view_owner_weak_tokens(self.ctx);
-                *node = syn::parse2(quote! { (#value) }).expect("view owner handle parses");
-                return;
-            }
             if let Some(path) = OwnerPath::from_marker(mac) {
                 let resolved = match path.root_name() {
                     Some(root) if self.is_shadowed(root) => None,
@@ -19190,9 +19732,6 @@ fn collect_view_expr_owner_properties(
                 }
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-                    if is_view_owner_weak_marker(node) {
-                        return;
-                    }
                     if let Some(root) = owner_path_marker_root(node) {
                         self.visit_expr_path(&root);
                         return;
@@ -19405,37 +19944,6 @@ fn two_way_owner_path(expr: &ViewExpr, ctx: &ViewCtx) -> Option<ResolvedOwnerPat
     }
 }
 
-/// Issue #138: `__elwindui_view_owner_weak!()`, a lowered binding receiver's `__view_owner` argument
-/// (`lib.rs`, `lower_binding_receivers_with_children`).
-pub(crate) fn is_view_owner_weak_marker(node: &syn::ExprMacro) -> bool {
-    node.mac
-        .path
-        .get_ident()
-        .is_some_and(|ident| ident == crate::VIEW_OWNER_WEAK_MARKER)
-}
-
-/// The `Weak` handle of the source Component a lowered binding receiver's hidden Component takes:
-/// the current implicit owner when already inside a hidden Component, the template parent inside
-/// a ControlTemplate, otherwise this Component itself.
-fn view_owner_weak_tokens(ctx: &ViewCtx) -> TokenStream {
-    if let Some(owner) = &ctx.implicit_owner {
-        let field = format_ident!("{}", owner.field_name);
-        return quote! { self.#field.clone() };
-    }
-    if let Some(parent) = &ctx.template_parent {
-        return quote! { std::rc::Rc::downgrade(&#parent) };
-    }
-    let target = &ctx.target;
-    quote! {
-        self.__self_weak
-            .borrow()
-            .upgrade()
-            .and_then(|__rc| __rc.downcast::<#target>().ok())
-            .map(|__rc| std::rc::Rc::downgrade(&__rc))
-            .unwrap_or_else(std::rc::Weak::new)
-    }
-}
-
 /// Issue #138: the root of an owner-path marker as a 1-segment path expression (`None` for a
 /// non-marker macro or a store root). Dependency collectors visit it so an *unresolved* marker —
 /// the original Rust field access — keeps depending on its root exactly as before lowering.
@@ -19495,9 +20003,6 @@ fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
                 }
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-                    if is_view_owner_weak_marker(node) {
-                        return;
-                    }
                     if let Some(root) = owner_path_marker_root(node) {
                         self.visit_expr_path(&root);
                         return;
@@ -19554,12 +20059,16 @@ fn property_resync_methods_for(
 ) -> TokenStream {
     let root_binding = plan.last().map(|r| r.binding.clone());
     let lazy_leaves = collect_lazy_leaves(plan);
+    let unit_markers = receiver_unit_all_markers(plan);
     bind_owners
         .iter()
         .map(|owner_ident| {
             let owner_name = owner_ident.to_string();
             let mut properties: std::collections::BTreeSet<String> = Default::default();
-            for node in plan {
+            for node in plan
+                .iter()
+                .chain(unit_markers.iter().map(|(_, marker)| *marker))
+            {
                 for attribute in &node.attributes {
                     if attribute.kind != AssignmentKind::Once {
                         collect_view_expr_owner_properties(
@@ -19765,9 +20274,6 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
                 }
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-                    if is_view_owner_weak_marker(node) {
-                        return;
-                    }
                     if let Some(root) = owner_path_marker_root(node) {
                         // Resolved owner paths are matched above; an unresolved one is the
                         // original Rust field access, which depends on its root like any path.
@@ -20798,15 +21304,8 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
     // `__refresh_dynamic_regions`, where `__build_view`'s bare owner locals do not exist; the
     // subject is always reachable through `self` there.
     let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
-    // A lowered binding receiver (which inherits the receiver's type) builds its composed root in
-    // `construct()`, before `self` exists; its subject is read through the constructor's own
-    // `__view_owner` input there.
-    let in_hidden_receiver = ctx
-        .target
-        .to_string()
-        .starts_with(crate::BINDING_RECEIVER_PREFIX);
     let subject_mode = match mode {
-        EmitMode::Construction if !in_hidden_receiver => &self_mode,
+        EmitMode::Construction => &self_mode,
         other => other,
     };
     let subject = emit_expr(&info.subject, ctx, subject_mode);
@@ -21299,8 +21798,11 @@ fn owner_node_option_value(
 /// is replaced, in place, by a single-arm region on the same subject and pattern —
 /// `match subject { Some(doc) => Receiver { .. }, _ => {} }` — whose only entry is the element: a
 /// lazily materialized arm leaf, which the binding's rebind drops on an identity change
-/// (`binding_lazy_rebuilds`). Siblings and enclosing layouts keep their identity. A receiver whose
-/// parent holds a single (scalar) content cannot get an extra region and stays as written.
+/// (`binding_lazy_rebuilds`). Siblings and enclosing layouts keep their identity. The receiver is
+/// planned with its whole subtree as one receiver unit (`lazy_branch_plan`): it is itself the
+/// element its parent holds, and its subtree's dynamic regions are refreshed against the unit's
+/// cached elements (`emit_receiver_unit_refreshes`). A scalar parent gets an empty placeholder in
+/// the other arm.
 fn isolate_binding_receivers(
     entries: &mut Vec<ChildEntry>,
     parent_type: &str,
@@ -21422,9 +21924,6 @@ fn element_receives_binding_as_fixed_input(
     from: &Module,
     table: &SymbolTable,
 ) -> bool {
-    if lowered_receiver_binding(&node.type_path) == Some(name) {
-        return true;
-    }
     let info = table.resolve(from, &node.type_path);
     node.attributes.iter().any(|attribute| {
         let ViewExpr::Path(path) = &attribute.value else {
@@ -21444,14 +21943,6 @@ fn element_receives_binding_as_fixed_input(
             None => path.len() == 1,
         }
     })
-}
-
-/// The binding a lowered receiver hidden Component (`lib.rs::BINDING_RECEIVER_PREFIX`) receives.
-fn lowered_receiver_binding(type_path: &str) -> Option<&str> {
-    type_path
-        .strip_prefix(crate::BINDING_RECEIVER_PREFIX)?
-        .rsplit_once("__")
-        .map(|(_, binding)| binding)
 }
 
 fn isolate_binding_receivers_in_view(
@@ -21481,14 +21972,8 @@ fn emit_binding_free_construction(
     out: &mut TokenStream,
     plan: &[PlannedNode],
 ) {
-    // A lowered binding receiver's hidden Component exists only while its binding is bound (it is
-    // rebuilt on every identity change), so its own body reads the binding at construction.
-    if ctx.default_template_parent
-        || ctx
-            .target
-            .to_string()
-            .starts_with(crate::BINDING_RECEIVER_PREFIX)
-    {
+    // A component-default ControlTemplate body constructs as written.
+    if ctx.default_template_parent {
         emit_construction(node, ctx, from, table, out, plan);
         return;
     }
@@ -21546,31 +22031,61 @@ fn binding_free_node(node: &PlannedNode, ctx: &ViewCtx) -> Option<PlannedNode> {
 /// For every binding, the lazy-leaf caches of the leaves in its arm that receive the binding value
 /// itself as an attribute (`DocumentEditor { doc: doc }`).
 fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String, Vec<syn::Ident>> {
-    let mut out: HashMap<String, Vec<syn::Ident>> = HashMap::new();
-    for node in plan {
-        let Some(DynamicPlan::Match { arms, .. }) = &node.dynamic else {
-            continue;
-        };
-        for (pattern, _, lazy) in arms {
-            let Some(binding) = arm_pattern_binding(&quote! { #pattern }.to_string()) else {
-                continue;
-            };
-            let leaves: &[PlannedNode] = lazy.as_deref().unwrap_or_default();
-            for leaf in leaves {
-                if lowered_receiver_binding(&leaf.type_path) == Some(binding.as_str())
-                    || leaf.attributes.iter().any(|attribute| {
-                        view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
-                    })
-                {
-                    let caches = out.entry(binding.clone()).or_default();
-                    caches.push(lazy_branch_cache_ident(&leaf.binding));
-                    // A rebuilt receiver drops its whole materialized subtree.
-                    for descendant in lazy_subtree_descendants(leaf, leaves) {
-                        caches.push(lazy_branch_cache_ident(&descendant.binding));
+    fn unit_caches(nodes: &[PlannedNode], out: &mut Vec<syn::Ident>) {
+        for node in nodes {
+            match &node.dynamic {
+                None => out.push(lazy_branch_cache_ident(&node.binding)),
+                Some(dynamic) => {
+                    for list in dynamic_lazy_lists(dynamic) {
+                        unit_caches(list, out);
                     }
                 }
             }
         }
+    }
+    fn walk(nodes: &[PlannedNode], ctx: &ViewCtx, out: &mut HashMap<String, Vec<syn::Ident>>) {
+        for node in nodes {
+            let Some(dynamic) = &node.dynamic else {
+                continue;
+            };
+            if let DynamicPlan::Match { arms, .. } = dynamic {
+                for (pattern, _, lazy) in arms {
+                    let Some(binding) = arm_pattern_binding(&quote! { #pattern }.to_string())
+                    else {
+                        continue;
+                    };
+                    let leaves: &[PlannedNode] = lazy.as_deref().unwrap_or_default();
+                    // A receiver unit with nested regions is rebuilt as a whole: every cache of
+                    // the unit, its nested regions' branches and inner units included.
+                    let whole_unit = leaves.iter().any(|leaf| leaf.dynamic.is_some());
+                    for leaf in leaves.iter().filter(|leaf| leaf.dynamic.is_none()) {
+                        if leaf.attributes.iter().any(|attribute| {
+                            view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
+                        }) {
+                            let caches = out.entry(binding.clone()).or_default();
+                            if whole_unit {
+                                unit_caches(leaves, caches);
+                            } else {
+                                caches.push(lazy_branch_cache_ident(&leaf.binding));
+                                // A rebuilt receiver drops its whole materialized subtree.
+                                for descendant in lazy_subtree_descendants(leaf, leaves) {
+                                    caches.push(lazy_branch_cache_ident(&descendant.binding));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for list in dynamic_lazy_lists(dynamic) {
+                walk(list, ctx, out);
+            }
+        }
+    }
+    let mut out: HashMap<String, Vec<syn::Ident>> = HashMap::new();
+    walk(plan, ctx, &mut out);
+    for caches in out.values_mut() {
+        let mut seen = HashSet::new();
+        caches.retain(|cache| seen.insert(cache.to_string()));
     }
     out
 }
@@ -21796,13 +22311,6 @@ fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
 }
 
 fn owner_graph_visit_node(node: &ElementNode, ctx: &ViewCtx, graph: &mut OwnerGraph) {
-    // A lowered binding receiver reads its binding only inside its hidden Component; the binding
-    // still needs its node here so its identity change rebuilds the receiver.
-    if let Some(binding) = lowered_receiver_binding(&node.type_path) {
-        if ctx.bindings.contains_key(binding) {
-            graph.add_binding_value(binding);
-        }
-    }
     for attribute in &node.attributes {
         if attribute.kind == AssignmentKind::Once {
             continue;
@@ -22303,6 +22811,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         },
         environment_scope_bindings_are_lexical: true,
         dynamic_slots_are_lexical: true,
+        receiver_unit: None,
         template_parent_type: Some(template_parent_type),
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),

@@ -45,6 +45,9 @@ mod owner_path_shell {
 
         #[observable(default = 0i32)]
         unrelated: i32,
+
+        #[observable(default = false)]
+        extra: bool,
     }
 }
 
@@ -1882,5 +1885,307 @@ fn a_binding_passed_to_an_ordinary_mutable_prop_updates_it_without_rebuilding() 
         "the element is not rebuilt"
     );
     assert_eq!(mounts(), 1);
+    drop(view);
+}
+
+// --- a rebuilt receiver whose children hold dynamic regions and `let` references ------------------
+
+fn count_children_of<T: 'static>(element: &dyn elwindui::core::ui::UIElementExt) -> usize {
+    element
+        .visual_children()
+        .iter()
+        .filter(|child| child.as_any().downcast_ref::<T>().is_some())
+        .count()
+}
+
+fn holds_child(
+    element: &dyn elwindui::core::ui::UIElementExt,
+    child: &Rc<dyn elwindui::core::ui::UIElementExt>,
+) -> bool {
+    element
+        .visual_children()
+        .iter()
+        .any(|candidate| Rc::ptr_eq(candidate, child))
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathDynamicReceiverView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+    #[bindable]
+    list: Rc<OwnerPathRows>,
+
+    body: view! {
+        #[id("shared")]
+        let shared = OwnerPathRebuildCounter {};
+
+        #[id("grid")]
+        let grid = Grid {
+            rows: [GridLength::Star(1.0), GridLength::Star(1.0)],
+            columns: [GridLength::Star(1.0), GridLength::Star(1.0)],
+
+            OwnerPathToolBar { Grid::row: 0, Grid::column: 0 }
+            if let Some(doc) = shell.selected {
+                OwnerPathFrame {
+                    doc: doc,
+                    Grid::row: 1,
+                    Grid::column: 1,
+                    shared
+                    if shell.extra {
+                        OwnerPathProbe { slot: 180, value: doc.title }
+                    }
+                    for row in list.rows {
+                        OwnerPathProbe { slot: 181, value: row.document.title }
+                    }
+                }
+            }
+        };
+
+        VerticalLayout { grid }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathDynamicReceiverView {}
+
+#[test]
+fn a_rebuilt_receiver_with_dynamic_children_is_placed_in_its_cell_itself() {
+    let shell = OwnerPathShell::new();
+    let list = OwnerPathRows::new();
+    let first_row = OwnerPathRow::new();
+    first_row.document().set_title("row 1".to_string());
+    list.set_rows(vec![Rc::clone(&first_row)]);
+    let view = elwindui::new!(OwnerPathDynamicReceiverView(
+        shell: Rc::clone(&shell),
+        list: Rc::clone(&list)
+    ));
+    let grid = view.grid();
+    let shared: Rc<dyn elwindui::core::ui::UIElementExt> = view.shared();
+
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    assert_eq!(
+        grid_children_of::<OwnerPathFrame>(&*grid),
+        [(1, 1)],
+        "the receiver itself is the Grid child, in row 1, column 1"
+    );
+    let toolbar = grid_child::<OwnerPathToolBar>(&*grid).expect("toolbar");
+    let before = grid_child::<OwnerPathFrame>(&*grid).expect("receiver");
+    assert!(
+        holds_child(&*before, &shared),
+        "the `let` child is in the receiver"
+    );
+    assert_eq!(
+        count_children_of::<OwnerPathProbe>(&*before),
+        1,
+        "the `for` row only"
+    );
+    assert_eq!(probe_value(181), "row 1");
+
+    shell.set_extra(true);
+    assert_eq!(count_children_of::<OwnerPathProbe>(&*before), 2);
+    assert_eq!(probe_value(180), "a");
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    let after = grid_child::<OwnerPathFrame>(&*grid).expect("rebuilt receiver");
+    assert!(!Rc::ptr_eq(&before, &after), "the receiver was rebuilt");
+    assert_eq!(
+        grid_children_of::<OwnerPathFrame>(&*grid),
+        [(1, 1)],
+        "the rebuilt receiver is again the Grid child in its cell"
+    );
+    assert!(
+        Rc::ptr_eq(
+            &toolbar,
+            &grid_child::<OwnerPathToolBar>(&*grid).expect("toolbar")
+        ),
+        "the sibling keeps its identity"
+    );
+    assert!(
+        holds_child(&*after, &shared),
+        "the same `let` instance moved to the new receiver"
+    );
+    assert!(!holds_child(&*before, &shared), "and left the old receiver");
+    assert_eq!(
+        count_children_of::<OwnerPathProbe>(&*after),
+        2,
+        "the new receiver's `if` and `for` regions are initialized"
+    );
+    assert_eq!(
+        count_children_of::<OwnerPathProbe>(&*before),
+        0,
+        "the old receiver's regions were released"
+    );
+    assert_eq!(probe_value(180), "b");
+
+    shell.set_extra(false);
+    assert_eq!(count_children_of::<OwnerPathProbe>(&*after), 1);
+    let second_row = OwnerPathRow::new();
+    second_row.document().set_title("row 2".to_string());
+    list.set_rows(vec![Rc::clone(&first_row), Rc::clone(&second_row)]);
+    assert_eq!(count_children_of::<OwnerPathProbe>(&*after), 2);
+    assert_eq!(probe_value(181), "row 2");
+
+    shell.set_selected(None);
+    assert!(grid_child::<OwnerPathFrame>(&*grid).is_none());
+    assert!(
+        !holds_child(&*after, &shared),
+        "a receiver that went away gives the `let` instance back"
+    );
+    shell.set_selected(Some(Rc::clone(&a)));
+    let again = grid_child::<OwnerPathFrame>(&*grid).expect("receiver for a");
+    assert!(holds_child(&*again, &shared));
+    assert_eq!(grid_children_of::<OwnerPathFrame>(&*grid), [(1, 1)]);
+    drop(view);
+}
+
+#[elwindui::component(inherits ContentControl)]
+struct OwnerPathTemplatedDynamicReceiverHost {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+    #[bindable]
+    list: Rc<OwnerPathRows>,
+
+    template: template_view!(|templated_parent: Self| {
+        Grid {
+            rows: [GridLength::Star(1.0), GridLength::Star(1.0)],
+            columns: [GridLength::Star(1.0), GridLength::Star(1.0)],
+
+            OwnerPathToolBar { Grid::row: 0, Grid::column: 0 }
+            if let Some(doc) = shell.selected {
+                OwnerPathFrame {
+                    doc: doc,
+                    Grid::row: 1,
+                    Grid::column: 1,
+                    if shell.extra {
+                        OwnerPathProbe { slot: 182, value: doc.title }
+                    }
+                    for row in list.rows {
+                        OwnerPathProbe { slot: 183, value: row.document.title }
+                    }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnerPathTemplatedDynamicReceiverHost {}
+
+#[test]
+fn a_rebuilt_receiver_with_dynamic_children_is_placed_in_its_cell_inside_a_control_template() {
+    let shell = OwnerPathShell::new();
+    let list = OwnerPathRows::new();
+    let row = OwnerPathRow::new();
+    row.document().set_title("row".to_string());
+    list.set_rows(vec![Rc::clone(&row)]);
+    let host = elwindui::new!(OwnerPathTemplatedDynamicReceiverHost(
+        shell: Rc::clone(&shell),
+        list: Rc::clone(&list)
+    ));
+    assert!(elwindui::core::ui::UIElementExt::apply_template(&*host));
+    let grid = elwindui::core::ui::UIElementExt::visual_children(&*host)
+        .into_iter()
+        .find(|child| {
+            child
+                .as_any()
+                .downcast_ref::<elwindui::ui::Grid>()
+                .is_some()
+        })
+        .expect("the template root is the Grid");
+    let a = OwnerPathDocument::new();
+    a.set_title("a".to_string());
+    shell.set_selected(Some(Rc::clone(&a)));
+    shell.set_extra(true);
+    assert_eq!(grid_children_of::<OwnerPathFrame>(&*grid), [(1, 1)]);
+    let toolbar = grid_child::<OwnerPathToolBar>(&*grid).expect("toolbar");
+    let before = grid_child::<OwnerPathFrame>(&*grid).expect("receiver");
+    assert_eq!(count_children_of::<OwnerPathProbe>(&*before), 2);
+
+    let b = OwnerPathDocument::new();
+    b.set_title("b".to_string());
+    shell.set_selected(Some(Rc::clone(&b)));
+    let after = grid_child::<OwnerPathFrame>(&*grid).expect("rebuilt receiver");
+    assert!(!Rc::ptr_eq(&before, &after));
+    assert_eq!(grid_children_of::<OwnerPathFrame>(&*grid), [(1, 1)]);
+    assert!(Rc::ptr_eq(
+        &toolbar,
+        &grid_child::<OwnerPathToolBar>(&*grid).expect("toolbar")
+    ));
+    assert_eq!(count_children_of::<OwnerPathProbe>(&*after), 2);
+    assert_eq!(count_children_of::<OwnerPathProbe>(&*before), 0);
+    assert_eq!(
+        (probe_value(182), probe_value(183)),
+        ("b".to_string(), "row".to_string())
+    );
+
+    shell.set_extra(false);
+    assert_eq!(count_children_of::<OwnerPathProbe>(&*after), 1);
+    host.unmount();
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerPathScalarRefReceiverView {
+    #[bindable]
+    shell: Rc<OwnerPathShell>,
+
+    body: view! {
+        #[id("shared")]
+        let shared = OwnerPathRebuildCounter {};
+
+        #[id("column")]
+        let column = VerticalLayout {
+            OwnerPathToolBar {}
+            if let Some(doc) = shell.selected {
+                OwnerPathFrame {
+                    doc: doc,
+                    ContentControl { shared }
+                }
+            }
+        };
+
+        VerticalLayout { column }
+    },
+}
+
+#[elwindui::component]
+impl OwnerPathScalarRefReceiverView {}
+
+#[test]
+fn a_let_reference_moves_between_single_content_hosts_of_rebuilt_receivers() {
+    let shell = OwnerPathShell::new();
+    let view = elwindui::new!(OwnerPathScalarRefReceiverView(shell: Rc::clone(&shell)));
+    let column = view.column();
+    let shared: Rc<dyn elwindui::core::ui::UIElementExt> = view.shared();
+    // Whether the frame's single-content host currently holds `shared` (a torn-down old receiver
+    // has no content host left).
+    let hosts_shared = |frame: &Rc<dyn elwindui::core::ui::UIElementExt>| {
+        let Some(host) = frame
+            .visual_children()
+            .into_iter()
+            .find(|child| child.type_name().ends_with("ContentControl"))
+        else {
+            return false;
+        };
+        holds_child(&*host, &shared)
+            || shared
+                .parent()
+                .is_some_and(|parent| Rc::ptr_eq(&parent, &host))
+    };
+    shell.set_selected(Some(OwnerPathDocument::new()));
+    let before = grid_child::<OwnerPathFrame>(&*column).expect("receiver");
+    assert!(hosts_shared(&before));
+
+    shell.set_selected(Some(OwnerPathDocument::new()));
+    let after = grid_child::<OwnerPathFrame>(&*column).expect("rebuilt receiver");
+    assert!(!Rc::ptr_eq(&before, &after));
+    assert!(
+        hosts_shared(&after),
+        "the same `let` instance is the new receiver's content"
+    );
+    assert!(!hosts_shared(&before), "and no longer the old receiver's");
     drop(view);
 }

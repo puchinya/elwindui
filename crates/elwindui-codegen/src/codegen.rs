@@ -12086,7 +12086,7 @@ fn receiver_unit_storage(
         let slot_type = if shape == Some(EffectiveContentShape::Collection) {
             quote! { elwindui::core::ui::DynamicChildSlot<#item_ext> }
         } else {
-            quote! { #props!(@content_slot_type #item_ext) }
+            quote! { #props!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) }
         };
         out.push((dynamic_slot_ident(&marker.binding), slot_type));
     }

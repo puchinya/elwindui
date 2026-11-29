@@ -489,6 +489,12 @@ impl CustomTabViewItem {
         self.set_palette_dark(!dark);
         self.set_palette_dark(dark);
         self.sync_close_button();
+        // Close and pin buttons keep their own palette; re-evaluate it here too (Issue #347).
+        for node in core::visual_tree::find_all::<CustomTabCloseButton>(self) {
+            if let Some(button) = node.as_any().downcast_ref::<CustomTabCloseButton>() {
+                button.refresh_palette();
+            }
+        }
     }
 
     #[cfg(test)]

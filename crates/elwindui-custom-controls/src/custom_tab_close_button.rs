@@ -88,6 +88,20 @@ impl CustomTabCloseButton {
             self.set_palette_dark(dark);
         }
     }
+
+    /// Re-evaluates the palette (the platform appearance may have changed while the foreground
+    /// stayed the platform default) and repaints the glyph with it. Explicit theme refresh only.
+    pub(crate) fn refresh_palette(&self) {
+        self.sync_palette();
+        self.sync_glyph_paint();
+    }
+
+    /// The glyph brush last painted, if a glyph is shown.
+    #[cfg(test)]
+    pub(crate) fn painted_glyph_brush_for_test(&self) -> Option<Brush> {
+        self.last_glyph_signature()
+            .and_then(|signature| signature.2)
+    }
 }
 
 #[elwindui::component]

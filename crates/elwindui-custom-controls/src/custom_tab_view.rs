@@ -777,9 +777,19 @@ impl CustomTabView {
 
     /// Reapplies runtime-owned tab chrome that is resolved from the application theme.
     pub fn refresh_theme(&self) {
+        // The view's own palette (content background, frame) and the add button follow the same
+        // re-evaluation as the items: the platform appearance may have changed while the
+        // foreground stayed the platform default (Issue #347).
+        self.sync_palette();
         let children = self.children_values();
         for item in &children {
             item.refresh_theme();
+        }
+        let strip: Option<Rc<CustomTabStripPresenter>> = self
+            .strip_presenter()
+            .and_then(|presenter| presenter.upgrade());
+        if let Some(strip) = strip {
+            strip.refresh_theme();
         }
         // Theme changes can refresh a template before the next normal property pass. Reapply the
         // retained selection presentation immediately so the visible header/content pair cannot
@@ -1455,6 +1465,63 @@ mod tests {
     use crate::core::ui::{ContentControlExt, UIElement, UIElementExt, layout_root};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// Issue #347 review: with the foreground left at the platform default, an explicit
+    /// `refresh_theme` after the platform appearance changes repaints the view's content
+    /// background, the tab header background and the close and add glyphs, keeping the same
+    /// items.
+    #[test]
+    fn refresh_theme_follows_a_platform_appearance_change() {
+        use crate::core::theme::set_platform_appearance_provider;
+        use crate::{CustomTabCloseButton, CustomTabViewItemExt};
+        let dark = Rc::new(Cell::new(false));
+        let provider_dark = Rc::clone(&dark);
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+
+        let first = CustomTabViewItem::new_item();
+        let view = CustomTabView::new_view();
+        view.set_children(vec![first.clone(), CustomTabViewItem::new_item()]);
+        view.set_show_add_button(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        let size = Size {
+            width: 600.0,
+            height: 200.0,
+        };
+        layout_root(&root, size);
+        let glyph = |node: Rc<dyn UIElementExt>| {
+            node.as_any()
+                .downcast_ref::<CustomTabCloseButton>()
+                .expect("close-slot button")
+                .painted_glyph_brush_for_test()
+        };
+        let snapshot = || {
+            (
+                view.content_background(),
+                first.chrome_background(),
+                glyph(first.close_button()),
+                glyph(view.add_button().expect("shown add button")),
+            )
+        };
+        let light = snapshot();
+        assert!(light.2.is_some() && light.3.is_some(), "glyphs are painted");
+
+        dark.set(true);
+        view.refresh_theme();
+        layout_root(&root, size);
+        let after = snapshot();
+        assert!(
+            Rc::ptr_eq(&view.children_values()[0], &first),
+            "same item identity"
+        );
+        assert_ne!(
+            after.0, light.0,
+            "content background follows the appearance"
+        );
+        assert_ne!(after.1, light.1, "header background follows the appearance");
+        assert_ne!(after.2, light.2, "close glyph follows the appearance");
+        assert_ne!(after.3, light.3, "add glyph follows the appearance");
+        set_platform_appearance_provider(None);
+    }
 
     #[test]
     fn connected_strip_draws_the_content_frame_open_on_its_side() {

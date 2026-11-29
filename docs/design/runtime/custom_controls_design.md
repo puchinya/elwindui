@@ -69,7 +69,10 @@ application foreground decides the palette by its brightness; a platform-default
 foreground follows `core::theme::platform_prefers_dark()`, falling back to the
 text backend's default foreground only when no backend provides it. Close, add and
 pin glyphs are painted with the palette's concrete text color rather than the
-text backend's fixed default (Issue #347). Collapsed
+text backend's fixed default (Issue #347). An explicit `CustomTabView::refresh_theme` re-evaluates
+the view's own palette, every item and its close/pin buttons, and the add button,
+so a platform appearance change is picked up on refresh even when the foreground
+style is unchanged. Collapsed
 presentation subtrees do not invalidate a measured strip pass merely because
 their unmeasured descendants have no metrics; making them visible still
 invalidates measurement through the normal visibility setter.

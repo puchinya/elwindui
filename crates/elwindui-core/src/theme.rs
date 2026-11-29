@@ -15,6 +15,24 @@ use std::rc::Rc;
 thread_local! {
     static PLATFORM_ACCENT: std::cell::RefCell<Option<Rc<dyn Fn() -> Option<Color>>>> =
         const { std::cell::RefCell::new(None) };
+    static PLATFORM_APPEARANCE: std::cell::RefCell<Option<Rc<dyn Fn() -> Option<bool>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Backend integration hook: registers the query for whether the platform appearance is dark
+/// (macOS `DarkAqua`). Each backend's `init()` calls this on the main thread (Issue #347).
+#[doc(hidden)]
+pub fn set_platform_appearance_provider(provider: Option<Rc<dyn Fn() -> Option<bool>>>) {
+    PLATFORM_APPEARANCE.set(provider);
+}
+
+/// Whether the current platform appearance is dark, or `None` when no backend provides it.
+/// Self-drawn chrome whose text and glyphs are left at the platform default foreground uses this
+/// to choose a matching light or dark palette, because that foreground is drawn in the
+/// platform's own dynamic color rather than a concrete value it could inspect.
+pub fn platform_prefers_dark() -> Option<bool> {
+    let provider = PLATFORM_APPEARANCE.with_borrow(Clone::clone);
+    provider.and_then(|provider| provider())
 }
 
 /// Backend integration hook: registers the query for the platform accent color (the Windows user

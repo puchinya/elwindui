@@ -1,10 +1,9 @@
 use super::core;
 use super::core::base::Point;
-use super::core::environment::application_environment;
 use super::core::graphics::Brush;
 use super::core::input::{MouseButton, PointerEventArgs};
 use super::core::layout::Visibility;
-use super::core::theme::{BrushStyle, ResolvedValue};
+use super::core::theme::BrushStyle;
 use super::core::ui::{ControlExt, Grid, LayoutExt, UIElementExt};
 use super::weak_self_from_visual_owner;
 use super::{ChromeIcon, chrome_icon};
@@ -58,7 +57,7 @@ pub(crate) struct CustomTabCloseButton {
             this.bind_pointer_handlers();
             this.sync_glyph_paint();
         }
-        on_update(glyph_visible, palette_foreground) {
+        on_update(glyph_visible, palette_foreground, palette_dark) {
             this.sync_palette();
             this.sync_glyph_paint();
         }
@@ -109,14 +108,11 @@ impl CustomTabCloseButton {
 
 impl CustomTabCloseButton {
     pub(crate) fn sync_glyph_paint(&self) {
-        let foreground = if self.glyph_visible() {
-            match BrushStyle::Foreground.resolve(&application_environment()) {
-                ResolvedValue::Value(brush) => Some(brush),
-                ResolvedValue::PlatformDefault => None,
-            }
-        } else {
-            None
-        };
+        // A concrete glyph color that matches the tab palette, never the text backend's fixed
+        // default, which the platform's dynamic text color does not follow (Issue #347).
+        let foreground = self
+            .glyph_visible()
+            .then(|| super::support::chrome_glyph_brush(self.palette_dark()));
         let Some(slot_node) = core::visual_tree::find_all::<Grid>(self).into_iter().nth(1) else {
             return;
         };

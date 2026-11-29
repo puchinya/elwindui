@@ -64,7 +64,12 @@ presentations retain their separate radii and seam dimensions. Docking installs
 a weak document pin callback on each stable item; generic hosts hide that action,
 and close/pin input is consumed before the tab gesture route. Application
 foreground environment changes select the light/dark palette through component
-notification rather than replacing items or retaining stale colors. Collapsed
+notification rather than replacing items or retaining stale colors. A concrete
+application foreground decides the palette by its brightness; a platform-default
+foreground follows `core::theme::platform_prefers_dark()`, falling back to the
+text backend's default foreground only when no backend provides it. Close, add and
+pin glyphs are painted with the palette's concrete text color rather than the
+text backend's fixed default (Issue #347). Collapsed
 presentation subtrees do not invalidate a measured strip pass merely because
 their unmeasured descendants have no metrics; making them visible still
 invalidates measurement through the normal visibility setter.

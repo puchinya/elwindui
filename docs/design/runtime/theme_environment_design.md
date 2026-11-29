@@ -91,6 +91,8 @@ The code generator has a fixed compile-time table for the eleven framework names
 
 `BrushStyle::resolve` follows aliases through the effective `EnvironmentContext`. A fixed role bitset detects a repeated role without allocation; a cycle resolves to `ResolvedValue::PlatformDefault`. `Value(Brush)` and `PlatformDefault` terminate immediately.
 
+`core::theme::platform_prefers_dark()` is the matching appearance query: backends register it through the doc-hidden `set_platform_appearance_provider` hook (AppKit: the app's `effectiveAppearance` best match against Aqua/DarkAqua; WinUI 3 registers none yet). Text and glyphs left at the platform foreground are drawn in the platform's dynamic color, which no concrete value exposes, so self-drawn chrome that must match them (the custom tab palette) asks this instead of guessing from the text backend's fixed default foreground (Issue #347).
+
 `core::theme::platform_accent_color()` is a separate query, not a resolution step: `resolve` still never materializes `PlatformDefault`. Backends register it in `init()` through the doc-hidden `set_platform_accent_provider` hook (WinUI3 `UISettings` accent, AppKit `controlAccentColor` in sRGB). Self-drawn framework chrome that must stay visible under an unset `Primary` (Docking active/target chrome, the custom tab active marker) uses it as its fallback; it is read when that chrome is created or refreshed.
 
 ### Brush-property codegen

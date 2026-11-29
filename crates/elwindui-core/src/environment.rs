@@ -263,13 +263,16 @@ impl EnvironmentContext {
         let weak_current = Rc::downgrade(&current);
         let hook_listener = listener.clone();
         let hook: Rc<dyn Fn()> = Rc::new(move || {
-            let (Some(state), Some(current)) = (weak_state.upgrade(), weak_current.upgrade())
-            else {
+            let upgraded_state: Option<Rc<EnvironmentState>> = weak_state.upgrade();
+            let upgraded_current: Option<Rc<RefCell<Rc<EnvironmentCell<K::Value>>>>> =
+                weak_current.upgrade();
+            let (Some(state), Some(current)) = (upgraded_state, upgraded_current) else {
                 return;
             };
-            let resolved = state.resolve_cell::<K>();
-            let previous = {
-                let mut slot = current.borrow_mut();
+            let resolved: Rc<EnvironmentCell<K::Value>> = state.resolve_cell::<K>();
+            let previous: Rc<EnvironmentCell<K::Value>> = {
+                let mut slot: std::cell::RefMut<'_, Rc<EnvironmentCell<K::Value>>> =
+                    current.borrow_mut();
                 if Rc::ptr_eq(&slot, &resolved) {
                     return;
                 }
@@ -281,8 +284,8 @@ impl EnvironmentContext {
             resolved.listeners.borrow_mut().push(hook_listener.clone());
             hook_listener();
         });
-        let mut chain = Vec::new();
-        let mut state = Some(self.state.clone());
+        let mut chain: Vec<Weak<EnvironmentState>> = Vec::new();
+        let mut state: Option<Rc<EnvironmentState>> = Some(self.state.clone());
         while let Some(current_state) = state {
             current_state
                 .topology
@@ -294,7 +297,8 @@ impl EnvironmentContext {
 
         Subscription::new(move || {
             for state in &chain {
-                if let Some(state) = state.upgrade() {
+                let state: Option<Rc<EnvironmentState>> = state.upgrade();
+                if let Some(state) = state {
                     if let Ok(mut topology) = state.topology.try_borrow_mut() {
                         topology.retain(|(_, registered)| !Rc::ptr_eq(registered, &hook));
                     }

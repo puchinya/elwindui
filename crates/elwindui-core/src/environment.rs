@@ -244,34 +244,37 @@ impl EnvironmentContext {
     /// The subscription follows the *effective* value: besides changes of the cell `K` currently
     /// resolves to, a later first override of `K` on this context or an ancestor, and a `clear`,
     /// move it to the newly effective cell and notify it (Issue #138). Exactly one registration is
-    /// eligible at a time: each cell holds a guard that delivers only while the subscription is
-    /// active *and* that cell is still the subscription's current one, so a notification snapshot
-    /// taken on a cell the subscription has since left — or taken before a cancellation — is a
-    /// no-op. `elwindui-codegen` uses this to re-run a `#[environment(name)]` field's dependents;
+    /// eligible at a time: every registration gets its own generation, and the guard it places on
+    /// its cell delivers only while the subscription is active *and* that generation is still the
+    /// current registration's. A notification snapshot holding a guard of a replaced registration —
+    /// even one on a cell the subscription has since returned to (A→B→A) — or taken before a
+    /// cancellation is a no-op. `elwindui-codegen` uses this to re-run a `#[environment(name)]` field's dependents;
     /// DSL author code never calls it (`docs/specs/dsl_spec.md` §4).
     #[doc(hidden)]
     pub fn subscribe<K: EnvironmentKey>(&self, listener: impl Fn() + 'static) -> Subscription {
         type CellOf<K> = Rc<EnvironmentCell<<K as EnvironmentKey>::Value>>;
-        /// The cell a subscription currently listens to and its guard registered there.
+        /// The cell a subscription currently listens to, its guard registered there, and the
+        /// registration's generation (registration identity, distinct from cell identity).
         struct Registration<V> {
             cell: Rc<EnvironmentCell<V>>,
             guard: Rc<dyn Fn()>,
+            generation: u64,
         }
         let type_id = TypeId::of::<K>();
         let listener: Rc<dyn Fn()> = Rc::new(listener);
         let active: Rc<Cell<bool>> = Rc::new(Cell::new(true));
         let registration: Rc<RefCell<Option<Registration<K::Value>>>> = Rc::new(RefCell::new(None));
+        let generations: Rc<Cell<u64>> = Rc::new(Cell::new(0));
 
-        // A guard delivers only for its own cell while that cell is the current registration.
+        // A guard delivers only while its own registration (by generation) is the current one.
         let make_guard = {
             let listener = listener.clone();
             let active = active.clone();
             let weak_registration = Rc::downgrade(&registration);
-            move |cell: &CellOf<K>| -> Rc<dyn Fn()> {
+            move |generation: u64| -> Rc<dyn Fn()> {
                 let listener = listener.clone();
                 let active = active.clone();
                 let weak_registration = weak_registration.clone();
-                let weak_cell: Weak<EnvironmentCell<K::Value>> = Rc::downgrade(cell);
                 Rc::new(move || {
                     if !active.get() {
                         return;
@@ -287,11 +290,7 @@ impl EnvironmentContext {
                         let registered: Option<&Registration<K::Value>> =
                             Option::as_ref(&*registered);
                         match registered {
-                            Some(current) => {
-                                let current_cell: *const EnvironmentCell<K::Value> =
-                                    Rc::as_ptr(&current.cell);
-                                std::ptr::eq(current_cell, weak_cell.as_ptr())
-                            }
+                            Some(current) => current.generation == generation,
                             None => false,
                         }
                     };
@@ -301,14 +300,25 @@ impl EnvironmentContext {
                 })
             }
         };
-        let make_guard: Rc<dyn Fn(&CellOf<K>) -> Rc<dyn Fn()>> = Rc::new(make_guard);
+        let make_guard: Rc<dyn Fn(u64) -> Rc<dyn Fn()>> = Rc::new(make_guard);
+        let next_generation = {
+            let generations = generations.clone();
+            move || -> u64 {
+                let generation = generations.get() + 1;
+                generations.set(generation);
+                generation
+            }
+        };
+        let next_generation: Rc<dyn Fn() -> u64> = Rc::new(next_generation);
 
         let initial: CellOf<K> = self.state.resolve_cell::<K>();
-        let initial_guard = make_guard(&initial);
+        let initial_generation = next_generation();
+        let initial_guard = make_guard(initial_generation);
         initial.listeners.borrow_mut().push(initial_guard.clone());
         *registration.borrow_mut() = Some(Registration {
             cell: initial,
             guard: initial_guard,
+            generation: initial_generation,
         });
 
         // Re-resolution hook, registered on this context and every ancestor.
@@ -317,6 +327,7 @@ impl EnvironmentContext {
         let hook_active = active.clone();
         let hook_listener = listener.clone();
         let hook_make_guard = make_guard.clone();
+        let hook_next_generation = next_generation.clone();
         let hook: Rc<dyn Fn()> = Rc::new(move || {
             if !hook_active.get() {
                 return;
@@ -335,12 +346,15 @@ impl EnvironmentContext {
             if unchanged {
                 return;
             }
-            // Commit the new registration first: from here on only the new cell's guard delivers.
-            let guard = hook_make_guard(&resolved);
+            // Commit the new registration first: its new generation invalidates every guard of the
+            // previous one (on whichever cell) before that registration is released.
+            let generation = hook_next_generation();
+            let guard = hook_make_guard(generation);
             let previous: Option<Registration<K::Value>> =
                 registration.borrow_mut().replace(Registration {
                     cell: resolved.clone(),
                     guard: guard.clone(),
+                    generation,
                 });
             if let Some(previous) = previous {
                 if let Ok(mut listeners) = previous.cell.listeners.try_borrow_mut() {
@@ -702,6 +716,39 @@ mod tests {
         assert_eq!(*seen.borrow(), ["ja-JP", "it-IT", "de-DE"]);
         root.set::<LocaleKey>("es-ES");
         assert_eq!(*seen.borrow(), ["ja-JP", "it-IT", "de-DE", "es-ES"]);
+    }
+
+    #[test]
+    fn a_subscriber_returning_to_its_old_cell_during_a_notification_is_not_notified_by_the_old_guard()
+     {
+        let root = EnvironmentContext::root();
+        root.set::<LocaleKey>("en-US");
+        let scope = root.derive();
+        // First root listener: on the next root update, override the key on `scope` and clear it
+        // again, so the scope subscriber goes root (A) -> scope (B) -> root (A).
+        let override_scope = scope.clone();
+        let toggled_once = Rc::new(Cell::new(false));
+        let _first = root.subscribe::<LocaleKey>(move || {
+            if !toggled_once.replace(true) {
+                override_scope.set::<LocaleKey>("ja-JP");
+                override_scope.clear::<LocaleKey>();
+            }
+        });
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _second = recorder(&scope, &seen);
+
+        root.set::<LocaleKey>("fr-FR");
+        assert_eq!(
+            *seen.borrow(),
+            ["ja-JP", "fr-FR"],
+            "one callback per topology transition; the root snapshot's guard of the replaced              registration stays stale although the subscriber is back on that cell"
+        );
+        root.set::<LocaleKey>("de-DE");
+        assert_eq!(
+            *seen.borrow(),
+            ["ja-JP", "fr-FR", "de-DE"],
+            "a later root update is delivered exactly once"
+        );
     }
 
     #[test]

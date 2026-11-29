@@ -1,20 +1,23 @@
 //! The AppKit peer behind `elwindui::ui::TabView` (a Core-owned Component, Issue #313).
 //!
-//! AppKit has no tabbed-document control, so this backend hand-rolls a chip strip
-//! (`crate::inner::InnerTabView`). Each displayed tab owns a chip and a persistent content host;
-//! selecting a tab shows its host and hides the previous one without touching either one's
-//! content. Core owns the item list, the selected index and the selection policy; this peer owns
-//! the chips, the hosts and which host is visible. Reorder, content-host retention and removal are
-//! verified on macOS by the `native_peer_runtime` example and the #316 host run.
+//! The tabs are a standard `NSTabView` (`crate::inner::InnerTabView`, Issue #334): page switching
+//! only, with the OS appearance and no add/close affordance. Each displayed tab owns a native
+//! `NSTabViewItem` and a persistent content host; selecting a tab shows its host and hides the
+//! previous one without touching either one's content. Core owns the item list, the selected
+//! index and the selection policy; this peer owns the native items, the hosts and which host is
+//! visible. Native self-selection during structural and programmatic changes is vetoed, so only a
+//! user selection is reported. Reorder, content-host retention and removal are verified on macOS
+//! by the `native_peer_runtime` example.
 
 use super::control::HandlePeer;
 use crate::host::TreeHost;
-use crate::inner::{InnerTabView, TabChipImpl};
+use crate::inner::InnerTabView;
 use elwindui_core::base::Size;
 use elwindui_core::graphics::{Brush, CascadedTextStyle};
 use elwindui_core::ui::native::{NativePeer, TabViewPeer};
 use elwindui_core::ui::{TabViewItemExt, UIElementExt};
 use objc2::rc::Retained;
+use objc2_app_kit::NSTabViewItem;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -29,7 +32,7 @@ fn invoke<T>(slot: &Slot<T>, value: T) {
     }
 }
 
-/// [`TabViewPeer`] over the chip strip and its content container.
+/// [`TabViewPeer`] over the native tab view and its content container.
 pub(crate) struct AppKitTabViewPeer {
     base: HandlePeer,
     state: Rc<TabViewState>,
@@ -41,17 +44,16 @@ struct TabViewState {
     items: RefCell<Vec<Rc<dyn TabViewItemExt>>>,
     generation: Cell<u64>,
     rebuilding: Cell<bool>,
-    /// Pointer identities of the displayed tabs, in display order, parallel to `chips`.
+    /// Pointer identities of the displayed tabs, in display order, parallel to `tabs`.
     displayed: RefCell<Vec<usize>>,
-    chips: RefCell<Vec<(TabChipImpl, Retained<TreeHost>)>>,
+    /// The native item and persistent content host of each displayed tab, in display order.
+    tabs: RefCell<Vec<(Retained<NSTabViewItem>, Retained<TreeHost>)>>,
     /// The key whose host is currently visible.
     visible: Cell<Option<usize>>,
     selected_index: Cell<usize>,
     /// The Core `TabView` the page hosts are nested hosted trees of (Issue #330). Weak only.
     owner: RefCell<Option<Weak<dyn UIElementExt>>>,
     on_select: Slot<usize>,
-    on_close: Slot<usize>,
-    on_new_tab: Slot<()>,
 }
 
 fn item_key(item: &Rc<dyn TabViewItemExt>) -> usize {
@@ -68,21 +70,21 @@ impl AppKitTabViewPeer {
             generation: Cell::new(0),
             rebuilding: Cell::new(false),
             displayed: RefCell::new(Vec::new()),
-            chips: RefCell::new(Vec::new()),
+            tabs: RefCell::new(Vec::new()),
             visible: Cell::new(None),
             selected_index: Cell::new(0),
             owner: RefCell::new(None),
             on_select: RefCell::new(None),
-            on_close: RefCell::new(None),
-            on_new_tab: RefCell::new(None),
         });
         let weak = Rc::downgrade(&state);
-        state.inner.set_on_new_tab(Box::new(move || {
-            let state: Option<Rc<TabViewState>> = weak.upgrade();
-            if let Some(state) = state {
-                invoke(&state.on_new_tab, ());
-            }
-        }));
+        state
+            .inner
+            .set_on_user_select(Some(Rc::new(move |position: usize| {
+                let state: Option<Rc<TabViewState>> = weak.upgrade();
+                if let Some(state) = state {
+                    state.user_select(position);
+                }
+            })));
         Self { base, state }
     }
 }
@@ -95,20 +97,19 @@ impl TabViewState {
             .position(|item| item_key(item) == key)
     }
 
-    /// A chip click: show the tab, then report it to Core.
-    fn user_select(&self, key: usize) {
-        let Some(index) = self.index_of(key) else {
+    /// A user selection of the native tab at display `position`: show it, then report it to Core.
+    /// Native selections raised by this peer's own changes never get here (they are vetoed).
+    fn user_select(&self, position: usize) {
+        if self.rebuilding.get() {
+            return;
+        }
+        let key = self.displayed.borrow().get(position).copied();
+        let Some(index) = key.and_then(|key| self.index_of(key)) else {
             return;
         };
         self.selected_index.set(index);
         self.sync_selection();
         invoke(&self.on_select, index);
-    }
-
-    fn user_close(&self, key: usize) {
-        if let Some(index) = self.index_of(key) {
-            invoke(&self.on_close, index);
-        }
     }
 
     fn rebuild(self: &Rc<Self>) {
@@ -134,10 +135,10 @@ impl TabViewState {
         for i in (0..displayed_len).rev() {
             let key = self.displayed.borrow()[i];
             if !new_keys.contains(&key) {
-                let (chip, host) = self.chips.borrow_mut().remove(i);
+                let (item, host) = self.tabs.borrow_mut().remove(i);
                 self.displayed.borrow_mut().remove(i);
                 host.set_hosted_owner(None);
-                self.inner.remove_tab(&chip, &host);
+                self.inner.remove_tab(&item, &host);
                 if self.visible.get() == Some(key) {
                     self.visible.set(None);
                 }
@@ -149,35 +150,11 @@ impl TabViewState {
             }
             let key = *key;
             let item = entry.as_ui_element();
-            let on_select: Box<dyn Fn()> = {
-                let weak: Weak<TabViewState> = Rc::downgrade(self);
-                Box::new(move || {
-                    let state: Option<Rc<TabViewState>> = weak.upgrade();
-                    if let Some(state) = state {
-                        state.user_select(key);
-                    }
-                })
-            };
-            let on_close: Box<dyn Fn()> = {
-                let weak: Weak<TabViewState> = Rc::downgrade(self);
-                Box::new(move || {
-                    let state: Option<Rc<TabViewState>> = weak.upgrade();
-                    if let Some(state) = state {
-                        state.user_close(key);
-                    }
-                })
-            };
             let insert_at = target_index.min(self.displayed.borrow().len());
-            let (chip, host) = self.inner.insert_tab(
-                insert_at,
-                &item.header(),
-                item.closable(),
-                on_select,
-                on_close,
-            );
-            self.chips
+            let (native_item, host) = self.inner.insert_tab(insert_at, &item.header());
+            self.tabs
                 .borrow_mut()
-                .insert(insert_at, (chip, host.clone()));
+                .insert(insert_at, (native_item, host.clone()));
             self.displayed.borrow_mut().insert(insert_at, key);
             if let Some(content) = item.content() {
                 host.set_tree(content);
@@ -185,14 +162,14 @@ impl TabViewState {
             let owner = self.owner.borrow().as_ref().and_then(Weak::upgrade);
             host.set_hosted_owner(owner.as_ref());
         }
-        // Keyed reorder: move each kept chip (with its host) to its pushed position, so the strip
+        // Keyed reorder: move each kept tab (with its host) to its pushed position, so the native
         // order, `selected_index` and the visible host agree with Core's list.
         for (target_index, key) in new_keys.iter().enumerate() {
             let position = self.displayed.borrow().iter().position(|k| k == key);
             if let Some(position) = position.filter(|position| *position != target_index) {
-                let entry = self.chips.borrow_mut().remove(position);
+                let entry = self.tabs.borrow_mut().remove(position);
                 self.inner.move_tab(&entry.0, target_index);
-                self.chips.borrow_mut().insert(target_index, entry);
+                self.tabs.borrow_mut().insert(target_index, entry);
                 let moved = self.displayed.borrow_mut().remove(position);
                 self.displayed.borrow_mut().insert(target_index, moved);
             }
@@ -200,15 +177,15 @@ impl TabViewState {
         for (key, entry) in new_keys.iter().zip(items.iter()) {
             let position = self.displayed.borrow().iter().position(|k| k == key);
             if let Some(position) = position {
-                let item = entry.as_ui_element();
-                let chips = self.chips.borrow();
-                chips[position].0.set_title(&item.header());
-                chips[position].0.set_closable(item.closable());
+                let native_item = self.tabs.borrow()[position].0.clone();
+                self.inner
+                    .set_title(&native_item, &entry.as_ui_element().header());
             }
         }
     }
 
-    /// Highlights the selected chip and shows only its content host.
+    /// Selects the matching native tab (or none, for an out-of-range index) and shows only its
+    /// content host.
     fn sync_selection(&self) {
         if self.rebuilding.get() {
             return;
@@ -219,25 +196,22 @@ impl TabViewState {
             .get(self.selected_index.get())
             .map(item_key);
         let displayed = self.displayed.borrow().clone();
-        let chips = self.chips.borrow();
-        for (position, key) in displayed.iter().enumerate() {
-            chips[position].0.set_selected(Some(*key) == selected_key);
-        }
+        let selected_position =
+            selected_key.and_then(|key| displayed.iter().position(|k| *k == key));
+        self.inner.select(selected_position);
         if self.visible.get() == selected_key {
             return;
         }
+        let tabs = self.tabs.borrow().clone();
         if let Some(old) = self.visible.get() {
             if let Some(position) = displayed.iter().position(|k| *k == old) {
-                self.inner
-                    .set_tab_content_visible(&chips[position].1, false);
+                self.inner.set_tab_content_visible(&tabs[position].1, false);
             }
         }
         let mut visible = None;
-        if let Some(new) = selected_key {
-            if let Some(position) = displayed.iter().position(|k| *k == new) {
-                self.inner.set_tab_content_visible(&chips[position].1, true);
-                visible = Some(new);
-            }
+        if let Some(position) = selected_position {
+            self.inner.set_tab_content_visible(&tabs[position].1, true);
+            visible = selected_key;
         }
         self.visible.set(visible);
     }
@@ -252,8 +226,13 @@ impl NativePeer for AppKitTabViewPeer {
     fn handle(&self) -> &dyn Any {
         self.base.handle()
     }
-    fn measure(&self, available: Size) -> Size {
-        self.base.measure(available)
+    /// The native minimum: the tab row and bezel. The page area takes whatever is arranged.
+    fn measure(&self, _available: Size) -> Size {
+        let minimum = self.state.inner.minimum_size();
+        Size {
+            width: minimum.width as f32,
+            height: minimum.height as f32,
+        }
     }
     fn apply_background(&self, background: Option<&Brush>) -> bool {
         self.base.apply_background(background)
@@ -269,37 +248,40 @@ impl NativePeer for AppKitTabViewPeer {
     }
     fn dispose(&self) {
         *self.state.on_select.borrow_mut() = None;
-        *self.state.on_close.borrow_mut() = None;
-        *self.state.on_new_tab.borrow_mut() = None;
+        self.state.inner.dispose();
     }
 }
 
 #[cfg(all(feature = "native-peer-regression", target_os = "macos"))]
 impl AppKitTabViewPeer {
-    /// `(title, content host identity, host visible)` per chip, in the native strip's arranged
-    /// order. Only the `native_peer_runtime` regression reads it.
-    /// Every chip's laid-out width in native order. Only the `native_peer_runtime` regression
-    /// reads it.
-    pub(crate) fn regression_chip_widths(&self) -> Vec<f64> {
-        self.state.inner.native_chip_widths()
+    /// `(label, content host identity, host visible)` per native tab in display order, plus the
+    /// selected native position. Only the `native_peer_runtime` regression reads it.
+    pub(crate) fn regression_snapshot(&self) -> (Vec<(String, usize, bool)>, Option<usize>) {
+        let (labels, selected) = self.state.inner.native_state();
+        let tabs = self.state.tabs.borrow();
+        let rows = labels
+            .into_iter()
+            .zip(tabs.iter())
+            .map(|(label, (_, host))| (label, Retained::as_ptr(host) as usize, !host.isHidden()))
+            .collect();
+        (rows, selected)
     }
 
-    pub(crate) fn regression_snapshot(&self) -> Vec<(String, usize, bool)> {
-        let chips = self.state.chips.borrow();
-        let refs: Vec<&TabChipImpl> = chips.iter().map(|(chip, _)| chip).collect();
-        self.state
-            .inner
-            .native_chip_order(&refs)
-            .into_iter()
-            .map(|index| {
-                let (chip, host) = &chips[index];
-                (
-                    chip.title_button.native_button().title().to_string(),
-                    Retained::as_ptr(host) as usize,
-                    !host.isHidden(),
-                )
-            })
-            .collect()
+    /// `(content container frame, native content rect)` in the root view's coordinates.
+    pub(crate) fn regression_content_frames(
+        &self,
+    ) -> (objc2_foundation::NSRect, objc2_foundation::NSRect) {
+        self.state.inner.content_frame()
+    }
+
+    /// Whether the native tab view still has its delegate.
+    pub(crate) fn regression_has_delegate(&self) -> bool {
+        self.state.inner.has_delegate()
+    }
+
+    /// Selects a native tab as a user click would.
+    pub(crate) fn regression_user_select(&self, position: usize) {
+        self.state.inner.user_select_for_test(position);
     }
 }
 
@@ -310,7 +292,7 @@ impl TabViewPeer for AppKitTabViewPeer {
         *self.state.owner.borrow_mut() = owner.as_ref().map(Rc::downgrade);
         let hosts: Vec<Retained<TreeHost>> = self
             .state
-            .chips
+            .tabs
             .borrow()
             .iter()
             .map(|(_, host)| host.clone())
@@ -328,25 +310,12 @@ impl TabViewPeer for AppKitTabViewPeer {
     }
     fn set_tab_header(&self, index: usize, header: &str) {
         if let Some(position) = self.state.displayed_position(index) {
-            self.state.chips.borrow()[position].0.set_title(header);
-        }
-    }
-    fn set_tab_closable(&self, index: usize, closable: bool) {
-        if let Some(position) = self.state.displayed_position(index) {
-            self.state.chips.borrow()[position].0.set_closable(closable);
+            let native_item = self.state.tabs.borrow()[position].0.clone();
+            self.state.inner.set_title(&native_item, header);
         }
     }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         *self.state.on_select.borrow_mut() = callback.map(Rc::from);
-    }
-    fn set_on_close(&self, callback: Option<Box<dyn Fn(usize)>>) {
-        *self.state.on_close.borrow_mut() = callback.map(Rc::from);
-    }
-    fn set_on_new_tab(&self, callback: Option<Box<dyn Fn()>>) {
-        *self.state.on_new_tab.borrow_mut() = callback.map(|callback| {
-            let callback: Rc<dyn Fn(())> = Rc::new(move |()| callback());
-            callback
-        });
     }
     /// The AppKit content hosts have no hosted-content retirement yet (unchanged by #313).
     fn unmount_content(&self) {}

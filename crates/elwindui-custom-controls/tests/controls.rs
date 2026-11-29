@@ -3129,3 +3129,202 @@ fn keyboard_resize_uses_the_same_grid_engine_and_reports_input_kind() {
     );
     assert!(completed.borrow()[1].position.is_none());
 }
+
+/// Issue #334: presses the add button (center) through real pointer dispatch.
+fn click_center(root: &Rc<dyn UIElementExt>, target: &Rc<dyn UIElementExt>) {
+    let origin = absolute_offset(target);
+    let point = Point {
+        x: origin.x + target.arranged_width().unwrap_or(0.0) / 2.0,
+        y: origin.y + target.arranged_height().unwrap_or(0.0) / 2.0,
+    };
+    let dispatcher = elwindui_custom_controls::core::input::PointerDispatcher::new();
+    let focus = elwindui_custom_controls::core::focus::FocusTracker::new();
+    for (kind, timestamp) in [
+        (RawPointerEventKind::Pressed(MouseButton::Left), 0.0),
+        (RawPointerEventKind::Released(MouseButton::Left), 1.0),
+    ] {
+        dispatcher.handle(root, &focus, raw_pointer(kind, point, timestamp));
+    }
+}
+
+fn add_view(
+    count: usize,
+) -> (
+    Rc<CustomTabView>,
+    Rc<RefCell<usize>>,
+    Rc<RefCell<Vec<usize>>>,
+) {
+    let view = CustomTabView::new_view();
+    view.set_children((0..count).map(|_| CustomTabViewItem::new_item()).collect());
+    let adds = Rc::new(RefCell::new(0));
+    let sink = adds.clone();
+    view.set_on_add_request(Box::new(move || *sink.borrow_mut() += 1));
+    let selections = Rc::new(RefCell::new(Vec::new()));
+    let sink = selections.clone();
+    view.set_on_selected_index_change(Box::new(move |index| sink.borrow_mut().push(index)));
+    (view, adds, selections)
+}
+
+#[test]
+fn add_button_is_hidden_by_default_and_reserves_no_strip_width() {
+    let (view, _, _) = add_view(2);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let size = Size {
+        width: 600.0,
+        height: 120.0,
+    };
+    layout_root(&root, size);
+    assert!(!view.show_add_button());
+    assert!(view.add_button().is_none());
+    let hidden_widths: Vec<f32> = <CustomTabView as CustomTabViewExt>::children(&*view)
+        .iter()
+        .map(|item| item.arranged_width().unwrap_or(0.0))
+        .collect();
+
+    view.set_show_add_button(true);
+    layout_root(&root, size);
+    let button = view.add_button().expect("shown add button");
+    let last: Rc<dyn UIElementExt> =
+        <CustomTabView as CustomTabViewExt>::children(&*view)[1].clone();
+    // A generic header's arranged rect extends its 4 px outline feet past the logical edge, so
+    // the 4 px gap puts the button exactly at the last arranged header's end.
+    let last_end = absolute_offset(&last).x + last.arranged_width().unwrap() - 4.0;
+    let button_x = absolute_offset(&button).x;
+    assert_eq!(button.arranged_width(), Some(32.0));
+    assert!(
+        (button_x - (last_end + 4.0)).abs() < 0.5,
+        "the add button follows the last header: button {button_x} last end {last_end}"
+    );
+
+    view.set_show_add_button(false);
+    layout_root(&root, size);
+    assert!(view.add_button().is_none());
+    let widths: Vec<f32> = <CustomTabView as CustomTabViewExt>::children(&*view)
+        .iter()
+        .map(|item| item.arranged_width().unwrap_or(0.0))
+        .collect();
+    assert_eq!(
+        widths, hidden_widths,
+        "hiding the button gives its width back"
+    );
+}
+
+#[test]
+fn add_button_click_requests_once_without_changing_tabs_or_selection() {
+    for position in [TabStripPosition::Top, TabStripPosition::Bottom] {
+        let (view, adds, selections) = add_view(2);
+        view.set_tab_strip_position(position);
+        view.set_selected_index(1);
+        view.set_show_add_button(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        layout_root(
+            &root,
+            Size {
+                width: 600.0,
+                height: 120.0,
+            },
+        );
+        let button = view.add_button().expect("shown add button");
+        click_center(&root, &button);
+        assert_eq!(*adds.borrow(), 1, "{position:?}: one request per click");
+        assert_eq!(
+            view.children().len(),
+            2,
+            "{position:?}: the list is unchanged"
+        );
+        assert_eq!(
+            view.selected_index(),
+            1,
+            "{position:?}: the selection is unchanged"
+        );
+        assert!(selections.borrow().is_empty());
+    }
+}
+
+#[test]
+fn add_button_shows_with_no_tabs_and_in_a_narrow_strip() {
+    let (view, adds, _) = add_view(0);
+    view.set_show_add_button(true);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 300.0,
+            height: 120.0,
+        },
+    );
+    let button = view.add_button().expect("shown with no tabs");
+    click_center(&root, &button);
+    assert_eq!(*adds.borrow(), 1);
+    assert!(view.children().is_empty());
+
+    // Narrow: the button keeps its slot inside the strip and the tabs share the rest.
+    let (view, _, _) = add_view(6);
+    view.set_show_add_button(true);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let width = 240.0;
+    layout_root(
+        &root,
+        Size {
+            width,
+            height: 120.0,
+        },
+    );
+    let button = view.add_button().expect("shown");
+    let end = absolute_offset(&button).x + button.arranged_width().unwrap();
+    assert!(
+        end <= width + 0.5,
+        "the add button stays inside the strip: {end}"
+    );
+}
+
+#[test]
+fn add_button_keeps_a_lone_bottom_tab_strip_visible() {
+    let (view, _, _) = add_view(1);
+    view.set_tab_strip_position(TabStripPosition::Bottom);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let size = Size {
+        width: 400.0,
+        height: 120.0,
+    };
+    layout_root(&root, size);
+    assert!(view.add_button().is_none());
+    let item: Rc<dyn UIElementExt> =
+        <CustomTabView as CustomTabViewExt>::children(&*view)[0].clone();
+    assert_eq!(
+        item.arranged_height().unwrap_or(0.0),
+        0.0,
+        "a lone bottom tab hides its strip"
+    );
+
+    view.set_show_add_button(true);
+    layout_root(&root, size);
+    let button = view.add_button().expect("shown");
+    assert!(button.arranged_height().unwrap_or(0.0) > 0.0);
+    assert!(
+        item.arranged_height().unwrap_or(0.0) > 0.0,
+        "the strip is shown"
+    );
+}
+
+#[test]
+fn rejected_close_request_keeps_the_item() {
+    let (view, _, _) = add_view(2);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let sink = requests.clone();
+    // The application declines every request: it records it and changes nothing.
+    view.set_on_close_request(Box::new(move |index| sink.borrow_mut().push(index)));
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 600.0,
+            height: 120.0,
+        },
+    );
+    let second = <CustomTabView as CustomTabViewExt>::children(&*view)[1].clone();
+    let close = second.close_button();
+    click_center(&root, &close);
+    assert_eq!(*requests.borrow(), [1]);
+    assert_eq!(view.children().len(), 2);
+}

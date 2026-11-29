@@ -552,7 +552,6 @@ pub(crate) fn test_builtin_modules() -> Vec<Module> {
             #[two_way]
             selected_index: usize,
             on_select: fn(usize),
-            on_new_tab: fn(),
             "#,
         )),
         Item::Component(builtin_component(
@@ -567,8 +566,6 @@ pub(crate) fn test_builtin_modules() -> Vec<Module> {
             r#"
             header: String,
             content: std::rc::Rc<dyn UIElement>,
-            closable: Option<bool>,
-            on_close: fn(),
             "#,
         )),
     ];

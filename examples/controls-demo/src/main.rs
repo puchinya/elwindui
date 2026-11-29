@@ -406,8 +406,6 @@ struct ControlsDemoWindow {
         content: TabView {
             TabViewItem {
                 header: "TextBox"
-                closable: false
-                on_close: || {}
                 content: Grid {
                     rows: [elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Star(1.0)]
                     columns: [elwindui::core::layout::GridLength::Star(1.0)]
@@ -456,8 +454,6 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "PasswordBox"
-                closable: false
-                on_close: || {}
                 content: Grid {
                     rows: [elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Star(1.0)]
                     columns: [elwindui::core::layout::GridLength::Star(1.0)]
@@ -494,8 +490,6 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "ScrollView"
-                closable: false
-                on_close: || {}
                 content: VerticalLayout {
                     margin: 12.0
                     spacing: 6.0
@@ -526,8 +520,6 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "Button"
-                closable: false
-                on_close: || {}
                 content: Grid {
                     rows: [elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Star(1.0)]
                     columns: [elwindui::core::layout::GridLength::Star(1.0)]
@@ -594,8 +586,6 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "Selection"
-                closable: false
-                on_close: || {}
                 content: Grid {
                     rows: [elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Star(1.0)]
                     columns: [elwindui::core::layout::GridLength::Star(1.0)]
@@ -676,8 +666,6 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "Dropdown"
-                closable: false
-                on_close: || {}
                 content: VerticalLayout {
                     margin: 12.0
                     spacing: 6.0
@@ -703,8 +691,6 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "Slider"
-                closable: false
-                on_close: || {}
                 content: VerticalLayout {
                     margin: 12.0
                     spacing: 6.0
@@ -743,8 +729,6 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "Context Menu"
-                closable: false
-                on_close: || {}
                 content: Grid {
                     rows: [elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Star(1.0)]
                     columns: [elwindui::core::layout::GridLength::Star(1.0)]
@@ -912,16 +896,12 @@ struct ControlsDemoWindow {
             }
             TabViewItem {
                 header: "Popup Hosts"
-                closable: false
-                on_close: || {}
                 content: PopupHostsPanel {
                     margin: 12.0
                 }
             }
             TabViewItem {
                 header: "Regression (TextArea/Button)"
-                closable: false
-                on_close: || {}
                 content: Grid {
                     rows: [elwindui::core::layout::GridLength::Auto, elwindui::core::layout::GridLength::Star(1.0)]
                     columns: [elwindui::core::layout::GridLength::Star(1.0)]
@@ -945,7 +925,6 @@ struct ControlsDemoWindow {
                 }
             }
             selected_index <=> vm.selected_tab
-            on_new_tab: || {}
         }
     },
 }

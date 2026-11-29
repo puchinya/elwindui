@@ -16,14 +16,13 @@ use std::cell::OnceCell;
 /// The lazily realized [`TabViewPeer`] owns each tab's nested content host and shows only the
 /// selected one. Every list change pushes the full ordered list, then the stored selection. A
 /// user selection is shown by the peer, then reported here: an echo of the stored index is
-/// dropped, a new index is stored and notified once. A close request runs the tab's own
-/// `on_close`, or else this TabView's `on_close(index)`.
+/// dropped, a new index is stored and notified once. Native TabView offers no add/close
+/// affordance (Issue #334); `CustomTabView` owns those requests.
 #[elwindui_macros::component(inherits crate::ui::NativeControl, sealed)]
 #[content(children)]
 #[prop(children: Vec<std::rc::Rc<dyn crate::ui::TabViewItemExt>>)]
 #[prop(two_way, selected_index: usize)]
 #[prop(on_select: fn(usize))]
-#[prop(on_new_tab: fn())]
 pub struct TabView {
     children: ChildList<dyn TabViewItemExt>,
     selected_index: Cell<usize>,
@@ -39,8 +38,6 @@ pub struct TabView {
     /// Holding the `Rc`s also keeps them alive until then.
     pending_release: RefCell<Vec<Rc<dyn TabViewItemExt>>>,
     on_select: RefCell<Option<Rc<dyn Fn(usize)>>>,
-    on_close: RefCell<Option<Rc<dyn Fn(usize)>>>,
-    on_new_tab: RefCell<Option<Rc<dyn Fn()>>>,
     peer: OnceCell<Rc<dyn TabViewPeer>>,
 }
 
@@ -65,14 +62,6 @@ impl TabView {
             self.as_ui_element(),
             |this: &TabView, index: usize| this.on_native_select(index),
         )));
-        peer.set_on_close(Some(weak_native_callback(
-            self.as_ui_element(),
-            |this: &TabView, index: usize| this.on_native_close(index),
-        )));
-        let on_new_tab = weak_native_callback(self.as_ui_element(), |this: &TabView, (): ()| {
-            this.on_native_new_tab()
-        });
-        peer.set_on_new_tab(Some(Box::new(move || on_new_tab(()))));
     }
 
     fn children(&self) -> &dyn ListExt<dyn TabViewItemExt> {
@@ -88,8 +77,6 @@ impl TabView {
             push_depth: Cell::new(0),
             pending_release: RefCell::new(Vec::new()),
             on_select: RefCell::new(None),
-            on_close: RefCell::new(None),
-            on_new_tab: RefCell::new(None),
             peer: OnceCell::new(),
         }
     }
@@ -142,18 +129,6 @@ impl TabView {
     #[inherent]
     pub fn set_on_selected_index_change(&self, callback: Box<dyn Fn(usize)>) {
         self.set_on_select(callback);
-    }
-
-    /// The fallback close handler, used for a tab without its own `on_close`.
-    #[inherent]
-    pub fn set_on_close(&self, callback: Box<dyn Fn(usize)>) {
-        *self.on_close.borrow_mut() = Some(Rc::from(callback));
-    }
-
-    /// The new-tab request handler (the native "+" affordance).
-    #[inherent]
-    pub fn set_on_new_tab(&self, callback: Box<dyn Fn()>) {
-        *self.on_new_tab.borrow_mut() = Some(Rc::from(callback));
     }
 
     /// Replaces every tab at once. Panics if `children` holds the same item twice (`ui_spec.md`).
@@ -261,7 +236,7 @@ impl TabView {
         );
     }
 
-    /// Forwards header/closable changes of a displayed item to the peer.
+    /// Forwards header changes of a displayed item to the peer.
     fn attach_item(&self, item: &Rc<dyn TabViewItemExt>) {
         let Some(owner) = self.as_ui_element().visual_collection.owner_rc() else {
             return;
@@ -288,7 +263,6 @@ impl TabView {
         };
         let item = children[index].as_ui_element();
         peer.set_tab_header(index, &item.header());
-        peer.set_tab_closable(index, item.closable());
     }
 
     /// Applies the selection policy after a list change, pushes the list and the selection, and
@@ -345,22 +319,6 @@ impl TabView {
         }
         self.selected_index.set(index);
         self.report_selection();
-    }
-
-    fn on_native_close(&self, index: usize) {
-        let item = self.children.to_vec().get(index).cloned();
-        let own = item.and_then(|item| item.as_ui_element().close_handler());
-        match own {
-            Some(handler) => handler(),
-            None => notify_change(&self.on_close, index),
-        }
-    }
-
-    fn on_native_new_tab(&self) {
-        let callback = self.on_new_tab.borrow().clone();
-        if let Some(callback) = callback {
-            callback();
-        }
     }
 }
 

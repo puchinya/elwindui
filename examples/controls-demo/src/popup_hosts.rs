@@ -4,8 +4,8 @@
 //! - Two side-by-side ScrollViews (each content lives in its own nested host) and a target in the
 //!   tab's own host, each with a small traced context popup, so a single secondary click can be
 //!   checked to move the popup from one host to another.
-//! - A TabView whose closable tabs each carry a popup target, so removing a tab with an open popup
-//!   can be checked to close that popup and unmount that tab's content exactly once.
+//! - A TabView whose tabs each carry a popup target, so removing a tab (with the button) while its
+//!   popup is open can be checked to close that popup and unmount that tab's content exactly once.
 //! - A ScrollView whose content a button replaces A -> B -> C -> ..., so the previous content
 //!   (and its open popup) can be checked to retire before the next is attached.
 //!
@@ -129,21 +129,12 @@ fn tab_removal_section() -> Vec<Rc<dyn UIElementExt>> {
     for name in ["L1", "L2", "L3", "L4", "L5", "L6"] {
         let item = elwindui::ui::TabViewItem::new();
         item.set_header(&format!("Tab {name}"));
-        item.set_closable(true);
         item.set_content(traced_content(
             name.to_owned(),
             vec![popup_target(&format!("【Tab {name} target】"), name)],
         ));
         tab_view.add(item as Rc<dyn TabViewItemExt>);
     }
-    let weak: Weak<elwindui::ui::TabView> = Rc::downgrade(&tab_view);
-    tab_view.set_on_close(Box::new(move |index| {
-        let tab_view: Option<Rc<elwindui::ui::TabView>> = weak.upgrade();
-        if let Some(tab_view) = tab_view {
-            trace("tab_close_request", &index.to_string());
-            tab_view.remove_at(index);
-        }
-    }));
     let remove_first = elwindui::ui::Button::new();
     remove_first.set_text("Remove first tab");
     let weak: Weak<elwindui::ui::TabView> = Rc::downgrade(&tab_view);
@@ -156,10 +147,25 @@ fn tab_removal_section() -> Vec<Rc<dyn UIElementExt>> {
             }
         }
     }));
+    // Native tabs have no close button (Issue #334): this removes the selected tab instead.
+    let remove_selected = elwindui::ui::Button::new();
+    remove_selected.set_text("Remove selected tab");
+    let weak: Weak<elwindui::ui::TabView> = Rc::downgrade(&tab_view);
+    remove_selected.set_on_click(Box::new(move || {
+        let tab_view: Option<Rc<elwindui::ui::TabView>> = weak.upgrade();
+        if let Some(tab_view) = tab_view {
+            let index = tab_view.selected_index();
+            if index < tab_view.len() {
+                trace("tab_remove_selected", &index.to_string());
+                tab_view.remove_at(index);
+            }
+        }
+    }));
     vec![
-        text("6. Tab removal (close a tab or press the button while its popup is open):")
+        text("6. Tab removal (press a button while a tab's popup is open):")
             as Rc<dyn UIElementExt>,
         remove_first as Rc<dyn UIElementExt>,
+        remove_selected as Rc<dyn UIElementExt>,
         tab_view as Rc<dyn UIElementExt>,
     ]
 }

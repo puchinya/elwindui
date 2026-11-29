@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 elwindui = { path = "../../crates/elwindui", features = ["backend-appkit", "backend-winui3"] }
+elwindui-custom-controls = { path = "../../crates/elwindui-custom-controls" }
 
 [lints]
 workspace = true

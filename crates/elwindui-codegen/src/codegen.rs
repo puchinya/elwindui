@@ -7741,7 +7741,7 @@ fn generate_view(
                 let props_macro_path =
                     dynamic_content_props_macro_path(&parent.type_path, parent_info);
                 quote! {
-                    #props_macro_path!(@content_slot_type #item_ext)
+                    #props_macro_path!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>)
                 }
             }
             Some(EffectiveContentShape::Scalar) => unreachable!(),
@@ -8895,6 +8895,28 @@ fn generate_view(
                     flags.insert(0, quote! { owned });
                     Some(quote! { #[prop(#(#flags,)* #name: #ty)] })
                 })
+                // Event schema fields (`on_*`/`#[routed]`, Issue #334) have no generated storage
+                // or setter: the component implements `set_on_x(Box<dyn Fn(..)>)` itself, exactly
+                // like a builtin's `#[prop(on_select: fn(usize))]`. Exporting their `fn(..)`
+                // declaration (never `owned`) is what lets a `view!` caller in any crate wire
+                // `on_x: |..| ..` to that setter through the class macro's `@set` arm.
+                .chain(
+                    source_component
+                        .fields
+                        .iter()
+                        .filter(|field| crate::attr_frontend::is_event_schema_field(field))
+                        .map(|field| {
+                            let name = format_ident!("{}", field.name);
+                            let ty: syn::Type = syn::parse_str(&field.ty)
+                                .expect("component event field type must parse");
+                            let routed = field
+                                .attrs
+                                .iter()
+                                .any(|attr| matches!(attr, Attr::Routed))
+                                .then(|| quote! { routed, });
+                            quote! { #[prop(#routed #name: #ty)] }
+                        }),
+                )
                 .collect()
         } else {
             Vec::new()
@@ -10894,8 +10916,8 @@ pub(crate) fn lower_template_body(
             );
             let slot = dynamic_slot_ident(&node.binding);
             statements.extend(quote! {
-                let #slot: #props_macro!(@content_slot_type #item_ext) =
-                    <#props_macro!(@content_slot_type #item_ext) as ::std::default::Default>::default();
+                let #slot: #props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) =
+                    <#props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) as ::std::default::Default>::default();
             });
             continue;
         };
@@ -10913,7 +10935,7 @@ pub(crate) fn lower_template_body(
         let slot_type = if shape == EffectiveContentShape::Collection {
             quote! { elwindui::core::ui::DynamicChildSlot<#item_ext> }
         } else {
-            quote! { #props_macro!(@content_slot_type #item_ext) }
+            quote! { #props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) }
         };
         statements.extend(quote! {
             let #slot: #slot_type = <#slot_type as ::std::default::Default>::default();
@@ -12101,7 +12123,7 @@ fn emit_renderer_local_dynamic_slot_declarations(
                 quote! { elwindui::core::ui::DynamicChildSlot<#item_ext> }
             }
             Some(EffectiveContentShape::External) | None => {
-                quote! { #props_macro!(@content_slot_type #item_ext) }
+                quote! { #props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) }
             }
             Some(EffectiveContentShape::Scalar) => continue,
         };
@@ -22971,7 +22993,6 @@ struct NotepadWindow {
                     }
                 }
                 selected_index <=> vm.active_tab
-                on_new_tab: vm.new_tab
             }
         }
     },
@@ -23086,7 +23107,6 @@ struct NotepadWindow {
                         }
                     }
                     selected_index <=> vm.active_tab
-                    on_new_tab: vm.new_tab
                 }
             },
         }
@@ -23134,8 +23154,6 @@ struct NotepadWindow {
         let window_str = window_code.to_string();
         assert!(window_str.contains("DynamicChildSlot"));
         assert!(window_str.contains("replace_rc_items"));
-        assert!(window_str.contains("set_on_new_tab"));
-        assert!(window_str.contains("new_tab"));
         assert!(window_str.contains("__refresh_dynamic_regions"));
         assert!(window_str.contains("DynamicChild :: with_children"));
         assert!(window_str.contains("__dynamic_item_subscriptions"));
@@ -23145,16 +23163,16 @@ struct NotepadWindow {
     }
 
     /// Regression test for a `for`-loop item template element's `on_*` attribute being silently
-    /// dropped — `elwindui-backend-appkit`'s `native_ui::TabView`'s per-item `on_close` closure
-    /// found `TabViewItem::on_close` always `None` at runtime because nothing ever called
-    /// `set_on_close` on it: `emit_construction`/`build_component_setters` skip `on_*`-named
-    /// fields outright (`emit_wiring` is supposed to handle them), but `emit_for_renderer` never
-    /// called `emit_wiring` for elements inside a `for` body at all. Mirrors real
-    /// `examples/notepad`'s own shape as closely as possible: a zero-arg `close_active_tab`
-    /// bare-method-reference (not an explicit closure), set on a `for`-loop item element,
-    /// referencing the enclosing component's own injected `vm`.
+    /// dropped — originally a native `TabViewItem.on_close` that was always `None` at runtime
+    /// because nothing ever called its setter: `emit_construction`/`build_component_setters` skip
+    /// `on_*`-named fields outright (`emit_wiring` is supposed to handle them), but
+    /// `emit_for_renderer` never called `emit_wiring` for elements inside a `for` body at all.
+    /// Native tabs have no close event any more (Issue #334), so a `for`-loop `MenuItem.on_select`
+    /// now carries the same shape: a zero-arg `close_active_tab` bare-method-reference (not an
+    /// explicit closure), set on a `for`-loop item element, referencing the enclosing component's
+    /// own injected `vm`.
     #[test]
-    fn generates_on_close_wiring_for_a_for_loop_item_template_element() {
+    fn generates_on_select_wiring_for_a_for_loop_item_template_element() {
         let viewmodel_src = r#"
         mod document_mod {
             struct Document {
@@ -23194,17 +23212,21 @@ struct NotepadWindow {
             body: view! {
                 title: t!("notepad-window-title")
 
-                TabView {
-                    for doc in vm.documents {
-                        TabViewItem {
-                            header: doc.file_name
-                            closable: true
-                            on_close: vm.close_active_tab
-                            TextBlock { text: doc.file_name }
+                menu_bar: MenuBar {
+                    MenuBarItem {
+                        text: "Documents"
+                        Menu {
+                            for doc in vm.documents {
+                                MenuItem {
+                                    text: doc.file_name
+                                    on_select: vm.close_active_tab
+                                }
+                            }
                         }
                     }
-                    selected_index <=> vm.active_tab
                 }
+
+                content: TextBlock { text: "Documents" }
             },
         }
         "#;
@@ -23225,10 +23247,10 @@ struct NotepadWindow {
         assert_eq!(crate::validate::validate(&all_modules), Ok(()));
 
         let window_code = generate_module(&window_module, &table);
-        assert_valid_rust("for_loop_on_close_window", &window_code);
+        assert_valid_rust("for_loop_on_select_window", &window_code);
         let window_str = window_code.to_string();
         assert!(
-            window_str.contains("set_on_close"),
+            window_str.contains("set_on_select"),
             "window_str: {window_str}"
         );
         assert!(
@@ -23467,7 +23489,6 @@ struct NotepadWindow {
                         }
                     }
                     selected_index <=> vm.active_tab
-                    on_new_tab: vm.new_tab
                 }
             },
         }

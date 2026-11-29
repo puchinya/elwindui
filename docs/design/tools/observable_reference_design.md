@@ -134,8 +134,10 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   rebind (`__rebind___bind_<name>(true)`, at subscribe time) sets them.
 - The binding slot is rebound at the start of `__refresh_dynamic_regions` (every subject change
   refreshes its region). `BindingValue` autoref binds an `Rc` payload by identity and observes it;
-  a plain payload always counts as changed. `OwnerSlot::begin_rebind` makes the resync → refresh →
-  rebind re-entry a no-op.
+  a plain payload has no identity. A rebind requested while a pass is running (its own resync
+  refreshing the region) is recorded by `OwnerSlot::begin_rebind` and the pass repeats; on a
+  repeated pass a plain payload counts as changed only on a transition to or from an owner, so the
+  pass terminates while a real subject change is still applied.
 - Identity is structural: the arm stays while the variant stays. Before planning,
   `isolate_binding_receivers` replaces every element receiving a binding as a fixed
   `#[bindable]`/`#[param]` input — at any depth of the arm — with a single-arm region on the same

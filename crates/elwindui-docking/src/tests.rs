@@ -7038,3 +7038,72 @@ fn active_single_bottom_group_keeps_its_strip_collapsed_and_frame_full_height() 
     assert_eq!(frame.visibility(), Visibility::Visible);
     assert_eq!(frame.arranged_height(), view.arranged_height());
 }
+
+/// Issue #350 (DNP-06 on Windows): floating the selected tab out of a group by a tab drag must
+/// leave the group's view selecting a tab that still exists. The drag temporarily shows the
+/// neighbour and restores the old index when the drag ends; once the group has been rebuilt
+/// without the dragged tab, that index must not survive out of range (an out-of-range
+/// CustomTabView selection shows no page at all).
+#[test]
+fn floating_the_selected_tab_by_drag_keeps_a_valid_group_selection() {
+    let docking = mounted_default_docking();
+    let hosts = Rc::new(RefCell::new(Vec::new()));
+    let log = FakeHostLog::new();
+    docking.install_floating_host_factory_for_test(fake_factory(hosts, log));
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    root.set_coordinate_host(Some(Rc::new(OffsetCoordinateHost {
+        screen_origin: Point { x: 0.0, y: 0.0 },
+    })));
+    let size = Size {
+        width: 720.0,
+        height: 420.0,
+    };
+    layout_root(&root, size);
+    let views = find_all::<CustomTabView>(docking.as_ref());
+    let documents = views
+        .iter()
+        .filter_map(|view| view.as_any().downcast_ref::<CustomTabView>())
+        .find(|view| view.children().len() == 2)
+        .expect("the documents group view");
+    assert!(documents.select_index(1), "select Second");
+    layout_root(&root, size);
+    let second_tab: Rc<dyn UIElementExt> = find_all::<CustomTabViewItem>(docking.as_ref())
+        .into_iter()
+        .nth(1)
+        .expect("Second's tab");
+    let bounds = SurfaceRegistry::bounds_in_host_root(&second_tab).unwrap();
+    let start = Point {
+        x: bounds.x + bounds.width * 0.5,
+        y: bounds.y + bounds.height * 0.5,
+    };
+    let original = docking.layout();
+    let realization = docking.realization_for_test().unwrap();
+    realization
+        .borrow_mut()
+        .begin_drag(&original, item("second"), start)
+        .expect("source geometry should be available");
+    docking.handle_tab_drag_completed(
+        SnapshotGroupKey::Authored(group("documents")),
+        TabDragCompletedEventArgs {
+            index: 1,
+            position: Point {
+                x: 1000.0,
+                y: 700.0,
+            },
+            screen_position: Some(Point {
+                x: 1000.0,
+                y: 700.0,
+            }),
+            canceled: false,
+        },
+    );
+    layout_root(&root, size);
+
+    assert_eq!(docking.layout().snapshot().floating_roots.len(), 1);
+    assert_eq!(documents.children().len(), 1, "only First is left");
+    assert_eq!(
+        documents.selected_index(),
+        0,
+        "the group selects First, the tab that is left"
+    );
+}

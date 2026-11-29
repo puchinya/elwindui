@@ -8,6 +8,8 @@
 //!   popup is open can be checked to close that popup and unmount that tab's content exactly once.
 //! - A ScrollView whose content a button replaces A -> B -> C -> ..., so the previous content
 //!   (and its open popup) can be checked to retire before the next is attached.
+//! - A native button half clipped by a `clip_to_bounds` container (Issue #350,
+//!   `tests/e2e/tabview-native-custom.md` CL-01): only its visible half may take clicks.
 //!
 //! Every popup build/unmount and content unmount is reported through [`crate::rich_popup::trace`].
 
@@ -212,12 +214,43 @@ fn content_replacement_section() -> Vec<Rc<dyn UIElementExt>> {
     ]
 }
 
-/// Fills `layout` (the tab's `PopupHostsPanel`) with the three fixture sections.
+/// A 40 px native button in a 20 px `clip_to_bounds` container, above a click counter: a click in
+/// the visible top half counts, a click 30 px below the button's top (its clipped half, over the
+/// counter line) must not reach the button.
+fn clip_probe_section() -> Vec<Rc<dyn UIElementExt>> {
+    let counter = text("Clip probe clicks: 0");
+    let clicks = Rc::new(Cell::new(0u32));
+    let button = elwindui::ui::Button::new();
+    button.set_text("Clip probe button");
+    button.set_width(220.0);
+    button.set_height(40.0);
+    let weak_counter: Weak<elwindui::core::ui::TextBlock> = Rc::downgrade(&counter);
+    button.set_on_click(Box::new(move || {
+        clicks.set(clicks.get() + 1);
+        trace("clip_probe_click", &clicks.get().to_string());
+        let counter: Option<Rc<elwindui::core::ui::TextBlock>> = weak_counter.upgrade();
+        if let Some(counter) = counter {
+            counter.set_text(&format!("Clip probe clicks: {}", clicks.get()));
+        }
+    }));
+    let clipper = vertical(vec![button as Rc<dyn UIElementExt>]);
+    clipper.set_width(240.0);
+    clipper.set_height(20.0);
+    clipper.set_clip_to_bounds(Some(true));
+    vec![
+        text("8. Clip probe (the button below shows only its top 20 px):") as Rc<dyn UIElementExt>,
+        clipper as Rc<dyn UIElementExt>,
+        counter as Rc<dyn UIElementExt>,
+    ]
+}
+
+/// Fills `layout` (the tab's `PopupHostsPanel`) with the fixture sections.
 pub(crate) fn populate(layout: &dyn LayoutExt) {
     for child in cross_host_section()
         .into_iter()
         .chain(tab_removal_section())
         .chain(content_replacement_section())
+        .chain(clip_probe_section())
     {
         layout.children().add(child);
     }

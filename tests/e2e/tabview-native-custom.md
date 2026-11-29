@@ -16,6 +16,7 @@ close accelerator. Add and close are CustomTabView requests that the host decide
 |---|---|
 | `examples/controls-demo`, main window `TabView` (one tab per area) | TV-01..TV-05 |
 | `examples/controls-demo`, popup-host section "6. Tab removal" (tabs `Tab L1`..`Tab L6`, `Remove first tab`, `Remove selected tab`) | TV-06 |
+| `examples/controls-demo`, popup-host section "8. Clip probe" | CL-01 |
 | `examples/custom-controls-demo`, `CustomTabView` (Overview / Inspector / Activity, add button, status line) | CT-01..CT-04 |
 | `examples/notepad`, documents in a `CustomTabView` | NP-01..NP-03 |
 | `examples/docking-demo`, dock groups rendered by `CustomTabView` | CT-03, DK-01 |
@@ -35,15 +36,17 @@ evidence. A driver `success: true` alone is never PASS.
 - **TV-01 no add/close affordance.** Capture the main window. PASS: the tab strip shows no `+`
   button and no per-tab close (`×`) button, on the selected tab, on a non-selected tab and while
   hovering a tab. UIA `search` under the TabView finds no add or close button.
-- **TV-02 selection by real input and UIA.** Click a non-selected tab header (real input), then
-  select another tab through UIA. PASS: each time the page content changes to the chosen tab, the
-  previously selected page's elements are no longer in the UIA tree, and the newly selected page's
-  elements are (#332).
+- **TV-02 selection by real input.** Click a non-selected tab header (real input), then another.
+  PASS: each time the page content changes to the chosen tab, the previously selected page's
+  elements are no longer in the UIA tree, and the newly selected page's elements are (#332). Tab
+  headers themselves are not exposed to UIA (tab semantics are outside the current accessibility
+  slice, `docs/specs/accessibility_spec.md`), so selection is by real input only.
 - **TV-03 `Ctrl+F4` does nothing.** With a tab selected and keyboard focus inside the TabView,
   `send-keys --via send-input` `Ctrl+F4`. PASS: the tab count and selected tab are unchanged and the
   window stays open. No `Ctrl+F4` accelerator tooltip is shown over the tab content (#304), also
   after opening and closing a context menu on the tab content.
-- **TV-04 middle click does nothing.** `point-click --button middle` on a non-selected and on the
+- **TV-04 middle click does nothing** (needs middle-button input in the Windows driver, owned by
+  [#353](https://github.com/puchinya/elwindui/issues/353)). `point-click --button middle` on a non-selected and on the
   selected tab header. PASS: tab count and order unchanged.
 - **TV-05 drag does nothing.** Drag a tab header horizontally past its neighbour and release, then
   drag one vertically out of the strip. PASS: tab order unchanged, no new window, no drag visual
@@ -55,6 +58,15 @@ evidence. A driver `success: true` alone is never PASS.
   `Remove first tab`. PASS: after each press the tab count drops by one, exactly one tab is
   selected, its page content is shown and is the only page in the UIA tree, and an open popup on a
   removed tab is dismissed (no orphaned popup on screen).
+
+### Clip (controls-demo popup-host section 8)
+
+- **CL-01 a partly clipped native control takes input only where visible.** On the `Popup Hosts`
+  tab, section 8 shows the top 20 px of the 40 px `Clip probe button` above the line
+  `Clip probe clicks: N`. Real-click the button 10 px below its top edge, then 30 px below its top
+  edge (over the counter line, inside the button's clipped half). PASS: the first click shows
+  `Clip probe clicks: 1`, the second leaves it at 1, and nothing of the button paints below the
+  20 px line.
 
 ### CustomTabView (custom-controls-demo)
 

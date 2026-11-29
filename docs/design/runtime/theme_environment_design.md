@@ -171,15 +171,15 @@ A subscription (Issue #138) owns its registration (current cell and guard) and i
 
 Cost: subscribing is O(depth) hook registrations. A topology change (a first override or a clear) runs the hooks registered on that one context for that key, each an O(depth) resolution. An in-place value change costs exactly what it did before.
 
-### Alternative: per-context effective-slot relays (approved design; not implemented)
+### Alternative: per-context effective-slot relays (superseded; not implemented)
 
-The design approved on Issue #138 described a per-context, per-key **effective slot**: a slot relays the context's own cell or its parent's slot, descendant slots chain to parent slots, and subscribers attach to their context's slot. The implementation uses the per-subscription hooks above instead. The two differ as follows:
+The design first approved on Issue #138 described a per-context, per-key **effective slot**: a slot relays the context's own cell or its parent's slot, descendant slots chain to parent slots, and subscribers attach to their context's slot. The implementation uses the per-subscription hooks above instead. The two differ as follows:
 
 - **Ownership:** relays would be shared objects owned by contexts, lazily created per (context, key) and kept alive by their subscribers and child slots. Hooks are owned by each subscription, and contexts hold only removable references.
 - **Complexity:** a relay chain is O(depth) once per (context, key) and O(1) per extra subscriber. Hooks are O(depth) per subscriber. A topology change is proportional to the affected relays or hooks in either model.
 - **Stale delivery:** both models need the same liveness and current-cell guard on the relay or listener. The guard, not the topology structure, is what rules out stale notifications.
 
-The hook model was chosen because it adds no new long-lived objects to contexts and keeps release purely subscription-driven. If subscriber counts on deep chains become a measured cost, the relay model can replace the hooks without changing the public API or the delivery semantics.
+The repository owner approved the hook model in place of the relay design on 2026-11-29 (Issue #138). It was chosen because it adds no new long-lived objects to contexts and keeps release purely subscription-driven. If subscriber counts on deep chains become a measured cost, the relay model can replace the hooks without changing the public API or the delivery semantics.
 
 ### Test strategy
 

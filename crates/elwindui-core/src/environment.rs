@@ -281,9 +281,11 @@ impl EnvironmentContext {
                     let Some(registration) = registration else {
                         return;
                     };
-                    let current = registration.borrow().as_ref().is_some_and(|current| {
-                        Weak::ptr_eq(&Rc::downgrade(&current.cell), &weak_cell)
-                    });
+                    let current = registration.borrow().as_ref().is_some_and(
+                        |current: &Registration<K::Value>| {
+                            Weak::ptr_eq(&Rc::downgrade(&current.cell), &weak_cell)
+                        },
+                    );
                     if current {
                         listener();
                     }

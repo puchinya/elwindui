@@ -310,7 +310,10 @@ impl FocusHost for AppKitFocusHost {
         let Some(view) = self.0.load() else {
             return false;
         };
-        if !target.is_tab_stop() {
+        // Refuse before touching the first responder, as WinUI3's host does: a collapsed target
+        // (or one under a collapsed ancestor) cannot take focus, and a refused request must leave
+        // the current Core and native focus untouched (#350).
+        if !elwindui_core::focus::FocusTracker::can_focus(target) {
             return false;
         }
         if let Some(window) = view.window() {

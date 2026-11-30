@@ -977,6 +977,42 @@ mod keyboard_tests {
         assert_eq!(typed.get(), 1);
     }
 
+    /// #350 R9: `UIElementExt::focus` on a target under a collapsed ancestor is refused before any
+    /// backend `FocusHost` runs, so a host never moves native focus for a request Core rejects.
+    #[test]
+    fn focus_request_to_a_collapsed_target_never_reaches_the_host() {
+        use crate::layout::Visibility;
+        use crate::ui::FocusHost;
+
+        struct SpyHost(std::cell::RefCell<Vec<u64>>);
+        impl FocusHost for SpyHost {
+            fn request_focus(&self, target: &Rc<dyn UIElementExt>) -> bool {
+                self.0.borrow_mut().push(target.render_group_id());
+                true
+            }
+            fn clear_focus_in_subtree(&self, _subtree: &Rc<dyn UIElementExt>) -> bool {
+                false
+            }
+        }
+
+        let root = VerticalLayout::new();
+        let page = VerticalLayout::new();
+        let target = tab_stop();
+        page.children().add(target.clone());
+        root.children().add(page.clone());
+        let spy = Rc::new(SpyHost(std::cell::RefCell::new(Vec::new())));
+        root.set_focus_host(Some(spy.clone()));
+        let target_id = (target.clone() as Rc<dyn UIElementExt>).render_group_id();
+
+        page.as_ui_element().set_visibility(Visibility::Collapsed);
+        assert!(!target.focus(), "a collapsed target is refused");
+        assert!(spy.0.borrow().is_empty(), "and the host is never asked");
+
+        page.as_ui_element().set_visibility(Visibility::Visible);
+        assert!(target.focus());
+        assert_eq!(*spy.0.borrow(), vec![target_id]);
+    }
+
     #[test]
     fn key_down_bubbles_to_focused_element_and_ancestors() {
         let root = VerticalLayout::new();

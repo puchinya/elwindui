@@ -80,3 +80,7 @@ The Window-lifetime case is [`window-lifetime.md`](window-lifetime.md). It uses
 `examples/custom-controls-demo` for the generated caller-drop shape and reuses the real-input
 mechanics from [`self-drawn-pointer-input.md`](self-drawn-pointer-input.md) rather than defining a
 second click/drag protocol. AppKit execution is required for Issue [#259](https://github.com/puchinya/elwindui/issues/259).
+
+Native TabView (page switching only) and CustomTabView add/close requests are covered by
+[`tabview-native-custom.md`](tabview-native-custom.md); WinUI3 execution is owned by Issue
+[#350](https://github.com/puchinya/elwindui/issues/350).

@@ -1,4 +1,5 @@
 use super::core::base::{Rect, Size};
+use super::core::layout::Visibility;
 use super::core::reactive::Subscription;
 use super::core::ui::{ContentControlExt, ControlExt, UIElementExt};
 use super::{CustomTabViewItem, weak_self_from_visual_owner};
@@ -28,14 +29,20 @@ impl Drop for ReconcilingGuard<'_> {
 // state type in generated methods and does not expose it through the crate.
 pub struct ContentEntry {
     item: std::rc::Weak<CustomTabViewItem>,
+    /// The private page wrapper this entry's content is hosted in. The presenter collapses the
+    /// wrapper of an unselected page, never the content itself, whose visibility stays owned by
+    /// the application (WinUI's ContentPresenter plays the same role in a TabView).
+    host: Rc<CustomTabPageHost>,
     content: Option<Rc<dyn UIElementExt>>,
     // Retained solely to keep the item-content subscription alive for this entry.
     #[allow(dead_code)]
     subscription: Subscription,
 }
 
-/// Private presenter that keeps every tab page content visually attached while arranging only the
-/// selected page into the available content rectangle.
+/// Private presenter that keeps every tab page content attached to the visual tree while showing
+/// only the selected page: each page is hosted in a private wrapper and every unselected wrapper
+/// is `Visibility::Collapsed`, so a hidden page keeps its state and native controls but is
+/// excluded from layout, rendering, hit testing, focus and accessibility (#350).
 #[elwindui::component(inherits Control)]
 pub(crate) struct CustomTabContentPresenter {
     #[prop(default = Vec::new())]
@@ -106,9 +113,9 @@ impl CustomTabContentPresenter {
         let state = self.state();
         let old_entries = std::mem::take(&mut *state.borrow_mut());
         for entry in old_entries {
-            if let Some(old) = entry.content {
-                self.as_ui_element().visual_collection.remove(&old);
-            }
+            entry.host.set_page(None);
+            let host: Rc<dyn UIElementExt> = entry.host;
+            self.as_ui_element().visual_collection.remove(&host);
         }
         let mut entries = Vec::with_capacity(items.len());
         for item in &items {
@@ -117,18 +124,15 @@ impl CustomTabContentPresenter {
             // logical item parent while switching the content from direct to presenter display.
             item.__prepare_template_presentation();
             let content = item.__content_opt();
+            let host = page_host();
             if let Some(content) = content.as_ref() {
-                if let Some(parent) = content.visual_parent() {
-                    let owner = self.as_ui_element().visual_collection.owner_rc();
-                    assert!(
-                        owner
-                            .as_ref()
-                            .is_some_and(|owner| Rc::ptr_eq(&parent, owner)),
-                        "CustomTabContentPresenter cannot steal content owned by another visual parent"
-                    );
-                }
-                self.as_ui_element().visual_collection.add(content.clone());
+                assert!(
+                    content.visual_parent().is_none(),
+                    "CustomTabContentPresenter cannot steal content owned by another visual parent"
+                );
             }
+            host.set_page(content.clone());
+            self.as_ui_element().visual_collection.add(host.clone());
             let weak_presenter: std::rc::Weak<CustomTabContentPresenter> = self.weak_self();
             let weak_item: std::rc::Weak<CustomTabViewItem> = Rc::downgrade(item);
             let subscription = item.__subscribe_content_changed(Rc::new(move |replacement| {
@@ -140,6 +144,7 @@ impl CustomTabContentPresenter {
             }));
             entries.push(ContentEntry {
                 item: Rc::downgrade(item),
+                host,
                 content,
                 subscription,
             });
@@ -148,6 +153,28 @@ impl CustomTabContentPresenter {
         self.set_bound_items(items.iter().map(Rc::downgrade).collect());
         self.set_structure_dirty(true);
         self.set_last_arranged_selected_index(None);
+        self.apply_page_visibility();
+    }
+
+    /// Shows the selected page's wrapper and collapses every other one. `set_visibility` skips an
+    /// unchanged value, so a selection change touches only the previous and the current page.
+    fn apply_page_visibility(&self) {
+        let selected = self.selected_index();
+        let hosts: Vec<Rc<CustomTabPageHost>> = self
+            .state()
+            .borrow()
+            .iter()
+            .map(|entry| entry.host.clone())
+            .collect();
+        // The state borrow ends first: on a synchronous-relayout backend a visibility change can
+        // re-enter this presenter's measure pass.
+        for (index, host) in hosts.iter().enumerate() {
+            host.set_visibility(if index == selected {
+                Visibility::Visible
+            } else {
+                Visibility::Collapsed
+            });
+        }
     }
 
     fn items_match_bound(&self) -> bool {
@@ -164,6 +191,7 @@ impl CustomTabContentPresenter {
         if !self.items_match_bound() {
             self.reconcile_contents();
         }
+        self.apply_page_visibility();
         // A selected page may have a different desired size, but selecting it never changes the
         // retained content list or its subscriptions. The next measure touches only that page.
         self.invalidate_measure();
@@ -196,20 +224,15 @@ impl CustomTabContentPresenter {
         }) else {
             return;
         };
-        if let Some(old) = entry.content.take() {
-            self.as_ui_element().visual_collection.remove(&old);
+        if entry.content.take().is_some() {
+            entry.host.set_page(None);
         }
         if let Some(content) = replacement {
-            if let Some(parent) = content.visual_parent() {
-                let owner = self.as_ui_element().visual_collection.owner_rc();
-                assert!(
-                    owner
-                        .as_ref()
-                        .is_some_and(|owner| Rc::ptr_eq(&parent, owner)),
-                    "CustomTabContentPresenter cannot steal replacement content"
-                );
-            }
-            self.as_ui_element().visual_collection.add(content.clone());
+            assert!(
+                content.visual_parent().is_none(),
+                "CustomTabContentPresenter cannot steal replacement content"
+            );
+            entry.host.set_page(Some(content.clone()));
             entry.content = Some(content);
         }
         drop(entries);
@@ -218,6 +241,14 @@ impl CustomTabContentPresenter {
         self.invalidate_measure();
     }
 
+    fn selected_host(&self) -> Option<Rc<CustomTabPageHost>> {
+        self.state()
+            .borrow()
+            .get(self.selected_index())
+            .map(|entry| entry.host.clone())
+    }
+
+    #[cfg(test)]
     fn entries(&self) -> Vec<(usize, Option<Rc<dyn UIElementExt>>)> {
         self.state()
             .borrow()
@@ -358,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_layout_arranges_only_previous_and_current_pages() {
+    fn selection_layout_arranges_only_the_selected_page_and_collapses_the_rest() {
         let (view, probes) = probe_view(4);
         let root: Rc<dyn UIElementExt> = view.clone();
         let size = Size {
@@ -373,12 +404,47 @@ mod tests {
         assert!(view.select_index(2));
         crate::core::ui::layout_root(&root, size);
 
-        assert_eq!(probes[0].last_arranged_size.borrow().unwrap().width, 0.0);
-        assert_eq!(probes[0].last_arranged_size.borrow().unwrap().height, 0.0);
         assert_eq!(probes[2].last_arranged_size.borrow().unwrap().width, 320.0);
         assert_eq!(probes[2].last_arranged_size.borrow().unwrap().height, 140.0);
-        assert_eq!(probes[1].arrange_count.get(), 0);
-        assert_eq!(probes[3].arrange_count.get(), 0);
+        for index in [0, 1, 3] {
+            assert_eq!(probes[index].arrange_count.get(), 0);
+        }
+        // Every page stays attached; only the selected page's wrapper takes part in layout, so
+        // a hidden page is out of rendering, hit testing and focus (#350).
+        for (index, probe) in probes.iter().enumerate() {
+            let host = probe.visual_parent().expect("the page stays attached");
+            assert_eq!(host.participates_in_layout(), index == 2);
+        }
+    }
+
+    /// #350: a focused control on a page that is deselected can no longer keep or take focus, and
+    /// the application's own visibility of the page content is never written by the presenter.
+    #[test]
+    fn a_deselected_page_releases_focus_and_keeps_its_own_visibility() {
+        use crate::core::focus::FocusTracker;
+        use crate::core::input::FocusState;
+        let (view, probes) = probe_view(2);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        let size = Size {
+            width: 320.0,
+            height: 180.0,
+        };
+        crate::core::ui::layout_root(&root, size);
+        let page: Rc<dyn UIElementExt> = probes[0].clone();
+        page.as_ui_element().set_tab_stop(true);
+        let focus = FocusTracker::new();
+        assert!(focus.set_focus(&page, FocusState::Keyboard));
+
+        assert!(view.select_index(1));
+        crate::core::ui::layout_root(&root, size);
+        assert!(!FocusTracker::can_focus(&page));
+        assert!(focus.release_unreachable());
+        assert!(!focus.set_focus(&page, FocusState::Programmatic));
+        assert_eq!(page.visibility(), Visibility::Visible);
+
+        assert!(view.select_index(0));
+        crate::core::ui::layout_root(&root, size);
+        assert!(focus.set_focus(&page, FocusState::Programmatic));
     }
 
     #[test]
@@ -548,13 +614,63 @@ mod tests {
     }
 }
 
-/// Pages clip to their arranged rect. The setter always invalidates arrangement and this runs
-/// inside arrange, so writing an unchanged flag would make the host rerun a whole-tree pass on
-/// every selection change (Docking presents a neighbouring tab during a drag).
-fn clip_page(content: &dyn UIElementExt) {
-    if content.as_ui_element().clip_to_bounds.get() != Some(true) {
-        content.set_clip_to_bounds(Some(true));
+/// The private wrapper of one tab page: it presents the page content as its only Visual child
+/// (the content's logical parent stays its `CustomTabViewItem`), stretches it over the presenter
+/// rect and clips it there. The presenter collapses an unselected wrapper; the content's own
+/// visibility and clip stay as the application set them.
+#[elwindui_macros::class(inherits = elwindui_core::ui::UIElement)]
+pub(crate) struct CustomTabPageHost {}
+
+#[elwindui_macros::class]
+impl CustomTabPageHost {
+    #[overrides]
+    fn measure_override(&self, available: Size) -> Size {
+        let mut desired = Size::default();
+        for child in self.visual_children() {
+            child.measure(available);
+            let size = child.measured_size().unwrap_or_default();
+            desired.width = desired.width.max(size.width);
+            desired.height = desired.height.max(size.height);
+        }
+        desired
     }
+
+    #[overrides]
+    fn arrange_override(&self, final_size: Size) -> Size {
+        for child in self.visual_children() {
+            child.arrange(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: final_size.width,
+                height: final_size.height,
+            });
+        }
+        final_size
+    }
+
+    fn construct() -> Self {
+        Self {
+            base: elwindui_core::ui::UIElement::construct(),
+        }
+    }
+}
+
+impl CustomTabPageHost {
+    fn set_page(&self, content: Option<Rc<dyn UIElementExt>>) {
+        let visuals = &self.as_ui_element().visual_collection;
+        for old in self.visual_children() {
+            visuals.remove(&old);
+        }
+        if let Some(content) = content {
+            visuals.add(content);
+        }
+    }
+}
+
+fn page_host() -> Rc<CustomTabPageHost> {
+    let host = CustomTabPageHost::new();
+    host.set_clip_to_bounds(Some(true));
+    host
 }
 
 #[elwindui::component]
@@ -565,18 +681,11 @@ impl CustomTabContentPresenter {
         if let Some(root) = self.__template_root() {
             root.measure(available);
         }
-        let entries = self.entries();
-        if let Some((_, Some(content))) = entries
-            .iter()
-            .find(|(index, _)| *index == self.selected_index())
-        {
-            content.measure(available);
-        }
-        entries
-            .iter()
-            .find(|(index, _)| *index == self.selected_index())
-            .and_then(|(_, content)| content.as_ref()?.measured_size())
-            .unwrap_or_default()
+        let Some(host) = self.selected_host() else {
+            return Size::default();
+        };
+        host.measure(available);
+        host.measured_size().unwrap_or_default()
     }
 
     #[overrides]
@@ -596,49 +705,20 @@ impl CustomTabContentPresenter {
             width: final_size.width.max(0.0),
             height: final_size.height.max(0.0),
         };
-        let empty_rect = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-        };
-        let entries = self.entries();
+        // Collapsed (unselected) page wrappers take no part in layout; only the selected one is
+        // arranged, and only when it changed, resized, or lost its arrangement.
         let selected = self.selected_index();
         let previous = self.last_arranged_selected_index();
-        if self.structure_dirty() || previous.is_none() {
-            for (index, content) in entries {
-                if let Some(content) = content {
-                    clip_page(content.as_ref());
-                    content.arrange(if index == selected {
-                        full_rect
-                    } else {
-                        empty_rect
-                    });
-                }
-            }
-        } else if previous != Some(selected) {
-            for index in [previous, Some(selected)].into_iter().flatten() {
-                if let Some((_, Some(content))) =
-                    entries.iter().find(|(candidate, _)| *candidate == index)
-                {
-                    clip_page(content.as_ref());
-                    content.arrange(if index == selected {
-                        full_rect
-                    } else {
-                        empty_rect
-                    });
-                }
-            }
-        } else if let Some((_, Some(content))) =
-            entries.iter().find(|(index, _)| *index == selected)
-        {
+        if let Some(host) = self.selected_host() {
             // A splitter commit or a descendant property can invalidate arrangement while
             // the selected page and its final size remain unchanged. Cached size alone is
             // insufficient to skip the selected subtree's arrange pass.
-            if self.last_arranged_size() != Some(final_size)
-                || !Self::arrangement_is_valid(content.as_ref())
+            if self.structure_dirty()
+                || previous != Some(selected)
+                || self.last_arranged_size() != Some(final_size)
+                || !Self::arrangement_is_valid(host.as_ref())
             {
-                content.arrange(full_rect);
+                host.arrange(full_rect);
             }
         }
         self.set_last_arranged_selected_index(Some(selected));

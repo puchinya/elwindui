@@ -96,7 +96,10 @@ pub trait FocusHost {
     /// Always requests `FocusState::Programmatic` — matching real WinUI3, where `Control.Focus()`'s
     /// public entry point only ever sets `Programmatic`; `Keyboard`/`Pointer` are set exclusively by
     /// the framework's own input handling (`KeyboardDispatcher`/a future click-to-focus wiring).
-    /// Returns `false` if `target` isn't a tab stop (`UIElementExt::is_tab_stop`).
+    /// Returns `false` if `target` cannot take focus (`FocusTracker::can_focus`: not a tab stop,
+    /// or collapsed itself or under a collapsed ancestor). A host must check this before it moves
+    /// native focus, so a refused request leaves the current Core and native focus unchanged;
+    /// `UIElementExt::focus` already refuses such a target before reaching any host.
     fn request_focus(&self, target: &Rc<dyn UIElementExt>) -> bool;
 
     /// Clears focus only when the currently focused element belongs to `subtree`.
@@ -2131,6 +2134,12 @@ pub(crate) fn flush_interactive_relayout(base: &UIElement) {
 /// itself as the fixed argument passed to whichever `FocusHost` is found, since `FocusHost::
 /// request_focus` needs the real `Rc<dyn UIElementExt>` to hand to `FocusTracker::set_focus`.
 pub(crate) fn request_focus(target: &Rc<dyn UIElementExt>) -> bool {
+    // A target that cannot take focus (not a tab stop, or collapsed itself or under a collapsed
+    // ancestor) is refused before any host runs, so no backend moves native focus for a request
+    // Core would reject (#350).
+    if !crate::focus::FocusTracker::can_focus(target) {
+        return false;
+    }
     let mut current = Some(Rc::clone(target));
     let mut host = target.as_ui_element().focus_host.borrow().clone();
     while let Some(element) = current {

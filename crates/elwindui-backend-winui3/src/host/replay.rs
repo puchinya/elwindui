@@ -8,10 +8,13 @@ use super::*;
 use crate::ffi::{AnyView, UiCallbackRegistryOwner};
 use crate::render::xaml_text_alignment;
 
+use super::native_clip::NativeClip;
 use crate::bindings::Microsoft::UI::Xaml::Automation::AutomationProperties;
 use crate::bindings::Microsoft::UI::Xaml::Automation::Peers::AccessibilityView;
 use crate::bindings::Microsoft::UI::Xaml::Controls::{Canvas, Control, TextBlock};
-use crate::bindings::Microsoft::UI::Xaml::Media::{CompositeTransform, Transform};
+use crate::bindings::Microsoft::UI::Xaml::Media::{
+    CompositeTransform, RectangleGeometry, Transform,
+};
 use crate::bindings::Microsoft::UI::Xaml::{FrameworkElement, RoutedEventHandler, UIElement};
 use crate::render::composition::IslandId;
 use elwindui_core::input::{FocusState, KeyboardDispatcher};
@@ -45,7 +48,8 @@ fn core_focus_state_for_got_focus(
 /// relayout passes so it can be updated in place instead of torn down and recreated — see
 /// `reconcile_native_children`'s own doc comment for why.
 pub(crate) enum NativeChildElement {
-    Text(TextBlock),
+    /// The paint `TextBlock` and the clip last applied to it.
+    Text(TextBlock, Cell<Option<NativeClip>>),
     Native(NativeChildState),
 }
 
@@ -169,6 +173,11 @@ pub(crate) struct NativeChildState {
     lost_focus_token: Option<i64>,
     pending_focus_state: Rc<Cell<Option<FocusState>>>,
     callback_owner: UiCallbackRegistryOwner,
+    /// The clip last applied to the control (see `apply_native_clip`).
+    clip: Cell<Option<NativeClip>>,
+    /// The Core element that owns the control. While it is still in the hosted tree but no longer
+    /// rendered (it or an ancestor is collapsed), the control stays attached and hidden in place.
+    owner: Weak<dyn elwindui_core::ui::UIElementExt>,
 }
 
 impl Drop for NativeChildState {
@@ -199,7 +208,7 @@ impl Drop for NativeChildState {
 impl NativeChildElement {
     pub(crate) fn framework_element(&self) -> FrameworkElement {
         match self {
-            NativeChildElement::Text(t) => {
+            NativeChildElement::Text(t, _) => {
                 t.clone().cast().expect("TextBlock is a FrameworkElement")
             }
             NativeChildElement::Native(state) => state.view.as_element(),
@@ -225,7 +234,7 @@ pub(crate) fn native_focus_element(
             }
             match child {
                 NativeChildElement::Native(state) => Some(state.view.as_element()),
-                NativeChildElement::Text(_) => None,
+                NativeChildElement::Text(..) => None,
             }
         })
 }
@@ -336,6 +345,55 @@ fn apply_visual_projection(
     let _ = element.SetRenderTransform(Some(&composite));
 }
 
+/// Applies `clip_to_bounds` to a projected XAML child (see `native_clip`) as its XAML
+/// `UIElement.Clip`, which clips XAML hit testing as well as rendering. `applied` remembers the
+/// last clip so an unchanged clip is not rebuilt on every relayout pass; `None` means unknown (a
+/// native view handle can be re-projected after its entry was dropped, still carrying an old
+/// clip). A hidden child gets an empty clip rather than being collapsed, so native measurement
+/// (XAML `Measure()`) stays valid; the caller also disables its hit testing and tab stop.
+fn apply_native_clip(
+    element: &FrameworkElement,
+    applied: &Cell<Option<NativeClip>>,
+    wanted: NativeClip,
+) {
+    if applied.get() == Some(wanted) {
+        return;
+    }
+    let Ok(ui) = element.clone().cast::<UIElement>() else {
+        return;
+    };
+    let rect = match wanted {
+        NativeClip::Unclipped => None,
+        NativeClip::Partial(rect) => Some(rect),
+        NativeClip::Hidden => Some(elwindui_core::base::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }),
+    };
+    let result = match rect {
+        None => ui.SetClip(None::<&RectangleGeometry>),
+        Some(rect) => RectangleGeometry::new().and_then(|geometry| {
+            geometry.SetRect(windows::Foundation::Rect {
+                X: rect.x,
+                Y: rect.y,
+                Width: rect.width.max(0.0),
+                Height: rect.height.max(0.0),
+            })?;
+            ui.SetClip(&geometry)
+        }),
+    };
+    match result {
+        Ok(()) => applied.set(Some(wanted)),
+        Err(error) => {
+            if std::env::var_os("ELWINDUI_WINUI3_DIAGNOSTICS").is_some() {
+                eprintln!("[elwindui-winui3] native child clip failed: {error:?}");
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RenderLayerKey {
     Composition(IslandId),
@@ -357,6 +415,7 @@ pub(crate) fn reconcile_native_children(
     render_tree: &Rc<RefCell<Option<elwindui_core::graphics::RenderTree>>>,
     keyboard: &Rc<KeyboardDispatcher>,
     host_id: Option<u64>,
+    unrendered: UnrenderedNativeChildren,
 ) {
     let Ok(children) = canvas.Children() else {
         return;
@@ -402,11 +461,15 @@ pub(crate) fn reconcile_native_children(
     emit_diagnostic_native_rects(host_id, &wanted);
     let mut still_wanted: std::collections::HashSet<NativeChildKey> =
         std::collections::HashSet::new();
+    // Set when a native control holding XAML keyboard focus becomes fully clipped. Its empty clip
+    // and disabled tab stop do not release that focus, so keyboard input would keep reaching a
+    // control the user cannot see; the focus moves to the host Canvas once reconciliation ends.
+    let mut release_focus: Vec<u64> = Vec::new();
     for (key, wanted_child) in wanted {
         still_wanted.insert(key);
         match (existing.get(&key), wanted_child) {
             (
-                Some(NativeChildElement::Text(text_block)),
+                Some(NativeChildElement::Text(text_block, applied_clip)),
                 RenderedNativeChild::Text {
                     content,
                     rect,
@@ -416,6 +479,7 @@ pub(crate) fn reconcile_native_children(
                     wrapping,
                     transform,
                     opacity,
+                    clip,
                 },
             ) => {
                 let _ = text_block.SetText(&HSTRING::from(content.as_str()));
@@ -444,6 +508,7 @@ pub(crate) fn reconcile_native_children(
                 let _ = Canvas::SetLeft(&fe, rect.x as f64);
                 let _ = Canvas::SetTop(&fe, rect.y as f64);
                 apply_visual_projection(&fe, transform, opacity, false);
+                apply_native_clip(&fe, applied_clip, clip);
             }
             (
                 Some(NativeChildElement::Native(state)),
@@ -453,12 +518,26 @@ pub(crate) fn reconcile_native_children(
                     transform,
                     opacity,
                     input_enabled,
+                    clip,
                 },
             ) => {
                 let _ = new_view; // same underlying handle identity as `view` — see the key match above
                 let mut view = state.view.clone();
                 view.arrange(rect);
-                apply_visual_projection(&view.as_element(), transform, opacity, input_enabled);
+                let element = view.as_element();
+                if clip == NativeClip::Hidden
+                    && state.clip.get() != Some(NativeClip::Hidden)
+                    && holds_keyboard_focus(&element, key.0, keyboard)
+                {
+                    release_focus.push(key.0);
+                }
+                apply_visual_projection(
+                    &element,
+                    transform,
+                    opacity,
+                    input_enabled && clip != NativeClip::Hidden,
+                );
+                apply_native_clip(&element, &state.clip, clip);
             }
             (_, wanted_child) => {
                 // Either genuinely new (no `existing` entry) or the command's *kind* changed at
@@ -474,6 +553,7 @@ pub(crate) fn reconcile_native_children(
                         wrapping,
                         transform,
                         opacity,
+                        clip,
                     } => {
                         let text_block = TextBlock::new().expect("TextBlock::new");
                         // This XAML child is a paint projection of a self-drawn ElwindUI node,
@@ -504,7 +584,10 @@ pub(crate) fn reconcile_native_children(
                         let _ = Canvas::SetLeft(&fe, rect.x as f64);
                         let _ = Canvas::SetTop(&fe, rect.y as f64);
                         apply_visual_projection(&fe, transform, opacity, false);
-                        NativeChildElement::Text(text_block)
+                        // A fresh TextBlock carries no clip.
+                        let applied_clip = Cell::new(Some(NativeClip::Unclipped));
+                        apply_native_clip(&fe, &applied_clip, clip);
+                        NativeChildElement::Text(text_block, applied_clip)
                     }
                     RenderedNativeChild::Native {
                         view,
@@ -512,6 +595,7 @@ pub(crate) fn reconcile_native_children(
                         transform,
                         opacity,
                         input_enabled,
+                        clip,
                     } => {
                         let mut view = view;
                         view.arrange(rect);
@@ -519,8 +603,10 @@ pub(crate) fn reconcile_native_children(
                             &view.as_element(),
                             transform,
                             opacity,
-                            input_enabled,
+                            input_enabled && clip != NativeClip::Hidden,
                         );
+                        let applied_clip = Cell::new(None);
+                        apply_native_clip(&view.as_element(), &applied_clip, clip);
                         // Wired exactly once, right here (this whole match arm only runs for a
                         // genuinely new native child — an existing one takes the sibling arm above,
                         // which only calls `view.arrange(rect)`), mirroring
@@ -536,6 +622,14 @@ pub(crate) fn reconcile_native_children(
                         // `LostFocus` are ordinary bubbling routed events on any `FrameworkElement`,
                         // no subclassing needed.
                         let owner_id = key.0;
+                        let owner_element: Weak<dyn elwindui_core::ui::UIElementExt> = render_tree
+                            .borrow()
+                            .as_ref()
+                            .and_then(|tree| tree.visual_index.get(&owner_id).cloned())
+                            .unwrap_or_else(|| {
+                                Weak::<elwindui_core::ui::UIElement>::new()
+                                    as Weak<dyn elwindui_core::ui::UIElementExt>
+                            });
                         let element = view.as_element();
                         let render_tree_for_gained = Rc::downgrade(render_tree);
                         let keyboard_for_gained = Rc::downgrade(keyboard);
@@ -687,6 +781,8 @@ pub(crate) fn reconcile_native_children(
                             lost_focus_token,
                             pending_focus_state,
                             callback_owner,
+                            clip: applied_clip,
+                            owner: owner_element.clone(),
                         })
                     }
                 };
@@ -700,6 +796,31 @@ pub(crate) fn reconcile_native_children(
                     }
                 }
                 let element_handle = element.framework_element();
+                // A control hidden in place stays attached under its previous key. If its owner
+                // is rendered again with the command at another index, that entry still holds
+                // the same XAML element, which can have only one parent: detach it first.
+                if matches!(element, NativeChildElement::Native(_)) {
+                    let stale: Vec<NativeChildKey> = existing
+                        .iter()
+                        .filter(|(other, child)| {
+                            **other != key
+                                && matches!(child, NativeChildElement::Native(_))
+                                && child.framework_element() == element_handle
+                        })
+                        .map(|(other, _)| *other)
+                        .collect();
+                    for other in stale {
+                        if let Some(old) = existing.remove(&other) {
+                            let mut index = 0u32;
+                            if children
+                                .IndexOf(&old.framework_element(), &mut index)
+                                .unwrap_or(false)
+                            {
+                                let _ = children.RemoveAt(index);
+                            }
+                        }
+                    }
+                }
                 if let Err(error) = children.Append(&element_handle) {
                     if std::env::var_os("ELWINDUI_WINUI3_DIAGNOSTICS").is_some() {
                         eprintln!(
@@ -722,8 +843,31 @@ pub(crate) fn reconcile_native_children(
             }
         }
     }
+    let hosted_root = match unrendered {
+        UnrenderedNativeChildren::HideInPlace => hosted_root(render_tree),
+        UnrenderedNativeChildren::Detach => None,
+    };
     existing.retain(|key, element| {
         if still_wanted.contains(key) {
+            return true;
+        }
+        // Like a collapsed control in WinUI/WPF, AppKit or Qt, a native control whose Core owner
+        // is still in the hosted tree but no longer rendered (it or an ancestor is collapsed) is
+        // hidden where it is: it stays attached with its XAML state, and returns in place when
+        // its owner is rendered again. Only an owner that left the tree detaches its control.
+        if let (Some(root), NativeChildElement::Native(state)) = (hosted_root.as_ref(), &*element)
+            && state
+                .owner
+                .upgrade()
+                .is_some_and(|owner| is_in_tree(&owner, root))
+        {
+            let fe = state.view.as_element();
+            if state.clip.get() != Some(NativeClip::Hidden)
+                && holds_keyboard_focus(&fe, key.0, keyboard)
+            {
+                release_focus.push(key.0);
+            }
+            hide_in_place(&fe, &state.clip);
             return true;
         }
         let fe = element.framework_element();
@@ -733,6 +877,93 @@ pub(crate) fn reconcile_native_children(
         }
         false
     });
+    // Release the map before XAML focus moves: the native LostFocus bridge reports the change to
+    // Core, which may synchronously request another relayout of this host.
+    drop(existing);
+    if !release_focus.is_empty() {
+        if let Ok(canvas) = canvas.clone().cast::<UIElement>() {
+            let _ = canvas.Focus(crate::bindings::Microsoft::UI::Xaml::FocusState::Programmatic);
+        }
+        // The XAML move normally reaches Core through the native LostFocus bridge; clear Core
+        // focus directly when its owner was focused only on the Core side.
+        let focused_owner = keyboard
+            .focus
+            .focused()
+            .map(|focused| focused.render_group_id());
+        if focused_owner.is_some_and(|owner| release_focus.contains(&owner)) {
+            keyboard.focus.clear_focus();
+        }
+    }
+}
+
+/// What `reconcile_native_children` does with a native control that is no longer rendered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnrenderedNativeChildren {
+    /// A relayout pass: keep a control whose owner is still in the hosted tree, hidden in place.
+    HideInPlace,
+    /// Tearing the host down (inactive host, cleared tree): detach every unrendered control.
+    Detach,
+}
+
+/// The root of the hosted tree the retained `render_tree` was built from.
+fn hosted_root(
+    render_tree: &Rc<RefCell<Option<elwindui_core::graphics::RenderTree>>>,
+) -> Option<Rc<dyn elwindui_core::ui::UIElementExt>> {
+    let render_tree = render_tree.borrow();
+    let render_tree = render_tree.as_ref()?;
+    render_tree
+        .visual_index
+        .get(&render_tree.root.id)
+        .and_then(Weak::upgrade)
+}
+
+/// Whether `element` is `root` or one of its visual descendants.
+fn is_in_tree(
+    element: &Rc<dyn elwindui_core::ui::UIElementExt>,
+    root: &Rc<dyn elwindui_core::ui::UIElementExt>,
+) -> bool {
+    let mut current = Some(Rc::clone(element));
+    while let Some(node) = current {
+        if Rc::ptr_eq(&node, root) {
+            return true;
+        }
+        current = node.visual_parent();
+    }
+    false
+}
+
+/// Hides a retained native control without detaching it: the same treatment as a fully clipped
+/// one (empty clip, no hit testing, no tab stop), which keeps XAML `Measure()` valid for the pass
+/// that shows it again.
+fn hide_in_place(element: &FrameworkElement, applied: &Cell<Option<NativeClip>>) {
+    if let Ok(ui) = element.clone().cast::<UIElement>() {
+        let _ = ui.SetIsHitTestVisible(false);
+    }
+    if let Ok(control) = element.clone().cast::<Control>() {
+        let _ = control.SetIsTabStop(false);
+    }
+    apply_native_clip(element, applied, NativeClip::Hidden);
+}
+
+/// Whether the native control projected for Core owner `owner_id` holds keyboard focus, either
+/// as XAML focus on the control itself or as Core focus on its owner (a native control's focus is
+/// bridged to Core through GotFocus/LostFocus, so either side may be observed first).
+fn holds_keyboard_focus(
+    element: &FrameworkElement,
+    owner_id: u64,
+    keyboard: &KeyboardDispatcher,
+) -> bool {
+    let xaml_focused = element
+        .clone()
+        .cast::<UIElement>()
+        .ok()
+        .and_then(|ui| ui.FocusState().ok())
+        .is_some_and(|state| state != crate::bindings::Microsoft::UI::Xaml::FocusState::Unfocused);
+    xaml_focused
+        || keyboard
+            .focus
+            .focused()
+            .is_some_and(|focused| focused.render_group_id() == owner_id)
 }
 
 /// One `RenderCommand::Text`/`NativeControl`, resolved to absolute (origin-adjusted) coordinates —
@@ -747,6 +978,7 @@ pub(crate) enum RenderedNativeChild {
         wrapping: elwindui_core::graphics::TextWrapping,
         transform: elwindui_core::base::AffineTransform,
         opacity: f32,
+        clip: NativeClip,
     },
     Native {
         view: AnyView,
@@ -754,6 +986,7 @@ pub(crate) enum RenderedNativeChild {
         transform: elwindui_core::base::AffineTransform,
         opacity: f32,
         input_enabled: bool,
+        clip: NativeClip,
     },
 }
 

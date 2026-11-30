@@ -6,6 +6,7 @@
 
 mod accessibility;
 mod event;
+mod native_clip;
 mod replay;
 
 use crate::ffi::{
@@ -1016,7 +1017,9 @@ impl FocusHost for WinUI3FocusHost {
         };
 
         let focus: &elwindui_core::focus::FocusTracker = &keyboard.focus;
-        if !target.is_tab_stop() {
+        // Refuse before touching XAML: a collapsed target's native control is only hidden in
+        // place, and must not take real keyboard focus.
+        if !elwindui_core::focus::FocusTracker::can_focus(target) {
             return false;
         }
 
@@ -2179,6 +2182,7 @@ impl TreeHost {
             &self.render_tree,
             &self.keyboard,
             None,
+            UnrenderedNativeChildren::Detach,
         );
         *self.render_tree.borrow_mut() = None;
     }
@@ -2275,6 +2279,7 @@ impl TreeHost {
             &self.render_tree,
             &self.keyboard,
             None,
+            UnrenderedNativeChildren::Detach,
         );
         *self.tree.borrow_mut() = None;
         *self.render_tree.borrow_mut() = None;
@@ -2711,58 +2716,15 @@ impl TreeHost {
         // doc comment — so `reconcile_native_children` can tell a `Text`/`NativeControl` command
         // that's merely being updated in place apart from one that's genuinely new or gone,
         // without ever needing to `Clear()`/rebuild `canvas.Children()` wholesale.
-        fn collect_commands<'a>(
-            group: &'a elwindui_core::graphics::RenderGroup,
-            origin: elwindui_core::base::Point,
-            parent_transform: elwindui_core::base::AffineTransform,
-            parent_opacity: f32,
-            parent_input_enabled: bool,
-            out: &mut Vec<(
-                u64,
-                usize,
-                &'a elwindui_core::graphics::RenderCommand,
-                elwindui_core::base::Point,
-                elwindui_core::base::AffineTransform,
-                f32,
-                bool,
-            )>,
-        ) {
-            let origin = elwindui_core::base::Point {
-                x: origin.x + group.offset.x,
-                y: origin.y + group.offset.y,
-            };
-            let transform = parent_transform.concat(&group.transform);
-            let opacity = parent_opacity * group.opacity;
-            let input_enabled = parent_input_enabled && group.input_enabled;
-            for (index, command) in group.commands.iter().enumerate() {
-                out.push((
-                    group.id,
-                    index,
-                    command,
-                    origin,
-                    transform,
-                    opacity,
-                    input_enabled,
-                ));
-            }
-            for child in &group.children {
-                collect_commands(child, origin, transform, opacity, input_enabled, out);
-            }
-        }
-        let mut commands = Vec::new();
-        collect_commands(
-            &render_tree.root,
-            elwindui_core::base::Point { x: 0.0, y: 0.0 },
-            elwindui_core::base::AffineTransform::identity(),
-            1.0,
-            true,
-            &mut commands,
-        );
+        let commands = native_clip::flatten(&render_tree.root);
         let mut native_wanted: Vec<(NativeChildKey, RenderedNativeChild)> = Vec::new();
         let mut composition_islands = Vec::<DesiredCompositionIsland>::new();
         let mut composition_nodes = Vec::<DesiredCompositionNode>::new();
         let mut layer_order = Vec::<RenderLayerKey>::new();
         let mut clip_stack = Vec::<CompositionClipSpec>::new();
+        // World-space bounds of every entry of `clip_stack`, for the projected XAML children
+        // that cannot join a clipped Composition island (see `native_clip`).
+        let mut native_clip_stack = native_clip::NativeClipStack::default();
 
         fn flush_composition_island(
             nodes: &mut Vec<DesiredCompositionNode>,
@@ -2780,16 +2742,49 @@ impl TreeHost {
 
         // Composition handles every custom-drawn node. XAML controls and text remain normal
         // children of the host Canvas and are reconciled in place afterward.
-        for (
-            group_id,
-            command_index,
-            command,
-            origin,
-            group_transform,
-            group_opacity,
-            group_input_enabled,
-        ) in commands
-        {
+        // Commands are in their group's local space; `group_transform` is that group's
+        // local-to-root transform (Core's composition rule), so `origin` is always zero.
+        let origin = elwindui_core::base::Point { x: 0.0, y: 0.0 };
+        for entry in commands {
+            let (
+                group_id,
+                command_index,
+                command,
+                group_transform,
+                group_opacity,
+                group_input_enabled,
+            ) = match entry {
+                native_clip::Collected::Command {
+                    group_id,
+                    index,
+                    command,
+                    transform,
+                    opacity,
+                    input_enabled,
+                } => (group_id, index, command, transform, opacity, input_enabled),
+                native_clip::Collected::PushGroupClip { rect, transform } => {
+                    flush_composition_island(
+                        &mut composition_nodes,
+                        &mut composition_islands,
+                        &mut layer_order,
+                        &clip_stack,
+                    );
+                    native_clip_stack.push_rect(rect, transform);
+                    clip_stack.push(CompositionClipSpec::Rect { rect, transform });
+                    continue;
+                }
+                native_clip::Collected::PopGroupClip => {
+                    flush_composition_island(
+                        &mut composition_nodes,
+                        &mut composition_islands,
+                        &mut layer_order,
+                        &clip_stack,
+                    );
+                    clip_stack.pop();
+                    native_clip_stack.pop();
+                    continue;
+                }
+            };
             replay_state.begin_group_command(group_id, group_transform, group_opacity);
             match command {
                 elwindui_core::graphics::RenderCommand::PushTransform { transform } => {
@@ -2843,6 +2838,23 @@ impl TreeHost {
                             }
                         }
                     };
+                    match clip {
+                        elwindui_core::graphics::Clip::Rect(rect)
+                        | elwindui_core::graphics::Clip::RoundedRect { rect, .. } => {
+                            native_clip_stack.push_rect(
+                                elwindui_core::base::Rect {
+                                    x: origin.x + rect.x,
+                                    y: origin.y + rect.y,
+                                    width: rect.width,
+                                    height: rect.height,
+                                },
+                                transform,
+                            )
+                        }
+                        elwindui_core::graphics::Clip::Path { .. } => {
+                            native_clip_stack.push_bounds(Some(spec.world_bounds()))
+                        }
+                    }
                     clip_stack.push(spec);
                     continue;
                 }
@@ -2854,6 +2866,7 @@ impl TreeHost {
                         &clip_stack,
                     );
                     clip_stack.pop();
+                    native_clip_stack.pop();
                     continue;
                 }
                 elwindui_core::graphics::RenderCommand::PopOpacity => {
@@ -3112,40 +3125,42 @@ impl TreeHost {
                     alignment,
                     wrapping,
                 } => {
+                    let (rect, transform) = native_clip::place(absolute_rect(rect), transform);
                     native_wanted.push((
                         (group_id, command_index),
                         RenderedNativeChild::Text {
                             content: content.clone(),
-                            rect: elwindui_core::base::Rect {
-                                x: origin.x + rect.x,
-                                y: origin.y + rect.y,
-                                width: rect.width,
-                                height: rect.height,
-                            },
+                            rect,
                             style: style.clone(),
                             foreground: foreground.clone(),
                             alignment: *alignment,
                             wrapping: *wrapping,
                             transform,
                             opacity,
+                            clip: native_clip::classify(
+                                native_clip_stack.current(),
+                                rect,
+                                transform,
+                            ),
                         },
                     ));
                 }
                 elwindui_core::graphics::RenderCommand::NativeControl { handle, rect, .. } => {
                     if let Some(view) = handle.downcast_ref::<AnyView>().cloned() {
+                        let (rect, transform) = native_clip::place(absolute_rect(rect), transform);
                         native_wanted.push((
                             (group_id, command_index),
                             RenderedNativeChild::Native {
                                 view,
-                                rect: elwindui_core::base::Rect {
-                                    x: origin.x + rect.x,
-                                    y: origin.y + rect.y,
-                                    width: rect.width,
-                                    height: rect.height,
-                                },
+                                rect,
                                 transform,
                                 opacity,
                                 input_enabled: group_input_enabled,
+                                clip: native_clip::classify(
+                                    native_clip_stack.current(),
+                                    rect,
+                                    transform,
+                                ),
                             },
                         ));
                     }
@@ -3188,6 +3203,7 @@ impl TreeHost {
             retained_tree,
             keyboard,
             Some(diagnostic_id),
+            UnrenderedNativeChildren::HideInPlace,
         );
         {
             let native_children = native_children.borrow();
@@ -3754,6 +3770,219 @@ pub(crate) fn close_active_popup_slot(
     let popup = slot.borrow_mut().take();
     if let Some(popup) = popup {
         popup.close();
+    }
+}
+
+/// Issue #350: hosted `clip_to_bounds` regressions for projected XAML children. Called by the
+/// existing single-Application XAML regression test in `inner::button`.
+#[cfg(test)]
+pub(crate) mod native_clip_tests {
+    use super::*;
+    use elwindui_core::ui::{ButtonExt, LayoutExt, TextBlockExt, UIElementExt, VerticalLayout};
+
+    /// The rect of `element`'s XAML `UIElement.Clip`, if it has one.
+    pub(crate) fn element_clip(element: &UIElement) -> Option<(f32, f32, f32, f32)> {
+        let geometry: crate::bindings::Microsoft::UI::Xaml::Media::RectangleGeometry =
+            element.Clip().ok()?;
+        let rect = geometry.Rect().expect("RectangleGeometry.Rect");
+        Some((rect.X, rect.Y, rect.Width, rect.Height))
+    }
+
+    /// `(has a clip, is hit-test visible)` of every projected child, text first.
+    fn projected_clip_state(panel: &TreeHost) -> (Vec<bool>, Vec<(bool, bool)>) {
+        let children = panel.native_children.borrow();
+        let mut texts = Vec::new();
+        let mut natives = Vec::new();
+        for child in children.values() {
+            let element: UIElement = child
+                .framework_element()
+                .cast()
+                .expect("projected child is a UIElement");
+            let clipped = element_clip(&element).is_some();
+            match child {
+                NativeChildElement::Text(..) => texts.push(clipped),
+                NativeChildElement::Native(_) => natives.push((
+                    clipped,
+                    element.IsHitTestVisible().expect("IsHitTestVisible"),
+                )),
+            }
+        }
+        (texts, natives)
+    }
+
+    /// The native control `panel` projects for Core owner `owner_id`: its element, the rect of its
+    /// XAML clip (`None` when unclipped), and its input state.
+    pub(crate) struct ProjectedNative {
+        pub(crate) element: FrameworkElement,
+        pub(crate) clip: Option<(f32, f32, f32, f32)>,
+        pub(crate) hit_test_visible: bool,
+        pub(crate) tab_stop: bool,
+        pub(crate) xaml_focused: bool,
+    }
+
+    pub(crate) fn projected_native(panel: &TreeHost, owner_id: u64) -> ProjectedNative {
+        let children = panel.native_children.borrow();
+        let element = children
+            .iter()
+            .find_map(|((id, _), child)| match child {
+                NativeChildElement::Native(_) if *id == owner_id => Some(child.framework_element()),
+                _ => None,
+            })
+            .expect("the owner's projected native control");
+        let ui: UIElement = element.clone().cast().expect("UIElement");
+        let clip = element_clip(&ui);
+        let control: crate::bindings::Microsoft::UI::Xaml::Controls::Control =
+            element.clone().cast().expect("native control is a Control");
+        ProjectedNative {
+            clip,
+            hit_test_visible: ui.IsHitTestVisible().expect("IsHitTestVisible"),
+            tab_stop: control.IsTabStop().expect("IsTabStop"),
+            xaml_focused: ui.FocusState().expect("FocusState")
+                != crate::bindings::Microsoft::UI::Xaml::FocusState::Unfocused,
+            element,
+        }
+    }
+
+    /// #350: like a collapsed control in WinUI/WPF, a native control whose Core owner is collapsed
+    /// (here, a collapsed ancestor) stays the same attached XAML element, hidden in place with no
+    /// input or focus; it returns in place when shown, and detaches only when it leaves the tree.
+    pub(crate) fn collapsed_native_control_is_hidden_in_place_not_recreated() {
+        use elwindui_core::layout::Visibility;
+        let panel = TreeHost::new();
+        panel
+            .set_viewport(TreeHostViewport {
+                width: Some(320.0),
+                height: Some(240.0),
+            })
+            .expect("set constrained viewport");
+        let root = VerticalLayout::new();
+        let page = VerticalLayout::new();
+        let button = elwindui_core::ui::Button::new();
+        button.set_text("page button");
+        button.set_width(120.0);
+        button.set_height(32.0);
+        page.children().add(button.clone() as Rc<dyn UIElementExt>);
+        root.children().add(page.clone() as Rc<dyn UIElementExt>);
+        let root: Rc<dyn UIElementExt> = root;
+        panel.set_tree(Rc::clone(&root));
+        let button_dyn: Rc<dyn UIElementExt> = button.clone();
+        let owner = button_dyn.render_group_id();
+        let child_count = || {
+            panel
+                .canvas()
+                .Children()
+                .expect("Canvas.Children")
+                .Size()
+                .expect("Children.Size")
+        };
+
+        let shown = projected_native(&panel, owner);
+        assert_eq!(shown.clip, None);
+        assert!(shown.hit_test_visible && shown.tab_stop);
+        let attached = child_count();
+
+        page.as_ui_element().set_visibility(Visibility::Collapsed);
+        root.flush_interactive_relayout();
+        let hidden = projected_native(&panel, owner);
+        assert_eq!(
+            hidden.element, shown.element,
+            "the native control is not recreated"
+        );
+        assert_eq!(child_count(), attached, "nor detached from the Canvas");
+        assert!(
+            hidden
+                .clip
+                .is_some_and(|(_, _, width, height)| width == 0.0 && height == 0.0),
+            "it is hidden in place by an empty clip"
+        );
+        assert!(!hidden.hit_test_visible && !hidden.tab_stop);
+        assert!(!elwindui_core::focus::FocusTracker::can_focus(&button_dyn));
+
+        page.as_ui_element().set_visibility(Visibility::Visible);
+        root.flush_interactive_relayout();
+        let restored = projected_native(&panel, owner);
+        assert_eq!(restored.element, shown.element, "the same control returns");
+        assert_eq!(restored.clip, None);
+        assert!(restored.hit_test_visible && restored.tab_stop);
+
+        page.children().clear();
+        root.flush_interactive_relayout();
+        assert!(
+            !panel
+                .native_children
+                .borrow()
+                .keys()
+                .any(|(id, _)| *id == owner),
+            "a control whose owner left the tree is detached"
+        );
+        assert_eq!(child_count(), attached - 1);
+    }
+
+    /// A text and a native control under a `clip_to_bounds` container arranged to nothing are
+    /// clipped away (the native control also stops hit testing) yet stay parented, and both are
+    /// unclipped again once the container has room.
+    pub(crate) fn clip_to_bounds_hides_and_restores_projected_children() {
+        let panel = TreeHost::new();
+        panel
+            .set_viewport(TreeHostViewport {
+                width: Some(320.0),
+                height: Some(240.0),
+            })
+            .expect("set constrained viewport");
+        let root = VerticalLayout::new();
+        let clipper = VerticalLayout::new();
+        clipper.set_clip_to_bounds(Some(true));
+        clipper.set_height(0.0);
+        let text = elwindui_core::ui::TextBlock::new();
+        text.set_text("clipped text");
+        let button = elwindui_core::ui::Button::new();
+        button.set_text("clipped button");
+        // `clip_to_bounds` is inherited, so the button clips to its own bounds too: give it a
+        // size that does not depend on native measurement (this host has no XamlRoot).
+        button.set_width(120.0);
+        button.set_height(32.0);
+        clipper.children().add(text as Rc<dyn UIElementExt>);
+        clipper.children().add(button as Rc<dyn UIElementExt>);
+        root.children().add(clipper.clone() as Rc<dyn UIElementExt>);
+        let root: Rc<dyn UIElementExt> = root;
+        panel.set_tree(Rc::clone(&root));
+
+        let canvas_children = panel.canvas().Children().expect("Canvas.Children");
+        let attached = canvas_children.Size().expect("Children.Size");
+        let (texts, natives) = projected_clip_state(&panel);
+        assert_eq!(texts, vec![true], "the text is clipped away");
+        assert_eq!(
+            natives,
+            vec![(true, false)],
+            "the native control is clipped away and not hit-testable"
+        );
+
+        clipper.set_height(200.0);
+        root.flush_interactive_relayout();
+        let (texts, natives) = projected_clip_state(&panel);
+        assert_eq!(texts, vec![false], "the text is unclipped again");
+        assert_eq!(
+            natives,
+            vec![(false, true)],
+            "the native control is unclipped and hit-testable again"
+        );
+        assert_eq!(
+            panel
+                .canvas()
+                .Children()
+                .expect("Canvas.Children")
+                .Size()
+                .expect("Children.Size"),
+            attached,
+            "clipping never adds or removes Canvas children"
+        );
+
+        clipper.set_height(0.0);
+        root.flush_interactive_relayout();
+        let (texts, natives) = projected_clip_state(&panel);
+        assert_eq!(texts, vec![true]);
+        assert_eq!(natives, vec![(true, false)]);
+        drop(canvas_children);
     }
 }
 

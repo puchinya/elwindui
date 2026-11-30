@@ -411,7 +411,9 @@ pub struct RuntimeRealization {
     drag_hidden_tab: Option<Rc<CustomTabViewItem>>,
     /// Presentation-only selection moved to a neighbour while the selected tab is dragged, with
     /// the index to restore. The model's selection is never changed by this.
-    drag_shown_selection: Option<(Rc<CustomTabView>, usize)>,
+    /// The source group's view, the dragged item's index in it and the dragged item, while the
+    /// drag shows the neighbour instead (see `restore_drag_hidden_tab`).
+    drag_shown_selection: Option<(Rc<CustomTabView>, usize, DockItemId)>,
     owner: Weak<crate::DockingControl>,
     reconciling: Rc<Cell<bool>>,
     native_bounds_syncing: Cell<bool>,
@@ -1004,6 +1006,7 @@ impl RuntimeRealization {
             Some(RuntimePresentationOwner::AutoHide { .. })
         );
         let wrapper = self.registry.wrapper(&item);
+        let dragged = item.clone();
         let source_tabs = self.group_items.iter().find_map(|(group, items)| {
             let index = items.iter().position(|candidate| candidate == &item)?;
             Some((self.groups.get(group)?.clone(), index, items.len()))
@@ -1034,7 +1037,7 @@ impl RuntimeRealization {
                     index - 1
                 };
                 view.set_selected_index(neighbour);
-                self.drag_shown_selection = Some((view, index));
+                self.drag_shown_selection = Some((view, index, dragged));
             }
         }
         Ok(())
@@ -1044,8 +1047,20 @@ impl RuntimeRealization {
         if let Some(wrapper) = self.drag_hidden_tab.take() {
             wrapper.set_visibility(Visibility::Visible);
         }
-        if let Some((view, index)) = self.drag_shown_selection.take() {
-            view.set_selected_index(index);
+        if let Some((view, index, item)) = self.drag_shown_selection.take() {
+            // A committed drop may already have rebuilt the group (floating the selected tab
+            // commits before the drag session ends). Restore the old index only while the dragged
+            // item is still at it; otherwise the reconciled selection stands, and the old index
+            // could even be out of range, which shows no page at all.
+            let unchanged = self.group_items.iter().any(|(group, items)| {
+                self.groups
+                    .get(group)
+                    .is_some_and(|candidate| Rc::ptr_eq(candidate, &view))
+                    && items.get(index) == Some(&item)
+            });
+            if unchanged {
+                view.set_selected_index(index);
+            }
         }
     }
 

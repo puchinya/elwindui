@@ -809,6 +809,9 @@ impl KeyboardDispatcher {
             key: event.key,
             modifiers: event.modifiers,
         };
+        // A focused element that has since been collapsed must not keep receiving keys; `Tab`
+        // then starts from the beginning of the reachable tab order.
+        self.focus.release_unreachable();
         let focused = self.focus.focused();
         if self.shortcuts.try_dispatch(chord, focused.as_ref()) {
             return;
@@ -842,6 +845,7 @@ impl KeyboardDispatcher {
 
     /// Bubbles `on_text_input` from the currently-focused element — a no-op if nothing is focused.
     pub fn handle_text_input(&self, _root: &Rc<dyn UIElementExt>, event: RawTextInputEvent) {
+        self.focus.release_unreachable();
         let Some(target) = self.focus.focused() else {
             return;
         };
@@ -887,6 +891,126 @@ mod keyboard_tests {
         );
         let a_dyn: Rc<dyn UIElementExt> = a;
         assert!(Rc::ptr_eq(&dispatcher.focus.focused().unwrap(), &a_dyn));
+    }
+
+    fn press(dispatcher: &KeyboardDispatcher, root: &Rc<dyn UIElementExt>, shift: bool) {
+        dispatcher.handle_key(
+            root,
+            RawKeyEvent {
+                kind: RawKeyEventKind::Down { is_repeat: false },
+                key: Key::Tab,
+                modifiers: KeyModifiers {
+                    shift,
+                    ..KeyModifiers::default()
+                },
+                timestamp_ms: 0.0,
+            },
+        );
+    }
+
+    /// #350 R6: an element inside a collapsed (retained) page is neither a tab stop, a focus
+    /// target, nor kept focused, and becomes focusable again once its page is visible.
+    #[test]
+    fn a_collapsed_subtree_cannot_take_or_keep_focus() {
+        use crate::layout::Visibility;
+        let root = VerticalLayout::new();
+        let page_a = VerticalLayout::new();
+        let a = tab_stop();
+        page_a.children().add(a.clone());
+        let b = tab_stop();
+        root.children().add(page_a.clone());
+        root.children().add(b.clone());
+        let typed = Rc::new(std::cell::Cell::new(0));
+        {
+            let typed = typed.clone();
+            a.register_routed_handler::<TextInputEventArgs>(
+                "on_text_input",
+                Box::new(move |_payload, _args| typed.set(typed.get() + 1)),
+            );
+        }
+        let root: Rc<dyn UIElementExt> = root;
+        let a: Rc<dyn UIElementExt> = a;
+        let b: Rc<dyn UIElementExt> = b;
+
+        let dispatcher = KeyboardDispatcher::new();
+        assert!(
+            dispatcher
+                .focus
+                .set_focus(&a, crate::input::FocusState::Keyboard)
+        );
+        page_a.as_ui_element().set_visibility(Visibility::Collapsed);
+
+        dispatcher.handle_text_input(&root, RawTextInputEvent { text: "x".into() });
+        assert_eq!(
+            typed.get(),
+            0,
+            "a collapsed focused element receives no text"
+        );
+        assert!(
+            dispatcher.focus.focused().is_none(),
+            "its focus is released"
+        );
+
+        for shift in [false, true, false, true, false] {
+            press(&dispatcher, &root, shift);
+            assert!(
+                Rc::ptr_eq(&dispatcher.focus.focused().unwrap(), &b),
+                "Tab and Shift+Tab only reach the visible tab stop"
+            );
+        }
+        assert!(
+            !dispatcher
+                .focus
+                .set_focus(&a, crate::input::FocusState::Programmatic),
+            "an explicit focus request to the hidden element is refused"
+        );
+        assert!(Rc::ptr_eq(&dispatcher.focus.focused().unwrap(), &b));
+
+        page_a.as_ui_element().set_visibility(Visibility::Visible);
+        assert!(
+            dispatcher
+                .focus
+                .set_focus(&a, crate::input::FocusState::Programmatic),
+            "visible again, it can take focus"
+        );
+        dispatcher.handle_text_input(&root, RawTextInputEvent { text: "x".into() });
+        assert_eq!(typed.get(), 1);
+    }
+
+    /// #350 R9: `UIElementExt::focus` on a target under a collapsed ancestor is refused before any
+    /// backend `FocusHost` runs, so a host never moves native focus for a request Core rejects.
+    #[test]
+    fn focus_request_to_a_collapsed_target_never_reaches_the_host() {
+        use crate::layout::Visibility;
+        use crate::ui::FocusHost;
+
+        struct SpyHost(std::cell::RefCell<Vec<u64>>);
+        impl FocusHost for SpyHost {
+            fn request_focus(&self, target: &Rc<dyn UIElementExt>) -> bool {
+                self.0.borrow_mut().push(target.render_group_id());
+                true
+            }
+            fn clear_focus_in_subtree(&self, _subtree: &Rc<dyn UIElementExt>) -> bool {
+                false
+            }
+        }
+
+        let root = VerticalLayout::new();
+        let page = VerticalLayout::new();
+        let target = tab_stop();
+        page.children().add(target.clone());
+        root.children().add(page.clone());
+        let spy = Rc::new(SpyHost(std::cell::RefCell::new(Vec::new())));
+        root.set_focus_host(Some(spy.clone()));
+        let target_id = (target.clone() as Rc<dyn UIElementExt>).render_group_id();
+
+        page.as_ui_element().set_visibility(Visibility::Collapsed);
+        assert!(!target.focus(), "a collapsed target is refused");
+        assert!(spy.0.borrow().is_empty(), "and the host is never asked");
+
+        page.as_ui_element().set_visibility(Visibility::Visible);
+        assert!(target.focus());
+        assert_eq!(*spy.0.borrow(), vec![target_id]);
     }
 
     #[test]

@@ -62,6 +62,10 @@ pub struct TreeHostIvars {
     /// element does this native container belong to" without a second registry of its own; see
     /// `resolve_native_owner_id`.
     pub(crate) native_owner_ids: RefCell<HashMap<usize, u64>>,
+    /// `AnyView` identity -> the owning Core element. A container whose owner is still in the
+    /// hosted tree but no longer rendered (it or an ancestor is collapsed) stays attached and
+    /// hidden in place, like a hidden `NSView` elsewhere, instead of being removed (#350).
+    pub(crate) native_owner_elements: RefCell<HashMap<usize, std::rc::Weak<dyn UIElementExt>>>,
     /// Stable synthetic AX objects keyed by Core semantic identity. The cache contains no native
     /// widget state; each object reads the current immutable Core snapshot on demand.
     pub(crate) accessibility_elements: RefCell<
@@ -306,7 +310,10 @@ impl FocusHost for AppKitFocusHost {
         let Some(view) = self.0.load() else {
             return false;
         };
-        if !target.is_tab_stop() {
+        // Refuse before touching the first responder, as WinUI3's host does: a collapsed target
+        // (or one under a collapsed ancestor) cannot take focus, and a refused request must leave
+        // the current Core and native focus untouched (#350).
+        if !elwindui_core::focus::FocusTracker::can_focus(target) {
             return false;
         }
         if let Some(window) = view.window() {
@@ -962,6 +969,7 @@ impl TreeHost {
             render_tree: RefCell::new(None),
             native_containers: RefCell::new(HashMap::new()),
             native_owner_ids: RefCell::new(HashMap::new()),
+            native_owner_elements: RefCell::new(HashMap::new()),
             accessibility_elements: RefCell::new(HashMap::new()),
             accessibility_runtime: elwindui_core::accessibility::AccessibilityRuntime::new(),
             hosted_owner: RefCell::new(None),
@@ -1198,6 +1206,7 @@ impl TreeHost {
         }
         self.ivars().native_containers.borrow_mut().clear();
         self.ivars().native_owner_ids.borrow_mut().clear();
+        self.ivars().native_owner_elements.borrow_mut().clear();
         self.ivars().suppressed_native_ids.borrow_mut().clear();
         *self.ivars().replay_state.borrow_mut() = ReplayState::default();
         let weak_self = self.ivars().weak_self.borrow().clone();
@@ -1233,6 +1242,7 @@ impl TreeHost {
         }
         self.ivars().native_containers.borrow_mut().clear();
         self.ivars().native_owner_ids.borrow_mut().clear();
+        self.ivars().native_owner_elements.borrow_mut().clear();
         self.ivars().suppressed_native_ids.borrow_mut().clear();
         *self.ivars().replay_state.borrow_mut() = ReplayState::default();
         self.ivars().keyboard.focus.clear_focus();
@@ -1387,6 +1397,7 @@ impl TreeHost {
                 container.removeFromSuperview();
             }
             self.ivars().native_owner_ids.borrow_mut().clear();
+            self.ivars().native_owner_elements.borrow_mut().clear();
             self.ivars().suppressed_native_ids.borrow_mut().clear();
             *self.ivars().render_tree.borrow_mut() = None;
             *self.ivars().replay_state.borrow_mut() = ReplayState::default();
@@ -1616,21 +1627,53 @@ impl TreeHost {
             state.native_order = new_native_order;
         }
         drop(state);
+        // Like a hidden view in AppKit itself, a native control whose owner is still in the
+        // hosted tree but no longer rendered keeps its container (and its state) attached,
+        // hidden in place; only an owner that left the tree detaches it (#350).
+        let hosted_root = self.ivars().tree.borrow().clone();
+        let hidden_in_place: HashSet<usize> = self
+            .ivars()
+            .native_owner_elements
+            .borrow()
+            .iter()
+            .filter(|(identity, _)| !live_native_controls.contains(*identity))
+            .filter(|(_, owner)| {
+                owner
+                    .upgrade()
+                    .zip(hosted_root.as_ref())
+                    .is_some_and(|(owner, root)| is_in_tree(&owner, root))
+            })
+            .map(|(identity, _)| *identity)
+            .collect();
+        for identity in &hidden_in_place {
+            // A hidden view cannot stay first responder: move focus to the host before hiding.
+            let _ = self.clear_native_focus_if_needed(*identity);
+        }
         self.ivars()
             .native_containers
             .borrow_mut()
             .retain(|identity, container| {
                 if live_native_controls.contains(identity) {
                     true
+                } else if hidden_in_place.contains(identity) {
+                    container.setHidden(true);
+                    true
                 } else {
                     container.removeFromSuperview();
                     false
                 }
             });
+        let kept = |identity: &usize| {
+            live_native_controls.contains(identity) || hidden_in_place.contains(identity)
+        };
         self.ivars()
             .native_owner_ids
             .borrow_mut()
-            .retain(|identity, _| live_native_controls.contains(identity));
+            .retain(|identity, _| kept(identity));
+        self.ivars()
+            .native_owner_elements
+            .borrow_mut()
+            .retain(|identity, _| kept(identity));
         self.ivars()
             .suppressed_native_ids
             .borrow_mut()
@@ -1738,6 +1781,10 @@ impl NativeIslandHost for TreeHost {
     fn island(&self, identity: usize, owner_id: u64) -> (Retained<NSView>, bool) {
         let mut containers = self.ivars().native_containers.borrow_mut();
         if let Some(container) = containers.get(&identity) {
+            // Rendered again after being hidden in place (see `relayout_inner`).
+            if container.isHidden() {
+                container.setHidden(false);
+            }
             (Retained::into_super(container.clone()), false)
         } else {
             let container = NativeIslandView::new();
@@ -1746,6 +1793,18 @@ impl NativeIslandHost for TreeHost {
                 .native_owner_ids
                 .borrow_mut()
                 .insert(identity, owner_id);
+            let owner = self
+                .ivars()
+                .render_tree
+                .borrow()
+                .as_ref()
+                .and_then(|tree| tree.visual_index.get(&owner_id).cloned());
+            if let Some(owner) = owner {
+                self.ivars()
+                    .native_owner_elements
+                    .borrow_mut()
+                    .insert(identity, owner);
+            }
             (Retained::into_super(container), true)
         }
     }
@@ -1916,6 +1975,18 @@ impl TreeHost {
             s.process_resident_bytes = process_memory.resident_bytes;
         });
     }
+}
+
+/// Whether Core `element` is `root` or one of its visual descendants.
+fn is_in_tree(element: &Rc<dyn UIElementExt>, root: &Rc<dyn UIElementExt>) -> bool {
+    let mut current = Some(Rc::clone(element));
+    while let Some(node) = current {
+        if Rc::ptr_eq(&node, root) {
+            return true;
+        }
+        current = node.visual_parent();
+    }
+    false
 }
 
 fn is_descendant_or_same(view: &NSView, ancestor: &NSView) -> bool {

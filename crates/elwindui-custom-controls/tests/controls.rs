@@ -1547,6 +1547,18 @@ fn tab_item_header_and_outline_follow_strip_position() {
     assert_eq!(header.arranged_height(), Some(30.0));
 }
 
+/// Whether a tab page is shown: its private page wrapper takes part in layout. Unselected pages
+/// stay attached but their wrapper is collapsed (#350).
+fn page_shown(content: &Rc<dyn UIElementExt>) -> bool {
+    content
+        .visual_parent()
+        .is_some_and(|wrapper| wrapper.participates_in_layout())
+}
+
+fn page_presenter(content: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
+    content.visual_parent()?.visual_parent()
+}
+
 #[test]
 fn content_control_item_owns_one_logical_content_element() {
     let item = CustomTabViewItem::new_item();
@@ -1562,9 +1574,9 @@ fn content_control_item_owns_one_logical_content_element() {
             height: 120.0,
         },
     );
+    let content: Rc<dyn UIElementExt> = content;
     assert!(
-        content
-            .visual_parent()
+        page_presenter(&content)
             .is_some_and(|parent| parent.type_name().contains("CustomTabContentPresenter"))
     );
 }
@@ -1585,8 +1597,13 @@ fn content_replacement_detaches_old_visual_before_attaching_new_visual() {
             height: 120.0,
         },
     );
-    let presenter = old_content.visual_parent().expect("content presenter");
-    assert!(presenter.type_name().contains("CustomTabContentPresenter"));
+    let old_dyn: Rc<dyn UIElementExt> = old_content.clone();
+    assert!(
+        page_presenter(&old_dyn)
+            .is_some_and(|parent| parent.type_name().contains("CustomTabContentPresenter"))
+    );
+    // The page wrapper is retained across a content replacement.
+    let presenter = old_content.visual_parent().expect("page wrapper");
 
     item.set_content(new_content.clone());
     layout_root(
@@ -1630,7 +1647,9 @@ fn hidden_content_replacement_resets_only_the_replaced_page_geometry() {
         .expect("hidden content presenter");
     let first_parent = first_content.visual_parent().expect("first content parent");
     let third_parent = third_content.visual_parent().expect("third content parent");
-    assert_eq!(old_hidden_content.arranged_width(), Some(0.0));
+    assert!(!page_shown(
+        &(old_hidden_content.clone() as Rc<dyn UIElementExt>)
+    ));
 
     let replacement = elwindui_custom_controls::core::ui::TextBlock::new();
     second.set_content(replacement.clone());
@@ -1642,8 +1661,7 @@ fn hidden_content_replacement_resets_only_the_replaced_page_geometry() {
             .visual_parent()
             .is_some_and(|parent| Rc::ptr_eq(&parent, &presenter))
     );
-    assert_eq!(replacement.arranged_width(), Some(0.0));
-    assert_eq!(replacement.arranged_height(), Some(0.0));
+    assert!(!page_shown(&(replacement.clone() as Rc<dyn UIElementExt>)));
     assert!(
         first_content
             .visual_parent()
@@ -2565,18 +2583,24 @@ fn source_selection_is_not_echoed_and_invalid_selection_has_no_content() {
     };
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(&root, size);
-    assert_eq!(first_content.arranged_width(), Some(0.0));
-    assert_eq!(second_content.arranged_width(), Some(0.0));
+    assert!(!page_shown(
+        &(first_content.clone() as Rc<dyn UIElementExt>)
+    ));
+    assert!(!page_shown(
+        &(second_content.clone() as Rc<dyn UIElementExt>)
+    ));
 
     assert!(view.select_index(1));
     assert_eq!(&*changes.borrow(), &[1]);
     layout_root(&root, size);
-    assert_eq!(first_content.arranged_width(), Some(0.0));
+    assert!(!page_shown(
+        &(first_content.clone() as Rc<dyn UIElementExt>)
+    ));
     assert_eq!(second_content.arranged_width(), Some(240.0));
 }
 
 #[test]
-fn selected_content_is_arranged_below_top_strip_and_unselected_is_zero_clipped() {
+fn selected_content_is_arranged_below_top_strip_and_unselected_is_collapsed() {
     let first = CustomTabViewItem::new_item();
     let second = CustomTabViewItem::new_item();
     first.set_content(elwindui_custom_controls::core::ui::TextBlock::new());
@@ -2606,8 +2630,8 @@ fn selected_content_is_arranged_below_top_strip_and_unselected_is_zero_clipped()
     );
     assert_eq!(first_content.arranged_width(), Some(240.0));
     assert_eq!(first_content.arranged_height(), Some(80.0));
-    assert_eq!(second_content.arranged_width(), Some(0.0));
-    assert_eq!(second_content.arranged_height(), Some(0.0));
+    assert!(!page_shown(&second_content));
+    assert!(page_shown(&first_content));
     assert!(second_content.clip_to_bounds());
 
     view.set_tab_strip_position(TabStripPosition::Bottom);
@@ -2646,9 +2670,13 @@ fn repeated_selection_retains_page_owners_and_only_switches_active_rectangles() 
 
     assert!(view.select_index(1));
     layout_root(&root, size);
-    assert_eq!(first_content.arranged_width(), Some(0.0));
+    assert!(!page_shown(
+        &(first_content.clone() as Rc<dyn UIElementExt>)
+    ));
     assert_eq!(second_content.arranged_width(), Some(320.0));
-    assert_eq!(third_content.arranged_width(), Some(0.0));
+    assert!(!page_shown(
+        &(third_content.clone() as Rc<dyn UIElementExt>)
+    ));
     assert!(
         first_content
             .visual_parent()
@@ -2667,7 +2695,9 @@ fn repeated_selection_retains_page_owners_and_only_switches_active_rectangles() 
 
     assert!(view.select_index(2));
     layout_root(&root, size);
-    assert_eq!(second_content.arranged_width(), Some(0.0));
+    assert!(!page_shown(
+        &(second_content.clone() as Rc<dyn UIElementExt>)
+    ));
     assert_eq!(third_content.arranged_width(), Some(320.0));
     assert!(
         first_content

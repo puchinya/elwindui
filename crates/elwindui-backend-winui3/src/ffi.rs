@@ -74,43 +74,60 @@ struct UiCallbackRegistryOwnerInner {
     registrations: RefCell<Vec<(UiCallbackKind, usize)>>,
 }
 
+/// Each arm takes the callback out in its own `let` statement so the registry `RefMut` is released
+/// before the callback is dropped. A callback can own other registrations (a menu flyout closure
+/// owns its items' `UiCallbackRegistryOwner`s), so dropping it removes further ids from the same
+/// registry; dropping it while the removal's `RefMut` was still alive panicked with
+/// "RefCell already borrowed" (Issue #356).
 fn remove_ui_callback(kind: UiCallbackKind, id: usize) {
     let _ = match kind {
         UiCallbackKind::Event => UI_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::GettingFocus => UI_GETTING_FOCUS_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::BoolEvent => UI_BOOL_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::ContextEvent => UI_CONTEXT_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::PointerEvent => UI_POINTER_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::RightTapped => UI_RIGHT_TAPPED_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::Index => UI_INDEX_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::F32 => UI_F32_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::Size => UI_SIZE_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::Bounds => UI_BOUNDS_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::Key => UI_KEY_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
         UiCallbackKind::Text => UI_TEXT_EVENT_CALLBACKS.try_with(|callbacks| {
-            callbacks.borrow_mut().remove(&id);
+            let removed = callbacks.borrow_mut().remove(&id);
+            drop(removed);
         }),
     };
 }
@@ -941,6 +958,29 @@ impl<T: WinUiHandle + 'static> From<T> for AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #356: removing a callback whose captured state owns another registration of the
+    /// same registry (a menu flyout closure owning its items) must not re-enter the registry
+    /// borrow while the first removal is still holding it.
+    #[test]
+    fn removing_a_callback_that_owns_another_registration_does_not_reenter() {
+        let inner_owner = UiCallbackRegistryOwner::default();
+        let inner_id = inner_owner.register_event(Rc::new(|| {}));
+        let outer_owner = UiCallbackRegistryOwner::default();
+        let held = RefCell::new(Some(inner_owner));
+        let outer_id = outer_owner.register_event(Rc::new(move || {
+            let _ = &held;
+        }));
+        let before = ui_event_callback_count();
+        outer_owner.clear();
+        assert_eq!(
+            ui_event_callback_count(),
+            before - 2,
+            "the outer callback and the registration it owned are both removed"
+        );
+        invoke_ui_event_callback(outer_id);
+        invoke_ui_event_callback(inner_id);
+    }
 
     #[test]
     fn callback_registry_owner_unregisters_on_final_drop() {

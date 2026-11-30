@@ -45,6 +45,19 @@ fn tab_order(scope: &Rc<dyn UIElementExt>) -> Vec<Rc<dyn UIElementExt>> {
     out
 }
 
+/// Whether `elem` and every visual ancestor participate in layout (none is
+/// `Visibility::Collapsed` or exiting).
+fn is_reachable(elem: &Rc<dyn UIElementExt>) -> bool {
+    let mut current = Some(Rc::clone(elem));
+    while let Some(node) = current {
+        if !node.participates_in_layout() {
+            return false;
+        }
+        current = node.visual_parent();
+    }
+    true
+}
+
 /// Tracks which element (if any) currently has keyboard focus within a hosted tree — the
 /// `Rc<dyn UIElementExt>`-based counterpart to `elwindui_core::input::PointerDispatcher`, and the
 /// concrete runtime backing for `docs/design/runtime/input_focus_design.md`. Owned by
@@ -72,15 +85,39 @@ impl FocusTracker {
         self.focused.borrow().clone()
     }
 
-    /// Moves focus to `target`. Returns `false` (and does nothing) if `target` isn't a tab stop
-    /// (`UIElementExt::is_tab_stop`) — matching WinUI3's `Control.Focus` returning `false` for a
-    /// non-focusable control. On success, fires `on_lost_focus` (non-bubbling, `dispatch_direct`)
+    /// Whether `target` may receive focus: it is a tab stop (`UIElementExt::is_tab_stop`) and
+    /// neither it nor any visual ancestor is excluded from layout (`participates_in_layout`,
+    /// e.g. `Visibility::Collapsed`) — WinUI3's `Control.Focus` returns `false` for a collapsed
+    /// control or one inside a collapsed parent. The same reachability rule `tab_order` and
+    /// shortcut dispatch already apply.
+    pub fn can_focus(target: &Rc<dyn UIElementExt>) -> bool {
+        target.is_tab_stop() && is_reachable(target)
+    }
+
+    /// Clears focus when the focused element has since become unreachable (it or an ancestor was
+    /// collapsed), the way WinUI3 moves focus away from a control that is collapsed while focused,
+    /// so no further keyboard input is routed to a hidden element. Returns whether it cleared.
+    pub fn release_unreachable(&self) -> bool {
+        let unreachable = self
+            .focused
+            .borrow()
+            .as_ref()
+            .is_some_and(|focused| !is_reachable(focused));
+        if unreachable {
+            self.clear_focus();
+        }
+        unreachable
+    }
+
+    /// Moves focus to `target`. Returns `false` (and does nothing) if `target` cannot take focus
+    /// (`Self::can_focus`: not a tab stop, or collapsed itself or under a collapsed ancestor) —
+    /// matching WinUI3's `Control.Focus` returning `false` for a non-focusable control. On success, fires `on_lost_focus` (non-bubbling, `dispatch_direct`)
     /// at the previously-focused element (if any) with its own `focus_state` reset to `Unfocused`
     /// first, then `on_got_focus` at `target` with its `focus_state` set to `state` first — matching
     /// real `GotFocus`/`LostFocus`, where the property is already updated by the time the handler
     /// observes it. A no-op (returns `true`) if `target` is already the focused element.
     pub fn set_focus(&self, target: &Rc<dyn UIElementExt>, state: FocusState) -> bool {
-        if !target.is_tab_stop() {
+        if !Self::can_focus(target) {
             return false;
         }
         if self

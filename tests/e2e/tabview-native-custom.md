@@ -17,8 +17,8 @@ close accelerator. Add and close are CustomTabView requests that the host decide
 | `examples/controls-demo`, main window `TabView` (one tab per area) | TV-01..TV-05 |
 | `examples/controls-demo`, popup-host section "6. Tab removal" (tabs `Tab L1`..`Tab L6`, `Remove first tab`, `Remove selected tab`) | TV-06 |
 | `examples/controls-demo`, popup-host section "0. Clip probe" (first on the tab) | CL-01 |
-| `examples/custom-controls-demo`, `CustomTabView` (Overview / Inspector / Activity, add button, status line) | CT-01..CT-04 |
-| `examples/notepad`, documents in a `CustomTabView` | NP-01..NP-03 |
+| `examples/custom-controls-demo`, `CustomTabView` (Overview / Inspector / Activity, add button, status line) | CT-01..CT-05 |
+| `examples/notepad`, documents in a `CustomTabView` | NP-01..NP-03, CT-05, CT-06 |
 | `examples/docking-demo`, dock groups rendered by `CustomTabView` | CT-03, DK-01 |
 
 Use `tools/windows-ui-driver/windows-ui-driver.ps1` and the tester procedure in
@@ -89,6 +89,11 @@ evidence. A driver `success: true` alone is never PASS.
   and in custom-controls-demo, PASS: only the selected page's content (text, native editors, status
   lines) is visible; nothing of a non-selected page paints over it or receives clicks, and after
   switching tabs and typing, the text goes to the selected document only.
+- **CT-06 a hidden page cannot keep or regain focus (#350).** In notepad with two documents holding
+  different text: click into document 1's editor, select document 2 by clicking its header, then
+  press Tab and Shift+Tab several times and type a marker after each. Select document 1 again.
+  PASS: no marker ever appears in document 1; document 1 still holds its original text and caret
+  editing works after clicking into it (the editor was kept, not recreated).
 
 ### Notepad
 

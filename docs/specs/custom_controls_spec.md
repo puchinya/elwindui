@@ -111,7 +111,7 @@ a 32 logical-pixel strip above content;
 `Bottom` reserves it below, except that a Bottom view with exactly one item
 collapses the strip to zero height. Both positions use the same strip and
 header height regardless of `compact`. Selected content occupies the remaining rectangle;
-unselected items remain Visual children, are arranged to `0 x 0`, and are clipped.
+unselected items stay attached (each page in a private page wrapper) with their state and native controls kept, and the wrapper is `Visibility::Collapsed`, so an unselected page takes no part in layout, rendering, hit testing, focus or accessibility. The presenter never writes the page content's own visibility or clip.
 Header widths reserve the same close slot for `Always` and `OnPointerOver`, so
 hover does not resize a tab. Compact width measurement includes the title,
 leading/trailing insets, icon, and reserved action slot. A measured compact tab

@@ -175,6 +175,9 @@ pub(crate) struct NativeChildState {
     callback_owner: UiCallbackRegistryOwner,
     /// The clip last applied to the control (see `apply_native_clip`).
     clip: Cell<Option<NativeClip>>,
+    /// The Core element that owns the control. While it is still in the hosted tree but no longer
+    /// rendered (it or an ancestor is collapsed), the control stays attached and hidden in place.
+    owner: Weak<dyn elwindui_core::ui::UIElementExt>,
 }
 
 impl Drop for NativeChildState {
@@ -412,6 +415,7 @@ pub(crate) fn reconcile_native_children(
     render_tree: &Rc<RefCell<Option<elwindui_core::graphics::RenderTree>>>,
     keyboard: &Rc<KeyboardDispatcher>,
     host_id: Option<u64>,
+    unrendered: UnrenderedNativeChildren,
 ) {
     let Ok(children) = canvas.Children() else {
         return;
@@ -618,6 +622,14 @@ pub(crate) fn reconcile_native_children(
                         // `LostFocus` are ordinary bubbling routed events on any `FrameworkElement`,
                         // no subclassing needed.
                         let owner_id = key.0;
+                        let owner_element: Weak<dyn elwindui_core::ui::UIElementExt> = render_tree
+                            .borrow()
+                            .as_ref()
+                            .and_then(|tree| tree.visual_index.get(&owner_id).cloned())
+                            .unwrap_or_else(|| {
+                                Weak::<elwindui_core::ui::UIElement>::new()
+                                    as Weak<dyn elwindui_core::ui::UIElementExt>
+                            });
                         let element = view.as_element();
                         let render_tree_for_gained = Rc::downgrade(render_tree);
                         let keyboard_for_gained = Rc::downgrade(keyboard);
@@ -770,6 +782,7 @@ pub(crate) fn reconcile_native_children(
                             pending_focus_state,
                             callback_owner,
                             clip: applied_clip,
+                            owner: owner_element.clone(),
                         })
                     }
                 };
@@ -783,6 +796,31 @@ pub(crate) fn reconcile_native_children(
                     }
                 }
                 let element_handle = element.framework_element();
+                // A control hidden in place stays attached under its previous key. If its owner
+                // is rendered again with the command at another index, that entry still holds
+                // the same XAML element, which can have only one parent: detach it first.
+                if matches!(element, NativeChildElement::Native(_)) {
+                    let stale: Vec<NativeChildKey> = existing
+                        .iter()
+                        .filter(|(other, child)| {
+                            **other != key
+                                && matches!(child, NativeChildElement::Native(_))
+                                && child.framework_element() == element_handle
+                        })
+                        .map(|(other, _)| *other)
+                        .collect();
+                    for other in stale {
+                        if let Some(old) = existing.remove(&other) {
+                            let mut index = 0u32;
+                            if children
+                                .IndexOf(&old.framework_element(), &mut index)
+                                .unwrap_or(false)
+                            {
+                                let _ = children.RemoveAt(index);
+                            }
+                        }
+                    }
+                }
                 if let Err(error) = children.Append(&element_handle) {
                     if std::env::var_os("ELWINDUI_WINUI3_DIAGNOSTICS").is_some() {
                         eprintln!(
@@ -805,8 +843,31 @@ pub(crate) fn reconcile_native_children(
             }
         }
     }
+    let hosted_root = match unrendered {
+        UnrenderedNativeChildren::HideInPlace => hosted_root(render_tree),
+        UnrenderedNativeChildren::Detach => None,
+    };
     existing.retain(|key, element| {
         if still_wanted.contains(key) {
+            return true;
+        }
+        // Like a collapsed control in WinUI/WPF, AppKit or Qt, a native control whose Core owner
+        // is still in the hosted tree but no longer rendered (it or an ancestor is collapsed) is
+        // hidden where it is: it stays attached with its XAML state, and returns in place when
+        // its owner is rendered again. Only an owner that left the tree detaches its control.
+        if let (Some(root), NativeChildElement::Native(state)) = (hosted_root.as_ref(), &*element)
+            && state
+                .owner
+                .upgrade()
+                .is_some_and(|owner| is_in_tree(&owner, root))
+        {
+            let fe = state.view.as_element();
+            if state.clip.get() != Some(NativeClip::Hidden)
+                && holds_keyboard_focus(&fe, key.0, keyboard)
+            {
+                release_focus.push(key.0);
+            }
+            hide_in_place(&fe, &state.clip);
             return true;
         }
         let fe = element.framework_element();
@@ -833,6 +894,55 @@ pub(crate) fn reconcile_native_children(
             keyboard.focus.clear_focus();
         }
     }
+}
+
+/// What `reconcile_native_children` does with a native control that is no longer rendered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnrenderedNativeChildren {
+    /// A relayout pass: keep a control whose owner is still in the hosted tree, hidden in place.
+    HideInPlace,
+    /// Tearing the host down (inactive host, cleared tree): detach every unrendered control.
+    Detach,
+}
+
+/// The root of the hosted tree the retained `render_tree` was built from.
+fn hosted_root(
+    render_tree: &Rc<RefCell<Option<elwindui_core::graphics::RenderTree>>>,
+) -> Option<Rc<dyn elwindui_core::ui::UIElementExt>> {
+    let render_tree = render_tree.borrow();
+    let render_tree = render_tree.as_ref()?;
+    render_tree
+        .visual_index
+        .get(&render_tree.root.id)
+        .and_then(Weak::upgrade)
+}
+
+/// Whether `element` is `root` or one of its visual descendants.
+fn is_in_tree(
+    element: &Rc<dyn elwindui_core::ui::UIElementExt>,
+    root: &Rc<dyn elwindui_core::ui::UIElementExt>,
+) -> bool {
+    let mut current = Some(Rc::clone(element));
+    while let Some(node) = current {
+        if Rc::ptr_eq(&node, root) {
+            return true;
+        }
+        current = node.visual_parent();
+    }
+    false
+}
+
+/// Hides a retained native control without detaching it: the same treatment as a fully clipped
+/// one (empty clip, no hit testing, no tab stop), which keeps XAML `Measure()` valid for the pass
+/// that shows it again.
+fn hide_in_place(element: &FrameworkElement, applied: &Cell<Option<NativeClip>>) {
+    if let Ok(ui) = element.clone().cast::<UIElement>() {
+        let _ = ui.SetIsHitTestVisible(false);
+    }
+    if let Ok(control) = element.clone().cast::<Control>() {
+        let _ = control.SetIsTabStop(false);
+    }
+    apply_native_clip(element, applied, NativeClip::Hidden);
 }
 
 /// Whether the native control projected for Core owner `owner_id` holds keyboard focus, either

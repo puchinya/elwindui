@@ -225,15 +225,8 @@ impl ClipState {
         let clip = compositor
             .CreateGeometricClipWithGeometry(&base)
             .map_err(|_| "CreateGeometricClipWithGeometry failed")?;
-        clip.SetTransformMatrix(Matrix3x2 {
-            M11: 1.0,
-            M12: 0.0,
-            M21: 0.0,
-            M22: 1.0,
-            M31: -island_bounds.x,
-            M32: -island_bounds.y,
-        })
-        .map_err(|_| "clip transform failed")?;
+        clip.SetTransformMatrix(clip_island_matrix(island_bounds))
+            .map_err(|_| "clip transform failed")?;
         Ok(Self {
             clip,
             _geometry: geometry,
@@ -242,8 +235,33 @@ impl ClipState {
         })
     }
 
+    /// Re-anchors the host-space clip geometry after the island moved while its clip specs stayed
+    /// equal; the geometry itself is unchanged, only the baked island origin is stale (#350 R7).
+    pub(crate) fn set_island_origin(&self, island_bounds: Rect) -> Result<()> {
+        self.clip
+            .SetTransformMatrix(clip_island_matrix(island_bounds))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transform_for_test(&self) -> Result<Matrix3x2> {
+        self.clip.TransformMatrix()
+    }
+
     pub(crate) fn as_clip(&self) -> Result<CompositionClip> {
         self.clip.clone().cast()
+    }
+}
+
+/// The clip geometry is built in host coordinates; the island's root visual is positioned at the
+/// island origin, so the clip is translated by the negated origin into island-local space.
+pub(crate) fn clip_island_matrix(island_bounds: Rect) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: -island_bounds.x,
+        M32: -island_bounds.y,
     }
 }
 

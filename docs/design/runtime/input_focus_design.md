@@ -52,7 +52,7 @@ the default-button forwarding, so neither is handled twice.
 
 ## Keyboard navigation
 
-Tab order is derived from active visual traversal plus `is_tab_stop` and explicit ordering metadata. Collapsed or inactive subtrees are excluded. Directional and shortcut dispatch share the same participation predicate.
+Tab order is derived from active visual traversal plus `is_tab_stop` and explicit ordering metadata. Collapsed or inactive subtrees are excluded. Directional and shortcut dispatch share the same participation predicate, and so does focus itself: `FocusTracker::set_focus` (and so every programmatic, accessibility or native focus request) refuses a target that is collapsed or under a collapsed ancestor, the way WinUI `Control.Focus` does, and a focused element that later becomes collapsed is released before the next key or text input is dispatched, so input never reaches a hidden element and `Tab` restarts from the reachable order ([#350](https://github.com/puchinya/elwindui/issues/350)). Clipping is presentation only and does not change focus eligibility.
 
 Shortcut registration belongs to the mounted host. Unmounting or deactivating a subtree makes its shortcuts unavailable without destroying component state.
 

@@ -62,7 +62,7 @@ default-action, accessibility, and focus participation. Suppression is
 synchronous; if the native suppression operation fails, the host removes the
 island immediately rather than leaving an interactive outgoing control.
 
-A native control whose visible rect is empty in a replay pass (for example an unselected `CustomTabView` page arranged to `0 x 0`) is not live in that pass: its island is detached immediately rather than left at its previous frame. Native islands always stack above paint: when paint containers are reordered, each island is re-added and its backing layer is moved back to the top of the host layer, because `addSubview:` of an existing subview does not reorder that layer (Issue #334).
+A native control that is not live in a replay pass (not rendered: for example it or an ancestor is collapsed, such as an unselected `CustomTabView` page) is not left at its previous frame. While its Core owner is still in the hosted tree its island stays attached and is hidden in place (`setHidden`, first responder moved to the host first), keeping its native state like a hidden `NSView`, and is shown again when rendered; an island whose owner left the tree is detached immediately ([#350](https://github.com/puchinya/elwindui/issues/350)). Native islands always stack above paint: when paint containers are reordered, each island is re-added and its backing layer is moved back to the top of the host layer, because `addSubview:` of an existing subview does not reorder that layer (Issue #334).
 
 Each native island is a stable backend-owned `NativeIslandView` object for the
 whole Active -> Exiting -> removed lifetime. It remains the transform/input/native

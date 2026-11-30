@@ -1017,7 +1017,9 @@ impl FocusHost for WinUI3FocusHost {
         };
 
         let focus: &elwindui_core::focus::FocusTracker = &keyboard.focus;
-        if !target.is_tab_stop() {
+        // Refuse before touching XAML: a collapsed target's native control is only hidden in
+        // place, and must not take real keyboard focus.
+        if !elwindui_core::focus::FocusTracker::can_focus(target) {
             return false;
         }
 
@@ -2180,6 +2182,7 @@ impl TreeHost {
             &self.render_tree,
             &self.keyboard,
             None,
+            UnrenderedNativeChildren::Detach,
         );
         *self.render_tree.borrow_mut() = None;
     }
@@ -2276,6 +2279,7 @@ impl TreeHost {
             &self.render_tree,
             &self.keyboard,
             None,
+            UnrenderedNativeChildren::Detach,
         );
         *self.tree.borrow_mut() = None;
         *self.render_tree.borrow_mut() = None;
@@ -3199,6 +3203,7 @@ impl TreeHost {
             retained_tree,
             keyboard,
             Some(diagnostic_id),
+            UnrenderedNativeChildren::HideInPlace,
         );
         {
             let native_children = native_children.borrow();
@@ -3838,9 +3843,84 @@ pub(crate) mod native_clip_tests {
         }
     }
 
+    /// #350: like a collapsed control in WinUI/WPF, a native control whose Core owner is collapsed
+    /// (here, a collapsed ancestor) stays the same attached XAML element, hidden in place with no
+    /// input or focus; it returns in place when shown, and detaches only when it leaves the tree.
+    pub(crate) fn collapsed_native_control_is_hidden_in_place_not_recreated() {
+        use elwindui_core::layout::Visibility;
+        let panel = TreeHost::new();
+        panel
+            .set_viewport(TreeHostViewport {
+                width: Some(320.0),
+                height: Some(240.0),
+            })
+            .expect("set constrained viewport");
+        let root = VerticalLayout::new();
+        let page = VerticalLayout::new();
+        let button = elwindui_core::ui::Button::new();
+        button.set_text("page button");
+        button.set_width(120.0);
+        button.set_height(32.0);
+        page.children().add(button.clone() as Rc<dyn UIElementExt>);
+        root.children().add(page.clone() as Rc<dyn UIElementExt>);
+        let root: Rc<dyn UIElementExt> = root;
+        panel.set_tree(Rc::clone(&root));
+        let button_dyn: Rc<dyn UIElementExt> = button.clone();
+        let owner = button_dyn.render_group_id();
+        let child_count = || {
+            panel
+                .canvas()
+                .Children()
+                .expect("Canvas.Children")
+                .Size()
+                .expect("Children.Size")
+        };
+
+        let shown = projected_native(&panel, owner);
+        assert_eq!(shown.clip, None);
+        assert!(shown.hit_test_visible && shown.tab_stop);
+        let attached = child_count();
+
+        page.as_ui_element().set_visibility(Visibility::Collapsed);
+        root.flush_interactive_relayout();
+        let hidden = projected_native(&panel, owner);
+        assert_eq!(
+            hidden.element, shown.element,
+            "the native control is not recreated"
+        );
+        assert_eq!(child_count(), attached, "nor detached from the Canvas");
+        assert!(
+            hidden
+                .clip
+                .is_some_and(|(_, _, width, height)| width == 0.0 && height == 0.0),
+            "it is hidden in place by an empty clip"
+        );
+        assert!(!hidden.hit_test_visible && !hidden.tab_stop);
+        assert!(!elwindui_core::focus::FocusTracker::can_focus(&button_dyn));
+
+        page.as_ui_element().set_visibility(Visibility::Visible);
+        root.flush_interactive_relayout();
+        let restored = projected_native(&panel, owner);
+        assert_eq!(restored.element, shown.element, "the same control returns");
+        assert_eq!(restored.clip, None);
+        assert!(restored.hit_test_visible && restored.tab_stop);
+
+        page.children().clear();
+        root.flush_interactive_relayout();
+        assert!(
+            !panel
+                .native_children
+                .borrow()
+                .keys()
+                .any(|(id, _)| *id == owner),
+            "a control whose owner left the tree is detached"
+        );
+        assert_eq!(child_count(), attached - 1);
+    }
+
     /// A text and a native control under a `clip_to_bounds` container arranged to nothing are
     /// clipped away (the native control also stops hit testing) yet stay parented, and both are
-    /// unclipped again once the container has room — the CustomTabView non-selected page shape.
+    /// unclipped again once the container has room.
     pub(crate) fn clip_to_bounds_hides_and_restores_projected_children() {
         let panel = TreeHost::new();
         panel

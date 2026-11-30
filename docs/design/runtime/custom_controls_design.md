@@ -211,7 +211,7 @@ presenters after template application. When item identity/order is unchanged, se
 presentation updates use those references without rewriting presenter item lists, repeating
 visual-tree discovery, or entering structural validation/reconciliation. Structural changes still
 validate duplicate identity and visual-parent ownership before rebinding. The selected content is
-arranged to the full presenter rect; unselected content is arranged to `0 x 0` and clipped.
+arranged to the full presenter rect. Each page is hosted in a private page wrapper (Visual parent of the content; the logical parent stays the item) that clips it, and every unselected wrapper is `Visibility::Collapsed` rather than arranged to an empty rect, the usual keep-alive tab pattern: Core then excludes the page from layout, rendering, hit testing, tab order and focus requests, and the backends hide its native controls in place instead of recreating them ([#350](https://github.com/puchinya/elwindui/issues/350)).
 Replacing content detaches the old visual before attaching the new one, marks one structural
 geometry pass, and preserves the presenter and unrelated page entries. Removing an item drops
 its weak subscription and detaches its content without destroying external

@@ -440,11 +440,20 @@ impl CompositionIslandState {
         rasterization_scale: f32,
         unsupported: &mut Vec<UnsupportedCompositionNode>,
     ) -> Result<()> {
-        let bounds_changed = self.bounds != wanted.bounds;
+        let previous_bounds = self.bounds;
+        let bounds_changed = previous_bounds != wanted.bounds;
         if bounds_changed {
             self.update_bounds(wanted.bounds)?;
         }
-        if self.clip_snapshot != wanted.clips {
+        if self.clip_snapshot == wanted.clips {
+            // Equal specs keep the cached geometry, but its island-local translation was baked
+            // from the previous origin (#350 R7).
+            if island_origin_moved(previous_bounds, wanted.bounds)
+                && let Some(clip) = &self.clip
+            {
+                clip.set_island_origin(wanted.bounds)?;
+            }
+        } else {
             self.clip = (!wanted.clips.is_empty())
                 .then_some(())
                 .map(|_| ClipState::create(compositor, canvas_device, &wanted.clips, wanted.bounds))
@@ -619,6 +628,90 @@ impl CompositionIslandState {
     }
 }
 
+fn island_origin_moved(previous: Rect, next: Rect) -> bool {
+    previous.x != next.x || previous.y != next.y
+}
+
+#[cfg(test)]
+impl CompositionRenderer {
+    /// The island-local translation of the live clip of island `id`, as read back from native.
+    pub(crate) fn island_clip_translation_for_test(&self, id: IslandId) -> Option<(f32, f32)> {
+        let matrix = self
+            .islands
+            .get(&id)?
+            .clip
+            .as_ref()?
+            .transform_for_test()
+            .ok()?;
+        Some((matrix.M31, matrix.M32))
+    }
+}
+
+/// Hosted R7 regression (#350): called from the single-Application XAML test in `inner::button`.
+#[cfg(test)]
+pub(crate) mod hosted_island_clip_tests {
+    use super::*;
+
+    fn island_at(x: f32, clip: &CompositionClipSpec) -> DesiredCompositionIsland {
+        let node = DesiredCompositionNode {
+            id: (350, 7),
+            primitive: CompositionPrimitive::Rectangle {
+                rect: Rect {
+                    x,
+                    y: 0.0,
+                    width: 60.0,
+                    height: 20.0,
+                },
+            },
+            fill: None,
+            stroke: None,
+            transform: AffineTransform::IDENTITY,
+            opacity: 1.0,
+        };
+        DesiredCompositionIsland::from_nodes(vec![node], vec![clip.clone()])
+            .expect("the node overlaps the clip")
+    }
+
+    /// A fixed ancestor clip, the same node id, and only the island origin changing: the live
+    /// clip must be re-anchored to the new origin instead of keeping the old translation.
+    pub(crate) fn a_moved_island_re_anchors_its_live_clip() {
+        let canvas = Canvas::new().expect("Canvas");
+        let mut renderer = CompositionRenderer::new(&canvas).expect("CompositionRenderer");
+        let clip = CompositionClipSpec::Rect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            transform: AffineTransform::IDENTITY,
+        };
+        let first = island_at(60.0, &clip);
+        let id = first.id;
+        assert_eq!(first.bounds.x, 60.0, "clipped to 60..100");
+        renderer
+            .reconcile(&canvas, vec![first])
+            .expect("first reconcile");
+        assert_eq!(
+            renderer.island_clip_translation_for_test(id),
+            Some((-60.0, 0.0))
+        );
+
+        let moved = island_at(10.0, &clip);
+        assert_eq!(moved.id, id, "the same island is retained");
+        assert_eq!(moved.bounds.x, 10.0);
+        renderer
+            .reconcile(&canvas, vec![moved])
+            .expect("moved reconcile");
+        // Island-local clip is now -10..90, so the whole node (local 0..60) remains visible.
+        assert_eq!(
+            renderer.island_clip_translation_for_test(id),
+            Some((-10.0, 0.0)),
+            "the unchanged clip follows the island origin"
+        );
+    }
+}
+
 fn island_children_need_rebind(
     previous: &[RenderNodeId],
     next: &[RenderNodeId],
@@ -646,6 +739,29 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn a_moved_island_re_anchors_an_unchanged_clip() {
+        let at = |x: f32| Rect {
+            x,
+            y: 5.0,
+            width: 60.0,
+            height: 20.0,
+        };
+        assert!(island_origin_moved(at(60.0), at(10.0)));
+        assert!(!island_origin_moved(
+            at(10.0),
+            Rect {
+                width: 80.0,
+                ..at(10.0)
+            }
+        ));
+        // Review example: host clip x=0..100, a 60 px node moves from x=60 to x=10. The clip must
+        // map to island-local -10..90 so the whole node (local 0..60) stays visible.
+        let matrix = cache::clip_island_matrix(at(10.0));
+        assert_eq!((0.0 + matrix.M31, 100.0 + matrix.M31), (-10.0, 90.0));
+        assert_eq!(matrix.M32, -5.0);
     }
 
     #[test]

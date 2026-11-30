@@ -102,8 +102,10 @@ fn declarative_bare_children_preserve_content_and_template_ownership() {
         },
     );
 
+    // The page is hosted in the presenter's private page wrapper (#350).
     let visual_parent = page
         .visual_parent()
+        .and_then(|wrapper| wrapper.visual_parent())
         .expect("the page is mounted into the content presenter");
     assert!(
         visual_parent

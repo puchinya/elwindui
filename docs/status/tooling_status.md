@@ -72,6 +72,12 @@ build 19045 / `SM_REMOTESESSION=1` accepted the modern synthetic-pointer sequenc
 than cancellation; the capture-loss diagnostic was also blocked by foreground ownership. A normal
 local interactive Windows host must still produce both trace and visible-probe evidence.
 
+Issue #353 adds `point-click --button middle` as the driver's third bounded input exception (one
+`SendInput` MIDDLEDOWN/MIDDLEUP pair into a verified-foreground window) and `doctor` capability
+reporting (`winapp_path`, `winapp_sha256`, `capabilities.drag_duration_ms`). Upstream `winapp`
+0.6.1 reports `drag_duration_ms:false`; timed drags use the approved `puchinya/winappCli` fork via
+`ELWINDUI_WINAPP_PATH`. The contract suite covers both.
+
 For PR #241 remediation, the comparable `rust-analyzer diagnostics .` run with the repository
 Visual Studio environment passed on both base `766c2a9ab24632e639e02e232fd2e861d834caad` and
 implementation HEAD: base had 248 allowed `Ra("inactive-code", WeakWarning)` records and the

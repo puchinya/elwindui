@@ -956,8 +956,11 @@ function Cmd-ContractProbe {
             $retryOk = Get-MiddleClickOutcome -DownSent 1 -DownError 0 -UpSent 0 -UpError 5 -UpRetrySent 1 -UpRetryError 0 -UpRetried $true
             $upFail = Get-MiddleClickOutcome -DownSent 1 -DownError 0 -UpSent 0 -UpError 5 -UpRetrySent 0 -UpRetryError 87 -UpRetried $true
             $downFail = Get-MiddleClickOutcome -DownSent 0 -DownError 5 -UpSent 0 -UpError 0 -UpRetrySent 0 -UpRetryError 0 -UpRetried $false
+            Initialize-MiddleClickInterop
             Emit-Result @{
                 success = $true
+                input_size = [ElwindUI.MiddleClickInput]::InputSize()
+                pointer_size = [IntPtr]::Size
                 ok_success = $ok.success; ok_sequence = $ok.sequence
                 retry_success = $retryOk.success; retry_up_retry = $retryOk.up_retry
                 up_fail_success = $upFail.success; up_fail_category = $upFail.category; up_fail_error_code = $upFail.error_code; up_fail_sequence = $upFail.sequence
@@ -1447,11 +1450,8 @@ public static extern uint SendInput(uint nInputs, MOUSE_INPUT[] pInputs, int cbS
 [StructLayout(LayoutKind.Sequential)]
 public struct CURSOR_POINT { public int X; public int Y; }
 
-// INPUT with the MOUSEINPUT union member, which is the largest member, so Marshal.SizeOf matches
-// sizeof(INPUT) on both x86 and x64.
 [StructLayout(LayoutKind.Sequential)]
-public struct MOUSE_INPUT {
-    public uint type;
+public struct MOUSEINPUT {
     public int dx;
     public int dy;
     public uint mouseData;
@@ -1459,6 +1459,18 @@ public struct MOUSE_INPUT {
     public uint time;
     public IntPtr dwExtraInfo;
 }
+
+// INPUT with the MOUSEINPUT union member, which is the largest member. Nesting it (rather than
+// flattening the fields) keeps the union pointer-aligned, so Marshal.SizeOf matches sizeof(INPUT):
+// 40 bytes on x64 (union at offset 8), 28 on x86. A flattened layout is 32 bytes on x64 and
+// SendInput rejects it with ERROR_INVALID_PARAMETER (87).
+[StructLayout(LayoutKind.Sequential)]
+public struct MOUSE_INPUT {
+    public uint type;
+    public MOUSEINPUT mi;
+}
+
+public static int InputSize() { return Marshal.SizeOf(typeof(MOUSE_INPUT)); }
 
 public const uint INPUT_MOUSE = 0;
 public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
@@ -1468,7 +1480,7 @@ public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
 public static uint SendOne(uint flags, out int error) {
     var input = new MOUSE_INPUT[1];
     input[0].type = INPUT_MOUSE;
-    input[0].dwFlags = flags;
+    input[0].mi.dwFlags = flags;
     uint sent = SendInput(1, input, Marshal.SizeOf(typeof(MOUSE_INPUT)));
     error = sent == 1 ? 0 : Marshal.GetLastWin32Error();
     return sent;

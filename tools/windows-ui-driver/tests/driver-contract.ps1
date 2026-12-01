@@ -671,6 +671,8 @@ $env:ELWINDUI_DRIVER_CONTRACT_PROBE = 'middle-click'
 $r = Invoke-Driver @('doctor')
 Remove-Item Env:ELWINDUI_DRIVER_CONTRACT_PROBE -ErrorAction SilentlyContinue
 Assert-OneJsonObject $r 'middle-click probe'
+$expectedInputSize = if ($r.Json.pointer_size -eq 8) { 40 } else { 28 }
+Assert ($r.Json.input_size -eq $expectedInputSize) "middle-click ABI -- Marshal.SizeOf(INPUT) is sizeof(INPUT) ($expectedInputSize) so SendInput does not reject it with error 87"
 Assert ($r.Json.ok_success -eq $true -and $r.Json.ok_sequence -eq 'down-up') 'middle-click outcome -- accepted DOWN/UP is down-up success'
 Assert ($r.Json.retry_success -eq $true -and $r.Json.retry_up_retry -eq $true) 'middle-click outcome -- UP retried once after rejection'
 Assert ($r.Json.up_fail_success -eq $false -and $r.Json.up_fail_category -eq 'tool_error' -and $r.Json.up_fail_error_code -eq 87 -and $r.Json.up_fail_sequence -eq 'down-only') 'middle-click outcome -- unrecoverable UP is tool_error with the retry error'

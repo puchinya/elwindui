@@ -12,7 +12,9 @@
     This script does not perform generic Win32 input injection (SendInput/mouse_event/keybd_event/
     PostMessage as a click or keystroke substitute) and never vendors or auto-installs `winapp`.
     All UIA inspection/actions, real mouse/keyboard input, and screenshot capture are delegated to
-    `winapp ui`, except for the narrowly scoped `touch-cancel` Windows touch-injection command.
+    `winapp ui`, except for three bounded exceptions: the `touch-cancel` Windows touch-injection
+    command, the `capture-sequence` timed click/capture, and `point-click --button middle` (one
+    SendInput MIDDLEDOWN/MIDDLEUP pair, because winapp has no middle-button verb).
     This script owns stable command names/JSON shape, process/window lifecycle, HWND enumeration,
     foreground request+verification, bounds/DPI/monitor metadata, native move/resize, the bounded
     cancellation-only touch stimulus, and normalization of failures into one fixed error taxonomy.
@@ -20,8 +22,9 @@
 .NOTES
     Every command prints exactly one JSON object to stdout and sets the process exit code (0 success,
     1 failure). stderr is reserved for this script's own diagnostics and never mixed into the stdout
-    JSON. Set ELWINDUI_WINAPP_PATH to override the external backend executable/script (test-only;
-    real E2E must not set it).
+    JSON. Set ELWINDUI_WINAPP_PATH to override the external backend executable/script: the
+    contract tests point it at tests/fake-winapp.ps1, and native E2E may point it only at the
+    approved puchinya/winappCli fork build (recording its commit, SHA-256, and version).
 #>
 
 param(
@@ -948,6 +951,7 @@ function Cmd-ContractProbe {
                 failure_exception_has_cleanup_error_code = $failureException.ContainsKey('cleanup_device_destroy_error_code')
             }
         }
+        'middle-click' { Invoke-MiddleClickPathProbe }
         'sequence-fault' { Invoke-SequenceFaultProbe }
         'sequence-names' { Invoke-SequenceNamesProbe }
         'sequence-init-fault' { Invoke-SequenceInitFaultProbe }
@@ -974,8 +978,24 @@ function Cmd-TouchCancel {
     if ($Args2.ContainsKey('hold-ms')) { $holdMs = ConvertTo-Int32Argument 'hold-ms' (Get-Arg 'hold-ms') }
     if ($holdMs -lt 0 -or $holdMs -gt 2000) { Emit-UsageError '--hold-ms must be between 0 and 2000 milliseconds' }
 
+    $hwnd = Resolve-VisibleTargetHwnd -HwndArg $hwndArg
+    if (-not (Test-InteractiveInputDesktop)) { Emit-Result @{ success = $false; category = 'environment_blocker'; error = 'interactive input desktop is unavailable' } }
+    Set-VerifiedForeground -Hwnd $hwnd
+
+    $modern = Invoke-SyntheticPointerTouchCancel -HwndArg $hwndArg -FromX $fromX -FromY $fromY -ToX $toX -ToY $toY -HoldMs $holdMs
+    if ($modern.fallback) {
+        $legacy = Invoke-LegacyTouchCancel -Hwnd $hwnd -HwndArg $hwndArg -FromX $fromX -FromY $fromY -ToX $toX -ToY $toY -HoldMs $holdMs
+        Emit-Result $legacy
+    }
+    Emit-Result $modern
+}
+
+# Shared by the bounded direct-input exceptions (touch-cancel, middle point-click): the target
+# must be an existing, visible, non-empty top-level window, else target_error.
+function Resolve-VisibleTargetHwnd {
+    param([string]$HwndArg)
     $hwnd = [IntPtr]::Zero
-    try { $hwnd = ConvertTo-Hwnd $hwndArg } catch { Emit-Result @{ success = $false; category = 'target_error'; error = 'invalid HWND' } }
+    try { $hwnd = ConvertTo-Hwnd $HwndArg } catch { Emit-Result @{ success = $false; category = 'target_error'; error = 'invalid HWND' } }
     if ($hwnd -eq [IntPtr]::Zero -or -not [ElwindUI.Win32Driver]::IsWindow($hwnd)) {
         Emit-Result @{ success = $false; category = 'target_error'; error = 'target HWND is invalid or no longer exists' }
     }
@@ -984,36 +1004,46 @@ function Cmd-TouchCancel {
     if (-not $targetInfo.visible -or $targetInfo.width -le 0 -or $targetInfo.height -le 0) {
         Emit-Result @{ success = $false; category = 'target_error'; error = 'target HWND is not a visible non-empty window' }
     }
-    if (-not (Test-InteractiveInputDesktop)) { Emit-Result @{ success = $false; category = 'environment_blocker'; error = 'interactive input desktop is unavailable' } }
+    return $hwnd
+}
 
+# Makes the HWND the actual foreground window, verified by GetForegroundWindow (never by the
+# request's own return value). Returns @{ ok; error; foreground_before; foreground_after }.
+function Request-VerifiedForeground {
+    param([IntPtr]$Hwnd)
     $before = [ElwindUI.Win32Driver]::GetForegroundWindow()
     try {
-        if ([ElwindUI.Win32Driver]::IsIconic($hwnd)) { [void][ElwindUI.Win32Driver]::ShowWindowAsync($hwnd, $SW_RESTORE) }
-        [void][ElwindUI.Win32Driver]::SetForegroundWindow($hwnd)
+        if ([ElwindUI.Win32Driver]::IsIconic($Hwnd)) { [void][ElwindUI.Win32Driver]::ShowWindowAsync($Hwnd, $SW_RESTORE) }
+        [void][ElwindUI.Win32Driver]::SetForegroundWindow($Hwnd)
     }
-    catch { Emit-Result @{ success = $false; category = 'environment_blocker'; error = "foreground request failed: $($_.Exception.Message)" } }
+    catch { return @{ ok = $false; error = "foreground request failed: $($_.Exception.Message)" } }
     $deadline = [DateTime]::UtcNow.AddSeconds(3)
     $after = [ElwindUI.Win32Driver]::GetForegroundWindow()
-    while (($after -ne $hwnd) -and ([DateTime]::UtcNow -lt $deadline)) {
+    while (($after -ne $Hwnd) -and ([DateTime]::UtcNow -lt $deadline)) {
         Start-Sleep -Milliseconds 25
-        [void][ElwindUI.Win32Driver]::SetForegroundWindow($hwnd)
+        [void][ElwindUI.Win32Driver]::SetForegroundWindow($Hwnd)
         $after = [ElwindUI.Win32Driver]::GetForegroundWindow()
     }
-    if ($after -ne $hwnd) {
-        Emit-Result @{
-            success = $false; category = 'environment_blocker'
+    if ($after -ne $Hwnd) {
+        return @{
+            ok = $false
             error = 'target window did not become the actual foreground window before injection'
             foreground_before = ('0x{0:X}' -f [int64]$before)
             foreground_after = ('0x{0:X}' -f [int64]$after)
         }
     }
+    return @{ ok = $true }
+}
 
-    $modern = Invoke-SyntheticPointerTouchCancel -HwndArg $hwndArg -FromX $fromX -FromY $fromY -ToX $toX -ToY $toY -HoldMs $holdMs
-    if ($modern.fallback) {
-        $legacy = Invoke-LegacyTouchCancel -Hwnd $hwnd -HwndArg $hwndArg -FromX $fromX -FromY $fromY -ToX $toX -ToY $toY -HoldMs $holdMs
-        Emit-Result $legacy
+# Emitting wrapper used by touch-cancel: environment_blocker before any input is injected.
+function Set-VerifiedForeground {
+    param([IntPtr]$Hwnd)
+    $fg = Request-VerifiedForeground -Hwnd $Hwnd
+    if (-not $fg.ok) {
+        $r = @{ success = $false; category = 'environment_blocker'; error = $fg.error }
+        if ($fg.ContainsKey('foreground_before')) { $r['foreground_before'] = $fg.foreground_before; $r['foreground_after'] = $fg.foreground_after }
+        Emit-Result $r
     }
-    Emit-Result $modern
 }
 
 function Get-TargetArgs {
@@ -1093,17 +1123,51 @@ function Cmd-Doctor {
         }
     }
 
+    $resolvedPath = Resolve-WinAppExecutablePath $winappPath
+    $sha256 = $null
+    if ($resolvedPath) {
+        try { $sha256 = (Get-FileHash -LiteralPath $resolvedPath -Algorithm SHA256).Hash.ToLowerInvariant() } catch { $sha256 = $null }
+    }
+    $dragHelp = Invoke-WinApp -BackendArgs @('ui', 'drag', '--help')
+    $dragDuration = Get-DragDurationCapability -ExitCode $dragHelp.ExitCode -HelpText "$($dragHelp.StdOut)`n$($dragHelp.StdErr)"
+
+    $notes = @('real_mouse_input_available is not reported here; it is proven only by a live case whose application postcondition changed.')
+    if ($dragDuration -ne $true) {
+        $notes += 'drag --duration-ms is not supported by this winapp (upstream v0.6.1 lacks it). For timed drags, build the approved puchinya/winappCli fork (feature/mouse-drag-duration) and point ELWINDUI_WINAPP_PATH at its winapp.exe; record fork commit, winapp_sha256, and winapp_version with the evidence.'
+    }
+
     Emit-Result @{
         success              = $true
         platform             = 'windows'
         winapp_available     = $true
         winapp_version       = $winappVersion
+        winapp_path          = $(if ($resolvedPath) { $resolvedPath } else { $winappPath })
+        winapp_sha256        = $sha256
+        capabilities         = [ordered]@{
+            drag_duration_ms = $dragDuration
+            middle_click     = 'driver-exception'
+        }
         uia_probe_available  = $true
         session_id           = $sessionId
         foreground_hwnd      = ('0x{0:X}' -f [int64]$fgHwnd)
         input_desktop_probe  = $inputDesktopProbe
-        notes                = @('real_mouse_input_available is not reported here; it is proven only by a live case whose application postcondition changed.')
+        notes                = $notes
     }
+}
+
+function Resolve-WinAppExecutablePath {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { return (Resolve-Path -LiteralPath $Path).Path }
+    $cmd = Get-Command $Path -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+# true/false when `winapp ui drag --help` answered; "unknown" when the help probe itself failed.
+function Get-DragDurationCapability {
+    param([int]$ExitCode, [string]$HelpText)
+    if ($ExitCode -ne 0 -or -not $HelpText.Trim()) { return 'unknown' }
+    return [bool]($HelpText -match '(^|\s)--duration-ms(\s|<|$)')
 }
 
 function Cmd-Launch {
@@ -1350,11 +1414,333 @@ function Cmd-CaptureWindow {
     Emit-Result $result
 }
 
+# ---------------------------------------------------------------------------
+# Bounded middle point-click exception (design doc Section 4.3). winapp has no middle-button verb,
+# so `point-click --button middle` injects one MIDDLEDOWN/MIDDLEUP pair at a point that hit-tests to
+# the verified-foreground target window. No held-button state, no cross-command handle. All native
+# steps go through a replaceable operation table so the contract suite can prove which
+# preconditions stop injection without a GUI (probe `middle-click-path`).
+# ---------------------------------------------------------------------------
+
+function Initialize-MiddleClickInterop {
+    if (-not ("ElwindUI.MiddleClickInput" -as [type])) {
+        Add-Type -Namespace ElwindUI -Name MiddleClickInput -MemberDefinition @"
+[DllImport("user32.dll", SetLastError = true)]
+public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+[DllImport("user32.dll")]
+public static extern IntPtr GetThreadDpiAwarenessContext();
+[DllImport("user32.dll")]
+[return: MarshalAs(UnmanagedType.Bool)]
+public static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
+[DllImport("user32.dll", SetLastError = true)]
+[return: MarshalAs(UnmanagedType.Bool)]
+public static extern bool GetWindowRect(IntPtr hWnd, out WINDOW_RECT lpRect);
+[DllImport("user32.dll", SetLastError = true)]
+[return: MarshalAs(UnmanagedType.Bool)]
+public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll", SetLastError = true)]
+[return: MarshalAs(UnmanagedType.Bool)]
+public static extern bool GetCursorPos(out CURSOR_POINT lpPoint);
+[DllImport("user32.dll")]
+public static extern IntPtr WindowFromPoint(CURSOR_POINT point);
+[DllImport("user32.dll")]
+public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+[DllImport("user32.dll", SetLastError = true)]
+public static extern uint SendInput(uint nInputs, MOUSE_INPUT[] pInputs, int cbSize);
+
+[StructLayout(LayoutKind.Sequential)]
+public struct CURSOR_POINT { public int X; public int Y; }
+[StructLayout(LayoutKind.Sequential)]
+public struct WINDOW_RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+[StructLayout(LayoutKind.Sequential)]
+public struct MOUSEINPUT {
+    public int dx;
+    public int dy;
+    public uint mouseData;
+    public uint dwFlags;
+    public uint time;
+    public IntPtr dwExtraInfo;
+}
+
+// INPUT with the MOUSEINPUT union member, which is the largest member. Nesting it (rather than
+// flattening the fields) keeps the union pointer-aligned, so Marshal.SizeOf matches sizeof(INPUT):
+// 40 bytes on x64 (union at offset 8), 28 on x86. A flattened layout is 32 bytes on x64 and
+// SendInput rejects it with ERROR_INVALID_PARAMETER (87).
+[StructLayout(LayoutKind.Sequential)]
+public struct MOUSE_INPUT {
+    public uint type;
+    public MOUSEINPUT mi;
+}
+
+public static int InputSize() { return Marshal.SizeOf(typeof(MOUSE_INPUT)); }
+
+public const uint INPUT_MOUSE = 0;
+public const uint GA_ROOT = 2;
+public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+public static readonly IntPtr PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+// One SendInput call for all flags, so DOWN and UP are inserted contiguously. Returns the number
+// of events accepted and the Win32 error when fewer than all were accepted.
+public static uint SendMouseFlags(uint[] flags, out int error) {
+    var inputs = new MOUSE_INPUT[flags.Length];
+    for (int i = 0; i < flags.Length; i++) {
+        inputs[i].type = INPUT_MOUSE;
+        inputs[i].mi.dwFlags = flags[i];
+    }
+    uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(MOUSE_INPUT)));
+    error = sent == inputs.Length ? 0 : Marshal.GetLastWin32Error();
+    return sent;
+}
+
+public static IntPtr RootAtPoint(int x, int y) {
+    var p = new CURSOR_POINT { X = x, Y = y };
+    IntPtr hit = WindowFromPoint(p);
+    return hit == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hit, GA_ROOT);
+}
+"@
+    }
+}
+
+$script:MiddleDown = [uint32]0x0020
+$script:MiddleUp = [uint32]0x0040
+
+function Test-PointInWindowRect {
+    param([int]$X, [int]$Y, [int]$Left, [int]$Top, [int]$Right, [int]$Bottom)
+    return ($X -ge $Left) -and ($X -lt $Right) -and ($Y -ge $Top) -and ($Y -lt $Bottom)
+}
+
+# The real native operation table. Every member returns plain data; none emits or exits.
+function New-MiddleClickNative {
+    Initialize-MiddleClickInterop
+    return @{
+        EnterPmv2 = {
+            $previous = [ElwindUI.MiddleClickInput]::SetThreadDpiAwarenessContext([ElwindUI.MiddleClickInput]::PER_MONITOR_AWARE_V2)
+            if ($previous -eq [IntPtr]::Zero) {
+                return @{ ok = $false; error_code = [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+            }
+            $current = [ElwindUI.MiddleClickInput]::GetThreadDpiAwarenessContext()
+            $ok = [ElwindUI.MiddleClickInput]::AreDpiAwarenessContextsEqual($current, [ElwindUI.MiddleClickInput]::PER_MONITOR_AWARE_V2)
+            return @{ ok = $ok; previous = $previous }
+        }
+        RestoreDpi = { param($Previous) [void][ElwindUI.MiddleClickInput]::SetThreadDpiAwarenessContext($Previous) }
+        GetRect = {
+            param([IntPtr]$Hwnd)
+            $r = New-Object ElwindUI.MiddleClickInput+WINDOW_RECT
+            if (-not [ElwindUI.MiddleClickInput]::GetWindowRect($Hwnd, [ref]$r)) { return @{ ok = $false } }
+            return @{ ok = $true; left = $r.Left; top = $r.Top; right = $r.Right; bottom = $r.Bottom }
+        }
+        InteractiveDesktop = { Test-InteractiveInputDesktop }
+        MakeForeground = { param([IntPtr]$Hwnd) Request-VerifiedForeground -Hwnd $Hwnd }
+        Foreground = { [ElwindUI.Win32Driver]::GetForegroundWindow() }
+        SetCursor = {
+            param([int]$X, [int]$Y)
+            $ok = [ElwindUI.MiddleClickInput]::SetCursorPos($X, $Y)
+            return @{ ok = $ok; error_code = $(if ($ok) { 0 } else { [Runtime.InteropServices.Marshal]::GetLastWin32Error() }) }
+        }
+        GetCursor = {
+            $p = New-Object ElwindUI.MiddleClickInput+CURSOR_POINT
+            $ok = [ElwindUI.MiddleClickInput]::GetCursorPos([ref]$p)
+            return @{ ok = $ok; x = $p.X; y = $p.Y }
+        }
+        RootAtPoint = { param([int]$X, [int]$Y) [ElwindUI.MiddleClickInput]::RootAtPoint($X, $Y) }
+        Send = {
+            param([uint32[]]$Flags)
+            $err = 0
+            $sent = [ElwindUI.MiddleClickInput]::SendMouseFlags($Flags, [ref]$err)
+            return @{ sent = [int]$sent; error_code = $err }
+        }
+    }
+}
+
+function New-MiddleClickBlocker {
+    param([string]$Category, [string]$Message, [hashtable]$Extra = @{})
+    $r = @{ success = $false; category = $Category; error = $Message; sequence = 'none' }
+    foreach ($k in $Extra.Keys) { $r[$k] = $Extra[$k] }
+    return $r
+}
+
+# Runs every precondition and the injection through $Native. Returns the result hashtable; never
+# emits. Any precondition failure returns before $Native.Send is called.
+function Invoke-MiddleClickCore {
+    param([IntPtr]$Hwnd, [int]$X, [int]$Y, [hashtable]$Native)
+    $dpi = & $Native.EnterPmv2
+    if (-not $dpi.ok) {
+        return New-MiddleClickBlocker 'environment_blocker' 'per-monitor-v2 DPI awareness could not be established on the injecting thread' @{ error_code = $dpi.error_code }
+    }
+    try {
+        $rect = & $Native.GetRect $Hwnd
+        if (-not $rect.ok) { return New-MiddleClickBlocker 'target_error' 'target window bounds could not be read' }
+        $windowRect = @{ left = $rect.left; top = $rect.top; right = $rect.right; bottom = $rect.bottom }
+        if (-not (Test-PointInWindowRect -X $X -Y $Y -Left $rect.left -Top $rect.top -Right $rect.right -Bottom $rect.bottom)) {
+            return New-MiddleClickBlocker 'usage_error' 'point is outside the target window rect (physical screen pixels)' @{ window_rect = $windowRect }
+        }
+        if (-not (& $Native.InteractiveDesktop)) { return New-MiddleClickBlocker 'environment_blocker' 'interactive input desktop is unavailable' }
+        $fg = & $Native.MakeForeground $Hwnd
+        if (-not $fg.ok) {
+            return New-MiddleClickBlocker 'environment_blocker' $fg.error @{ foreground_before = $fg.foreground_before; foreground_after = $fg.foreground_after }
+        }
+
+        # Activation can move or resize the window: re-read the rect after the foreground change.
+        $rect = & $Native.GetRect $Hwnd
+        if (-not $rect.ok) { return New-MiddleClickBlocker 'target_error' 'target window bounds could not be read after activation' }
+        $windowRect = @{ left = $rect.left; top = $rect.top; right = $rect.right; bottom = $rect.bottom }
+        if (-not (Test-PointInWindowRect -X $X -Y $Y -Left $rect.left -Top $rect.top -Right $rect.right -Bottom $rect.bottom)) {
+            return New-MiddleClickBlocker 'environment_blocker' 'target window moved during activation; the point is no longer inside it' @{ window_rect = $windowRect }
+        }
+
+        $cursorSet = & $Native.SetCursor $X $Y
+        if (-not $cursorSet.ok) {
+            return New-MiddleClickBlocker 'environment_blocker' "SetCursorPos failed: $(Get-Win32ErrorDescription $cursorSet.error_code)" @{ error_code = $cursorSet.error_code }
+        }
+        $cursor = & $Native.GetCursor
+        if (-not $cursor.ok -or $cursor.x -ne $X -or $cursor.y -ne $Y) {
+            return New-MiddleClickBlocker 'environment_blocker' 'cursor did not reach the requested point before injection' @{ cursor = @{ x = $cursor.x; y = $cursor.y } }
+        }
+
+        # Foreground is not the mouse destination: the point must hit-test to the target's own
+        # top-level window (GA_ROOT, so an owned popup or another topmost window does not qualify).
+        $hitRoot = [IntPtr](& $Native.RootAtPoint $X $Y)
+        if ($hitRoot -ne $Hwnd) {
+            return New-MiddleClickBlocker 'environment_blocker' 'the point is covered by another window; it does not hit-test to the target window' @{ hit_root = ('0x{0:X}' -f [int64]$hitRoot); window_rect = $windowRect }
+        }
+        $foreground = [IntPtr](& $Native.Foreground)
+        if ($foreground -ne $Hwnd) {
+            return New-MiddleClickBlocker 'environment_blocker' 'target window lost the foreground before injection' @{ foreground_after = ('0x{0:X}' -f [int64]$foreground) }
+        }
+
+        $send = & $Native.Send @($script:MiddleDown, $script:MiddleUp)
+        $result = $null
+        if ($send.sent -eq 2) {
+            $result = @{ success = $true; sequence = 'down-up' }
+        }
+        elseif ($send.sent -eq 1) {
+            # Partial insertion: DOWN is in the queue without its UP. Release it once.
+            $cleanup = & $Native.Send @($script:MiddleUp)
+            if ($cleanup.sent -eq 1) {
+                $result = @{ success = $true; sequence = 'down-up'; up_cleanup = $true; first_error_code = $send.error_code }
+            }
+            else {
+                $result = @{ success = $false; category = 'tool_error'; error = "SendInput rejected MIDDLEUP after MIDDLEDOWN: $(Get-Win32ErrorDescription $cleanup.error_code)"; error_code = $cleanup.error_code; sequence = 'down-only' }
+            }
+        }
+        else {
+            $result = @{ success = $false; category = 'tool_error'; error = "SendInput rejected the middle click: $(Get-Win32ErrorDescription $send.error_code)"; error_code = $send.error_code; sequence = 'none' }
+        }
+        $result['window_rect'] = $windowRect
+        $result['hit_root'] = ('0x{0:X}' -f [int64]$hitRoot)
+        return $result
+    }
+    finally {
+        & $Native.RestoreDpi $dpi.previous
+    }
+}
+
+function Invoke-MiddlePointClick {
+    param([string]$HwndArg, [int]$X, [int]$Y)
+    $hwnd = Resolve-VisibleTargetHwnd -HwndArg $HwndArg
+    $outcome = Invoke-MiddleClickCore -Hwnd $hwnd -X $X -Y $Y -Native (New-MiddleClickNative)
+    $outcome['hwnd'] = $HwndArg
+    $outcome['point'] = @{ x = $X; y = $Y }
+    $outcome['button'] = 'middle'
+    $outcome['injection'] = 'driver-middle-click'
+    Emit-Result $outcome
+}
+
+# Deterministic fake native table for the contract probe: records every call, injects nothing.
+function New-FakeMiddleClickNative {
+    param([hashtable]$State)
+    $s = $State
+    return @{
+        EnterPmv2 = { $s.calls.Add('EnterPmv2'); if ($s.dpi_fail) { return @{ ok = $false; error_code = 5 } }; return @{ ok = $true; previous = [IntPtr]7 } }.GetNewClosure()
+        RestoreDpi = { param($Previous) $s.calls.Add("RestoreDpi:$Previous") }.GetNewClosure()
+        GetRect = {
+            param($Hwnd)
+            $s.rect_reads++
+            $s.calls.Add('GetRect')
+            if ($s.rect_reads -ge 2 -and $s.moved) { return @{ ok = $true; left = 500; top = 500; right = 700; bottom = 700 } }
+            return @{ ok = $true; left = 100; top = 100; right = 300; bottom = 300 }
+        }.GetNewClosure()
+        InteractiveDesktop = { $s.calls.Add('InteractiveDesktop'); return (-not $s.no_desktop) }.GetNewClosure()
+        MakeForeground = { param($Hwnd) $s.calls.Add('MakeForeground'); if ($s.fg_fail) { return @{ ok = $false; error = 'target window did not become the actual foreground window before injection' } }; return @{ ok = $true } }.GetNewClosure()
+        Foreground = { $s.calls.Add('Foreground'); if ($s.fg_lost) { return [IntPtr]99 }; return [IntPtr]4660 }.GetNewClosure()
+        SetCursor = { param($X, $Y) $s.calls.Add('SetCursor'); return @{ ok = $true; error_code = 0 } }.GetNewClosure()
+        GetCursor = { $s.calls.Add('GetCursor'); if ($s.cursor_off) { return @{ ok = $true; x = 1; y = 1 } }; return @{ ok = $true; x = 150; y = 150 } }.GetNewClosure()
+        RootAtPoint = { param($X, $Y) $s.calls.Add('RootAtPoint'); if ($s.covered) { return [IntPtr]77 }; return [IntPtr]4660 }.GetNewClosure()
+        Send = {
+            param([uint32[]]$Flags)
+            $s.sends.Add(($Flags | ForEach-Object { '0x{0:X2}' -f $_ }) -join '+')
+            $answer = $s.send_results[$s.sends.Count - 1]
+            return @{ sent = $answer[0]; error_code = $answer[1] }
+        }.GetNewClosure()
+    }
+}
+
+function Invoke-MiddleClickPathProbe {
+    $scenarios = [ordered]@{
+        normal          = @{ send_results = @(, @(2, 0)) }
+        dpi_fail        = @{ dpi_fail = $true }
+        outside         = @{ x = 400 }
+        no_desktop      = @{ no_desktop = $true }
+        fg_fail         = @{ fg_fail = $true }
+        moved           = @{ moved = $true }
+        cursor_off      = @{ cursor_off = $true }
+        covered         = @{ covered = $true }
+        fg_lost         = @{ fg_lost = $true }
+        partial_ok      = @{ send_results = @(@(1, 5), @(1, 0)) }
+        partial_fail    = @{ send_results = @(@(1, 5), @(0, 87)) }
+        none_sent       = @{ send_results = @(, @(0, 87)) }
+    }
+    $out = [ordered]@{ success = $true }
+    foreach ($name in $scenarios.Keys) {
+        $state = @{ calls = [System.Collections.Generic.List[string]]::new(); sends = [System.Collections.Generic.List[string]]::new(); rect_reads = 0; send_results = @(, @(2, 0)) }
+        foreach ($k in $scenarios[$name].Keys) { $state[$k] = $scenarios[$name][$k] }
+        $x = if ($state.ContainsKey('x')) { $state.x } else { 150 }
+        $r = Invoke-MiddleClickCore -Hwnd ([IntPtr]4660) -X $x -Y 150 -Native (New-FakeMiddleClickNative -State $state)
+        $out[$name] = [ordered]@{
+            success     = $r.success
+            category    = $r.category
+            sequence    = $r.sequence
+            error_code  = $r.error_code
+            up_cleanup  = $r.up_cleanup
+            sends       = @($state.sends)
+            restored    = ($state.calls -contains 'RestoreDpi:7')
+            hit_tested  = ($state.calls -contains 'RootAtPoint')
+            rect_reads  = $state.rect_reads
+        }
+    }
+    Initialize-MiddleClickInterop
+    $out['input_size'] = [ElwindUI.MiddleClickInput]::InputSize()
+    $out['pointer_size'] = [IntPtr]::Size
+    $out['flags'] = @(('0x{0:X2}' -f $script:MiddleDown), ('0x{0:X2}' -f $script:MiddleUp))
+    $out['in_top_left'] = Test-PointInWindowRect -X 100 -Y 50 -Left 100 -Top 50 -Right 300 -Bottom 250
+    $out['in_inner'] = Test-PointInWindowRect -X 299 -Y 249 -Left 100 -Top 50 -Right 300 -Bottom 250
+    $out['out_right'] = Test-PointInWindowRect -X 300 -Y 100 -Left 100 -Top 50 -Right 300 -Bottom 250
+    $out['out_bottom'] = Test-PointInWindowRect -X 150 -Y 250 -Left 100 -Top 50 -Right 300 -Bottom 250
+    $out['out_left'] = Test-PointInWindowRect -X 99 -Y 100 -Left 100 -Top 50 -Right 300 -Bottom 250
+    $out['out_negative'] = Test-PointInWindowRect -X -5 -Y 100 -Left -10 -Top 50 -Right -5 -Bottom 250
+    $out['drag_duration_yes'] = Get-DragDurationCapability -ExitCode 0 -HelpText "  --duration-ms <duration-ms>  Movement time"
+    $out['drag_duration_no'] = Get-DragDurationCapability -ExitCode 0 -HelpText "  --hold-ms <hold-ms>  --dwell-ms <dwell-ms>"
+    $out['drag_duration_failed'] = Get-DragDurationCapability -ExitCode 1 -HelpText "boom"
+    $out['drag_duration_empty'] = Get-DragDurationCapability -ExitCode 0 -HelpText "  "
+    Emit-Result ([hashtable]$out)
+}
+
 function Cmd-PointClick {
+    $button = Get-Arg 'button' 'left'
+    if ($button -notin @('left', 'right', 'middle')) {
+        Emit-UsageError '--button must be one of: left, right, middle'
+    }
+    if ($button -eq 'middle') {
+        if (-not $Args2.ContainsKey('hwnd')) { Emit-UsageError 'point-click --button middle requires --hwnd (--pid is not accepted)' }
+        $mx = ConvertTo-Int32Argument 'x' (Require-Arg 'x')
+        $my = ConvertTo-Int32Argument 'y' (Require-Arg 'y')
+        Invoke-MiddlePointClick -HwndArg (Get-Arg 'hwnd') -X $mx -Y $my
+    }
     $target = Get-TargetArgs -TargetPid (Get-Arg 'pid') -Hwnd (Get-Arg 'hwnd')
     $x = Require-Arg 'x'
     $y = Require-Arg 'y'
-    $button = Get-Arg 'button' 'left'
     # winapp has no raw-coordinate click verb; a zero-distance real-mouse drag at the same point
     # is the documented-equivalent primitive (see design doc Section 4 / contract Section 2.11).
     $baseArgs = @('ui', 'drag', "$x,$y", "$x,$y") + $target

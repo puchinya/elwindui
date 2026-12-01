@@ -45,7 +45,7 @@ evidence. A driver `success: true` alone is never PASS.
   `send-keys --via send-input` `Ctrl+F4`. PASS: the tab count and selected tab are unchanged and the
   window stays open. No `Ctrl+F4` accelerator tooltip is shown over the tab content (#304), also
   after opening and closing a context menu on the tab content.
-- **TV-04 middle click does nothing** (needs middle-button input in the Windows driver, owned by
+- **TV-04 middle click does nothing** (Windows: the driver's bounded middle-click exception,
   [#353](https://github.com/puchinya/elwindui/issues/353)). `point-click --button middle` on a non-selected and on the
   selected tab header. PASS: tab count and order unchanged.
 - **TV-05 drag does nothing.** Drag a tab header horizontally past its neighbour and release, then

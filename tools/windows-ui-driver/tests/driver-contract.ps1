@@ -631,6 +631,99 @@ finally {
     Remove-Item -LiteralPath $R5 -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# T13 -- point-click buttons (Issue #353). left/right stay thin winapp pass-throughs; middle is the
+# third bounded exception and must reject bad input before any injection and never call winapp.
+$env:ELWINDUI_WINAPP_PATH = $FakeBackend
+$r = Invoke-Driver @('point-click', '--hwnd', '4660', '--x', '10', '--y', '20')
+Assert-OneJsonObject $r 'point-click (left default)'
+Assert ($r.Json.success -eq $true -and $r.Json.button -eq 'left') 'point-click (left default) -- success via winapp'
+Assert ((($r.Json.backend.receivedArgs) -join ' ') -eq 'ui drag 10,20 10,20 --json') 'point-click (left default) -- backend args unchanged'
+
+$r = Invoke-Driver @('point-click', '--hwnd', '4660', '--x', '10', '--y', '20', '--button', 'right')
+Assert ((($r.Json.backend.receivedArgs) -join ' ') -eq 'ui drag 10,20 10,20 --right --json') 'point-click (right) -- backend args unchanged'
+
+foreach ($case in @(
+        @{ Label = 'invalid button'; Args = @('point-click', '--hwnd', '4660', '--x', '10', '--y', '20', '--button', 'x1') },
+        @{ Label = 'middle with --pid only'; Args = @('point-click', '--pid', '999', '--x', '10', '--y', '20', '--button', 'middle') },
+        @{ Label = 'middle non-integer x'; Args = @('point-click', '--hwnd', '4660', '--x', '1.5', '--y', '20', '--button', 'middle') },
+        @{ Label = 'middle missing y'; Args = @('point-click', '--hwnd', '4660', '--x', '10', '--button', 'middle') }
+    )) {
+    $callLog = Join-Path $env:TEMP ("elwindui-driver-middle-{0}.log" -f [guid]::NewGuid())
+    $env:ELWINDUI_FAKE_WINAPP_CALL_LOG = $callLog
+    $r = Invoke-Driver $case.Args
+    Remove-Item Env:ELWINDUI_FAKE_WINAPP_CALL_LOG -ErrorAction SilentlyContinue
+    Assert-OneJsonObject $r "point-click ($($case.Label))"
+    Assert ($r.Json.category -eq 'usage_error' -and $r.ExitCode -eq 1) "point-click ($($case.Label)) -- usage_error"
+    Assert (-not (Test-Path -LiteralPath $callLog)) "point-click ($($case.Label)) -- winapp was not called"
+    Remove-Item -LiteralPath $callLog -ErrorAction SilentlyContinue
+}
+
+$callLog = Join-Path $env:TEMP ("elwindui-driver-middle-{0}.log" -f [guid]::NewGuid())
+$env:ELWINDUI_FAKE_WINAPP_CALL_LOG = $callLog
+$r = Invoke-Driver @('point-click', '--hwnd', '0x7FFFFFF0', '--x', '10', '--y', '20', '--button', 'middle')
+Remove-Item Env:ELWINDUI_FAKE_WINAPP_CALL_LOG -ErrorAction SilentlyContinue
+Assert-OneJsonObject $r 'point-click (middle, gone HWND)'
+Assert ($r.Json.category -eq 'target_error') 'point-click (middle, gone HWND) -- target_error'
+Assert (-not (Test-Path -LiteralPath $callLog)) 'point-click (middle, gone HWND) -- winapp was not called'
+Remove-Item -LiteralPath $callLog -ErrorAction SilentlyContinue
+
+$env:ELWINDUI_DRIVER_CONTRACT_PROBE = 'middle-click'
+$r = Invoke-Driver @('doctor')
+Remove-Item Env:ELWINDUI_DRIVER_CONTRACT_PROBE -ErrorAction SilentlyContinue
+Assert-OneJsonObject $r 'middle-click probe'
+$expectedInputSize = if ($r.Json.pointer_size -eq 8) { 40 } else { 28 }
+Assert ($r.Json.input_size -eq $expectedInputSize) "middle-click ABI -- Marshal.SizeOf(INPUT) is sizeof(INPUT) ($expectedInputSize) so SendInput does not reject it with error 87"
+# The real Invoke-MiddleClickCore runs against a recording fake native table: every failed
+# precondition must return before any SendInput call, DPI context must be restored on every path
+# after it was established, and a partial insertion must release the button once.
+$j = $r.Json
+Assert ($j.normal.success -eq $true -and $j.normal.sequence -eq 'down-up') 'middle-click path (normal) -- success down-up'
+Assert ((@($j.normal.sends) -join '|') -eq '0x20+0x40') 'middle-click path (normal) -- exactly one SendInput call carrying DOWN and UP together'
+Assert ($j.normal.hit_tested -and $j.normal.rect_reads -eq 2) 'middle-click path (normal) -- rect re-read after activation and point hit-tested'
+foreach ($case in @(
+        @{ Name = 'dpi_fail'; Category = 'environment_blocker'; Restored = $false },
+        @{ Name = 'outside'; Category = 'usage_error'; Restored = $true },
+        @{ Name = 'no_desktop'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'fg_fail'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'moved'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'cursor_off'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'covered'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'fg_lost'; Category = 'environment_blocker'; Restored = $true }
+    )) {
+    $c = $j.($case.Name)
+    Assert ($c.success -eq $false -and $c.category -eq $case.Category) "middle-click path ($($case.Name)) -- $($case.Category)"
+    Assert (@($c.sends).Count -eq 0) "middle-click path ($($case.Name)) -- SendInput is never called"
+    Assert ($c.restored -eq $case.Restored) "middle-click path ($($case.Name)) -- thread DPI context restored iff it was established"
+}
+Assert ($j.partial_ok.success -eq $true -and $j.partial_ok.up_cleanup -eq $true -and (@($j.partial_ok.sends) -join '|') -eq '0x20+0x40|0x40') 'middle-click path (partial, cleanup ok) -- one UP cleanup call after DOWN-only insertion'
+Assert ($j.partial_fail.success -eq $false -and $j.partial_fail.category -eq 'tool_error' -and $j.partial_fail.error_code -eq 87 -and $j.partial_fail.sequence -eq 'down-only') 'middle-click path (partial, cleanup failed) -- tool_error down-only with the cleanup error'
+Assert ($j.none_sent.success -eq $false -and $j.none_sent.category -eq 'tool_error' -and (@($j.none_sent.sends) -join '|') -eq '0x20+0x40') 'middle-click path (none sent) -- tool_error without a cleanup call'
+Assert ($j.normal.restored -and $j.partial_fail.restored -and $j.none_sent.restored) 'middle-click path -- DPI context restored after injection outcomes'
+Assert ((@($j.flags) -join ',') -eq '0x20,0x40') 'middle-click -- injects only MIDDLEDOWN/MIDDLEUP flags'
+Assert ($r.Json.in_top_left -and $r.Json.in_inner) 'middle-click bounds -- inclusive left/top, exclusive right/bottom'
+Assert (-not $r.Json.out_right -and -not $r.Json.out_bottom -and -not $r.Json.out_left -and -not $r.Json.out_negative) 'middle-click bounds -- points outside the rect are rejected'
+Assert ($r.Json.drag_duration_yes -eq $true -and $r.Json.drag_duration_no -eq $false) 'doctor capability -- --duration-ms detection'
+Assert ($r.Json.drag_duration_failed -eq 'unknown' -and $r.Json.drag_duration_empty -eq 'unknown') 'doctor capability -- failed/empty help is unknown'
+
+$driverSource = Get-Content -LiteralPath $Driver -Raw
+Assert ($driverSource -match 'MOUSEEVENTF_MIDDLEDOWN = 0x0020' -and $driverSource -match 'MOUSEEVENTF_MIDDLEUP = 0x0040') 'middle-click -- native flag constants are MIDDLEDOWN/MIDDLEUP'
+Assert (-not ($driverSource -match 'MiddleClickInput\]::SetProcessDpiAwarenessContext')) 'middle-click -- no process-wide DPI call on the middle path (thread PMv2 instead)'
+
+# T14 -- doctor reports winapp capabilities (Issue #353).
+$r = Invoke-Driver @('doctor')
+Assert ($r.Json.capabilities.drag_duration_ms -eq $true) 'doctor -- fork-like backend reports drag_duration_ms:true'
+Assert ($r.Json.capabilities.middle_click -eq 'driver-exception') 'doctor -- middle_click is the driver exception'
+Assert ($r.Json.winapp_sha256 -match '^[0-9a-f]{64}$') 'doctor -- winapp_sha256 recorded for a file backend'
+$env:ELWINDUI_FAKE_WINAPP_DRAG_HELP = 'no-duration'
+$r = Invoke-Driver @('doctor')
+Assert ($r.Json.success -eq $true -and $r.Json.capabilities.drag_duration_ms -eq $false) 'doctor -- upstream-like backend reports drag_duration_ms:false and stays success'
+Assert ((@($r.Json.notes) -join ' ') -match 'ELWINDUI_WINAPP_PATH') 'doctor -- unsupported duration notes point at the fork override'
+$env:ELWINDUI_FAKE_WINAPP_DRAG_HELP = 'fail'
+$r = Invoke-Driver @('doctor')
+Assert ($r.Json.success -eq $true -and $r.Json.capabilities.drag_duration_ms -eq 'unknown') 'doctor -- failed help probe reports unknown and stays success'
+Remove-Item Env:ELWINDUI_FAKE_WINAPP_DRAG_HELP -ErrorAction SilentlyContinue
+Remove-Item Env:ELWINDUI_WINAPP_PATH -ErrorAction SilentlyContinue
+
 if ($script:FailureCount -gt 0) {
     Write-Output "`n$script:FailureCount assertion(s) failed."
     exit 1

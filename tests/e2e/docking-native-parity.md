@@ -241,7 +241,9 @@ PASS for the short control requires the boundary to move by a non-zero expected 
 the persisted model not to jump again on release.
 
 Then perform a genuinely continuous left-mouse tracking run using `--duration-ms 4000` if the
-approved driver/tool version can express it. PASS requires backend evidence with
+approved driver/tool version can express it. On Windows this needs `doctor` to report
+`capabilities.drag_duration_ms: true` (upstream `winapp` 0.6.1 reports `false`; use the approved
+fork through `ELWINDUI_WINAPP_PATH` and record its commit, `winapp_sha256`, and version). PASS requires backend evidence with
 `requestedDurationMs = 4000`, `actualMovementDurationMs >= 3000`, and `moveStepCount > 20`,
 plus the live product postcondition. `--hold-ms` and `--dwell-ms` are not substitutes for
 movement duration. If the approved tool cannot express the run, classify only the long-run subrow

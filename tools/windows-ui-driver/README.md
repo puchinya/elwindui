@@ -85,14 +85,18 @@ bounded `touch-cancel`, `capture-sequence`, and middle `point-click` exceptions 
 
 Upstream `winapp` 0.6.1 (the winget/WindowsApps install) rejects `ui drag --duration-ms` with
 `Unrecognized command or argument '--duration-ms'`. During this upstream capability gap, native
-acceptance may use the approved `puchinya/winappCli` fork (branch `feature/mouse-drag-duration`,
-based on v0.6.1). Build it, then point the driver at it for the session:
+acceptance may use the approved `puchinya/winappCli` fork: branch `feature/mouse-drag-duration`,
+commit `3131f97b9b74823e4cea91edcf07e143f862bc87` (based on v0.6.1). Build it with the fork's own
+build script (see the fork README's build section), then point the driver at the published
+`winapp.exe` for the session:
 
 ```powershell
-$env:ELWINDUI_WINAPP_PATH = 'C:\path	o\winappCli\src\winapp-CLI\WinApp.Cliin\Release
-et10.0-windows10.0.19041.0\win-x64
-ative\winapp.exe'
-pwsh -NoProfile -File .\windows-ui-driver.ps1 doctor
+git clone --branch feature/mouse-drag-duration https://github.com/puchinya/winappCli.git
+git -C winappCli checkout 3131f97b9b74823e4cea91edcf07e143f862bc87
+cd winappCli
+.\scripts\build-cli.ps1 -SkipTests -SkipNpm -SkipNuGet -SkipMsix
+$env:ELWINDUI_WINAPP_PATH = (Resolve-Path .\artifacts\cli\win-x64\winapp.exe).Path
+pwsh -NoProfile -File <elwindui>\tools\windows-ui-driver\windows-ui-driver.ps1 doctor
 ```
 
 `doctor` reports `winapp_path`, `winapp_sha256`, `winapp_version`, and
@@ -110,12 +114,26 @@ pwsh -NoProfile -File $D point-click --hwnd <hwnd> --x <screen-physical-x> --y <
 `winapp` has no middle-button verb, so `--button middle` is the third bounded exception
 (design doc §4.3). `--button left|right` stay `winapp ui drag <p> <p>` pass-throughs; any other
 value is `usage_error`. The middle path requires `--hwnd` and Int32 physical-pixel coordinates
-inside that window's rect (`usage_error` otherwise), a visible target (`target_error`), and an
-interactive desktop, verified foreground, and cursor at the point (`environment_blocker`). It then
-sends exactly one `SendInput` MIDDLEDOWN/MIDDLEUP pair (UP retried once if rejected; rejections are
-`tool_error` with the Win32 error) and never calls `winapp`. Success JSON has `button: "middle"`,
-`injection: "driver-middle-click"`, `sequence: "down-up"`, `point`, and `window_rect`; it is
+inside that window's rect (`usage_error` otherwise) and a visible target (`target_error`). It works
+under thread-level per-monitor-v2 DPI awareness (not establishable: `environment_blocker`), then
+requires an interactive desktop and verified foreground, re-reads the rect after activation, moves
+the cursor to the point, and requires the point to hit-test to the target's own top-level window
+(`WindowFromPoint` + `GetAncestor(GA_ROOT)`) -- any of these failing is `environment_blocker` with
+no input sent; a covering window is reported as `hit_root`. It then sends DOWN and UP in one
+`SendInput` call (a DOWN-only insertion gets one UP cleanup; rejections are `tool_error` with the
+Win32 error) and never calls `winapp`. Success JSON has `button: "middle"`, `injection:
+"driver-middle-click"`, `sequence: "down-up"`, `point`, `window_rect`, and `hit_root`; it is
 injection evidence only, not a product PASS.
+
+Host-context self-test (real desktop; not part of the deterministic suite):
+
+```powershell
+pwsh -NoProfile -File .\tests\live-middle-click.ps1 -EvidenceDir <dir>
+```
+
+It opens a fixture target window and checks that the target itself logs exactly one middle
+down/up, then covers the point with a non-activating topmost overlay and checks that the driver
+refuses with `environment_blocker` and the target logs nothing new.
 
 ## `touch-cancel`
 
@@ -242,6 +260,8 @@ pwsh -NoProfile -File .\tests\driver-contract.ps1
 
 Deterministic adapter-contract tests against `tests\fake-winapp.ps1` (`ELWINDUI_WINAPP_PATH`
 override) -- no real `winapp`, no real GUI process. Run this before live GUI testing.
+`tests\live-middle-click.ps1` is the separate host-context self-test for the middle-click
+exception (see "Middle `point-click`").
 
 Durable product E2E scenarios are owned by [`tests/e2e/`](../../tests/e2e/README.md) and consume
 this driver. Do not add product-specific E2E scenarios to `tools/windows-ui-driver/tests/`; that

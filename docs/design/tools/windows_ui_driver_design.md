@@ -35,7 +35,8 @@ The adapter owns:
   verb;
 - the bounded `capture-sequence` timed capture (click, UIA reads, and window captures a few hundred
   milliseconds apart), required because per-command process startup takes seconds;
-- resolution of the external backend executable, with a test-only override.
+- resolution of the external backend executable, with an `ELWINDUI_WINAPP_PATH` override that may
+  point only at the contract-test fake or the approved `puchinya/winappCli` fork build.
 
 The adapter delegates to `winapp ui` for: UIA tree inspection, search, invoke, focus, value/property
 reads, wait conditions, real mouse input (click/drag), real keyboard input, and screenshot capture
@@ -78,8 +79,9 @@ The adapter embeds only the minimal P/Invoke needed for operations it owns: `Enu
 the legacy `InitializeTouchInjection`/`InjectTouchInput` fallback, and, only for
 `capture-sequence`, `SetProcessDpiAwarenessContext`, `SetCursorPos`, and `mouse_event` (one left
 click per `click` step), and, only for `point-click --button middle`,
-`SetProcessDpiAwarenessContext`, `SetCursorPos`, `GetCursorPos`, and `SendInput` (one
-MIDDLEDOWN/MIDDLEUP pair per invocation, §4.3), together with the managed UIA client and GDI+
+`SetThreadDpiAwarenessContext`/`GetThreadDpiAwarenessContext`/`AreDpiAwarenessContextsEqual`,
+`GetWindowRect`, `SetCursorPos`, `GetCursorPos`, `WindowFromPoint`, `GetAncestor`, and `SendInput`
+(one MIDDLEDOWN/MIDDLEUP pair per invocation, §4.3), together with the managed UIA client and GDI+
 screen capture.
 
 The adapter never adds generic Win32 input injection (`SendInput`, `mouse_event`, `keybd_event`,
@@ -91,7 +93,7 @@ touch-injection API solely to emit one complete canceled contact and never expos
 state; `capture-sequence`, whose `click` step clicks a point resolved and image-confirmed earlier
 in the same invocation, only while the target window is verified foreground; and
 `point-click --button middle` (§4.3), which sends one `SendInput` MIDDLEDOWN/MIDDLEUP pair at a
-validated point of a verified-foreground window. No exception's `success: true` is product
+point that hit-tests to the verified-foreground target window. No exception's `success: true` is product
 evidence; acceptance comes from the observed postconditions (captured frames and UIA values).
 
 ## 4. UIA vs. real-input selection
@@ -192,19 +194,40 @@ exception instead of a generic injector. The surface is
 `--button` value is `usage_error`.
 
 Before any input the adapter requires `--hwnd` (`--pid` alone is `usage_error`), Int32
-coordinates (`usage_error`), an existing visible non-empty window (`target_error`), and, under
-per-monitor-v2 DPI awareness, a point inside that window's `GetWindowRect` (left/top inclusive,
-right/bottom exclusive; outside is `usage_error`). It then requires an interactive input desktop
-and the same verified foreground used by `touch-cancel` (`environment_blocker`), moves the cursor
-with `SetCursorPos`, requires `GetCursorPos` to report the requested point and the target to still
-be foreground (`environment_blocker`), and sends one `SendInput` `MOUSEEVENTF_MIDDLEDOWN` followed
-by one `MOUSEEVENTF_MIDDLEUP`. After an accepted DOWN the UP is always attempted and retried once
-if rejected; a rejected DOWN or unrecoverable UP is `tool_error` with its Win32 error and
-`sequence` (`none`/`down-only`). `winapp` is never called on this path.
+coordinates (`usage_error`), and an existing visible non-empty window (`target_error`). All
+coordinate work then runs on the calling thread under per-monitor-v2 DPI awareness, established
+with `SetThreadDpiAwarenessContext` and confirmed with `GetThreadDpiAwarenessContext` /
+`AreDpiAwarenessContextsEqual`; if it cannot be established the command is `environment_blocker`
+with no injection, and the previous thread context is restored in `finally` on every later path.
+The capture-sequence process-wide DPI call is not changed by this exception.
+
+In that context the point must lie inside the target's `GetWindowRect` (left/top inclusive,
+right/bottom exclusive; outside is `usage_error`). The adapter then requires an interactive input
+desktop and the verified foreground shared with `touch-cancel` (`environment_blocker`), re-reads
+the window rect because activation can move or resize the window (point no longer inside:
+`environment_blocker`), moves the cursor with `SetCursorPos` and requires `GetCursorPos` to report
+the point. Foreground is not the mouse destination, so immediately before injection the point must
+hit-test to the target itself: `GetAncestor(WindowFromPoint(point), GA_ROOT)` must equal the target
+HWND. A covering topmost, non-activating, or owned popup window is a different root and yields
+`environment_blocker` (with `hit_root`) and no injection; the target must also still be the
+foreground window. These checks narrow, but do not eliminate, the gap between checking and the
+OS delivering the input; the adapter does not claim guaranteed OS input routing.
+
+Injection is one `SendInput` call carrying `MOUSEEVENTF_MIDDLEDOWN` and `MOUSEEVENTF_MIDDLEUP`, so
+both are inserted contiguously. If only the DOWN was inserted, one cleanup `SendInput` with
+`MOUSEEVENTF_MIDDLEUP` is sent (success then reports `up_cleanup: true`); a failed cleanup is
+`tool_error` with `sequence: "down-only"`, and no insertion is `tool_error` with `sequence: "none"`,
+both carrying the Win32 error. `winapp` is never called on this path. The native steps go through a
+replaceable operation table, and the contract probe `middle-click-path` drives the real control
+flow with a recording fake to prove that every failed precondition returns before any `SendInput`
+call, that the DPI context is restored, and that only a partial insertion triggers the cleanup.
 
 The success result carries `hwnd`, `point`, `button: "middle"`, `injection:
-"driver-middle-click"`, `sequence: "down-up"`, and `window_rect`. There is no middle drag, held
-button state, cross-command handle, or daemon. `success: true` is injection evidence only.
+"driver-middle-click"`, `sequence: "down-up"`, `window_rect`, and `hit_root`. There is no middle
+drag, held button state, cross-command handle, or daemon. `success: true` is injection evidence
+only. The host-context self-test `tests/live-middle-click.ps1` checks, on a real desktop, that the
+target window itself receives exactly one middle down/up and that a non-activating topmost overlay
+over the point is refused without injection.
 
 ## 5. Error and result classification boundary
 

@@ -73,7 +73,9 @@ than cancellation; the capture-loss diagnostic was also blocked by foreground ow
 local interactive Windows host must still produce both trace and visible-probe evidence.
 
 Issue #353 adds `point-click --button middle` as the driver's third bounded input exception (one
-`SendInput` MIDDLEDOWN/MIDDLEUP pair into a verified-foreground window) and `doctor` capability
+`SendInput` MIDDLEDOWN/MIDDLEUP pair at a point that hit-tests to the verified-foreground target,
+under thread-level per-monitor-v2 DPI; its host self-test `tests/live-middle-click.ps1` passes on
+Windows 10 x64 at 96 DPI, while x86 and mixed-DPI hosts are unverified) and `doctor` capability
 reporting (`winapp_path`, `winapp_sha256`, `capabilities.drag_duration_ms`). Upstream `winapp`
 0.6.1 reports `drag_duration_ms:false`; timed drags use the approved `puchinya/winappCli` fork via
 `ELWINDUI_WINAPP_PATH`. The contract suite covers both.

@@ -142,8 +142,11 @@ case, otherwise the timed drag is BLOCKED, not FAIL.
 A middle-button click (for example "middle click does nothing") uses
 `point-click --hwnd <hwnd> --x <x> --y <y> --button middle`, the driver's bounded middle-click
 exception (`winapp` has no middle-button verb). Its `success: true` proves only that one
-MIDDLEDOWN/MIDDLEUP pair was injected into the verified-foreground window; the case PASS still
-needs the observed postcondition.
+MIDDLEDOWN/MIDDLEUP pair was inserted while the point hit-tested to the verified-foreground target;
+the case PASS still needs the observed postcondition. An `environment_blocker` with `hit_root`
+means another window covers the point -- clear it and retry, never classify it as FAIL. Before a
+"nothing happens" row, run `tools/windows-ui-driver/tests/live-middle-click.ps1` once on the host
+as the positive delivery control and keep its JSON with the evidence.
 
 ## Fixed tester instruction-sheet format
 

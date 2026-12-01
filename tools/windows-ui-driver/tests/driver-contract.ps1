@@ -673,17 +673,41 @@ Remove-Item Env:ELWINDUI_DRIVER_CONTRACT_PROBE -ErrorAction SilentlyContinue
 Assert-OneJsonObject $r 'middle-click probe'
 $expectedInputSize = if ($r.Json.pointer_size -eq 8) { 40 } else { 28 }
 Assert ($r.Json.input_size -eq $expectedInputSize) "middle-click ABI -- Marshal.SizeOf(INPUT) is sizeof(INPUT) ($expectedInputSize) so SendInput does not reject it with error 87"
-Assert ($r.Json.ok_success -eq $true -and $r.Json.ok_sequence -eq 'down-up') 'middle-click outcome -- accepted DOWN/UP is down-up success'
-Assert ($r.Json.retry_success -eq $true -and $r.Json.retry_up_retry -eq $true) 'middle-click outcome -- UP retried once after rejection'
-Assert ($r.Json.up_fail_success -eq $false -and $r.Json.up_fail_category -eq 'tool_error' -and $r.Json.up_fail_error_code -eq 87 -and $r.Json.up_fail_sequence -eq 'down-only') 'middle-click outcome -- unrecoverable UP is tool_error with the retry error'
-Assert ($r.Json.down_fail_success -eq $false -and $r.Json.down_fail_category -eq 'tool_error' -and $r.Json.down_fail_error_code -eq 5 -and $r.Json.down_fail_sequence -eq 'none') 'middle-click outcome -- rejected DOWN is tool_error'
+# The real Invoke-MiddleClickCore runs against a recording fake native table: every failed
+# precondition must return before any SendInput call, DPI context must be restored on every path
+# after it was established, and a partial insertion must release the button once.
+$j = $r.Json
+Assert ($j.normal.success -eq $true -and $j.normal.sequence -eq 'down-up') 'middle-click path (normal) -- success down-up'
+Assert ((@($j.normal.sends) -join '|') -eq '0x20+0x40') 'middle-click path (normal) -- exactly one SendInput call carrying DOWN and UP together'
+Assert ($j.normal.hit_tested -and $j.normal.rect_reads -eq 2) 'middle-click path (normal) -- rect re-read after activation and point hit-tested'
+foreach ($case in @(
+        @{ Name = 'dpi_fail'; Category = 'environment_blocker'; Restored = $false },
+        @{ Name = 'outside'; Category = 'usage_error'; Restored = $true },
+        @{ Name = 'no_desktop'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'fg_fail'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'moved'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'cursor_off'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'covered'; Category = 'environment_blocker'; Restored = $true },
+        @{ Name = 'fg_lost'; Category = 'environment_blocker'; Restored = $true }
+    )) {
+    $c = $j.($case.Name)
+    Assert ($c.success -eq $false -and $c.category -eq $case.Category) "middle-click path ($($case.Name)) -- $($case.Category)"
+    Assert (@($c.sends).Count -eq 0) "middle-click path ($($case.Name)) -- SendInput is never called"
+    Assert ($c.restored -eq $case.Restored) "middle-click path ($($case.Name)) -- thread DPI context restored iff it was established"
+}
+Assert ($j.partial_ok.success -eq $true -and $j.partial_ok.up_cleanup -eq $true -and (@($j.partial_ok.sends) -join '|') -eq '0x20+0x40|0x40') 'middle-click path (partial, cleanup ok) -- one UP cleanup call after DOWN-only insertion'
+Assert ($j.partial_fail.success -eq $false -and $j.partial_fail.category -eq 'tool_error' -and $j.partial_fail.error_code -eq 87 -and $j.partial_fail.sequence -eq 'down-only') 'middle-click path (partial, cleanup failed) -- tool_error down-only with the cleanup error'
+Assert ($j.none_sent.success -eq $false -and $j.none_sent.category -eq 'tool_error' -and (@($j.none_sent.sends) -join '|') -eq '0x20+0x40') 'middle-click path (none sent) -- tool_error without a cleanup call'
+Assert ($j.normal.restored -and $j.partial_fail.restored -and $j.none_sent.restored) 'middle-click path -- DPI context restored after injection outcomes'
+Assert ((@($j.flags) -join ',') -eq '0x20,0x40') 'middle-click -- injects only MIDDLEDOWN/MIDDLEUP flags'
 Assert ($r.Json.in_top_left -and $r.Json.in_inner) 'middle-click bounds -- inclusive left/top, exclusive right/bottom'
 Assert (-not $r.Json.out_right -and -not $r.Json.out_bottom -and -not $r.Json.out_left -and -not $r.Json.out_negative) 'middle-click bounds -- points outside the rect are rejected'
 Assert ($r.Json.drag_duration_yes -eq $true -and $r.Json.drag_duration_no -eq $false) 'doctor capability -- --duration-ms detection'
 Assert ($r.Json.drag_duration_failed -eq 'unknown' -and $r.Json.drag_duration_empty -eq 'unknown') 'doctor capability -- failed/empty help is unknown'
 
 $driverSource = Get-Content -LiteralPath $Driver -Raw
-Assert ($driverSource -match 'MOUSEEVENTF_MIDDLEDOWN = 0x0020' -and $driverSource -match 'MOUSEEVENTF_MIDDLEUP = 0x0040') 'middle-click -- injects only MIDDLEDOWN/MIDDLEUP flags'
+Assert ($driverSource -match 'MOUSEEVENTF_MIDDLEDOWN = 0x0020' -and $driverSource -match 'MOUSEEVENTF_MIDDLEUP = 0x0040') 'middle-click -- native flag constants are MIDDLEDOWN/MIDDLEUP'
+Assert (-not ($driverSource -match 'MiddleClickInput\]::SetProcessDpiAwarenessContext')) 'middle-click -- no process-wide DPI call on the middle path (thread PMv2 instead)'
 
 # T14 -- doctor reports winapp capabilities (Issue #353).
 $r = Invoke-Driver @('doctor')

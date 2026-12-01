@@ -14,9 +14,10 @@ the Windows adapter-specific responsibilities and does not duplicate that shared
 `tools/windows-ui-driver/windows-ui-driver.ps1` is a thin, repository-owned PowerShell adapter that
 gives the repository a stable, versioned command surface for Windows native E2E, while delegating
 every UI Automation (UIA) query/action, real mouse/keyboard input, and screenshot capture to the
-external Microsoft `winapp` CLI (`winapp ui ...`). There are exactly two bounded in-process
-exceptions: the cancellation-only `touch-cancel` command (§4.1) and the timed animation
-`capture-sequence` command (§4.2).
+external Microsoft `winapp` CLI (`winapp ui ...`). There are exactly three bounded in-process
+exceptions: the cancellation-only `touch-cancel` command (§4.1), the timed animation
+`capture-sequence` command (§4.2), and the single middle-button `point-click --button middle`
+(§4.3).
 
 The adapter owns:
 
@@ -29,6 +30,8 @@ The adapter owns:
 - normalization of `winapp --json` results and of `winapp` failure categories into one fixed error
   taxonomy;
 - the bounded `touch-cancel` native-touch stimulus required when `winapp` has no canceled-contact
+  verb;
+- the bounded middle-button `point-click` stimulus required while `winapp` has no middle-button
   verb;
 - the bounded `capture-sequence` timed capture (click, UIA reads, and window captures a few hundred
   milliseconds apart), required because per-command process startup takes seconds;
@@ -46,8 +49,12 @@ the adapter. A missing `winapp` is reported as `tool_error` with the exact insta
 adapter must not fall back to any other automation mechanism (no Python `uiautomation`, no CUA, no
 pywinauto/FlaUI/WinAppDriver/Appium, no second COM UIA tree walker).
 
-`doctor` records `winapp --version` so evidence stays interpretable as the external tool's own
-behavior evolves. `doctor` never claims real-mouse-input capability from environment inspection
+`doctor` records `winapp --version`, the resolved `winapp_path`, and its `winapp_sha256` (null when
+the path cannot be hashed, such as a WindowsApps execution alias) so evidence stays interpretable as
+the external tool's own behavior evolves. It also reports `capabilities.drag_duration_ms` from
+`winapp ui drag --help` (`true`/`false`, or `"unknown"` when the help probe fails) and
+`capabilities.middle_click: "driver-exception"` (§4.3). An unsupported duration is a note, not a
+doctor failure; it points at the approved fork and `ELWINDUI_WINAPP_PATH`. `doctor` never claims real-mouse-input capability from environment inspection
 alone — that capability is proven only by a live case whose application postcondition changed
 (see §5).
 
@@ -70,18 +77,22 @@ The adapter embeds only the minimal P/Invoke needed for operations it owns: `Enu
 `CreateSyntheticPointerDevice`/`InjectSyntheticPointerInput`/`DestroySyntheticPointerDevice` plus
 the legacy `InitializeTouchInjection`/`InjectTouchInput` fallback, and, only for
 `capture-sequence`, `SetProcessDpiAwarenessContext`, `SetCursorPos`, and `mouse_event` (one left
-click per `click` step), together with the managed UIA client and GDI+ screen capture.
+click per `click` step), and, only for `point-click --button middle`,
+`SetProcessDpiAwarenessContext`, `SetCursorPos`, `GetCursorPos`, and `SendInput` (one
+MIDDLEDOWN/MIDDLEUP pair per invocation, §4.3), together with the managed UIA client and GDI+
+screen capture.
 
 The adapter never adds generic Win32 input injection (`SendInput`, `mouse_event`, `keybd_event`,
 `PostMessage` as a click/keystroke substitute). All normal real mouse/keyboard/touch/pen delivery
 is `winapp ui`'s responsibility; duplicating it here would recreate exactly the ad-hoc,
 unclassified `SendInput` path that Issue #224 already showed reports success without observable
-effect on at least one host. The two documented exceptions are `touch-cancel`, which uses the Windows
+effect on at least one host. The three documented exceptions are `touch-cancel`, which uses the Windows
 touch-injection API solely to emit one complete canceled contact and never exposes retained contact
-state, and `capture-sequence`, whose `click` step clicks a point resolved and image-confirmed earlier
-in the same invocation, only while the target window is verified foreground. Neither exception's
-`success: true` is product evidence; acceptance comes from the observed postconditions (captured
-frames and UIA values).
+state; `capture-sequence`, whose `click` step clicks a point resolved and image-confirmed earlier
+in the same invocation, only while the target window is verified foreground; and
+`point-click --button middle` (§4.3), which sends one `SendInput` MIDDLEDOWN/MIDDLEUP pair at a
+validated point of a verified-foreground window. No exception's `success: true` is product
+evidence; acceptance comes from the observed postconditions (captured frames and UIA values).
 
 ## 4. UIA vs. real-input selection
 
@@ -171,6 +182,29 @@ root is `target_error`; an exception is `target_error` when the window has disap
 `tool_error` otherwise. Such a failure is persisted like any other result (`failure_stage:
 initialization`, empty `steps` and `files`, null `failed_step_index`/`failed_step_op`) and still
 yields exactly one stdout JSON object with exit code 1.
+
+## 4.3 Bounded middle `point-click` exception
+
+`winapp ui click`/`drag` expose only left and right buttons, so Issue #353 adds a third bounded
+exception instead of a generic injector. The surface is
+`point-click --hwnd <hwnd> --x <screen-physical-x> --y <screen-physical-y> --button middle`;
+`left`/`right` remain unchanged `winapp ui drag <p> <p> [--right]` pass-throughs, and any other
+`--button` value is `usage_error`.
+
+Before any input the adapter requires `--hwnd` (`--pid` alone is `usage_error`), Int32
+coordinates (`usage_error`), an existing visible non-empty window (`target_error`), and, under
+per-monitor-v2 DPI awareness, a point inside that window's `GetWindowRect` (left/top inclusive,
+right/bottom exclusive; outside is `usage_error`). It then requires an interactive input desktop
+and the same verified foreground used by `touch-cancel` (`environment_blocker`), moves the cursor
+with `SetCursorPos`, requires `GetCursorPos` to report the requested point and the target to still
+be foreground (`environment_blocker`), and sends one `SendInput` `MOUSEEVENTF_MIDDLEDOWN` followed
+by one `MOUSEEVENTF_MIDDLEUP`. After an accepted DOWN the UP is always attempted and retried once
+if rejected; a rejected DOWN or unrecoverable UP is `tool_error` with its Win32 error and
+`sequence` (`none`/`down-only`). `winapp` is never called on this path.
+
+The success result carries `hwnd`, `point`, `button: "middle"`, `injection:
+"driver-middle-click"`, `sequence: "down-up"`, and `window_rect`. There is no middle drag, held
+button state, cross-command handle, or daemon. `success: true` is injection evidence only.
 
 ## 5. Error and result classification boundary
 

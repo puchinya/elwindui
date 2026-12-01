@@ -135,6 +135,15 @@ For a continuous mouse drag whose movement duration is part of acceptance, use t
 `actualMovementDurationMs` (which excludes hold and dwell), `requestedDurationMs`, and
 `moveStepCount`; a requested value alone is not evidence. If using the approved pinned
 `puchinya/winappCli` v0.6.1 fork, also record its commit SHA, executable SHA-256, and version.
+Upstream `winapp` 0.6.1 rejects `--duration-ms`; set `ELWINDUI_WINAPP_PATH` to the fork build and
+confirm `doctor` reports `capabilities.drag_duration_ms: true` (plus `winapp_sha256`) before the
+case, otherwise the timed drag is BLOCKED, not FAIL.
+
+A middle-button click (for example "middle click does nothing") uses
+`point-click --hwnd <hwnd> --x <x> --y <y> --button middle`, the driver's bounded middle-click
+exception (`winapp` has no middle-button verb). Its `success: true` proves only that one
+MIDDLEDOWN/MIDDLEUP pair was injected into the verified-foreground window; the case PASS still
+needs the observed postcondition.
 
 ## Fixed tester instruction-sheet format
 

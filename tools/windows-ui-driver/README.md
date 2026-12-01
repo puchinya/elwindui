@@ -79,13 +79,47 @@ the real mouse movement interval only; `--hold-ms` is stationary before movement
 `--dwell-ms` is stationary at the destination before release. The external backend's
 `requestedDurationMs`, `actualMovementDurationMs`, and `moveStepCount` fields are authoritative.
 The driver does not contain a generic mouse injector; its only in-process input paths are the
-bounded `touch-cancel` and `capture-sequence` exceptions below. During the pinned upstream capability gap,
-native acceptance may use the approved `puchinya/winappCli` fork based on v0.6.1; record the fork
-commit, `winapp.exe` SHA-256, and `winapp --version` with the native evidence.
+bounded `touch-cancel`, `capture-sequence`, and middle `point-click` exceptions below.
+
+### Timed drags need the approved `winapp` fork
+
+Upstream `winapp` 0.6.1 (the winget/WindowsApps install) rejects `ui drag --duration-ms` with
+`Unrecognized command or argument '--duration-ms'`. During this upstream capability gap, native
+acceptance may use the approved `puchinya/winappCli` fork (branch `feature/mouse-drag-duration`,
+based on v0.6.1). Build it, then point the driver at it for the session:
+
+```powershell
+$env:ELWINDUI_WINAPP_PATH = 'C:\path	o\winappCli\src\winapp-CLI\WinApp.Cliin\Release
+et10.0-windows10.0.19041.0\win-x64
+ative\winapp.exe'
+pwsh -NoProfile -File .\windows-ui-driver.ps1 doctor
+```
+
+`doctor` reports `winapp_path`, `winapp_sha256`, `winapp_version`, and
+`capabilities.drag_duration_ms` (`true` for the fork, `false` for upstream 0.6.1, `"unknown"` when
+`winapp ui drag --help` fails). A timed-drag case needs `drag_duration_ms: true`; record the fork
+commit, `winapp_sha256`, and `winapp_version` with the native evidence. `ELWINDUI_WINAPP_PATH`
+must otherwise point only at the contract-test fake.
+
+## Middle `point-click`
+
+```powershell
+pwsh -NoProfile -File $D point-click --hwnd <hwnd> --x <screen-physical-x> --y <screen-physical-y> --button middle
+```
+
+`winapp` has no middle-button verb, so `--button middle` is the third bounded exception
+(design doc §4.3). `--button left|right` stay `winapp ui drag <p> <p>` pass-throughs; any other
+value is `usage_error`. The middle path requires `--hwnd` and Int32 physical-pixel coordinates
+inside that window's rect (`usage_error` otherwise), a visible target (`target_error`), and an
+interactive desktop, verified foreground, and cursor at the point (`environment_blocker`). It then
+sends exactly one `SendInput` MIDDLEDOWN/MIDDLEUP pair (UP retried once if rejected; rejections are
+`tool_error` with the Win32 error) and never calls `winapp`. Success JSON has `button: "middle"`,
+`injection: "driver-middle-click"`, `sequence: "down-up"`, `point`, and `window_rect`; it is
+injection evidence only, not a product PASS.
 
 ## `touch-cancel`
 
-`touch-cancel` is the sole repository-owned direct input-injection exception. It exists for the
+`touch-cancel` is the repository-owned direct touch-injection exception. It exists for the
 native cancellation evidence in Issue #267 because `winapp` has no canceled-contact verb and its
 input commands are desktop-exclusive. The complete command surface is:
 

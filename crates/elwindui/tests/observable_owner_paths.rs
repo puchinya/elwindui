@@ -1955,10 +1955,9 @@ fn a_rebuilt_receiver_with_dynamic_children_is_placed_in_its_cell_itself() {
     let first_row = OwnerPathRow::new();
     first_row.document().set_title("row 1".to_string());
     list.set_rows(vec![Rc::clone(&first_row)]);
-    let view = elwindui::new!(OwnerPathDynamicReceiverView(
-        shell: Rc::clone(&shell),
-        list: Rc::clone(&list)
-    ));
+    let view = elwindui::new!(
+        OwnerPathDynamicReceiverView(shell: Rc::clone(&shell), list: Rc::clone(&list))
+    );
     let grid = view.grid();
     let shared: Rc<dyn elwindui::core::ui::UIElementExt> = view.shared();
 
@@ -2082,10 +2081,9 @@ fn a_rebuilt_receiver_with_dynamic_children_is_placed_in_its_cell_inside_a_contr
     let row = OwnerPathRow::new();
     row.document().set_title("row".to_string());
     list.set_rows(vec![Rc::clone(&row)]);
-    let host = elwindui::new!(OwnerPathTemplatedDynamicReceiverHost(
-        shell: Rc::clone(&shell),
-        list: Rc::clone(&list)
-    ));
+    let host = elwindui::new!(
+        OwnerPathTemplatedDynamicReceiverHost(shell: Rc::clone(&shell), list: Rc::clone(&list))
+    );
     assert!(elwindui::core::ui::UIElementExt::apply_template(&*host));
     let grid = elwindui::core::ui::UIElementExt::visual_children(&*host)
         .into_iter()

@@ -30,7 +30,8 @@ the rows through its own tester procedure.
 - `Popup target (secondary-click)` opens a context popup reading `popup=<store>|<env>|<nested>`.
 - Section 2: native `TextBox` A (`A (native)`), self-drawn tab stop `[C]`, `Toggle hidden
   container`, and a container collapsed at start holding native `TextBox` B and self-drawn tab stop
-  `[D]`. Enter in A calls `focus()` on B; Enter on C calls `focus()` on D. Status lines:
+  `[D]`. Enter in A calls `focus()` on B, Escape in A calls `focus()` on D, and Enter on C calls
+  `focus()` on D. Status lines:
   `focused=<A|B|C|D|none>` (from got/lost focus), `last_request=<target> -> <true|false>`,
   `hidden=<Collapsed|Visible>`.
 
@@ -79,9 +80,12 @@ window capture at the end of the row. A driver `success: true` alone is never PA
   focused element (native first responder unchanged), and typing `x` goes into A.
 - **FR-02 Self-drawn target.** Press `tab` from A until `focused=C`. Press `enter`. PASS:
   `last_request=D -> false` and `focused=C`.
+- **FR-02b Self-drawn target from a native focus.** With the container still collapsed, click A,
+  press `escape`. PASS: `last_request=D -> false`, `focused=A`, A is still the AX focused element.
 - **FR-03 Targets become focusable.** Press `Toggle hidden container` (`hidden=Visible`). Click A,
-  press `enter`. PASS: `last_request=B -> true`, `focused=B`, B is the AX focused element. Tab to
-  C, press `enter`. PASS: `last_request=D -> true`, `focused=D`.
+  press `enter`. PASS: `last_request=B -> true`, `focused=B`, B is the AX focused element. Click A,
+  press `escape`. PASS: `last_request=D -> true`, `focused=D`, and no native field is the AX
+  focused element. (Tab order across native and self-drawn stops is not part of this case.)
 
 ## Cleanup
 

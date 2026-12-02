@@ -9,7 +9,8 @@
 //!
 //! The lower half checks that a focus request to an element under a collapsed ancestor is refused
 //! without moving the current Core focus or the native first responder (#350 R9), for a native
-//! `TextBox` and for a self-drawn tab stop.
+//! `TextBox` and for a self-drawn tab stop. In section 2, Enter in A requests focus for B and
+//! Escape in A requests it for D; Enter on C requests it for D.
 //!
 //! Every observable state is a `TextBlock` line, so `macos-ui-driver` can read it from the
 //! accessibility tree. The durable case is `tests/e2e/observable-owner-paths-focus.md`.
@@ -198,6 +199,16 @@ fn register_focus_targets(roots: Vec<Rc<dyn UIElementExt>>) {
     });
 }
 
+/// Keys on the visible native TextBox A: Enter requests focus for B, Escape for D (so the
+/// self-drawn target can be checked from a native first responder, without Tab traversal).
+fn on_native_key(e: &KeyEventArgs) {
+    match e.key {
+        Key::Enter => request_focus("B", |t| t.native_hidden.clone()),
+        Key::Escape => request_focus("D", |t| t.drawn_hidden.clone()),
+        _ => {}
+    }
+}
+
 /// Enter on the visible self-drawn tab stop requests focus for its hidden counterpart.
 fn on_drawn_enter(e: &KeyEventArgs, target: &str) {
     if target == "D" {
@@ -363,7 +374,7 @@ struct FocusSection {
                     placeholder: "A (native)"
                     on_got_focus: || mark_focused("A")
                     on_lost_focus: || mark_unfocused("A")
-                    on_key_down: |e| { on_enter_request(&e, "B", |t| t.native_hidden.clone()) }
+                    on_key_down: |e| { on_native_key(&e) }
                 }
                 DrawnTabStop { label: "C", enter_target: "D" }
                 Button { text: "Toggle hidden container", on_click: || toggle_hidden_container() }

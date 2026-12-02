@@ -9,8 +9,8 @@
 //!
 //! The lower half checks that a focus request to an element under a collapsed ancestor is refused
 //! without moving the current Core focus or the native first responder (#350 R9), for a native
-//! `TextBox` and for a self-drawn tab stop. In section 2, Enter in A requests focus for B and
-//! Escape in A requests it for D; Enter on C requests it for D.
+//! `TextBox` and for a self-drawn tab stop. In section 2, Enter in A requests focus for B, the
+//! `Request focus for D` button and Enter on C request it for D.
 //!
 //! Every observable state is a `TextBlock` line, so `macos-ui-driver` can read it from the
 //! accessibility tree. The durable case is `tests/e2e/observable-owner-paths-focus.md`.
@@ -40,6 +40,10 @@ mod focus_status {
 
         #[observable(default = "none".to_string())]
         last_request: String,
+
+        // The last focus events, oldest first (`+A` got focus, `-A` lost it).
+        #[observable(default = String::new())]
+        focus_log: String,
 
         #[observable(default = elwindui::core::layout::Visibility::Collapsed)]
         hidden_visibility: elwindui::core::layout::Visibility,
@@ -199,14 +203,17 @@ fn register_focus_targets(roots: Vec<Rc<dyn UIElementExt>>) {
     });
 }
 
-/// Keys on the visible native TextBox A: Enter requests focus for B, Escape for D (so the
-/// self-drawn target can be checked from a native first responder, without Tab traversal).
+/// Enter in the visible native TextBox A requests focus for B.
 fn on_native_key(e: &KeyEventArgs) {
-    match e.key {
-        Key::Enter => request_focus("B", |t| t.native_hidden.clone()),
-        Key::Escape => request_focus("D", |t| t.drawn_hidden.clone()),
-        _ => {}
+    if e.key == Key::Enter {
+        request_focus("B", |t| t.native_hidden.clone());
     }
+}
+
+/// The `Request focus for D` button: checks the self-drawn target without Tab traversal (a native
+/// button click does not take the first responder on macOS, so the current focus stays put).
+fn request_drawn_focus() {
+    request_focus("D", |t| t.drawn_hidden.clone());
 }
 
 /// Enter on the visible self-drawn tab stop requests focus for its hidden counterpart.
@@ -216,11 +223,26 @@ fn on_drawn_enter(e: &KeyEventArgs, target: &str) {
     }
 }
 
+fn log_focus_event(event: String) {
+    let status = FocusStatus::instance();
+    let mut events: Vec<String> = status
+        .focus_log()
+        .split(' ')
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect();
+    events.push(event);
+    let keep = events.len().saturating_sub(8);
+    status.set_focus_log(events[keep..].join(" "));
+}
+
 fn mark_focused(name: &str) {
+    log_focus_event(format!("+{name}"));
     FocusStatus::instance().set_focused(name.to_string());
 }
 
 fn mark_unfocused(name: &str) {
+    log_focus_event(format!("-{name}"));
     let status = FocusStatus::instance();
     if status.focused() == name {
         status.set_focused("none".to_string());
@@ -378,6 +400,7 @@ struct FocusSection {
                 }
                 DrawnTabStop { label: "C", enter_target: "D" }
                 Button { text: "Toggle hidden container", on_click: || toggle_hidden_container() }
+                Button { text: "Request focus for D", on_click: || request_drawn_focus() }
             }
             HorizontalLayout {
                 spacing: 8.0
@@ -393,6 +416,7 @@ struct FocusSection {
             TextBlock { text: format!("focused={}", FocusStatus::instance().focused) }
             TextBlock { text: format!("last_request={}", FocusStatus::instance().last_request) }
             TextBlock { text: format!("hidden={:?}", FocusStatus::instance().hidden_visibility) }
+            TextBlock { text: format!("focus_log={}", FocusStatus::instance().focus_log) }
         }
     },
 }

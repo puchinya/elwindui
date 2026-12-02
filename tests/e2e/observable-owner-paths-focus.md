@@ -30,13 +30,15 @@ the rows through its own tester procedure.
 - `Popup target (secondary-click)` opens a context popup reading `popup=<store>|<env>|<nested>`.
 - Section 2: native `TextBox` A (`A (native)`), self-drawn tab stop `[C]`, `Toggle hidden
   container`, and a container collapsed at start holding native `TextBox` B and self-drawn tab stop
-  `[D]`. Enter in A calls `focus()` on B, Escape in A calls `focus()` on D, and Enter on C calls
-  `focus()` on D. Status lines:
+  `[D]`. Enter in A calls `focus()` on B; the `Request focus for D` button and Enter on C call
+  `focus()` on D (a native button click does not take the first responder on macOS). Status lines:
   `focused=<A|B|C|D|none>` (from got/lost focus), `last_request=<target> -> <true|false>`,
-  `hidden=<Collapsed|Visible>`.
+  `hidden=<Collapsed|Visible>`, `focus_log=` (the last eight got/lost events, `+A`/`-A`).
 
 Buttons are exposed with their text as the AX description; read the identifier from `dump-tree`
-before use. Every status line is an `AXStaticText` value. Use the AppKit tester procedure in
+before use. Every status line is an `AXStaticText` value. `run-appkit.py` in [`observable-owner-paths-focus/`](observable-owner-paths-focus/) runs every row
+on AppKit with real input, judges it from these AX values and writes the evidence; otherwise use the
+AppKit tester procedure in
 [`docs/agents/appkit-e2e.md`](../../docs/agents/appkit-e2e.md); real input means `click --via mouse`
 / `point-click` and synthesized keyboard input on the foreground window. Typing into a field: click
 it with real input, then `type-text --focus-via none`.
@@ -81,11 +83,11 @@ window capture at the end of the row. A driver `success: true` alone is never PA
 - **FR-02 Self-drawn target.** Press `tab` from A until `focused=C`. Press `enter`. PASS:
   `last_request=D -> false` and `focused=C`.
 - **FR-02b Self-drawn target from a native focus.** With the container still collapsed, click A,
-  press `escape`. PASS: `last_request=D -> false`, `focused=A`, A is still the AX focused element.
+  press `Request focus for D`. PASS: `last_request=D -> false`, `focused=A`, A is still the AX focused element.
 - **FR-03 Targets become focusable.** Press `Toggle hidden container` (`hidden=Visible`). Click A,
   press `enter`. PASS: `last_request=B -> true`, `focused=B`, B is the AX focused element. Click A,
-  press `escape`. PASS: `last_request=D -> true`, `focused=D`, and no native field is the AX
-  focused element. (Tab order across native and self-drawn stops is not part of this case.)
+  press `Request focus for D`. PASS: `last_request=D -> true`, `focused=D` (`focus_log` ends with
+  `-A +D` in either order), and no native field is the AX focused element. (Tab order across native and self-drawn stops is not part of this case.)
 
 ## Cleanup
 

@@ -1365,6 +1365,11 @@ impl TreeHost {
     /// whatever size it had when last active) — a suppressed host still gets resized by its
     /// superview's autoresizing mask, so its `frame` may well have changed while suppressed, and
     /// no `relayout_inner` pass ran to notice.
+    /// The element Core currently treats as focused in this host's tree.
+    pub(crate) fn focused_element(&self) -> Option<Rc<dyn UIElementExt>> {
+        self.ivars().keyboard.focus.focused()
+    }
+
     pub(crate) fn set_active(&self, active: bool) {
         if self.ivars().active.get() == active {
             return;
@@ -1393,7 +1398,25 @@ impl TreeHost {
             for container in self.ivars().replay_state.borrow().group_layers.values() {
                 container.removeFromSuperlayer();
             }
-            for (_, container) in self.ivars().native_containers.borrow_mut().drain() {
+            let identities: Vec<usize> = self
+                .ivars()
+                .native_containers
+                .borrow()
+                .keys()
+                .copied()
+                .collect();
+            for identity in identities {
+                let _ = self.clear_native_focus_if_needed(identity);
+            }
+            // Detach outside the borrow: AppKit may call back into the host (Issue #361).
+            let detached: Vec<_> = self
+                .ivars()
+                .native_containers
+                .borrow_mut()
+                .drain()
+                .map(|(_, container)| container)
+                .collect();
+            for container in detached {
                 container.removeFromSuperview();
             }
             self.ivars().native_owner_ids.borrow_mut().clear();
@@ -1645,10 +1668,22 @@ impl TreeHost {
             })
             .map(|(identity, _)| *identity)
             .collect();
-        for identity in &hidden_in_place {
-            // A hidden view cannot stay first responder: move focus to the host before hiding.
+        let removed_ids: Vec<usize> = self
+            .ivars()
+            .native_containers
+            .borrow()
+            .keys()
+            .filter(|identity| {
+                !live_native_controls.contains(*identity) && !hidden_in_place.contains(*identity)
+            })
+            .copied()
+            .collect();
+        for identity in hidden_in_place.iter().chain(removed_ids.iter()) {
+            // A hidden or detached view cannot stay first responder: move focus to the host
+            // first, while no host state is borrowed (Issue #361).
             let _ = self.clear_native_focus_if_needed(*identity);
         }
+        let mut detached = Vec::new();
         self.ivars()
             .native_containers
             .borrow_mut()
@@ -1659,10 +1694,29 @@ impl TreeHost {
                     container.setHidden(true);
                     true
                 } else {
-                    container.removeFromSuperview();
+                    detached.push(container.clone());
                     false
                 }
             });
+        // `removeFromSuperview` can make AppKit resign a first responder inside the container
+        // and call back into `ElwinduiWindow::makeFirstResponder:`, which reads
+        // `native_containers`; detach only after that borrow is released (Issue #361).
+        let detached_any = !detached.is_empty();
+        for container in detached {
+            container.removeFromSuperview();
+        }
+        // Core focus must not keep pointing at an element that left the hosted tree: the native
+        // first responder has already moved to the host above (Issue #361).
+        if detached_any {
+            let focused = self.ivars().keyboard.focus.focused();
+            if focused.is_some_and(|focused| {
+                hosted_root
+                    .as_ref()
+                    .is_none_or(|root| !is_in_tree(&focused, root))
+            }) {
+                self.ivars().keyboard.focus.clear_focus();
+            }
+        }
         let kept = |identity: &usize| {
             live_native_controls.contains(identity) || hidden_in_place.contains(identity)
         };

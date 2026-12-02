@@ -44,6 +44,8 @@ are not exposed as writable construction properties.
 - `show_add_button: bool`, default `false`;
 - `add_button_label: String`, default `"Add tab"`: the add button's accessible name. The
   library has no translations of its own, so applications pass localized text.
+- `close_button_label: String`, default `"Close"`: the accessible name of each tab's close
+  button, localized by the application like `add_button_label`.
 
 Its declarative request callbacks are `on_add_request: fn()` and
 `on_close_request: fn(usize)`. The programmatic equivalents are
@@ -86,6 +88,15 @@ While shown, the add button is exposed to accessibility as a Button named by
 `CustomTabView` rather than private template chrome; one Activate emits one
 `on_add_request` with the same no-implicit-change rule. A hidden add button is
 not exposed.
+
+Each item is exposed to accessibility as a `Tab` named by its `header`, with `selected` set for
+the selected item; Activate or Select on a tab selects it through the user-selection path, so
+`on_selected_index_change` is notified once when the selection changes. A shown close slot is
+exposed as a Button child of its tab, named by `close_button_label`; one Activate emits one
+`on_close_request` for that index and never edits the list. Only the selected page's content is
+exposed; unselected pages are not, because their wrappers are collapsed. Tabs, their close
+buttons, the add button and the selected page are public content of the `CustomTabView`, not
+private template chrome.
 
 Tab drag callbacks use `TabDragStartedEventArgs`, `TabDragMovedEventArgs`, and
 `TabDragCompletedEventArgs`. Each carries the current child index, root-relative

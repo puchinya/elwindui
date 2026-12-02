@@ -121,7 +121,19 @@ include it. Measure and Arrange subtract its gap and slot width from the strip b
 share the rest, then place it after the last header's logical edge. Its logical parent is the
 owning `CustomTabView`, so template accessibility traversal exposes it (a Button named by
 `add_button_label`, Activate forwarding to the same request) while it is a visual child; a
-hidden button is not a visual child and is not exposed. Unchanged add-button state never
+hidden button is not a visual child and is not exposed.
+
+Header items follow the same rule (Issue #359). The strip adds each `CustomTabViewItem` as its own
+visual child, which makes the strip the item's logical parent; `reconcile_items` then re-adopts
+every item under the owning `CustomTabView` (`adopt_items`), so template accessibility traversal
+finds the items and, through their logical edge, the selected page's content. Environment
+resolution and routed events follow the visual parent, so they are unchanged. The item supplies
+its own `Tab` semantics (header, selected state, Activate/Select through an owner callback that
+calls `select_index`), and `sync_close_button` makes the item the close button's logical parent
+with Button semantics named by the view's `close_button_label` and an Activate that runs the
+current close callback; a hidden close slot is `accessibility_hidden`. Unselected pages stay out
+of the snapshot because Core's template traversal does not descend below their collapsed
+wrappers. Unchanged add-button state never
 invalidates the strip's measure. A click forwards through the
 presenter to `CustomTabView`'s add callback, which only notifies. The `on_add_request` and
 `on_close_request` event fields are exported in the component's class shape (no generated storage),

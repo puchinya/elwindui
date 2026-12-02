@@ -215,6 +215,28 @@ impl CustomTabStripPresenter {
         }
     }
 
+    /// Makes the owning CustomTabView each header item's logical parent (Issue #359). The strip
+    /// adds items as its visual children, which would otherwise leave their logical parent inside
+    /// the private template, so accessibility traversal would treat every tab and its page as
+    /// template chrome and expose none of them.
+    fn adopt_items(&self, items: &[Rc<CustomTabViewItem>]) {
+        let Some(owner) = self.semantic_owner() else {
+            return;
+        };
+        for item in items {
+            let base = item.as_ui_element();
+            let same_owner = base
+                .parent
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| std::ptr::addr_eq(current.as_ptr(), owner.as_ptr()));
+            if !same_owner {
+                *base.parent.borrow_mut() = Some(owner.clone());
+                item.request_accessibility_update();
+            }
+        }
+    }
+
     /// Re-evaluates the add button's palette and glyph on an explicit theme refresh (#347).
     pub(crate) fn refresh_theme(&self) {
         if let Some(button) = self.add_button() {
@@ -545,6 +567,7 @@ impl CustomTabStripPresenter {
             }
             self.set_bound_items(items.iter().map(Rc::downgrade).collect());
         }
+        self.adopt_items(&items);
         self.sync_add_button();
         self.sync_items(&items);
     }

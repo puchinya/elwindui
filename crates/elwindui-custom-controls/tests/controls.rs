@@ -3411,3 +3411,232 @@ fn add_button_is_an_accessible_button_only_while_shown() {
         "the hidden add button is not exposed"
     );
 }
+
+/// Issue #359: a CustomTabView with `count` items, each page a TextBlock labelled `page-<i>`.
+fn accessible_tab_view(
+    count: usize,
+) -> (
+    Rc<CustomTabView>,
+    Rc<RefCell<Vec<usize>>>,
+    Rc<RefCell<Vec<usize>>>,
+) {
+    let (view, _, selections, closes) = accessible_tab_view_with_items(count);
+    (view, selections, closes)
+}
+
+fn accessible_tab_view_with_items(
+    count: usize,
+) -> (
+    Rc<CustomTabView>,
+    Vec<Rc<CustomTabViewItem>>,
+    Rc<RefCell<Vec<usize>>>,
+    Rc<RefCell<Vec<usize>>>,
+) {
+    use elwindui_custom_controls::core::ui::{TextBlock, TextBlockExt};
+    let view = CustomTabView::new_view();
+    let items: Vec<Rc<CustomTabViewItem>> = (0..count)
+        .map(|index| {
+            let item = CustomTabViewItem::new_item();
+            item.set_header(format!("Doc {index}"));
+            let page = TextBlock::new();
+            page.set_text(&format!("page-{index}"));
+            item.set_content(page as Rc<dyn UIElementExt>);
+            item
+        })
+        .collect();
+    view.set_children(items.clone());
+    let selections = Rc::new(RefCell::new(Vec::new()));
+    let sink = selections.clone();
+    view.set_on_selected_index_change(Box::new(move |index| sink.borrow_mut().push(index)));
+    let closes = Rc::new(RefCell::new(Vec::new()));
+    let sink = closes.clone();
+    view.set_on_close_request(Box::new(move |index| sink.borrow_mut().push(index)));
+    (view, items, selections, closes)
+}
+
+/// Flattened `(role, label, selected, depth)` of a snapshot, in traversal order.
+fn semantic_outline(
+    nodes: &[elwindui_custom_controls::core::accessibility::AccessibilitySnapshotNode],
+    depth: usize,
+    out: &mut Vec<(
+        elwindui_custom_controls::core::accessibility::AccessibilityRole,
+        String,
+        Option<bool>,
+        usize,
+    )>,
+) {
+    for node in nodes {
+        out.push((
+            node.semantics.role,
+            node.semantics.label.clone().unwrap_or_default(),
+            node.semantics.state.selected,
+            depth,
+        ));
+        semantic_outline(&node.children, depth + 1, out);
+    }
+}
+
+fn find_node_id(
+    nodes: &[elwindui_custom_controls::core::accessibility::AccessibilitySnapshotNode],
+    role: elwindui_custom_controls::core::accessibility::AccessibilityRole,
+    label: &str,
+) -> Option<elwindui_custom_controls::core::accessibility::AccessibilityId> {
+    nodes.iter().find_map(|node| {
+        (node.semantics.role == role && node.semantics.label.as_deref() == Some(label))
+            .then_some(node.id)
+            .or_else(|| find_node_id(&node.children, role, label))
+    })
+}
+
+/// Issue #359: every item is a Tab named by its header with its selected state, its close
+/// button is a Button child of that Tab, and only the selected page's content is exposed.
+#[test]
+fn tabs_close_buttons_and_only_the_selected_page_are_exposed() {
+    use elwindui_custom_controls::core::accessibility::{
+        AccessibilityActionKind, AccessibilityRole, AccessibilityRuntime,
+    };
+    let (view, _, _) = accessible_tab_view(2);
+    view.set_selected_index(0);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let size = Size {
+        width: 600.0,
+        height: 300.0,
+    };
+    layout_root(&root, size);
+    let runtime = AccessibilityRuntime::new();
+    let snapshot = runtime.rebuild(&root);
+    let mut outline = Vec::new();
+    semantic_outline(&snapshot.roots, 0, &mut outline);
+    assert_eq!(
+        outline,
+        vec![
+            (AccessibilityRole::Tab, "Doc 0".to_string(), Some(true), 0),
+            (AccessibilityRole::Button, "Close".to_string(), None, 1),
+            (AccessibilityRole::Tab, "Doc 1".to_string(), Some(false), 0),
+            (AccessibilityRole::Button, "Close".to_string(), None, 1),
+            (AccessibilityRole::StaticText, "page-0".to_string(), None, 0),
+        ],
+        "tabs in order with their close buttons, then only the selected page"
+    );
+    let tab = snapshot.roots[0].semantics.clone();
+    assert_eq!(
+        tab.actions,
+        [
+            AccessibilityActionKind::Activate,
+            AccessibilityActionKind::Select
+        ]
+    );
+
+    view.set_selected_index(1);
+    layout_root(&root, size);
+    let snapshot = runtime.rebuild(&root);
+    let mut outline = Vec::new();
+    semantic_outline(&snapshot.roots, 0, &mut outline);
+    assert_eq!(outline[0].2, Some(false));
+    assert_eq!(outline[2].2, Some(true));
+    assert_eq!(
+        outline.last().map(|entry| entry.1.as_str()),
+        Some("page-1"),
+        "the shown page swaps with the selection"
+    );
+    assert!(
+        find_node_id(&snapshot.roots, AccessibilityRole::StaticText, "page-0").is_none(),
+        "the unselected page is not exposed"
+    );
+}
+
+/// Issue #359: Activate on a tab selects it through the user path (one notification); Activate
+/// on a close button requests that close once and leaves the list as it is.
+#[test]
+fn tab_and_close_button_activate_use_the_input_paths() {
+    use elwindui_custom_controls::core::accessibility::{
+        AccessibilityAction, AccessibilityRole, AccessibilityRuntime,
+    };
+    let (view, selections, closes) = accessible_tab_view(3);
+    view.set_selected_index(0);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let size = Size {
+        width: 600.0,
+        height: 300.0,
+    };
+    layout_root(&root, size);
+    let runtime = AccessibilityRuntime::new();
+    let snapshot = runtime.rebuild(&root);
+    let tab = find_node_id(&snapshot.roots, AccessibilityRole::Tab, "Doc 2").expect("tab");
+    assert!(runtime.dispatch_action(tab, AccessibilityAction::Activate));
+    assert_eq!(view.selected_index(), 2);
+    assert_eq!(*selections.borrow(), [2], "one user selection notification");
+    assert!(
+        runtime.dispatch_action(tab, AccessibilityAction::Activate),
+        "activating the selected tab is still handled"
+    );
+    assert_eq!(
+        *selections.borrow(),
+        [2],
+        "no notification without a change"
+    );
+
+    layout_root(&root, size);
+    let snapshot = runtime.rebuild(&root);
+    let second = snapshot
+        .roots
+        .iter()
+        .find(|node| node.semantics.label.as_deref() == Some("Doc 1"))
+        .expect("Doc 1 tab");
+    let close = second.children[0].id;
+    assert!(runtime.dispatch_action(close, AccessibilityAction::Activate));
+    assert_eq!(*closes.borrow(), [1], "one close request for that tab");
+    assert_eq!(
+        view.children().len(),
+        3,
+        "the close request never edits the list"
+    );
+    assert_eq!(view.selected_index(), 2);
+}
+
+/// Issue #359: the snapshot follows header edits, close-button labels, non-closable items and
+/// reordering of the tab list.
+#[test]
+fn tab_semantics_follow_headers_labels_closability_and_order() {
+    use elwindui_custom_controls::core::accessibility::{AccessibilityRole, AccessibilityRuntime};
+    let (view, items, _, _) = accessible_tab_view_with_items(2);
+    view.set_selected_index(0);
+    view.set_close_button_label("閉じる".to_string());
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let size = Size {
+        width: 600.0,
+        height: 300.0,
+    };
+    let runtime = AccessibilityRuntime::new();
+    let outline = |runtime: &AccessibilityRuntime| {
+        layout_root(&root, size);
+        let snapshot = runtime.rebuild(&root);
+        let mut outline = Vec::new();
+        semantic_outline(&snapshot.roots, 0, &mut outline);
+        outline
+            .into_iter()
+            .map(|(role, label, _, depth)| (role, label, depth))
+            .collect::<Vec<_>>()
+    };
+    items[1].set_header("Renamed".to_string());
+    items[1].set_closable(false);
+    assert_eq!(
+        outline(&runtime),
+        vec![
+            (AccessibilityRole::Tab, "Doc 0".to_string(), 0),
+            (AccessibilityRole::Button, "閉じる".to_string(), 1),
+            (AccessibilityRole::Tab, "Renamed".to_string(), 0),
+            (AccessibilityRole::StaticText, "page-0".to_string(), 0),
+        ]
+    );
+
+    view.set_children(vec![items[1].clone(), items[0].clone()]);
+    view.set_selected_index(1);
+    let reordered = outline(&runtime);
+    assert_eq!(reordered[0].1, "Renamed");
+    assert_eq!(reordered[1].1, "Doc 0");
+    assert_eq!(
+        reordered.last().map(|entry| entry.1.as_str()),
+        Some("page-0")
+    );
+}

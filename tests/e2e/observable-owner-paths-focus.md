@@ -66,9 +66,11 @@ window capture at the end of the row. A driver `success: true` alone is never PA
   `block=unmounted` and removes the five fields; the second press restores all five rows with the
   current owners' values, and OP-02 still passes on one restored field.
 - **OP-08 Deferred popup.** Secondary-click `Popup target`. PASS: the popup shows
-  `popup=<store>|<env>|<nested>` with the current values. With the popup open, press `Bump store`
-  (if the popup dismisses on that click, note it and reopen): the popup shows the new store value.
-  Close it (Escape), press `Swap owners`, reopen: it shows the new env/nested values.
+  `popup=<store>|<env>|<nested>` with the current values. The popup is its own key window, so a
+  real click outside it light-dismisses it: with the popup open, trigger `Bump store` with
+  `click --via ax-press` (the model change is what is under test, not the click). PASS: the popup,
+  still open, shows the new store value. Close it with Escape (focus the popup window first),
+  press `Swap owners` with real input, reopen: it shows the new env/nested values.
 
 ### Refused focus requests (R9)
 

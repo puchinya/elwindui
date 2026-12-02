@@ -130,7 +130,8 @@ finds the items and, through their logical edge, the selected page's content. En
 resolution and routed events follow the visual parent, so they are unchanged. The item supplies
 its own `Tab` semantics (header, selected state, Activate/Select through an owner callback that
 calls `select_index`), and `sync_close_button` makes the item the close button's logical parent
-with Button semantics named by the view's `close_button_label` and an Activate that runs the
+with Button semantics named "Close <header>" (re-evaluated on every sync, so a header edit
+renames it) and an Activate that runs the
 current close callback; a hidden close slot is `accessibility_hidden`. Unselected pages stay out
 of the snapshot because Core's template traversal does not descend below their collapsed
 wrappers. Unchanged add-button state never

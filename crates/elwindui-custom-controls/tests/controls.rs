@@ -3511,9 +3511,19 @@ fn tabs_close_buttons_and_only_the_selected_page_are_exposed() {
         outline,
         vec![
             (AccessibilityRole::Tab, "Doc 0".to_string(), Some(true), 0),
-            (AccessibilityRole::Button, "Close".to_string(), None, 1),
+            (
+                AccessibilityRole::Button,
+                "Close Doc 0".to_string(),
+                None,
+                1
+            ),
             (AccessibilityRole::Tab, "Doc 1".to_string(), Some(false), 0),
-            (AccessibilityRole::Button, "Close".to_string(), None, 1),
+            (
+                AccessibilityRole::Button,
+                "Close Doc 1".to_string(),
+                None,
+                1
+            ),
             (AccessibilityRole::StaticText, "page-0".to_string(), None, 0),
         ],
         "tabs in order with their close buttons, then only the selected page"
@@ -3594,37 +3604,58 @@ fn tab_and_close_button_activate_use_the_input_paths() {
     assert_eq!(view.selected_index(), 2);
 }
 
-/// Issue #359: the snapshot follows header edits, close-button labels, non-closable items and
-/// reordering of the tab list.
+/// Issue #359 (review P2-1/P2-2): after the first rebuild, a header edit renames the tab and its
+/// "Close <header>" button in place (same IDs and order), a non-closable item drops its button,
+/// and reordering the list reorders the tabs.
 #[test]
-fn tab_semantics_follow_headers_labels_closability_and_order() {
+fn tab_semantics_follow_header_edits_closability_and_order_after_mount() {
     use elwindui_custom_controls::core::accessibility::{AccessibilityRole, AccessibilityRuntime};
     let (view, items, _, _) = accessible_tab_view_with_items(2);
     view.set_selected_index(0);
-    view.set_close_button_label("閉じる".to_string());
     let root: Rc<dyn UIElementExt> = view.clone();
     let size = Size {
         width: 600.0,
         height: 300.0,
     };
     let runtime = AccessibilityRuntime::new();
-    let outline = |runtime: &AccessibilityRuntime| {
+    let rebuild = |runtime: &AccessibilityRuntime| {
         layout_root(&root, size);
         let snapshot = runtime.rebuild(&root);
         let mut outline = Vec::new();
         semantic_outline(&snapshot.roots, 0, &mut outline);
-        outline
-            .into_iter()
-            .map(|(role, label, _, depth)| (role, label, depth))
-            .collect::<Vec<_>>()
+        (snapshot, outline)
     };
+    let (before, _) = rebuild(&runtime);
+    let tab_id = before.roots[0].id;
+    let close_id = before.roots[0].children[0].id;
+
+    items[0].set_header("First".to_string());
+    let (after, outline) = rebuild(&runtime);
+    assert_eq!(after.roots[0].id, tab_id, "the tab keeps its identity");
+    assert_eq!(after.roots[0].semantics.label.as_deref(), Some("First"));
+    assert_eq!(
+        after.roots[0].children[0].id, close_id,
+        "the close button keeps its identity"
+    );
+    assert_eq!(
+        after.roots[0].children[0].semantics.label.as_deref(),
+        Some("Close First"),
+        "the close button follows the header"
+    );
+    assert_eq!(outline[2].1, "Doc 1", "order is unchanged");
+
     items[1].set_header("Renamed".to_string());
     items[1].set_closable(false);
+    let (_, outline) = rebuild(&runtime);
+    let outline: Vec<_> = outline
+        .into_iter()
+        .map(|(role, label, _, depth)| (role, label, depth))
+        .collect();
     assert_eq!(
-        outline(&runtime),
+        outline,
         vec![
-            (AccessibilityRole::Tab, "Doc 0".to_string(), 0),
-            (AccessibilityRole::Button, "閉じる".to_string(), 1),
+            (AccessibilityRole::Tab, "First".to_string(), 0),
+            (AccessibilityRole::Button, "Close First".to_string(), 1),
             (AccessibilityRole::Tab, "Renamed".to_string(), 0),
             (AccessibilityRole::StaticText, "page-0".to_string(), 0),
         ]
@@ -3632,11 +3663,122 @@ fn tab_semantics_follow_headers_labels_closability_and_order() {
 
     view.set_children(vec![items[1].clone(), items[0].clone()]);
     view.set_selected_index(1);
-    let reordered = outline(&runtime);
+    let (_, reordered) = rebuild(&runtime);
     assert_eq!(reordered[0].1, "Renamed");
-    assert_eq!(reordered[1].1, "Doc 0");
+    assert_eq!(reordered[1].1, "First");
     assert_eq!(
         reordered.last().map(|entry| entry.1.as_str()),
         Some("page-0")
     );
+}
+
+/// Issue #359: adding and removing items after the first rebuild adds and removes their tabs,
+/// close buttons and pages; a removed item is no longer a logical child of the view.
+#[test]
+fn tabs_follow_items_added_and_removed_after_mount() {
+    use elwindui_custom_controls::core::accessibility::{AccessibilityRole, AccessibilityRuntime};
+    use elwindui_custom_controls::core::ui::{TextBlock, TextBlockExt};
+    let (view, items, _, _) = accessible_tab_view_with_items(2);
+    view.set_selected_index(0);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    let size = Size {
+        width: 600.0,
+        height: 300.0,
+    };
+    let runtime = AccessibilityRuntime::new();
+    let tab_labels = |runtime: &AccessibilityRuntime| {
+        layout_root(&root, size);
+        let snapshot = runtime.rebuild(&root);
+        let mut outline = Vec::new();
+        semantic_outline(&snapshot.roots, 0, &mut outline);
+        outline
+            .into_iter()
+            .filter(|entry| entry.0 == AccessibilityRole::Tab)
+            .map(|entry| entry.1)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tab_labels(&runtime), ["Doc 0", "Doc 1"]);
+
+    let added = CustomTabViewItem::new_item();
+    added.set_header("Doc 2".to_string());
+    let page = TextBlock::new();
+    page.set_text("page-2");
+    added.set_content(page as Rc<dyn UIElementExt>);
+    view.append_child(added.clone());
+    view.set_selected_index(2);
+    assert_eq!(tab_labels(&runtime), ["Doc 0", "Doc 1", "Doc 2"]);
+    let snapshot = runtime.rebuild(&root);
+    assert!(find_node_id(&snapshot.roots, AccessibilityRole::StaticText, "page-2").is_some());
+    assert!(find_node_id(&snapshot.roots, AccessibilityRole::Button, "Close Doc 2").is_some());
+    let view_node: Rc<dyn UIElementExt> = view.clone();
+    assert!(
+        added
+            .parent()
+            .is_some_and(|parent| Rc::ptr_eq(&parent, &view_node)),
+        "an added item is adopted by the view"
+    );
+
+    let removed = view.remove_child(0).expect("item 0");
+    view.set_selected_index(0);
+    assert_eq!(tab_labels(&runtime), ["Doc 1", "Doc 2"]);
+    let snapshot = runtime.rebuild(&root);
+    assert!(find_node_id(&snapshot.roots, AccessibilityRole::Button, "Close Doc 0").is_none());
+    assert!(
+        removed.parent().is_none(),
+        "a removed item leaves the view's logical children"
+    );
+    assert!(Rc::ptr_eq(&removed, &items[0]));
+}
+
+/// Issue #359: adopting items changes only their logical parent. Their visual parent stays the
+/// strip, environment resolution still follows that visual parent, and a header press still
+/// routes to selection.
+#[test]
+fn adopted_items_keep_visual_environment_and_pointer_routing() {
+    use elwindui_custom_controls::core::environment::EnvironmentKey;
+    struct ProbeKey;
+    impl EnvironmentKey for ProbeKey {
+        type Value = u32;
+        fn default_value() -> u32 {
+            0
+        }
+    }
+    let (view, items, selections, _) = accessible_tab_view_with_items(2);
+    view.set_selected_index(0);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 600.0,
+            height: 300.0,
+        },
+    );
+    let view_node: Rc<dyn UIElementExt> = view.clone();
+    let item: Rc<dyn UIElementExt> = items[1].clone();
+    assert!(
+        item.parent()
+            .is_some_and(|parent| Rc::ptr_eq(&parent, &view_node))
+    );
+    let strip = item.visual_parent().expect("visual parent");
+    assert!(
+        !Rc::ptr_eq(&strip, &view_node),
+        "the strip stays the visual parent"
+    );
+
+    // The item resolves the environment it was mounted with through its visual parent (the
+    // strip); a value set on that environment is what the item sees.
+    strip.effective_environment().set::<ProbeKey>(7);
+    assert_eq!(
+        item.effective_environment().get::<ProbeKey>(),
+        7,
+        "environment resolution still follows the visual parent"
+    );
+
+    click_center(&root, &item);
+    assert_eq!(
+        view.selected_index(),
+        1,
+        "a header press still selects through routing"
+    );
+    assert_eq!(*selections.borrow(), [1]);
 }

@@ -90,9 +90,6 @@ pub struct CustomTabViewItem {
     // Selects this item from an accessibility Activate/Select (set by the owning CustomTabView).
     #[state(default = None)]
     owner_activate_callback: Option<Rc<dyn Fn()>>,
-    // Accessible name of the close button (the owning CustomTabView's `close_button_label`).
-    #[state(default = String::from("Close"))]
-    close_button_label: String,
     #[state(default = false)]
     header_handlers_bound: bool,
     #[state(default = false)]
@@ -192,7 +189,7 @@ pub struct CustomTabViewItem {
             this.bind_header_handlers();
             this.sync_close_button();
         }
-        on_update(header, icon, closable, is_selected, tab_strip_position, close_button_presentation, close_button_label, palette_foreground) {
+        on_update(header, icon, closable, is_selected, tab_strip_position, close_button_presentation, palette_foreground) {
             this.sync_palette();
             this.sync_close_button();
             this.request_accessibility_update();
@@ -485,12 +482,6 @@ impl CustomTabViewItem {
         self.set_owner_pointer_callback(callback.map(Rc::from));
     }
 
-    pub(crate) fn apply_close_button_label(&self, label: String) {
-        if self.close_button_label() != label {
-            self.set_close_button_label(label);
-        }
-    }
-
     pub(crate) fn set_owner_activate_handler(&self, callback: Option<Box<dyn Fn()>>) {
         self.set_owner_activate_callback(callback.map(Rc::from));
     }
@@ -765,8 +756,8 @@ impl CustomTabViewItem {
         }
     }
 
-    /// Accessibility of the close button (Issue #359): a Button named by `close_button_label`
-    /// that advertises Activate, logically owned by this tab so template traversal exposes it as
+    /// Accessibility of the close button (Issue #359): a Button named "Close <header>", so each
+    /// tab's close button is identifiable by name, that advertises Activate, logically owned by this tab so template traversal exposes it as
     /// the tab's child. It is hidden while the item shows no close slot.
     fn expose_close_button(&self, button: &CustomTabCloseButton, shown: bool) {
         use super::core::accessibility::{
@@ -775,7 +766,9 @@ impl CustomTabViewItem {
         if button.accessibility_hidden() == shown {
             button.set_accessibility_hidden(!shown);
         }
-        let label = self.close_button_label();
+        // Re-evaluated on every sync, which `on_update(header, ..)` runs, so a header change
+        // renames the button; an unchanged name is not written again.
+        let label = format!("Close {}", self.header());
         let current = button.intrinsic_accessibility_semantics();
         if current.as_ref().and_then(|s| s.label.as_deref()) != Some(label.as_str()) {
             let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Button);

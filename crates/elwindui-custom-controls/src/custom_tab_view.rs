@@ -286,10 +286,6 @@ pub struct CustomTabView {
     // application passes its localized text (`t!(..)`); the default is English.
     #[prop(default = String::from("Add tab"))]
     add_button_label: String,
-    // Accessible name of each tab's close button, exposed as a child of that tab (Issue #359).
-    // Like `add_button_label`, the application passes its localized text.
-    #[prop(default = String::from("Close"))]
-    close_button_label: String,
     // Add-button request. Advisory: the control never changes its list or selection.
     on_add_request: fn(),
     // Close request for a closable item, by index. Advisory: the item is never removed here.
@@ -357,7 +353,7 @@ pub struct CustomTabView {
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
-        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label, close_button_label, palette_foreground) {
+        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
             this.sync_palette();
             this.reconcile_children();
         }
@@ -868,9 +864,7 @@ impl CustomTabView {
         }
 
         let weak_view: std::rc::Weak<CustomTabView> = self.weak_self();
-        let close_button_label = self.close_button_label();
         for item in &children {
-            item.apply_close_button_label(close_button_label.clone());
             let weak_item: std::rc::Weak<CustomTabViewItem> = Rc::downgrade(item);
             let weak_view_for_activate = weak_view.clone();
             // An accessibility Activate on a tab selects it through the same user-selection path

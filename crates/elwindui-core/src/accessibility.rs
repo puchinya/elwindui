@@ -746,6 +746,22 @@ mod tests {
             runtime.rebuild(&owner).roots[0].id,
             content.accessibility_id()
         );
+
+        wrapper.set_accessibility_hidden(true);
+        assert!(
+            runtime.rebuild(&owner).roots.is_empty(),
+            "content under an accessibility-hidden template element is excluded"
+        );
+        wrapper.set_accessibility_hidden(false);
+
+        wrapper
+            .as_ui_element()
+            .visual_participation
+            .set(crate::ui::VisualParticipation::Exiting);
+        assert!(
+            runtime.rebuild(&owner).roots.is_empty(),
+            "content under an exiting template element is excluded"
+        );
     }
 
     #[test]

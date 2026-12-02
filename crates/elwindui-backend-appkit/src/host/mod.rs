@@ -1365,7 +1365,8 @@ impl TreeHost {
     /// whatever size it had when last active) — a suppressed host still gets resized by its
     /// superview's autoresizing mask, so its `frame` may well have changed while suppressed, and
     /// no `relayout_inner` pass ran to notice.
-    /// The element Core currently treats as focused in this host's tree.
+    /// The element Core currently treats as focused in this host's tree (native peer regression).
+    #[cfg(feature = "native-peer-regression")]
     pub(crate) fn focused_element(&self) -> Option<Rc<dyn UIElementExt>> {
         self.ivars().keyboard.focus.focused()
     }
@@ -1684,6 +1685,7 @@ impl TreeHost {
             let _ = self.clear_native_focus_if_needed(*identity);
         }
         let mut detached = Vec::new();
+        let mut hidden = Vec::new();
         self.ivars()
             .native_containers
             .borrow_mut()
@@ -1691,13 +1693,18 @@ impl TreeHost {
                 if live_native_controls.contains(identity) {
                     true
                 } else if hidden_in_place.contains(identity) {
-                    container.setHidden(true);
+                    hidden.push(container.clone());
                     true
                 } else {
                     detached.push(container.clone());
                     false
                 }
             });
+        // Hiding can also resign a first responder AppKit refused to move above, so it runs
+        // outside the borrow as well.
+        for container in hidden {
+            container.setHidden(true);
+        }
         // `removeFromSuperview` can make AppKit resign a first responder inside the container
         // and call back into `ElwinduiWindow::makeFirstResponder:`, which reads
         // `native_containers`; detach only after that borrow is released (Issue #361).
@@ -1833,16 +1840,24 @@ impl TreeHost {
 /// pass needs nothing else from a live view.
 impl NativeIslandHost for TreeHost {
     fn island(&self, identity: usize, owner_id: u64) -> (Retained<NSView>, bool) {
-        let mut containers = self.ivars().native_containers.borrow_mut();
-        if let Some(container) = containers.get(&identity) {
-            // Rendered again after being hidden in place (see `relayout_inner`).
+        let existing = self
+            .ivars()
+            .native_containers
+            .borrow()
+            .get(&identity)
+            .cloned();
+        if let Some(container) = existing {
+            // Rendered again after being hidden in place (see `relayout_inner`). AppKit is
+            // called with no host state borrowed (Issue #361).
             if container.isHidden() {
                 container.setHidden(false);
             }
-            (Retained::into_super(container.clone()), false)
+            (Retained::into_super(container), false)
         } else {
+            let mut containers = self.ivars().native_containers.borrow_mut();
             let container = NativeIslandView::new();
             containers.insert(identity, container.clone());
+            drop(containers);
             self.ivars()
                 .native_owner_ids
                 .borrow_mut()

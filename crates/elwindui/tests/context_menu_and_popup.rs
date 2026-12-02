@@ -2741,10 +2741,8 @@ fn deferred_view_owner_paths_are_current_and_live_while_open() {
     let store = DeferredOwnerPathStore::instance();
     store.set_count(1);
     let log = Rc::new(RefCell::new(Vec::new()));
-    let owner = elwindui::new!(DeferredOwnerPathHost(
-        shell: Rc::clone(&shell),
-        log: Rc::clone(&log),
-    ));
+    let owner =
+        elwindui::new!(DeferredOwnerPathHost(shell: Rc::clone(&shell), log: Rc::clone(&log)));
     let last = || log.borrow().last().cloned().unwrap_or_default();
 
     let target_dyn: Rc<dyn UIElementExt> = owner.target();

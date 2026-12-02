@@ -478,6 +478,9 @@ fn role_code(role: AccessibilityRole) -> u32 {
         AccessibilityRole::Slider => 8,
         AccessibilityRole::ComboBox => 9,
         AccessibilityRole::Group => 10,
+        // UIA TabItem needs a native control-type change and a regenerated prebuilt bundle; until
+        // then a tab uses the RadioButton control type with SelectionItem (Issue #359).
+        AccessibilityRole::Tab => 6,
     }
 }
 
@@ -543,8 +546,10 @@ fn patterns_mask(
     {
         mask |= PATTERN_VALUE;
     }
-    if role == AccessibilityRole::RadioButton
-        && selected.is_some()
+    if matches!(
+        role,
+        AccessibilityRole::RadioButton | AccessibilityRole::Tab
+    ) && selected.is_some()
         && action_is_present(actions_mask, AccessibilityActionKind::Select)
     {
         mask |= PATTERN_SELECTION_ITEM;

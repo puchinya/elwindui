@@ -860,10 +860,24 @@ impl CustomTabView {
         for old in old_items {
             old.set_owner_pointer_handler(None);
             old.set_owner_close_handler(None);
+            old.set_owner_activate_handler(None);
         }
 
         let weak_view: std::rc::Weak<CustomTabView> = self.weak_self();
         for item in &children {
+            let weak_item: std::rc::Weak<CustomTabViewItem> = Rc::downgrade(item);
+            let weak_view_for_activate = weak_view.clone();
+            // An accessibility Activate on a tab selects it through the same user-selection path
+            // as a header press, so `on_selected_index_change` is notified once (Issue #359).
+            item.set_owner_activate_handler(Some(Box::new(move || {
+                let view: Option<Rc<CustomTabView>> = weak_view_for_activate.upgrade();
+                let item: Option<Rc<CustomTabViewItem>> = weak_item.upgrade();
+                if let (Some(view), Some(item)) = (view, item) {
+                    if let Some(index) = view.index_of(&item) {
+                        let _ = view.select_index(index);
+                    }
+                }
+            })));
             let weak_item: std::rc::Weak<CustomTabViewItem> = Rc::downgrade(item);
             let weak_view_for_pointer = weak_view.clone();
             item.set_owner_pointer_handler(Some(Box::new(move |event| {

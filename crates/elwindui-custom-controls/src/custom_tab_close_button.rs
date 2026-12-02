@@ -164,6 +164,11 @@ impl CustomTabCloseButton {
         GLYPH_REBUILD_COUNTS.with(|counts| counts.borrow().get(&key).copied().unwrap_or(0))
     }
 
+    /// The click callback currently installed (also run by an accessibility Activate).
+    pub(crate) fn current_close_callback(&self) -> Option<Rc<dyn Fn()>> {
+        self.close_callback()
+    }
+
     pub(crate) fn set_on_close(&self, callback: Option<Rc<dyn Fn()>>) {
         self.set_close_callback(callback);
     }

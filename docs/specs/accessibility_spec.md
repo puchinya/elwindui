@@ -25,7 +25,7 @@ pub struct AccessibilityId(u64);
 
 pub enum AccessibilityRole {
     Button, StaticText, TextInput, SecureTextInput, CheckBox,
-    RadioButton, Switch, Slider, ComboBox, Group,
+    RadioButton, Switch, Slider, ComboBox, Group, Tab,
 }
 
 pub enum AccessibilityCheckState { Off, On, Mixed }
@@ -129,6 +129,10 @@ an explicit role makes a self-drawn element semantic without a native control.
 the logical control. `Ignore` keeps the current semantic node but omits semantic descendants.
 `Contain` keeps the current node and its semantic descendants. There is no `Combine` behavior.
 
+Projected content found through a template follows the same exclusion: content below a
+collapsed, exiting, or hidden template element (for example, the page of an unselected tab) is not
+exposed.
+
 Template roots and `ContentPresenter` are presentation machinery. They do not create duplicate
 public nodes for a templated control or its logical content. If traversal can reach an element via
 more than one presentation path, its `AccessibilityId` is emitted once.
@@ -160,6 +164,10 @@ The minimum 0.1.0 mapping is:
 | `ToggleSwitch` | `Switch` | Checked state; `Activate` |
 | `Slider` | `Slider` | Current/min/max/step; `SetValue`/`Increment`/`Decrement` use normal value path |
 | `Dropdown` | `ComboBox` | Label and selected value; only actions executable by the existing Core API |
+
+`Tab` is one tab of a tab list (`CustomTabViewItem`, see
+[`custom_controls_spec.md`](custom_controls_spec.md)): its label is the tab's header, `selected`
+tells whether it is the shown tab, and `Activate`/`Select` select it.
 
 Accessibility actions do not introduce a second clamp, state, or event policy. Intrinsic actions
 must call the same public Core mutation/event paths used by ordinary input.
@@ -193,6 +201,11 @@ children, bounds meaning, focus behavior, and supported actions. Platform patter
 constants may differ, but a backend may advertise a pattern only when the Core node advertises and
 can execute the corresponding action. Adapter failure cannot alter Core semantics or fall back to
 raw native accessibility.
+
+AppKit exposes `Tab` as `AXRadioButton` with the `AXTabButton` subrole and `AXValue` 1 for the
+selected tab, 0 otherwise. WinUI 3 currently exposes `Tab` with the RadioButton control type and
+the SelectionItem pattern; the UIA `TabItem` control type requires a native bundle change and is
+tracked separately.
 
 ## 9. Host lifecycle
 

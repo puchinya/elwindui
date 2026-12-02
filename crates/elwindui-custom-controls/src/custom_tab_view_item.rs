@@ -87,6 +87,9 @@ pub struct CustomTabViewItem {
     owner_pointer_callback: Option<Rc<dyn Fn(TabItemPointerEvent)>>,
     #[state(default = None)]
     owner_close_callback: Option<Rc<dyn Fn()>>,
+    // Selects this item from an accessibility Activate/Select (set by the owning CustomTabView).
+    #[state(default = None)]
+    owner_activate_callback: Option<Rc<dyn Fn()>>,
     #[state(default = false)]
     header_handlers_bound: bool,
     #[state(default = false)]
@@ -189,6 +192,7 @@ pub struct CustomTabViewItem {
         on_update(header, icon, closable, is_selected, tab_strip_position, close_button_presentation, palette_foreground) {
             this.sync_palette();
             this.sync_close_button();
+            this.request_accessibility_update();
         }
         let close_button = CustomTabCloseButton {
             Grid::column: 8
@@ -367,6 +371,45 @@ impl CustomTabViewItem {
     fn hit_test_content(&self) -> bool {
         true
     }
+
+    /// A tab (Issue #359): named by its header, selected while it is the shown page, and
+    /// selectable through Activate/Select.
+    #[overrides]
+    fn accessibility_intrinsic_semantics(
+        &self,
+    ) -> Option<super::core::accessibility::AccessibilitySemantics> {
+        use super::core::accessibility::{
+            AccessibilityActionKind, AccessibilityRole, AccessibilitySemantics,
+        };
+        let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Tab);
+        semantics.label = Some(self.header());
+        semantics.state.selected = Some(self.is_selected());
+        semantics.actions = vec![
+            AccessibilityActionKind::Activate,
+            AccessibilityActionKind::Select,
+        ];
+        Some(semantics)
+    }
+
+    #[overrides]
+    fn perform_accessibility_action(
+        &self,
+        action: super::core::accessibility::AccessibilityAction,
+    ) -> bool {
+        use super::core::accessibility::AccessibilityAction;
+        match action {
+            AccessibilityAction::Activate | AccessibilityAction::Select => {
+                match self.owner_activate_callback() {
+                    Some(callback) => {
+                        callback();
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
 }
 
 impl CustomTabViewItem {
@@ -437,6 +480,10 @@ impl CustomTabViewItem {
         callback: Option<Box<dyn Fn(TabItemPointerEvent)>>,
     ) {
         self.set_owner_pointer_callback(callback.map(Rc::from));
+    }
+
+    pub(crate) fn set_owner_activate_handler(&self, callback: Option<Box<dyn Fn()>>) {
+        self.set_owner_activate_callback(callback.map(Rc::from));
     }
 
     pub(crate) fn set_owner_close_handler(&self, callback: Option<Box<dyn Fn()>>) {
@@ -705,6 +752,51 @@ impl CustomTabViewItem {
             }
             button.set_on_close(self.owner_close_callback());
             button.sync_glyph_paint();
+            self.expose_close_button(button, slot_visible);
+        }
+    }
+
+    /// Accessibility of the close button (Issue #359): a Button named "Close <header>", so each
+    /// tab's close button is identifiable by name, that advertises Activate, logically owned by this tab so template traversal exposes it as
+    /// the tab's child. It is hidden while the item shows no close slot.
+    fn expose_close_button(&self, button: &CustomTabCloseButton, shown: bool) {
+        use super::core::accessibility::{
+            AccessibilityAction, AccessibilityActionKind, AccessibilityRole, AccessibilitySemantics,
+        };
+        if button.accessibility_hidden() == shown {
+            button.set_accessibility_hidden(!shown);
+        }
+        // Re-evaluated on every sync, which `on_update(header, ..)` runs, so a header change
+        // renames the button; an unchanged name is not written again.
+        let label = format!("Close {}", self.header());
+        let current = button.intrinsic_accessibility_semantics();
+        if current.as_ref().and_then(|s| s.label.as_deref()) != Some(label.as_str()) {
+            let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Button);
+            semantics.label = Some(label);
+            semantics.actions = vec![AccessibilityActionKind::Activate];
+            button.set_intrinsic_accessibility_semantics(semantics);
+        }
+        let owner: std::rc::Weak<dyn UIElementExt> = self.weak_self();
+        let base = button.as_ui_element();
+        let same_owner = base
+            .parent
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| std::ptr::addr_eq(current.as_ptr(), owner.as_ptr()));
+        if !same_owner {
+            *base.parent.borrow_mut() = Some(owner);
+            let weak_button = super::weak_self_from_visual_owner::<CustomTabCloseButton>(button);
+            button.set_on_accessibility_action(Box::new(move |action| {
+                if action == AccessibilityAction::Activate {
+                    let button: Option<Rc<CustomTabCloseButton>> = weak_button.upgrade();
+                    if let Some(callback) =
+                        button.and_then(|button| button.current_close_callback())
+                    {
+                        callback();
+                    }
+                }
+            }));
+            button.request_accessibility_update();
         }
     }
 

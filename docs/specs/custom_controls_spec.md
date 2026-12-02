@@ -87,6 +87,16 @@ While shown, the add button is exposed to accessibility as a Button named by
 `on_add_request` with the same no-implicit-change rule. A hidden add button is
 not exposed.
 
+Each item is exposed to accessibility as a `Tab` named by its `header`, with `selected` set for
+the selected item; Activate or Select on a tab selects it through the user-selection path, so
+`on_selected_index_change` is notified once when the selection changes. A shown close slot is
+exposed as a Button child of its tab, named "Close <header>" so each tab's close button is
+identifiable by name, and renamed when the header changes; one Activate emits one
+`on_close_request` for that index and never edits the list. Only the selected page's content is
+exposed; unselected pages are not, because their wrappers are collapsed. Tabs, their close
+buttons, the add button and the selected page are public content of the `CustomTabView`, not
+private template chrome.
+
 Tab drag callbacks use `TabDragStartedEventArgs`, `TabDragMovedEventArgs`, and
 `TabDragCompletedEventArgs`. Each carries the current child index, root-relative
 position, and optional normalized logical-desktop `screen_position`; completion

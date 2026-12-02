@@ -22,7 +22,6 @@ use std::rc::{Rc, Weak};
 use elwindui::core::input::{Key, KeyEventArgs};
 use elwindui::core::layout::Visibility;
 use elwindui::core::ui::{UIElementExt, WindowExt};
-use elwindui::ui::TextBox;
 
 #[elwindui::store]
 mod demo_store {
@@ -176,13 +175,26 @@ fn on_enter_request(
     }
 }
 
-fn register_focus_targets(native_hidden: &Rc<TextBox>, drawn_hidden: &Rc<DrawnTabStop>) {
-    let native_hidden: Rc<dyn UIElementExt> = Rc::clone(native_hidden) as _;
-    let drawn_hidden: Rc<dyn UIElementExt> = Rc::clone(drawn_hidden) as _;
+/// Finds the container that starts collapsed and records its two children (B, then D) as the
+/// focus-request targets.
+fn register_focus_targets(roots: Vec<Rc<dyn UIElementExt>>) {
+    fn find_collapsed(nodes: Vec<Rc<dyn UIElementExt>>) -> Option<Rc<dyn UIElementExt>> {
+        nodes.into_iter().find_map(|node| {
+            if node.visibility() == Visibility::Collapsed {
+                Some(node)
+            } else {
+                find_collapsed(node.visual_children())
+            }
+        })
+    }
+    let Some(container) = find_collapsed(roots) else {
+        return;
+    };
+    let children = container.visual_children();
     FOCUS_TARGETS.with(|targets| {
         let mut targets = targets.borrow_mut();
-        targets.native_hidden = Some(Rc::downgrade(&native_hidden));
-        targets.drawn_hidden = Some(Rc::downgrade(&drawn_hidden));
+        targets.native_hidden = children.first().map(Rc::downgrade);
+        targets.drawn_hidden = children.get(1).map(Rc::downgrade);
     });
 }
 
@@ -337,15 +349,9 @@ impl OwnerPathsSection {}
 #[elwindui::component(inherits VerticalLayout)]
 struct FocusSection {
     body: view! {
-        #[id("native_hidden")]
-        let native_hidden = TextBox {
-            width: 200.0
-            placeholder: "B (native, hidden)"
-            on_got_focus: || mark_focused("B")
-            on_lost_focus: || mark_unfocused("B")
-        };
-        #[id("drawn_hidden")]
-        let drawn_hidden = DrawnTabStop { label: "D" };
+        on_mount {
+            register_focus_targets(self.visual_children());
+        }
 
         VerticalLayout {
             spacing: 6.0
@@ -364,9 +370,14 @@ struct FocusSection {
             }
             HorizontalLayout {
                 spacing: 8.0
-                visibility: FocusStatus::instance().hidden_visibility
-                native_hidden
-                drawn_hidden
+                visibility: FocusStatus::instance().hidden_visibility,
+                TextBox {
+                    width: 200.0
+                    placeholder: "B (native, hidden)"
+                    on_got_focus: || mark_focused("B")
+                    on_lost_focus: || mark_unfocused("B")
+                }
+                DrawnTabStop { label: "D" }
             }
             TextBlock { text: format!("focused={}", FocusStatus::instance().focused) }
             TextBlock { text: format!("last_request={}", FocusStatus::instance().last_request) }
@@ -382,9 +393,6 @@ impl FocusSection {}
 struct OwnerPathsDemoWindow {
     #[bindable]
     shell: Rc<DemoShell>,
-    #[param]
-    focus_section: Rc<FocusSection>,
-
     body: view! {
         title: "elwindui Owner Paths Demo"
         width: 900.0
@@ -393,7 +401,7 @@ struct OwnerPathsDemoWindow {
             margin: 12.0
             spacing: 16.0
             OwnerPathsSection { shell: shell }
-            ContentControl { content: focus_section }
+            FocusSection { }
         }
     },
 }
@@ -415,11 +423,6 @@ fn main() {
         owners.injected = Some(injected);
     });
 
-    let focus_section = elwindui::new!(FocusSection());
-    register_focus_targets(
-        &focus_section.native_hidden(),
-        &focus_section.drawn_hidden(),
-    );
-    let window = elwindui::new!(OwnerPathsDemoWindow(shell: shell, focus_section: focus_section));
+    let window = elwindui::new!(OwnerPathsDemoWindow(shell: shell));
     window.show();
 }

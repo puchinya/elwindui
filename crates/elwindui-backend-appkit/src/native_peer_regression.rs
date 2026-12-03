@@ -898,21 +898,30 @@ fn native_islands_follow_culling_and_paint_reorder() {
         "island layer {lowest_island} must be above paint container {highest_paint}"
     );
 
-    // Culling: arranged to 0 x 0, the island is detached in that same pass.
+    // Culling: arranged to 0 x 0, the control is still in the hosted tree, so its island is kept
+    // and hidden in place in that same pass, and shown again in place (Issue #350 / PR #354).
+    let island_hidden = || {
+        host.ivars()
+            .native_containers
+            .borrow()
+            .values()
+            .all(|island| island.isHidden())
+    };
     text_box.set_height(0.0);
     host.setNeedsLayout(true);
     host.layoutSubtreeIfNeeded();
-    assert_eq!(
-        islands(),
-        0,
-        "a culled control's island is detached in the same pass"
+    assert_eq!(islands(), 1, "a culled control keeps its island");
+    assert!(
+        island_hidden(),
+        "a culled control's island is hidden in the same pass"
     );
     text_box.set_height(40.0);
     settle();
-    assert_eq!(islands(), 1, "it comes back when visible again");
+    assert_eq!(islands(), 1, "the same island is used when visible again");
+    assert!(!island_hidden(), "it is shown again in place");
     window.close();
     eprintln!(
-        "native_peer_runtime: PASS native_island_cull_and_order (island above paint {lowest_island}>{highest_paint}, culled island detached)"
+        "native_peer_runtime: PASS native_island_cull_and_order (island above paint {lowest_island}>{highest_paint}, culled island hidden in place)"
     );
 }
 
@@ -1352,6 +1361,185 @@ fn menu_item_shortcut_follows_the_grammar() {
     );
 }
 
+/// Issue #361: a native input that is first responder can be removed from the tree (relayout) or
+/// have its host deactivated without the AppKit host re-entering `native_containers` while it is
+/// mutably borrowed; focus leaves the removed field and Core no longer points at it.
+fn removing_a_focused_native_field_does_not_panic() {
+    use crate::host::TreeHost;
+    use elwindui_core::input::FocusState;
+    use objc2_app_kit::{NSResponder, NSTextField, NSView};
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+
+    fn host_of(view: &NSView) -> Retained<TreeHost> {
+        let mut current: Option<Retained<NSView>> = unsafe { view.superview() };
+        loop {
+            let view = current.expect("the field sits under a TreeHost");
+            match view.downcast::<TreeHost>() {
+                Ok(host) => break host,
+                Err(view) => current = unsafe { view.superview() },
+            }
+        }
+    }
+    fn relayout(host: &TreeHost) {
+        for _ in 0..3 {
+            host.setNeedsLayout(true);
+            host.layoutSubtreeIfNeeded();
+        }
+    }
+    fn drain_main_queue() {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+    }
+    fn counted(text_box: &Rc<TextBox>) -> Rc<Cell<u32>> {
+        let lost = Rc::new(Cell::new(0_u32));
+        let lost_cb = Rc::clone(&lost);
+        text_box.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| lost_cb.set(lost_cb.get() + 1)),
+        );
+        lost
+    }
+
+    let field = TextBox::new();
+    let keep = TextBox::new();
+    let field_lost = counted(&field);
+    let keep_lost = counted(&keep);
+    let root = VerticalLayout::new();
+    root.children().add(field.clone() as Rc<dyn UIElementExt>);
+    root.children().add(keep.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root.clone() as Rc<dyn UIElementExt>);
+    window.__window_peer();
+    let field_ns: Retained<NSTextField> = native(&field);
+    let keep_ns: Retained<NSTextField> = native(&keep);
+    let ns_window = field_ns
+        .window()
+        .expect("the field is in the Window's view tree");
+    let host = host_of(&field_ns);
+    relayout(&host);
+    // Whether `view` is the first responder or an ancestor of it (a text field's field editor).
+    let within = |view: &NSView| -> bool {
+        let Some(responder) = ns_window.firstResponder() else {
+            return false;
+        };
+        let mut current: Option<Retained<NSView>> = responder.downcast::<NSView>().ok();
+        while let Some(candidate) = current {
+            if std::ptr::eq::<NSView>(&*candidate, view) {
+                return true;
+            }
+            current = unsafe { candidate.superview() };
+        }
+        false
+    };
+    let host_is_first_responder = || {
+        let host_responder: &NSResponder = &host;
+        ns_window
+            .firstResponder()
+            .is_some_and(|current| std::ptr::eq::<NSResponder>(&*current, host_responder))
+    };
+
+    // (a) Removing the focused field from its parent, then relaying out.
+    assert!(field.focus(), "focus() on the TextBox succeeds");
+    assert!(
+        within(&field_ns),
+        "the field is first responder before removal"
+    );
+    let field_node: Rc<dyn UIElementExt> = field.clone();
+    assert!(root.children().remove(&field_node), "the field is removed");
+    relayout(&host);
+    drain_main_queue();
+    assert!(
+        host_is_first_responder(),
+        "first responder moved from the removed field to the host"
+    );
+    assert!(
+        field_ns.window().is_none(),
+        "the removed field's island is detached from the window"
+    );
+    assert!(host.focused_element().is_none(), "Core focus was released");
+    assert_eq!(
+        field_lost.get(),
+        1,
+        "the removed field lost focus exactly once"
+    );
+    assert!(keep.focus(), "the remaining field still takes focus");
+    assert!(
+        within(&keep_ns),
+        "the remaining field becomes first responder"
+    );
+    assert_eq!(keep.focus_state(), FocusState::Programmatic);
+
+    // (b) Deactivating a host whose native field is first responder.
+    host.set_active(false);
+    drain_main_queue();
+    assert!(
+        !within(&keep_ns),
+        "first responder left the deactivated host's field"
+    );
+    assert!(
+        host_is_first_responder()
+            || ns_window
+                .firstResponder()
+                .is_none_or(|r| r.downcast::<NSView>().is_err()),
+        "first responder is the host or the window"
+    );
+    assert!(
+        keep_ns.window().is_none(),
+        "the deactivated host released its island"
+    );
+    assert!(
+        host.focused_element().is_none(),
+        "an inactive host keeps no Core focus"
+    );
+    assert_eq!(
+        keep_lost.get(),
+        1,
+        "the field lost focus exactly once on deactivation"
+    );
+    host.set_active(true);
+    relayout(&host);
+    assert!(
+        keep.focus(),
+        "the field takes focus again after reactivation"
+    );
+    assert!(within(&keep_ns), "and becomes first responder again");
+
+    // (c) The deferred path: the field resigns to the window (reported on a later main-queue
+    // turn, `DeferredFocusLost`), and the host is deactivated before that report runs. The
+    // deactivation releases Core focus itself, and the later report does not notify again.
+    let lost_before = keep_lost.get();
+    let _ = ns_window.makeFirstResponder(None);
+    assert!(
+        host.focused_element().is_some(),
+        "a resign to the window is not reported synchronously"
+    );
+    host.set_active(false);
+    assert!(
+        host.focused_element().is_none(),
+        "deactivation releases Core focus even while the native loss is deferred"
+    );
+    assert_eq!(
+        keep_lost.get(),
+        lost_before + 1,
+        "lost focus once on deactivation"
+    );
+    drain_main_queue();
+    assert_eq!(
+        keep_lost.get(),
+        lost_before + 1,
+        "the deferred native loss does not notify a second time"
+    );
+    host.set_active(true);
+    relayout(&host);
+    assert!(
+        keep.focus(),
+        "the field takes focus after the deferred path as well"
+    );
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS removing_a_focused_native_field_does_not_panic (remove, deactivate, deferred loss)"
+    );
+}
+
 pub(crate) fn run_all() {
     input_controls_release_themselves_mid_callback();
     menu_order_follows_core_list();
@@ -1359,6 +1547,7 @@ pub(crate) fn run_all() {
     tab_view_reorder_keeps_hosts_and_selection();
     dropdown_selection_survives_item_changes();
     programmatic_focus_moves_the_native_first_responder();
+    removing_a_focused_native_field_does_not_panic();
     nested_native_arrow_does_not_reach_the_outer_host();
     focus_bounce_through_the_window_is_not_a_focus_change();
     native_tab_view_follows_core_selection_only();

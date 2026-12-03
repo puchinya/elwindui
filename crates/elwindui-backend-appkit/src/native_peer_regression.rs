@@ -1366,7 +1366,9 @@ fn menu_item_shortcut_follows_the_grammar() {
 /// mutably borrowed; focus leaves the removed field and Core no longer points at it.
 fn removing_a_focused_native_field_does_not_panic() {
     use crate::host::TreeHost;
-    use objc2_app_kit::{NSTextField, NSView};
+    use elwindui_core::input::FocusState;
+    use objc2_app_kit::{NSResponder, NSTextField, NSView};
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 
     fn host_of(view: &NSView) -> Retained<TreeHost> {
         let mut current: Option<Retained<NSView>> = unsafe { view.superview() };
@@ -1384,10 +1386,23 @@ fn removing_a_focused_native_field_does_not_panic() {
             host.layoutSubtreeIfNeeded();
         }
     }
+    fn drain_main_queue() {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+    }
+    fn counted(text_box: &Rc<TextBox>) -> Rc<Cell<u32>> {
+        let lost = Rc::new(Cell::new(0_u32));
+        let lost_cb = Rc::clone(&lost);
+        text_box.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| lost_cb.set(lost_cb.get() + 1)),
+        );
+        lost
+    }
 
-    // (a) Removing the focused field from its parent, then relaying out.
     let field = TextBox::new();
     let keep = TextBox::new();
+    let field_lost = counted(&field);
+    let keep_lost = counted(&keep);
     let root = VerticalLayout::new();
     root.children().add(field.clone() as Rc<dyn UIElementExt>);
     root.children().add(keep.clone() as Rc<dyn UIElementExt>);
@@ -1395,12 +1410,13 @@ fn removing_a_focused_native_field_does_not_panic() {
     window.set_content(root.clone() as Rc<dyn UIElementExt>);
     window.__window_peer();
     let field_ns: Retained<NSTextField> = native(&field);
+    let keep_ns: Retained<NSTextField> = native(&keep);
     let ns_window = field_ns
         .window()
         .expect("the field is in the Window's view tree");
     let host = host_of(&field_ns);
     relayout(&host);
-    assert!(field.focus(), "focus() on the TextBox succeeds");
+    // Whether `view` is the first responder or an ancestor of it (a text field's field editor).
     let within = |view: &NSView| -> bool {
         let Some(responder) = ns_window.firstResponder() else {
             return false;
@@ -1414,6 +1430,15 @@ fn removing_a_focused_native_field_does_not_panic() {
         }
         false
     };
+    let host_is_first_responder = || {
+        let host_responder: &NSResponder = &host;
+        ns_window
+            .firstResponder()
+            .is_some_and(|current| std::ptr::eq::<NSResponder>(&*current, host_responder))
+    };
+
+    // (a) Removing the focused field from its parent, then relaying out.
+    assert!(field.focus(), "focus() on the TextBox succeeds");
     assert!(
         within(&field_ns),
         "the field is first responder before removal"
@@ -1421,30 +1446,98 @@ fn removing_a_focused_native_field_does_not_panic() {
     let field_node: Rc<dyn UIElementExt> = field.clone();
     assert!(root.children().remove(&field_node), "the field is removed");
     relayout(&host);
-    assert!(!within(&field_ns), "first responder left the removed field");
+    drain_main_queue();
+    assert!(
+        host_is_first_responder(),
+        "first responder moved from the removed field to the host"
+    );
     assert!(
         field_ns.window().is_none(),
         "the removed field's island is detached from the window"
     );
-    assert!(
-        host.focused_element()
-            .is_none_or(|focused| !Rc::ptr_eq(&focused, &field_node)),
-        "Core focus no longer points at the removed field"
+    assert!(host.focused_element().is_none(), "Core focus was released");
+    assert_eq!(
+        field_lost.get(),
+        1,
+        "the removed field lost focus exactly once"
     );
     assert!(keep.focus(), "the remaining field still takes focus");
+    assert!(
+        within(&keep_ns),
+        "the remaining field becomes first responder"
+    );
+    assert_eq!(keep.focus_state(), FocusState::Programmatic);
 
     // (b) Deactivating a host whose native field is first responder.
-    let keep_ns: Retained<NSTextField> = native(&keep);
-    assert!(within(&keep_ns), "the remaining field is first responder");
     host.set_active(false);
+    drain_main_queue();
     assert!(
         !within(&keep_ns),
         "first responder left the deactivated host's field"
     );
+    assert!(
+        host_is_first_responder()
+            || ns_window
+                .firstResponder()
+                .is_none_or(|r| r.downcast::<NSView>().is_err()),
+        "first responder is the host or the window"
+    );
+    assert!(
+        keep_ns.window().is_none(),
+        "the deactivated host released its island"
+    );
+    assert!(
+        host.focused_element().is_none(),
+        "an inactive host keeps no Core focus"
+    );
+    assert_eq!(
+        keep_lost.get(),
+        1,
+        "the field lost focus exactly once on deactivation"
+    );
     host.set_active(true);
     relayout(&host);
+    assert!(
+        keep.focus(),
+        "the field takes focus again after reactivation"
+    );
+    assert!(within(&keep_ns), "and becomes first responder again");
+
+    // (c) The deferred path: the field resigns to the window (reported on a later main-queue
+    // turn, `DeferredFocusLost`), and the host is deactivated before that report runs. The
+    // deactivation releases Core focus itself, and the later report does not notify again.
+    let lost_before = keep_lost.get();
+    let _ = ns_window.makeFirstResponder(None);
+    assert!(
+        host.focused_element().is_some(),
+        "a resign to the window is not reported synchronously"
+    );
+    host.set_active(false);
+    assert!(
+        host.focused_element().is_none(),
+        "deactivation releases Core focus even while the native loss is deferred"
+    );
+    assert_eq!(
+        keep_lost.get(),
+        lost_before + 1,
+        "lost focus once on deactivation"
+    );
+    drain_main_queue();
+    assert_eq!(
+        keep_lost.get(),
+        lost_before + 1,
+        "the deferred native loss does not notify a second time"
+    );
+    host.set_active(true);
+    relayout(&host);
+    assert!(
+        keep.focus(),
+        "the field takes focus after the deferred path as well"
+    );
     window.close();
-    eprintln!("native_peer_runtime: PASS removing_a_focused_native_field_does_not_panic");
+    eprintln!(
+        "native_peer_runtime: PASS removing_a_focused_native_field_does_not_panic (remove, deactivate, deferred loss)"
+    );
 }
 
 pub(crate) fn run_all() {

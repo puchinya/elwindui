@@ -1399,6 +1399,9 @@ impl TreeHost {
             for container in self.ivars().replay_state.borrow().group_layers.values() {
                 container.removeFromSuperlayer();
             }
+            // The element Core treats as focused when deactivation starts; an inactive host has no
+            // valid focus, so it is released below unless something else already moved it.
+            let focused_before = self.ivars().keyboard.focus.focused();
             let identities: Vec<usize> = self
                 .ivars()
                 .native_containers
@@ -1419,6 +1422,21 @@ impl TreeHost {
                 .collect();
             for container in detached {
                 container.removeFromSuperview();
+            }
+            // Moving the first responder to the host reports the native loss synchronously, but
+            // AppKit may refuse that move, or the move to nil is reported on a later turn
+            // (`DeferredFocusLost`). Release the same owner explicitly here; `native_focus_lost`
+            // matches the owner, so a focus that already left, or moved to another element in the
+            // meantime, is untouched and a later deferred loss finds nothing to clear (Issue #361
+            // review P1).
+            if let Some(before) = focused_before {
+                let focus = &self.ivars().keyboard.focus;
+                if focus
+                    .focused()
+                    .is_some_and(|current| Rc::ptr_eq(&current, &before))
+                {
+                    elwindui_core::focus::native_focus_lost(focus, before.render_group_id());
+                }
             }
             self.ivars().native_owner_ids.borrow_mut().clear();
             self.ivars().native_owner_elements.borrow_mut().clear();
@@ -1637,13 +1655,17 @@ impl TreeHost {
         // ordered pass reproduces `new_group_order`'s relative order at the top of whatever native
         // layers are already interleaved below.
         let group_order_changed = state.group_order != new_group_order;
+        // AppKit is called only after `replay_state` is released (Issue #361): collect the
+        // containers in order first.
+        let reordered_groups: Vec<_> = if group_order_changed {
+            new_group_order
+                .iter()
+                .filter_map(|id| state.group_layers.get(id).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if group_order_changed {
-            for id in &new_group_order {
-                if let Some(container) = state.group_layers.get(id) {
-                    crate::render::stats::bump(|s| s.add_sublayer_calls += 1);
-                    layer.addSublayer(container);
-                }
-            }
             state.group_order = new_group_order;
         }
         let native_order_changed = state.native_order != new_native_order;
@@ -1651,6 +1673,10 @@ impl TreeHost {
             state.native_order = new_native_order;
         }
         drop(state);
+        for container in &reordered_groups {
+            crate::render::stats::bump(|s| s.add_sublayer_calls += 1);
+            layer.addSublayer(container);
+        }
         // Like a hidden view in AppKit itself, a native control whose owner is still in the
         // hosted tree but no longer rendered keeps its container (and its state) attached,
         // hidden in place; only an owner that left the tree detaches it (#350).
@@ -1754,19 +1780,28 @@ impl TreeHost {
         // bug: the relative Z-order among multiple native controls used to be randomized every
         // pass instead of following paint traversal order like every other leaf here does.
         if group_order_changed || native_order_changed {
-            let containers = self.ivars().native_containers.borrow();
-            for identity in &self.ivars().replay_state.borrow().native_order {
-                if let Some(container) = containers.get(identity) {
-                    crate::render::stats::bump(|s| s.subview_added += 1);
-                    self.addSubview(container);
-                    // `addSubview:` of a view that is already a subview does not reorder its
-                    // backing layer, so a paint container re-added above stays on top of it
-                    // (a white page over a TextArea after a tab close, Issue #334). Moving the
-                    // island's own backing layer back to the top restores paint order without
-                    // detaching the view (which would resign its first responder).
-                    if let Some(island_layer) = container.layer() {
-                        layer.addSublayer(&island_layer);
-                    }
+            // An ordered snapshot, so `addSubview`/`addSublayer` run with neither
+            // `native_containers` nor `replay_state` borrowed (Issue #361).
+            let ordered: Vec<_> = {
+                let containers = self.ivars().native_containers.borrow();
+                self.ivars()
+                    .replay_state
+                    .borrow()
+                    .native_order
+                    .iter()
+                    .filter_map(|identity| containers.get(identity).cloned())
+                    .collect()
+            };
+            for container in &ordered {
+                crate::render::stats::bump(|s| s.subview_added += 1);
+                self.addSubview(container);
+                // `addSubview:` of a view that is already a subview does not reorder its
+                // backing layer, so a paint container re-added above stays on top of it
+                // (a white page over a TextArea after a tab close, Issue #334). Moving the
+                // island's own backing layer back to the top restores paint order without
+                // detaching the view (which would resign its first responder).
+                if let Some(island_layer) = container.layer() {
+                    layer.addSublayer(&island_layer);
                 }
             }
         }
@@ -1854,10 +1889,12 @@ impl NativeIslandHost for TreeHost {
             }
             (Retained::into_super(container), false)
         } else {
-            let mut containers = self.ivars().native_containers.borrow_mut();
+            // Created before the map is borrowed; only the insert holds the borrow.
             let container = NativeIslandView::new();
-            containers.insert(identity, container.clone());
-            drop(containers);
+            self.ivars()
+                .native_containers
+                .borrow_mut()
+                .insert(identity, container.clone());
             self.ivars()
                 .native_owner_ids
                 .borrow_mut()

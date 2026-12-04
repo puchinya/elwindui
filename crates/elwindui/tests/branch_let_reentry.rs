@@ -5,7 +5,8 @@
 //!   branch detaches it without unmounting it, and re-entering places the same instance again.
 //!   It is unmounted only together with its owning component.
 //! - Every other element of a branch is discarded when the branch is left and built afresh when
-//!   it is selected again — including nested regions and a single-content (`ContentControl`) slot.
+//!   it is selected again — including nested regions, a single-content (`ContentControl`) slot,
+//!   a branch inside an `EnvironmentScope` (mounted against the scope) and one in a ControlTemplate.
 //! - An inline element of a lazily built branch (at any depth) reads the component's own
 //!   `#[prop]`, a `#[bindable]` owner path and the branch's `if let` binding, and follows their
 //!   changes — also when the regions sit directly in the view root rather than in one root
@@ -13,7 +14,7 @@
 
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use elwindui::core::ui::UIElementExt;
@@ -350,4 +351,121 @@ fn inline_branch_elements_read_own_fields_and_bindings() {
     shell.set_selected(Some(doc("third")));
     view.set_open(true);
     assert_eq!(texts(&root), ["third", "again", "relabeled", "again"]);
+}
+
+// ---------------------------------------------------------------------------
+// A branch inside an `EnvironmentScope` and inside a ControlTemplate is built afresh too.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static SCOPED_MOUNTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static TEMPLATE_MOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[elwindui::environment_key(
+    name = reentry_scope_locale,
+    value = String,
+    default = String::from("root")
+)]
+pub struct ReentryScopeLocale;
+
+#[elwindui::component(inherits VerticalLayout)]
+struct ScopedLeaf {
+    #[environment(reentry_scope_locale)]
+    locale: String,
+
+    body: view! {
+        on_mount {
+            SCOPED_MOUNTS.with(|mounts| mounts.borrow_mut().push(self.locale()));
+        }
+        TextBlock { text: locale }
+    },
+}
+
+#[elwindui::component]
+impl ScopedLeaf {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct ScopedBranchView {
+    #[prop(default = true)]
+    show: bool,
+
+    body: view! {
+        EnvironmentScope {
+            reentry_scope_locale: "scoped",
+            if show {
+                ScopedLeaf { }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ScopedBranchView {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct TemplateLeaf {
+    body: view! {
+        on_mount {
+            TEMPLATE_MOUNTS.with(|count| count.set(count.get() + 1));
+        }
+        TextBlock { text: "templated" }
+    },
+}
+
+#[elwindui::component]
+impl TemplateLeaf {}
+
+#[elwindui::component(inherits ContentControl)]
+struct TemplateBranchView {
+    #[prop(default = true)]
+    show: bool,
+
+    template: template_view!(|templated_parent: Self| {
+        VerticalLayout {
+            if show {
+                TemplateLeaf { }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplateBranchView {}
+
+#[test]
+fn a_branch_inside_an_environment_scope_is_rebuilt_against_the_scope() {
+    SCOPED_MOUNTS.with(|mounts| mounts.borrow_mut().clear());
+    let view = ScopedBranchView::new();
+    assert_eq!(
+        SCOPED_MOUNTS.with(|mounts| mounts.borrow().clone()),
+        ["scoped"]
+    );
+
+    view.set_show(false);
+    view.set_show(true);
+    assert_eq!(
+        SCOPED_MOUNTS.with(|mounts| mounts.borrow().clone()),
+        ["scoped", "scoped"],
+        "a re-selected branch inside a scope is built afresh and mounts against the scope"
+    );
+    assert_eq!(texts(&as_element(&view)), ["scoped"]);
+}
+
+#[test]
+fn a_branch_inside_a_control_template_is_rebuilt_on_reentry() {
+    TEMPLATE_MOUNTS.with(|count| count.set(0));
+    let view = TemplateBranchView::new();
+    assert!(view.apply_template());
+    assert_eq!(TEMPLATE_MOUNTS.with(Cell::get), 1);
+
+    view.set_show(false);
+    assert!(texts(&as_element(&view)).is_empty());
+    view.set_show(true);
+    assert_eq!(
+        TEMPLATE_MOUNTS.with(Cell::get),
+        2,
+        "a re-selected branch of a ControlTemplate is built afresh"
+    );
+    assert_eq!(texts(&as_element(&view)), ["templated"]);
 }

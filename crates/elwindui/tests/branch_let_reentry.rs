@@ -21,6 +21,7 @@ use elwindui::core::ui::UIElementExt;
 thread_local! {
     static CARD_UNMOUNTS: Cell<u32> = const { Cell::new(0) };
     static FRESH_MOUNTS: Cell<u32> = const { Cell::new(0) };
+    static NESTED_MOUNTS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[elwindui::viewmodel]
@@ -69,6 +70,20 @@ struct FreshLeaf {
 #[elwindui::component]
 impl FreshLeaf {}
 
+/// A nested region's element that counts how often it is built.
+#[elwindui::component(inherits VerticalLayout)]
+struct NestedLeaf {
+    body: view! {
+        on_mount {
+            NESTED_MOUNTS.with(|count| count.set(count.get() + 1));
+        }
+        TextBlock { text: "nested" }
+    },
+}
+
+#[elwindui::component]
+impl NestedLeaf {}
+
 /// The Issue's reproduction (its regions placed directly in the view root), plus a nested region
 /// and a single-content slot.
 #[elwindui::component(inherits VerticalLayout)]
@@ -96,7 +111,7 @@ struct ReentryView {
         }
         if mounted {
             if inner {
-                TextBlock { text: "nested" }
+                NestedLeaf { }
             }
         }
         ContentControl {
@@ -173,6 +188,7 @@ fn same(left: &Rc<dyn UIElementExt>, right: &Rc<dyn UIElementExt>) -> bool {
 fn reset() {
     CARD_UNMOUNTS.with(|count| count.set(0));
     FRESH_MOUNTS.with(|count| count.set(0));
+    NESTED_MOUNTS.with(|count| count.set(0));
 }
 
 #[test]
@@ -201,6 +217,10 @@ fn let_elements_are_placed_again_when_their_branch_is_reentered() {
     assert!(
         plain.visual_parent().is_none(),
         "a left branch releases its `let` element"
+    );
+    assert!(
+        bound.parent().is_none() && plain.parent().is_none(),
+        "a released `let` element keeps no logical parent either"
     );
     assert_eq!(
         CARD_UNMOUNTS.with(Cell::get),
@@ -261,6 +281,7 @@ fn other_branch_elements_are_rebuilt_on_reentry() {
     let view = elwindui::new!(ReentryView(shell: Rc::clone(&shell)));
     let root = as_element(&view);
     assert_eq!(FRESH_MOUNTS.with(Cell::get), 1);
+    assert_eq!(NESTED_MOUNTS.with(Cell::get), 1);
     let first_host = view.plain().visual_parent().expect("`plain` is placed");
     let first_texts = texts(&root);
     assert!(first_texts.contains(&"nested".to_string()));
@@ -290,6 +311,11 @@ fn other_branch_elements_are_rebuilt_on_reentry() {
         on_texts.contains(&"nested".to_string()),
         "a nested region is shown again"
     );
+    assert_eq!(
+        NESTED_MOUNTS.with(Cell::get),
+        2,
+        "a nested region inside a re-selected branch is built afresh too"
+    );
     assert!(
         on_texts.contains(&"scalar".to_string()),
         "a single-content slot is filled again"
@@ -299,6 +325,7 @@ fn other_branch_elements_are_rebuilt_on_reentry() {
     view.set_inner(false);
     view.set_inner(true);
     assert!(texts(&root).contains(&"nested".to_string()));
+    assert_eq!(NESTED_MOUNTS.with(Cell::get), 3);
 }
 
 #[test]

@@ -12311,19 +12311,35 @@ fn lazy_branch_cache_ident(binding: &syn::Ident) -> syn::Ident {
     )
 }
 
-/// Issue #360: drops every cached element of a branch's lazily materialized plan, so the next
-/// time that branch is selected it is built afresh (`docs/specs/dsl_spec.md` §5: a branch that is
-/// left is discarded and a newly selected one is constructed). The removed elements were already
-/// torn down by the region's `replace_dynamic_children`; an unmounted element is never reused.
+/// Every lazy cache of a lazily materialized unit: its own nodes' and, recursively, those of its
+/// nested regions' branches (inner units included).
+fn unit_cache_idents(nodes: &[PlannedNode], out: &mut Vec<syn::Ident>) {
+    for node in nodes {
+        match &node.dynamic {
+            None => out.push(lazy_branch_cache_ident(&node.binding)),
+            Some(dynamic) => {
+                for list in dynamic_lazy_lists(dynamic) {
+                    unit_cache_idents(list, out);
+                }
+            }
+        }
+    }
+}
+
+/// Issue #360: drops every cached element of a branch's lazily materialized unit — nested
+/// regions' branches included — so the next time that branch is selected it is built afresh
+/// (`docs/specs/dsl_spec.md` §5: a branch that is left is discarded and a newly selected one is
+/// constructed). The removed elements were already torn down by the region's
+/// `replace_dynamic_children`; an unmounted element is never reused.
 fn emit_drop_lazy_caches(lazy: Option<&[PlannedNode]>, ctx: &ViewCtx) -> TokenStream {
     let Some(leaves) = lazy else {
         return TokenStream::new();
     };
-    leaves
-        .iter()
-        .filter(|leaf| leaf.dynamic.is_none())
-        .map(|leaf| {
-            let cache_field = lazy_branch_cache_ident(&leaf.binding);
+    let mut caches = Vec::new();
+    unit_cache_idents(leaves, &mut caches);
+    caches
+        .into_iter()
+        .map(|cache_field| {
             if ctx.is_template_storage() {
                 quote! { let _ = #cache_field.borrow_mut().take(); }
             } else {
@@ -14532,6 +14548,11 @@ fn emit_clear_dynamic_node(
         #slot.replace_children(#host_ref, #start, Vec::new());
     };
     if let Some(dynamic) = &node.dynamic {
+        // Issue #360: the cleared content was torn down, so none of this node's lazily
+        // materialized branches may be reused when the enclosing branch is selected again.
+        for list in dynamic_lazy_lists(dynamic) {
+            out.extend(emit_drop_lazy_caches(Some(list), ctx));
+        }
         for nested_binding in direct_nested_marker_bindings(dynamic) {
             let nested_node = plan
                 .iter()
@@ -22053,18 +22074,6 @@ fn binding_free_node(node: &PlannedNode, ctx: &ViewCtx) -> Option<PlannedNode> {
 /// For every binding, the lazy-leaf caches of the leaves in its arm that receive the binding value
 /// itself as an attribute (`DocumentEditor { doc: doc }`).
 fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String, Vec<syn::Ident>> {
-    fn unit_caches(nodes: &[PlannedNode], out: &mut Vec<syn::Ident>) {
-        for node in nodes {
-            match &node.dynamic {
-                None => out.push(lazy_branch_cache_ident(&node.binding)),
-                Some(dynamic) => {
-                    for list in dynamic_lazy_lists(dynamic) {
-                        unit_caches(list, out);
-                    }
-                }
-            }
-        }
-    }
     fn walk(nodes: &[PlannedNode], ctx: &ViewCtx, out: &mut HashMap<String, Vec<syn::Ident>>) {
         for node in nodes {
             let Some(dynamic) = &node.dynamic else {
@@ -22086,7 +22095,7 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                         }) {
                             let caches = out.entry(binding.clone()).or_default();
                             if whole_unit {
-                                unit_caches(leaves, caches);
+                                unit_cache_idents(leaves, caches);
                             } else {
                                 caches.push(lazy_branch_cache_ident(&leaf.binding));
                                 // A rebuilt receiver drops its whole materialized subtree.

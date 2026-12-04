@@ -878,7 +878,7 @@ fn same_child<T: ?Sized>(left: &Rc<T>, right: &Rc<T>) -> bool {
 
 fn teardown_dynamic_child<T: ?Sized + 'static>(child: &Rc<T>) {
     if let Some(elem) = (child as &dyn Any).downcast_ref::<Rc<dyn UIElementExt>>() {
-        unmount_subtree(elem);
+        crate::ui::unmount_region_subtree(elem);
     }
 }
 

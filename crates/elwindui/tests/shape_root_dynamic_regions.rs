@@ -71,7 +71,7 @@ fn t1_root_direct_if_over_param_selects_the_matching_branch() {
 }
 
 // ---------------------------------------------------------------------------
-// T2. Root-direct `if` over a mutable `#[prop]`, with mount-counting leaves (lazy-once).
+// T2. Root-direct `if` over a mutable `#[prop]`, with mount-counting leaves (lazy, rebuilt on re-entry).
 // ---------------------------------------------------------------------------
 
 thread_local! {
@@ -127,7 +127,7 @@ fn mounts() -> (u32, u32) {
 }
 
 #[test]
-fn t2_root_direct_if_over_prop_switches_and_keeps_lazy_once() {
+fn t2_root_direct_if_over_prop_switches_lazily_and_rebuilds_on_reentry() {
     THEN_MOUNTS.with(|c| c.set(0));
     ELSE_MOUNTS.with(|c| c.set(0));
 
@@ -154,17 +154,21 @@ fn t2_root_direct_if_over_prop_switches_and_keeps_lazy_once() {
 
     toggle.set_show_then(true);
     assert_eq!(child_labels(toggle.as_ref()), labels(&["<then-leaf>"]));
-    assert_eq!(mounts(), (1, 1), "switching back reuses the cached branch");
+    assert_eq!(
+        mounts(),
+        (2, 1),
+        "switching back builds the then branch afresh (dsl_spec §5)"
+    );
     assert!(
-        Rc::ptr_eq(&first_then, &toggle.visual_children()[0]),
-        "the cached then-branch instance is re-attached, not rebuilt"
+        !Rc::ptr_eq(&first_then, &toggle.visual_children()[0]),
+        "the discarded then-branch instance is not re-attached"
     );
 
     for _ in 0..4 {
         toggle.set_show_then(!toggle.show_then());
     }
     assert_eq!(child_labels(toggle.as_ref()), labels(&["<then-leaf>"]));
-    assert_eq!(mounts(), (1, 1));
+    assert_eq!(mounts(), (4, 3));
 }
 
 // ---------------------------------------------------------------------------

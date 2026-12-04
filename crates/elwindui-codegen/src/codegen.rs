@@ -6093,6 +6093,7 @@ fn generate_view(
         HashSet::new()
     };
     let mut ctx = ViewCtx {
+        own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
         own_fields,
@@ -6485,6 +6486,10 @@ fn generate_view(
             );
         }
     }
+    // Issue #360: each view `let` element is owned by this component, not by the dynamic region
+    // it is placed in, so a region's teardown detaches it instead of unmounting it
+    // (`elwindui::core::ui::unmount_region_subtree`).
+    let mut let_roots: Vec<syn::Ident> = Vec::new();
     for let_binding in &view.lets {
         let resolved = plan_element(
             &let_binding.element,
@@ -6500,6 +6505,7 @@ fn generate_view(
                 .expect("plan_element always pushes its own node")
                 .id = let_binding.id.clone();
         }
+        let_roots.push(resolved.0.clone());
         lets_map.insert(let_binding.name.clone(), resolved);
     }
 
@@ -7155,6 +7161,7 @@ fn generate_view(
     // exclusion of it). `#[allow(unused_variables)]` since not every field is necessarily referenced
     // by name inside the view tree. Order doesn't matter (each reads independently from `self`,
     // unlike `own_default_construct_stmts`'s own sibling-dependent expressions).
+    let mut own_field_locals = TokenStream::new();
     for own_field_name in ctx.own_fields.keys() {
         if own_field_name.starts_with("on_") {
             continue;
@@ -7173,10 +7180,14 @@ fn generate_view(
         } else {
             quote! { self.#own_field_ident() }
         };
-        child_construct_stmts.extend(quote! {
+        own_field_locals.extend(quote! {
             #[allow(unused_variables)]
             let #own_field_ident = #own_field_get;
         });
+    }
+    child_construct_stmts.extend(own_field_locals.clone());
+    if !ctx.is_template_storage() {
+        ctx.own_field_locals = own_field_locals;
     }
     let mut field_inits = TokenStream::new();
     // Issue #138: one `OwnerSlot` + dispatcher per identity-changing owner node.
@@ -8048,6 +8059,45 @@ fn generate_view(
     // `plan_element` pushes children before their parent (post-order), so the root is always last.
     // Irrelevant (the base's own root, not this component's) when `is_inherited_view_composition`.
     let root_binding = &plan.last().expect("view must have a root element").binding;
+
+    // Issue #360: a view `let` element's owner is the element whose unmount ends this view — the
+    // component itself when it is the visual node (shape composition), the root element of an
+    // ordinary view, or a Window host's content. An inherited-view composition constructs none of
+    // its (the base's) `let` elements — the base's own factory builds them and records their
+    // owner — so it emits nothing here.
+    let let_owner_expr = if is_inherited_view_composition {
+        None
+    } else if is_shape_composition {
+        Some(quote! {
+            elwindui::core::ui::UIElementExt::as_ui_element(self).visual_collection.owner_rc()
+        })
+    } else if is_host_composition {
+        plan.last()
+            .and_then(|root| root.element_attr_bindings.get("content"))
+            .map(|(content, _)| {
+                quote! {
+                    Some(std::rc::Rc::clone(&#content) as std::rc::Rc<dyn elwindui::core::ui::UIElementExt>)
+                }
+            })
+    } else {
+        Some(quote! {
+            Some(std::rc::Rc::clone(&#root_binding) as std::rc::Rc<dyn elwindui::core::ui::UIElementExt>)
+        })
+    };
+    let let_owner_stmts = match (&let_owner_expr, let_roots.is_empty()) {
+        (Some(owner), false) => quote! {
+            if let Some(__elwindui_owner) = #owner {
+                #(
+                    elwindui::core::ui::set_view_let_owner(
+                        &__elwindui_owner,
+                        &(std::rc::Rc::clone(&#let_roots)
+                            as std::rc::Rc<dyn elwindui::core::ui::UIElementExt>),
+                    );
+                )*
+            }
+        },
+        _ => TokenStream::new(),
+    };
 
     // A composed component wrapper is not itself the node embedded in the visual tree. When its
     // root is an ordinary view, invalidating the wrapper cannot reach the backend host; target the
@@ -9999,6 +10049,7 @@ fn generate_view(
                 #root_mount_initial_stmts
                 #body_prepare_stmt
                 #child_construct_stmts
+                #let_owner_stmts
                 #content_attach_stmt
                 let __most_derived: Option<std::rc::Rc<#target>> = self
                     .__self_weak
@@ -10479,6 +10530,11 @@ enum ViewStorage {
 
 #[derive(Clone)]
 struct ViewCtx {
+    /// `__build_view`'s own-field preamble (`let <field> = self.<field>();` per readable own
+    /// field), re-emitted ahead of a lazily materialized branch's construction (Issue #360): that
+    /// construction runs from `__refresh_dynamic_regions`, where the preamble's locals are out of
+    /// scope. Empty for template storage, whose factories keep the same names lexically.
+    own_field_locals: TokenStream,
     /// Set while evaluating a `ViewExpr::Closure` body (`key`/`render_label`/`render_content`) to
     /// the closure's own declared parameter name (e.g. `"doc"`), so a bare reference to it emits
     /// the plain local variable that name is aliased to, rather than treating it as a component
@@ -10897,6 +10953,7 @@ pub(crate) fn lower_template_body(
     let environment_ident = format_ident!("__environment");
     let refresh_cell_ident = format_ident!("__elwindui_template_refresh_cell");
     let mut ctx = ViewCtx {
+        own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
         own_fields: HashMap::new(),
@@ -11658,33 +11715,19 @@ enum DynamicPlan {
     },
 }
 
-/// Eligibility + planning for one `if`/`match` branch's lazy-once materialization. A branch
-/// qualifies only when *every* one of its top-level entries is a childless literal element
-/// (`ChildEntry::Literal` whose own `children` is empty) — deliberately excludes:
-/// - a nested `if`/`match`/`for` region (needs its own persistent `self.#slot` field, reachable
-///   from `emit_dynamic_node_refresh`'s existing recursion — moving it into this branch's own
-///   lazily-constructed, non-`plan`-resident leaves would leave it with no field to be declared
-///   on at all);
-/// - an element with its own nested children (so this function never has to decide whether a
-///   *descendant*, several `child_bindings` hops down, also needs lazy treatment — resync only
-///   ever walks a lazy leaf's own direct attributes, see `emit_lazy_branch_resync`);
-/// - a `ChildEntry::Ref` (an `#[id(...)]`-bound `let`, always constructed once at the top level
-///   regardless of which branch currently uses it — nothing of this branch's own to defer);
-/// - (CI-7 follow-up) any entry inside an active `EnvironmentScope` (`environment_scope: Some(_)`)
-///   — a lazily-materialized leaf constructs later, from `__refresh_dynamic_regions`, a *different*
-///   generated method than `__build_view()`'s own one-time statement sequence, where the scope's
-///   derived `EnvironmentContext` was bound as a local variable — that variable is simply out of
-///   scope there, so forcing eager construction instead (still correctly mounting against the
-///   scope, since eager construction stays inside `__build_view()`) is the only way to keep this
-///   correct without a deeper, field-backed storage mechanism for the derived context.
-/// Any of these falls back to eager construction, unchanged from before lazy-once existed.
+/// Eligibility + planning for one `if`/`match` branch's lazy materialization: the branch is built
+/// only when it becomes the selected one, and (Issue #360, `docs/specs/dsl_spec.md` §5) built
+/// afresh each time it is selected again — `emit_drop_lazy_caches` discards a branch's cache once
+/// it is left. A branch qualifies when every one of its top-level entries is a literal element
+/// (with any subtree); a nested `if`/`match`/`for` region or a `ChildEntry::Ref` at the top level
+/// falls back to eager construction.
 ///
-/// Issue #138: a binding receiver's isolated region (`lazy_in_scope`) is the exception — its one
-/// receiver is a receiver unit with any subtree. Every node of the unit is cache-backed; the nested
-/// regions' markers stay in the unit with slots of their own (`receiver_unit_storage`), refreshed
-/// against the unit's cached host elements (`emit_receiver_unit_refreshes`); a `let` reference in
-/// the subtree is planned as a one-child region (`desugar_receiver_refs`) so it moves to a rebuilt
-/// receiver.
+/// The whole branch is a lazily materialized unit (Issue #138's "receiver unit"): every node of
+/// the unit is cache-backed; nested regions' markers stay in the unit with slots of their own
+/// (`receiver_unit_storage`), refreshed against the unit's cached host elements
+/// (`emit_receiver_unit_refreshes`); a `let` reference in the subtree is planned as a one-child
+/// region (`desugar_receiver_refs`) so it moves to the rebuilt unit. Inside an `EnvironmentScope`
+/// the unit's leaves mount against the scope's retained context (`emit_lazy_leaf_value`).
 ///
 /// `unique_prefix` disambiguates this branch's own leaf bindings from every other branch's: each
 /// call plans into its own fresh, branch-local `Vec` (starting its own binding-name counter back
@@ -11704,46 +11747,21 @@ fn lazy_branch_plan(
     lets: &HashMap<String, (syn::Ident, String)>,
     unique_prefix: &str,
     environment_scope: Option<&syn::Ident>,
-    // Issue #138: a binding receiver's isolated region stays lazy inside an `EnvironmentScope`; its
-    // leaf mounts against the scope's retained context (`emit_lazy_leaf_value`).
-    lazy_in_scope: bool,
 ) -> Option<(Vec<(syn::Ident, String)>, Vec<PlannedNode>)> {
     // Ordinary generated views store lazy branch caches as component fields; template factories
     // store the same caches as lexical `Rc<RefCell<Option<Rc<_>>>>` bindings.  The branch planner
     // is therefore shared by both storage adapters instead of making template bodies eager.
-    if branch.is_empty() {
+    if branch.is_empty()
+        || !branch
+            .iter()
+            .all(|entry| matches!(entry, ChildEntry::Literal(_)))
+    {
         return None;
     }
-    if environment_scope.is_some() && !lazy_in_scope {
-        return None;
-    }
-    let leaf_scope = if lazy_in_scope {
-        environment_scope
-    } else {
-        None
-    };
-    // Issue #138: a binding receiver's isolated region (`lazy_in_scope`) holds one receiver with
-    // any subtree; the whole subtree is a lazily materialized unit (a "receiver unit"). Its nested
-    // dynamic regions are planned into the unit as markers whose slots live beside the view's own
-    // and whose host is the unit's cached element (`emit_receiver_unit_refreshes`).
-    let eligible = branch.iter().all(|entry| match entry {
-        ChildEntry::Literal(element) if element.children.is_empty() => true,
-        ChildEntry::Literal(_) => lazy_in_scope,
-        _ => false,
-    });
-    if !eligible {
-        return None;
-    }
-    let desugared;
-    let branch = if lazy_in_scope {
-        desugared = desugar_receiver_refs(branch, from, table);
-        desugared.as_slice()
-    } else {
-        branch
-    };
+    let branch = desugar_receiver_refs(branch, from, table);
     let mut leaves = Vec::new();
     let mut roots = Vec::new();
-    for entry in branch {
+    for entry in &branch {
         roots.push(plan_child_entry(
             entry,
             parent_type_path,
@@ -11752,51 +11770,17 @@ fn lazy_branch_plan(
             table,
             &mut leaves,
             lets,
-            leaf_scope,
+            environment_scope,
         ));
     }
-    if lazy_in_scope {
-        // Every node defined in the unit — including those of its nested regions' own branch
-        // plans — is renamed under this region's unique prefix; `let` references stay untouched.
-        let mut defined = HashSet::new();
-        unit_defined_bindings(&leaves, &mut defined);
-        rename_unit_nodes(&mut leaves, &defined, unique_prefix);
-        let bindings = roots
-            .into_iter()
-            .map(|(binding, ty)| (rename_unit_binding(&binding, &defined, unique_prefix), ty))
-            .collect();
-        return Some((bindings, leaves));
-    }
-    // Rename every leaf's binding to be unique across every branch of every `if`/`match` region in
-    // this view — see this function's own doc comment on why the fresh, branch-local `leaves`
-    // above can't be trusted to already be unique — and keep a subtree's parent→child references
-    // in sync with the rename.
-    let renamed: HashMap<syn::Ident, syn::Ident> = leaves
-        .iter()
-        .enumerate()
-        .map(|(index, leaf)| {
-            (
-                leaf.binding.clone(),
-                format_ident!("{unique_prefix}_{index}"),
-            )
-        })
-        .collect();
-    for leaf in leaves.iter_mut() {
-        leaf.binding = renamed[&leaf.binding].clone();
-        for (child, _) in leaf.child_bindings.iter_mut() {
-            if let Some(new) = renamed.get(child) {
-                *child = new.clone();
-            }
-        }
-        for (child, _) in leaf.element_attr_bindings.values_mut() {
-            if let Some(new) = renamed.get(child) {
-                *child = new.clone();
-            }
-        }
-    }
+    // Every node defined in the unit — including those of its nested regions' own branch plans —
+    // is renamed under this region's unique prefix; `let` references stay untouched.
+    let mut defined = HashSet::new();
+    unit_defined_bindings(&leaves, &mut defined);
+    rename_unit_nodes(&mut leaves, &defined, unique_prefix);
     let bindings = roots
         .into_iter()
-        .map(|(binding, ty)| (renamed.get(&binding).cloned().unwrap_or(binding), ty))
+        .map(|(binding, ty)| (rename_unit_binding(&binding, &defined, unique_prefix), ty))
         .collect();
     Some((bindings, leaves))
 }
@@ -12327,6 +12311,28 @@ fn lazy_branch_cache_ident(binding: &syn::Ident) -> syn::Ident {
     )
 }
 
+/// Issue #360: drops every cached element of a branch's lazily materialized plan, so the next
+/// time that branch is selected it is built afresh (`docs/specs/dsl_spec.md` §5: a branch that is
+/// left is discarded and a newly selected one is constructed). The removed elements were already
+/// torn down by the region's `replace_dynamic_children`; an unmounted element is never reused.
+fn emit_drop_lazy_caches(lazy: Option<&[PlannedNode]>, ctx: &ViewCtx) -> TokenStream {
+    let Some(leaves) = lazy else {
+        return TokenStream::new();
+    };
+    leaves
+        .iter()
+        .filter(|leaf| leaf.dynamic.is_none())
+        .map(|leaf| {
+            let cache_field = lazy_branch_cache_ident(&leaf.binding);
+            if ctx.is_template_storage() {
+                quote! { let _ = #cache_field.borrow_mut().take(); }
+            } else {
+                quote! { let _ = self.#cache_field.borrow_mut().take(); }
+            }
+        })
+        .collect()
+}
+
 /// The "construct once, then reuse" value expression for one lazily-materialized `if`/`match`
 /// branch leaf. `lazy_branch_plan`'s own eligibility rule guarantees `leaf` has no children of its
 /// own, so `emit_construction` needs nothing from a wider `plan` beyond `leaf` itself — passed a
@@ -12348,7 +12354,9 @@ fn emit_lazy_leaf_value(
     } else {
         quote! { self.#cache_field }
     };
-    let mut construct = TokenStream::new();
+    // Issue #360: this construction runs from `__refresh_dynamic_regions`, outside `__build_view`'s
+    // own-field preamble, so the leaf's own-field references need the same locals here.
+    let mut construct = ctx.own_field_locals.clone();
     // Issue #138: a leaf inside an `EnvironmentScope` mounts against the scope's context, retained
     // on the component (template bodies keep it as a lexical binding already).
     if let Some(scope) = &leaf.environment_scope {
@@ -14634,14 +14642,18 @@ fn emit_dynamic_node_refresh(
             let clear_then = clear_nested(&then_nested);
             let refresh_then = refresh_nested(&then_nested);
             let refresh_else = refresh_nested(&else_nested);
+            let drop_else = emit_drop_lazy_caches(else_lazy.as_deref(), ctx);
+            let drop_then = emit_drop_lazy_caches(then_lazy.as_deref(), ctx);
             quote! {
                 if #condition {
                     #clear_else
                     #slot.replace_dynamic_children(#host_ref, #start, vec![#(#then_children),*]);
+                    #drop_else
                     #refresh_then
                 } else {
                     #clear_then
                     #slot.replace_dynamic_children(#host_ref, #start, vec![#(#else_children),*]);
+                    #drop_then
                     #refresh_else
                 }
             }
@@ -14693,10 +14705,19 @@ fn emit_dynamic_node_refresh(
                             emit_dynamic_node_refresh(plan, n, host, item_ext, ctx, from, table)
                         })
                         .collect();
+                    let drop_other_arms: TokenStream = arms
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(_, (_, _, other_lazy))| {
+                            emit_drop_lazy_caches(other_lazy.as_deref(), ctx)
+                        })
+                        .collect();
                     quote! {
                         #[allow(unused_variables)] #pattern => {
                             #clear_other_arms
                             #slot.replace_dynamic_children(#host_ref, #start, vec![#(#leaf_children),*]);
+                            #drop_other_arms
                             #refresh_nested
                         }
                     }
@@ -14785,18 +14806,22 @@ fn emit_scalar_dynamic_node_refresh(
                 table,
                 template_presentation,
             );
+            // Issue #360: the branch that is not shown is built afresh when it is selected again.
+            let drop_else = emit_drop_lazy_caches(else_lazy.as_deref(), ctx);
+            let drop_then = emit_drop_lazy_caches(then_lazy.as_deref(), ctx);
             quote! {
-                if #condition { #then_value } else { #else_value }
+                if #condition { #then_value #drop_else } else { #else_value #drop_then }
             }
         }
         DynamicPlan::Match { value, arms } => {
             let receiver = ctx.semantic_receiver();
             let value = emit_expr(value, ctx, &EmitMode::WithSelf(receiver));
-            let arm_stmts =
-                arms.iter().map(|(pattern, children, lazy)| {
-                    let arm_value = children.first().map_or_else(
-                    || quote! {
-                        compile_error!("a dynamic branch cannot be empty for scalar content");
+            let arm_stmts = arms.iter().map(|(pattern, children, lazy)| {
+                let arm_value = children.first().map_or_else(
+                    || {
+                        quote! {
+                            compile_error!("a dynamic branch cannot be empty for scalar content");
+                        }
                     },
                     |entry| {
                         emit_scalar_branch_value(
@@ -14815,8 +14840,13 @@ fn emit_scalar_dynamic_node_refresh(
                         )
                     },
                 );
-                    quote! { #[allow(unused_variables)] #pattern => { #arm_value } }
-                });
+                let drop_other_arms: TokenStream = arms
+                    .iter()
+                    .filter(|(other_pattern, _, _)| !std::ptr::eq(other_pattern, pattern))
+                    .map(|(_, _, other_lazy)| emit_drop_lazy_caches(other_lazy.as_deref(), ctx))
+                    .collect();
+                quote! { #[allow(unused_variables)] #pattern => { #arm_value #drop_other_arms } }
+            });
             quote! {
                 match #value { #(#arm_stmts)* }
             }
@@ -14986,7 +15016,6 @@ fn plan_dynamic_entry(
                 lets,
                 &then_lazy_prefix,
                 environment_scope,
-                false,
             ) {
                 Some((bindings, leaves)) => (bindings, Some(leaves)),
                 None => (
@@ -15018,7 +15047,6 @@ fn plan_dynamic_entry(
                 lets,
                 &else_lazy_prefix,
                 environment_scope,
-                false,
             ) {
                 Some((bindings, leaves)) => (bindings, Some(leaves)),
                 None => (
@@ -15067,7 +15095,6 @@ fn plan_dynamic_entry(
             // See the `If` arm's matching comment: fixed before any arm is planned, stable across
             // however many of them do or don't end up lazy.
             let marker_index = out.len();
-            let receiver_region = is_binding_receiver_region(arms, from, table);
             let arms = arms
                 .iter()
                 .enumerate()
@@ -15087,7 +15114,6 @@ fn plan_dynamic_entry(
                         lets,
                         &lazy_prefix,
                         environment_scope,
-                        receiver_region,
                     ) {
                         Some((bindings, leaves)) => (bindings, Some(leaves)),
                         None => (
@@ -21282,19 +21308,13 @@ fn collect_bindings_in_node(node: &ElementNode, out: &mut HashMap<String, Bindin
         .for_each(|child| collect_bindings_in_child(child, out));
 }
 
-/// Every `match` arm binding in `view` (`if let` is desugared to `match` by the parser).
+/// Every `match` arm binding in `view` (`if let` is desugared to `match` by the parser), whatever
+/// the shape of the view root (Issue #360: regions may sit directly in a composed view's root).
 fn collect_view_bindings(view: &ViewDef) -> HashMap<String, BindingInfo> {
-    let mut out = HashMap::new();
-    if let Some(root) = resolve_view_root_element(&view.root, None, false) {
-        collect_bindings_in_node(&root, &mut out);
-    }
-    for binding in &view.lets {
-        collect_bindings_in_node(&binding.element, &mut out);
-    }
-    out
+    collect_template_bindings(&view.root, &view.lets)
 }
 
-/// `collect_view_bindings` for a ControlTemplate body.
+/// Every `match` arm binding in a view or ControlTemplate body and its `let` elements.
 fn collect_template_bindings(
     body: &ViewBody,
     lets: &[crate::ast::LetBinding],
@@ -21906,26 +21926,6 @@ fn isolate_binding_receivers(
     }
 }
 
-/// Whether a `match` is a binding receiver's isolated region (`isolate_binding_receivers`): one
-/// binding arm holding exactly one receiver of that binding, and a `_` arm.
-fn is_binding_receiver_region(
-    arms: &[crate::ast::MatchArm],
-    from: &Module,
-    table: &SymbolTable,
-) -> bool {
-    let [binding_arm, other] = arms else {
-        return false;
-    };
-    if other.pattern.trim() != "_" {
-        return false;
-    }
-    let Some(name) = arm_pattern_binding(&binding_arm.pattern) else {
-        return false;
-    };
-    matches!(binding_arm.body.as_slice(), [ChildEntry::Literal(node)]
-        if element_receives_binding_as_fixed_input(node, &name, from, table))
-}
-
 fn receiver_placeholder(receiver: &ElementNode) -> ElementNode {
     let mut placeholder = receiver.clone();
     placeholder.type_path = "VerticalLayout".to_string();
@@ -22326,8 +22326,16 @@ fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
     for binding in &view.lets {
         owner_graph_visit_node(&binding.element, ctx, &mut graph);
     }
-    if let Some(root) = resolve_view_root_element(&view.root, None, false) {
-        owner_graph_visit_node(&root, ctx, &mut graph);
+    // Issue #360: walk the view root's own attributes and entries whatever its shape — a root
+    // that is not a single bare element (regions or several elements placed directly in a
+    // composed view) reads owners too.
+    for attribute in &view.root.attributes {
+        if attribute.kind != AssignmentKind::Once {
+            owner_graph_visit_expr(&attribute.value, ctx, &mut graph);
+        }
+    }
+    for entry in &view.root.children {
+        owner_graph_visit_child(entry, ctx, &mut graph);
     }
     graph
 }
@@ -22806,6 +22814,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
     bare_parent_fields: HashSet<String>,
 ) -> TokenStream {
     let ctx = ViewCtx {
+        own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
         own_fields: HashMap::new(),

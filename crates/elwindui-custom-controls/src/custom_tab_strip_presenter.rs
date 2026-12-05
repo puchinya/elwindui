@@ -229,7 +229,7 @@ impl CustomTabStripPresenter {
                 .parent
                 .borrow()
                 .as_ref()
-                .is_some_and(|current| std::ptr::addr_eq(current.as_ptr(), owner.as_ptr()));
+                .is_some_and(|current| Weak::<dyn UIElementExt>::ptr_eq(current, &owner));
             if !same_owner {
                 *base.parent.borrow_mut() = Some(owner.clone());
                 item.request_accessibility_update();

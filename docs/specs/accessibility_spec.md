@@ -203,9 +203,9 @@ can execute the corresponding action. Adapter failure cannot alter Core semantic
 raw native accessibility.
 
 AppKit exposes `Tab` as `AXRadioButton` with the `AXTabButton` subrole and `AXValue` 1 for the
-selected tab, 0 otherwise. WinUI 3 currently exposes `Tab` with the RadioButton control type and
-the SelectionItem pattern; the UIA `TabItem` control type requires a native bundle change and is
-tracked separately.
+selected tab, 0 otherwise. WinUI 3 exposes `Tab` with the UIA `TabItem` control type and the
+SelectionItem pattern (`IsSelected` follows `state.selected`, `Select` runs the Core `Select`
+action).
 
 ## 9. Host lifecycle
 

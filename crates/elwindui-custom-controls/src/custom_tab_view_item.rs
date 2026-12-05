@@ -782,7 +782,7 @@ impl CustomTabViewItem {
             .parent
             .borrow()
             .as_ref()
-            .is_some_and(|current| std::ptr::addr_eq(current.as_ptr(), owner.as_ptr()));
+            .is_some_and(|current| std::rc::Weak::<dyn UIElementExt>::ptr_eq(current, &owner));
         if !same_owner {
             *base.parent.borrow_mut() = Some(owner);
             let weak_button = super::weak_self_from_visual_owner::<CustomTabCloseButton>(button);

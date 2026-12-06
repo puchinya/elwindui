@@ -413,24 +413,15 @@ impl CustomTabViewItem {
 }
 
 impl CustomTabViewItem {
-    /// Natural header width read from the retained measurement of this item's last Measure,
-    /// clamped to `maximum`. Never measures: returns `None` while the header row has not been
-    /// measured since its last invalidation.
+    /// Natural header width read from this item's own retained DesiredSize, clamped to `maximum`.
+    /// Never measures: returns `None` while the item has not been measured since its last
+    /// invalidation. The item's template Grid reports its header columns' content widths as its
+    /// desired width (WinUI Grid semantics), so the strip reads only this direct child.
     pub(crate) fn measured_intrinsic_header_width(&self, maximum: f32) -> Option<f32> {
         if let Some(width) = self.width() {
             return Some(width.clamp(0.0, maximum));
         }
-        let header = self
-            .__template_root()
-            .and_then(|root| root.visual_children().get(1).cloned())?;
-        let header = header.as_ui_element();
-        header.measured_size()?;
-        let mut width = 0.0;
-        for child in header.visual_children() {
-            if child.participates_in_layout() {
-                width += child.measured_size()?.width;
-            }
-        }
+        let width = self.measured_size()?.width;
         // The overhang is arranged outside the logical width (`header_overhang`).
         Some((width - 2.0 * self.header_overhang()).clamp(0.0, maximum))
     }

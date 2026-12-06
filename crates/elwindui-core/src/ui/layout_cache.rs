@@ -13,9 +13,6 @@
 use super::*;
 
 thread_local! {
-    /// Incremented by every `layout_root`. Elements record the pass of their latest Measure call
-    /// so a parent can tell whether a child was probed with several available sizes in one pass.
-    static LAYOUT_PASS: Cell<u64> = const { Cell::new(1) };
     /// Bumped by [`invalidate_all_layout_caches`]. Combined with the text-backend generation into
     /// the generation every cached result is stamped with.
     static LAYOUT_GENERATION_BUMP: Cell<u64> = const { Cell::new(0) };
@@ -25,11 +22,6 @@ thread_local! {
     /// `None` until first read; then whether `ELWINDUI_LAYOUT_CACHE=verify` is set (or a test
     /// override).
     static LAYOUT_CACHE_VERIFY: Cell<Option<bool>> = const { Cell::new(None) };
-    /// Set by a dirty-path shortcut right before it re-measures a child with that child's own last
-    /// available size, and consumed by that child's `measure` entry. Such a re-measure repeats the
-    /// parent's earlier request instead of being a new probe, so it must not update probe
-    /// bookkeeping.
-    static REPEAT_MEASURE: Cell<bool> = const { Cell::new(false) };
     /// `measure_override` / `arrange_override` invocations since the last `layout_root` began.
     static OVERRIDE_COUNTS: Cell<LayoutOverrideCounts> = const {
         Cell::new(LayoutOverrideCounts {
@@ -175,9 +167,8 @@ fn current_generation() -> (u64, u64) {
     )
 }
 
-/// Starts a new layout pass: advances the pass counter and resets the override counters.
+/// Starts a new layout pass: resets the override counters.
 pub(crate) fn begin_layout_pass() {
-    LAYOUT_PASS.with(|pass| pass.set(pass.get().wrapping_add(1)));
     OVERRIDE_COUNTS.with(|counts| counts.set(LayoutOverrideCounts::default()));
 }
 
@@ -211,11 +202,11 @@ pub(crate) struct LayoutCacheState {
     last_desired: Cell<Option<Size>>,
     /// The final rect of the latest full Arrange.
     last_final_rect: Cell<Option<Rect>>,
-    last_measure_pass: Cell<u64>,
-    /// Whether this element was measured with more than one distinct available size in
-    /// `last_measure_pass`.
-    probed: Cell<bool>,
     generation: Cell<(u64, u64)>,
+    /// Set while this element runs its own full Measure (WinUI `GetIsMeasuringSelf`). An
+    /// invalidation of the element during that time is ignored: the Measure in progress produces
+    /// the up-to-date result.
+    measuring_self: Cell<bool>,
 }
 
 impl std::fmt::Debug for LayoutCacheState {
@@ -245,22 +236,6 @@ impl LayoutCacheState {
         self.generation.get() == current_generation()
     }
 
-    /// Records a Measure call's input for probe detection. Must run for every call, cached or not.
-    pub(crate) fn note_measure_call(&self, available: Size) {
-        if REPEAT_MEASURE.with(|repeat| repeat.replace(false)) {
-            return;
-        }
-        let pass = LAYOUT_PASS.with(Cell::get);
-        if self.last_measure_pass.get() == pass {
-            if self.last_available.get() != Some(available) {
-                self.probed.set(true);
-            }
-        } else {
-            self.last_measure_pass.set(pass);
-            self.probed.set(false);
-        }
-    }
-
     pub(crate) fn measure_reuse(&self, available: Size, measured: Option<Size>) -> MeasureReuse {
         if !layout_cache_enabled()
             || !self.measure_valid.get()
@@ -283,6 +258,20 @@ impl LayoutCacheState {
         self.measure_dirty_path.set(false);
         // A re-measured element must be re-arranged even if its final rect is unchanged.
         self.arrange_valid.set(false);
+    }
+
+    pub(crate) fn set_measuring_self(&self, measuring: bool) {
+        self.measuring_self.set(measuring);
+    }
+
+    /// The desired size of the latest Measure, kept across invalidations.
+    pub(crate) fn last_desired(&self) -> Option<Size> {
+        self.last_desired.get()
+    }
+
+    /// Whether this element or a descendant still needs Measure or Arrange.
+    pub(crate) fn needs_layout(&self) -> bool {
+        self.needs_measure() || self.needs_arrange()
     }
 
     pub(crate) fn finish_measure(&self, available: Size, desired: Size) {
@@ -332,9 +321,41 @@ impl LayoutCacheState {
     }
 }
 
+/// The constraint `arrange` must measure with first, or `None` when Measure is not pending. Measure
+/// is pending when the element has no measurement, its measurement is invalid, or a descendant is
+/// on its measure dirty path. As in WinUI `ArrangeInternal`, the previous constraint is reused and
+/// `final_size` is the fallback for a never-measured element. With reuse disabled only a missing
+/// measurement counts, matching the full pass.
+pub(crate) fn pending_measure_constraint(base: &UIElement, final_size: Size) -> Option<Size> {
+    let cache = &base.layout_cache;
+    let pending =
+        base.measured_size.get().is_none() || (layout_cache_enabled() && cache.needs_measure());
+    pending.then(|| cache.last_available.get().unwrap_or(final_size))
+}
+
+/// After a Measure that ran during Arrange: when the element's DesiredSize changed, its parent's
+/// Measure becomes invalid (flags only, as WinUI `OnChildDesiredSizeChanged`), so the next
+/// iteration of `layout_root` re-measures the parent.
+pub(crate) fn note_measure_during_arrange(base: &UIElement, previous: Option<Size>) {
+    // A never-measured element's DesiredSize was not consumed by its parent, so its first
+    // measurement changes nothing the parent decided.
+    if !layout_cache_enabled() || previous.is_none() || base.measured_size.get() == previous {
+        return;
+    }
+    if let Some(parent) = base.visual_parent.borrow().as_ref().and_then(Weak::upgrade) {
+        mark_measure_invalid(parent.as_ui_element());
+    }
+}
+
+/// WinUI `CLayoutManager::MaxLayoutIterations`-style cap for `layout_root`'s repeat loop.
+pub(crate) const MAX_LAYOUT_ITERATIONS: usize = 8;
+
 /// `invalidate_measure`'s cache half: this element must re-measure and re-arrange, and every Visual
 /// ancestor lies on both dirty paths.
 pub(crate) fn mark_measure_invalid(base: &UIElement) {
+    if base.layout_cache.measuring_self.get() {
+        return;
+    }
     base.layout_cache.measure_valid.set(false);
     base.layout_cache.arrange_valid.set(false);
     mark_ancestor_paths(base, true);
@@ -374,12 +395,19 @@ pub(crate) fn mark_subtree_stale(root: &UIElement) {
     mark_ancestor_paths(root, true);
 }
 
-/// Walks every Visual ancestor without an early stop: a flag that is already set says nothing
-/// reliable about its own ancestors when an invalidation arrives during a pass.
+/// Walks the Visual ancestors without stopping at an already-set flag: a flag that is already set
+/// says nothing reliable about its own ancestors when an invalidation arrives during a pass. The
+/// walk stops at an ancestor that is measuring itself.
 fn mark_ancestor_paths(base: &UIElement, measure: bool) {
     let mut current = base.visual_parent.borrow().as_ref().and_then(Weak::upgrade);
     while let Some(element) = current {
         let cache = &element.as_ui_element().layout_cache;
+        if cache.measuring_self.get() {
+            // An ancestor measuring itself (and every ancestor above it, which is measuring
+            // too) produces its result now; a child it still needs is measured by that Measure,
+            // and one it leaves unmeasured is measured before Arrange.
+            break;
+        }
         if measure {
             cache.measure_dirty_path.set(true);
         }
@@ -388,11 +416,11 @@ fn mark_ancestor_paths(base: &UIElement, measure: bool) {
     }
 }
 
-/// The dirty-path Measure shortcut for a valid element: re-measures only dirty children, each with
-/// its own last available size. Returns `false` when the element must instead run its full
-/// `measure_override`: a dirty child was never measured, was probed with several sizes (the
-/// parent's earlier decisions may depend on a probe result that this re-measure cannot reproduce),
-/// or now reports a different desired size.
+/// The dirty-path Measure shortcut for a valid element (WinUI `CUIElement::Measure` on the measure
+/// dirty path): re-measures only dirty children, each with its own previous constraint. Returns
+/// `false` when the element must instead run its full `measure_override`, which in WinUI is the
+/// `OnChildDesiredSizeChanged` → `InvalidateMeasure` path: a dirty child was never measured or now
+/// reports a different desired size.
 pub(crate) fn remeasure_dirty_children(base: &UIElement) -> bool {
     for child in base.visual_collection.to_vec() {
         let cache = &child.as_ui_element().layout_cache;
@@ -404,12 +432,7 @@ pub(crate) fn remeasure_dirty_children(base: &UIElement) -> bool {
         else {
             return false;
         };
-        if cache.probed.get() {
-            return false;
-        }
-        REPEAT_MEASURE.with(|repeat| repeat.set(true));
         child.measure(available);
-        REPEAT_MEASURE.with(|repeat| repeat.set(false));
         if child.measured_size() != Some(previous) {
             return false;
         }
@@ -600,7 +623,9 @@ mod tests {
     }
 
     #[test]
-    fn a_child_probed_with_several_sizes_escalates_its_parent() {
+    fn a_grid_reruns_only_when_a_dirty_childs_desired_size_changes() {
+        // WinUI: a dirty child is re-measured with its own previous constraint, and its parent's
+        // override runs only if the child's DesiredSize changed (`OnChildDesiredSizeChanged`).
         let grid = Grid::new();
         grid.set_columns(vec![GridLength::Auto, GridLength::Star(1.0)]);
         let auto = probe(10.0, 10.0);
@@ -611,17 +636,16 @@ mod tests {
         grid.children().add(star.clone());
         let root: Rc<dyn UIElementExt> = grid.clone();
         layout(&root, size(100.0, 100.0));
-        assert!(
-            star.calls.borrow().len() > 1,
-            "the Star child is probed, then measured at its column width"
-        );
 
         star.invalidate_measure();
         let counts = layout(&root, size(100.0, 100.0));
-        assert!(
-            counts.measure >= 2,
-            "the Grid override must re-run: {counts:?}"
-        );
+        assert_eq!(counts.measure, 1, "only the star child: {counts:?}");
+        assert_eq!(calls(&auto), 1);
+
+        star.set_width(30.0);
+        let counts = layout(&root, size(100.0, 100.0));
+        assert_eq!(counts.measure, 2, "the star child and the Grid: {counts:?}");
+        assert_eq!(grid.measured_size(), Some(size(40.0, 10.0)));
     }
 
     #[test]

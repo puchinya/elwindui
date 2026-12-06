@@ -1071,16 +1071,6 @@ impl UIElement {
             height: 0.0,
         }
     }
-    /// Whether this element's `measure_override` reads geometry deeper than its direct children's
-    /// desired sizes (for example a descendant's `measured_size`). Layout result reuse (#288)
-    /// assumes, like WinUI, that a parent's Measure depends only on its children's desired sizes;
-    /// an element that returns `true` never takes the dirty-path shortcut and re-runs its full
-    /// `measure_override` whenever a descendant is invalidated.
-    #[doc(hidden)]
-    #[overridable]
-    fn __measure_reads_descendant_geometry(&self) -> bool {
-        false
-    }
     /// Attempts to apply this element's template before a participating measure pass.
     ///
     /// Ordinary elements have no template and return `false`. `Control` overrides this virtual
@@ -1623,13 +1613,10 @@ impl UIElement {
     fn measure(&self, available: Size) {
         let base = self.as_ui_element();
         let cache = &base.layout_cache;
-        cache.note_measure_call(available);
         match cache.measure_reuse(available, base.measured_size.get()) {
             crate::ui::layout_cache::MeasureReuse::Clean => return,
             crate::ui::layout_cache::MeasureReuse::DirtyPath => {
-                if !self.__measure_reads_descendant_geometry()
-                    && crate::ui::layout_cache::remeasure_dirty_children(base)
-                {
+                if crate::ui::layout_cache::remeasure_dirty_children(base) {
                     cache.clear_measure_dirty_path();
                     return;
                 }
@@ -1637,6 +1624,9 @@ impl UIElement {
             crate::ui::layout_cache::MeasureReuse::Full => {}
         }
         cache.begin_full_measure();
+        // WinUI `GetIsMeasuringSelf`: template application and the override may invalidate this
+        // element while it measures itself; the result produced here is already current.
+        cache.set_measuring_self(true);
         let result = if !self.participates_in_layout() {
             Size {
                 width: 0.0,
@@ -1652,6 +1642,7 @@ impl UIElement {
             let desired = constrain(self, self.measure_override(inner_available));
             grow_by_margin(desired, self.presentation_margin())
         };
+        cache.set_measuring_self(false);
         self.as_ui_element().measured_size.set(Some(result));
         cache.finish_measure(available, result);
     }
@@ -1686,13 +1677,20 @@ impl UIElement {
                 .set(Some(Point { x: 0.0, y: 0.0 }));
             return;
         }
-        // WinUI3: `Arrange` implicitly re-`Measure`s if `Measure` hasn't run since the last
-        // invalidation — `measured_size()` being `None` here means exactly that.
-        if self.measured_size().is_none() {
-            self.measure(Size {
+        // WinUI3 `ArrangeInternal`: a pending Measure runs first, with the element's previous
+        // constraint (the final size only if it was never measured). A pending Measure also
+        // covers a measure dirty path below this element, which WinUI's layout manager always
+        // resolves before arranging.
+        if let Some(constraint) = crate::ui::layout_cache::pending_measure_constraint(
+            self.as_ui_element(),
+            Size {
                 width: final_rect.width,
                 height: final_rect.height,
-            });
+            },
+        ) {
+            let previous = self.as_ui_element().layout_cache.last_desired();
+            self.measure(constraint);
+            crate::ui::layout_cache::note_measure_during_arrange(self.as_ui_element(), previous);
         }
         let cache = &self.as_ui_element().layout_cache;
         match cache.arrange_reusable(final_rect, self.arranged_offset().is_some()) {

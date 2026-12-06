@@ -35,11 +35,11 @@ struct TabMeasureInputs {
 }
 
 /// Natural header widths captured by the last Measure pass. Arrange reads them without measuring;
-/// Measure reuses them while every retained header subtree still holds the measurement it had when
-/// they were captured.
+/// Measure reuses them while every item still holds the DesiredSize it had when they were
+/// captured.
 struct MeasuredTabStripPass {
     item_identities: Vec<Weak<CustomTabViewItem>>,
-    layouts: Vec<Vec<Option<Size>>>,
+    layouts: Vec<Option<Size>>,
     inputs: TabMeasureInputs,
     natural_widths: Vec<f32>,
 }
@@ -67,28 +67,14 @@ impl MeasuredTabStripPass {
     }
 }
 
-/// Retained measured sizes of `element`'s subtree in visual order (`None` for an element that does
-/// not participate in layout), or `None` when a participating element has no measurement (it was
-/// invalidated and not measured again). A natural width is a sum of these sizes, so an unchanged
-/// snapshot keeps it valid even when a descendant was re-measured in between, and a header that
-/// collapsed or changed size since is caught although it leaves no invalid measurement behind.
-fn measured_layout(element: &dyn UIElementExt) -> Option<Vec<Option<Size>>> {
-    fn visit(element: &dyn UIElementExt, out: &mut Vec<Option<Size>>) -> bool {
-        if !element.participates_in_layout() {
-            out.push(None);
-            return true;
-        }
-        let Some(size) = element.measured_size() else {
-            return false;
-        };
-        out.push(Some(size));
-        element
-            .visual_children()
-            .iter()
-            .all(|child| visit(child.as_ui_element(), out))
+/// An item's retained desired size, or `None` when it participates in layout but has no current
+/// measurement. Only the item itself is read: as in WinUI, the strip's Measure depends on its
+/// children's desired sizes, and an item reports its natural header width as its desired width.
+fn measured_layout(element: &dyn UIElementExt) -> Option<Option<Size>> {
+    if !element.participates_in_layout() {
+        return Some(None);
     }
-    let mut layout = Vec::new();
-    visit(element, &mut layout).then_some(layout)
+    element.measured_size().map(Some)
 }
 #[cfg(test)]
 std::thread_local! {
@@ -617,13 +603,6 @@ impl CustomTabStripPresenter {
 
 #[elwindui::component]
 impl CustomTabStripPresenter {
-    /// The natural-width pass reads each header row's retained measurement
-    /// (`measured_intrinsic_header_width`), not only the items' desired sizes.
-    #[overrides]
-    fn __measure_reads_descendant_geometry(&self) -> bool {
-        true
-    }
-
     #[overrides]
     fn measure_override(&self, available: Size) -> Size {
         let items = self.items();
@@ -1109,10 +1088,10 @@ mod tests {
         let short = item.arranged_width().unwrap();
         reset_counters();
 
+        // The header change is picked up by the pending Measure, which (as in WinUI) always runs
+        // before Arrange; `arrange_override` itself never measures.
         item.set_header("A substantially longer header".to_owned());
-        arrange_strip(&presenter, 640.0);
         assert_eq!(measure_calls(), (0, 0));
-
         presenter.measure(strip(640.0));
         assert_eq!(measure_calls(), (1, 1));
         arrange_strip(&presenter, 640.0);
@@ -1135,7 +1114,6 @@ mod tests {
         reset_counters();
 
         item.set_active_document_marker_visible(true);
-        arrange_strip(&presenter, 640.0);
         assert_eq!(measure_calls(), (0, 0));
         presenter.measure(strip(640.0));
         arrange_strip(&presenter, 640.0);

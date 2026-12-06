@@ -245,12 +245,6 @@ impl CustomGridSplitter {
         true
     }
 
-    /// The desired size is the grip's (a grandchild's) measured size, not the template root's.
-    #[overrides]
-    fn __measure_reads_descendant_geometry(&self) -> bool {
-        true
-    }
-
     /// Desired size is the grip's; the state background only fills whatever hit target the
     /// parent arranges, so it never inflates the splitter's natural size.
     #[overrides]
@@ -258,11 +252,11 @@ impl CustomGridSplitter {
         let Some(root) = self.visual_children().into_iter().next() else {
             return Size::default();
         };
+        // The template Grid's desired size is the sum of its tracks' effective min sizes, which
+        // the grip sets: the state background has no explicit size. Reading only the direct
+        // child keeps Measure dependent on children's desired sizes, as in WinUI.
         root.measure(available);
-        root.visual_children()
-            .get(1)
-            .and_then(|grip| grip.measured_size())
-            .unwrap_or_default()
+        root.measured_size().unwrap_or_default()
     }
 
     #[overrides]

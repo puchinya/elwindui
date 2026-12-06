@@ -519,9 +519,6 @@ impl UIElementExt for PaintingContainer {
     fn __dyn_x_for_apply_template(&self) -> &dyn UIElementExt {
         self.base.__dyn_x_for_apply_template()
     }
-    fn __dyn_x_for___measure_reads_descendant_geometry(&self) -> &dyn UIElementExt {
-        self.base.__dyn_x_for___measure_reads_descendant_geometry()
-    }
     fn __dyn_x_for_measure_override(&self) -> &dyn UIElementExt {
         self
     }

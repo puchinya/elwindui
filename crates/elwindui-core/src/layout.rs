@@ -455,6 +455,280 @@ fn prefix_offsets(sizes: &[f32]) -> Vec<f32> {
     offsets
 }
 
+/// The effective sizing kind of one Grid track during Measure (WinUI `GetEffectiveUnitType`): a
+/// missing definition is an implicit `Auto` track, and a `Star` track on an axis measured with
+/// infinite space is treated as `Auto` (WinUI `treatStarAsAuto`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MeasureTrackKind {
+    Auto,
+    Fixed,
+    Star(f32),
+}
+
+/// One track's Measure state, mirroring WinUI's `CDefinitionBase`: `min` is the effective min size
+/// (raised by measured cells), `size` the size a cell in this track is measured with (Fixed: the
+/// clamped fixed size; Star: the resolved star size).
+#[derive(Clone, Copy, Debug)]
+struct MeasureTrack {
+    kind: MeasureTrackKind,
+    min: f32,
+    size: f32,
+    user_max: f32,
+}
+
+fn validate_measure_tracks(
+    defs: &[GridLength],
+    constraints: &[GridTrackConstraint],
+    treat_star_as_auto: bool,
+) -> Vec<MeasureTrack> {
+    (0..defs.len().max(1))
+        .map(|index| {
+            let (user_min, user_max) = constraint_at(constraints, index);
+            match defs.get(index) {
+                Some(GridLength::Fixed(value)) => {
+                    let size = user_min.max(value.min(user_max));
+                    MeasureTrack {
+                        kind: MeasureTrackKind::Fixed,
+                        min: size,
+                        size,
+                        user_max,
+                    }
+                }
+                Some(GridLength::Star(weight)) if !treat_star_as_auto => MeasureTrack {
+                    kind: MeasureTrackKind::Star(*weight),
+                    min: user_min,
+                    size: user_min,
+                    user_max,
+                },
+                _ => MeasureTrack {
+                    kind: MeasureTrackKind::Auto,
+                    min: user_min,
+                    size: user_min,
+                    user_max,
+                },
+            }
+        })
+        .collect()
+}
+
+/// WinUI `ResolveStar`: non-Star tracks take their Fixed size or their Auto effective min, and the
+/// Star tracks share what remains of `available` by weight, never below their effective min nor
+/// above their max.
+fn resolve_star_tracks(tracks: &mut [MeasureTrack], available: f32) {
+    let defs: Vec<GridLength> = tracks
+        .iter()
+        .map(|track| match track.kind {
+            MeasureTrackKind::Star(weight) => GridLength::Star(weight),
+            MeasureTrackKind::Fixed => GridLength::Fixed(track.size),
+            MeasureTrackKind::Auto => GridLength::Auto,
+        })
+        .collect();
+    let constraints: Vec<GridTrackConstraint> = tracks
+        .iter()
+        .map(|track| GridTrackConstraint {
+            min: Some(track.min),
+            max: Some(track.user_max.max(track.min)),
+        })
+        .collect();
+    let mut sizes: Vec<f32> = tracks
+        .iter()
+        .map(|track| match track.kind {
+            MeasureTrackKind::Star(_) => 0.0,
+            MeasureTrackKind::Fixed => track.size,
+            MeasureTrackKind::Auto => track.min,
+        })
+        .collect();
+    distribute_star_constrained(&defs, &mut sizes, available, &constraints);
+    for (track, size) in tracks.iter_mut().zip(sizes) {
+        if let MeasureTrackKind::Star(weight) = track.kind {
+            // A zero-weight Star track keeps its effective min (WinUI `DistributeStarSpace`).
+            track.size = if weight.is_finite() && weight > 0.0 {
+                size.max(track.min)
+            } else {
+                track.min
+            };
+        }
+    }
+}
+
+/// The available size a cell is measured with on one axis (WinUI `MeasureCell`): infinity for an
+/// Auto track, otherwise the track's Fixed or resolved Star size.
+fn measure_cell_extent(track: &MeasureTrack) -> f32 {
+    match track.kind {
+        MeasureTrackKind::Auto => f32::INFINITY,
+        MeasureTrackKind::Fixed | MeasureTrackKind::Star(_) => track.size,
+    }
+}
+
+/// A measured cell raises its track's effective min (WinUI `UpdateEffectiveMinSize`). A Fixed
+/// track keeps its size: WinUI clamps a DesiredSize to the available size, so a cell cannot grow
+/// a Fixed track there either.
+fn raise_track_min(track: &mut MeasureTrack, desired: f32) {
+    if track.kind != MeasureTrackKind::Fixed && desired.is_finite() {
+        track.min = track.min.max(desired);
+    }
+}
+
+/// The result of [`grid_measure`]: the Grid's inner desired size (spacing excluded), which is the
+/// sum of every track's effective min size on each axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridMeasureResult {
+    pub desired: Size,
+}
+
+/// `Grid::measure_override`, following WinUI `CGrid::MeasureOverride`. `available` excludes
+/// spacing. `measure(child_index, available)` measures one child and returns its DesiredSize.
+///
+/// Cells are grouped by track kinds (row × column): group 1 = non-Star × non-Star, group 2 =
+/// Star × Auto, group 3 = non-Star × Star, group 4 = Star × Star or Fixed. Group 1 is measured
+/// first and group 4 last. Without an Auto-row × Star-column cell, Star rows are resolved, then
+/// group 2 is measured, then Star columns are resolved and group 3 is measured. With such a cell
+/// and group-2 cells present (WinUI's cyclic case), group 2 is measured with infinite height
+/// (widths only), Star columns are resolved, group 3 is measured, Star rows are resolved, and
+/// group 2 is measured again ignoring widths. Only group-2 cells can be measured twice.
+pub fn grid_measure(
+    rows: &[GridLength],
+    columns: &[GridLength],
+    cells: &[GridCell],
+    available: Size,
+    row_constraints: &[GridTrackConstraint],
+    column_constraints: &[GridTrackConstraint],
+    measure: &mut dyn FnMut(usize, Size) -> Size,
+) -> GridMeasureResult {
+    let mut row_tracks =
+        validate_measure_tracks(rows, row_constraints, available.height.is_infinite());
+    let mut column_tracks =
+        validate_measure_tracks(columns, column_constraints, available.width.is_infinite());
+    let placements: Vec<(usize, usize)> = cells
+        .iter()
+        .map(|cell| {
+            (
+                clamp_track_index(cell.row, row_tracks.len()),
+                clamp_track_index(cell.column, column_tracks.len()),
+            )
+        })
+        .collect();
+    let is_star = |track: &MeasureTrack| matches!(track.kind, MeasureTrackKind::Star(_));
+    let mut groups: [Vec<usize>; 4] = Default::default();
+    let mut auto_row_and_star_column = false;
+    for (index, &(row, column)) in placements.iter().enumerate() {
+        let row_track = &row_tracks[row];
+        let column_track = &column_tracks[column];
+        let group = if !is_star(row_track) {
+            if row_track.kind == MeasureTrackKind::Auto && is_star(column_track) {
+                auto_row_and_star_column = true;
+            }
+            if is_star(column_track) { 2 } else { 0 }
+        } else if column_track.kind == MeasureTrackKind::Auto {
+            1
+        } else {
+            3
+        };
+        groups[group].push(index);
+    }
+    let has_star_rows = row_tracks.iter().any(is_star);
+    let has_star_columns = column_tracks.iter().any(is_star);
+
+    let mut measure_group = |group: &[usize],
+                             row_tracks: &mut [MeasureTrack],
+                             column_tracks: &mut [MeasureTrack],
+                             ignore_column_desired: bool,
+                             force_row_to_infinity: bool| {
+        for &index in group {
+            let (row, column) = placements[index];
+            let cell_available = Size {
+                width: measure_cell_extent(&column_tracks[column]),
+                height: if force_row_to_infinity {
+                    f32::INFINITY
+                } else {
+                    measure_cell_extent(&row_tracks[row])
+                },
+            };
+            let desired = measure(index, cell_available);
+            if !ignore_column_desired {
+                raise_track_min(&mut column_tracks[column], desired.width);
+            }
+            if !force_row_to_infinity {
+                raise_track_min(&mut row_tracks[row], desired.height);
+            }
+        }
+    };
+
+    measure_group(
+        &groups[0],
+        &mut row_tracks,
+        &mut column_tracks,
+        false,
+        false,
+    );
+    if !auto_row_and_star_column {
+        if has_star_rows {
+            resolve_star_tracks(&mut row_tracks, available.height);
+        }
+        measure_group(
+            &groups[1],
+            &mut row_tracks,
+            &mut column_tracks,
+            false,
+            false,
+        );
+        if has_star_columns {
+            resolve_star_tracks(&mut column_tracks, available.width);
+        }
+        measure_group(
+            &groups[2],
+            &mut row_tracks,
+            &mut column_tracks,
+            false,
+            false,
+        );
+    } else if groups[1].is_empty() {
+        if has_star_columns {
+            resolve_star_tracks(&mut column_tracks, available.width);
+        }
+        measure_group(
+            &groups[2],
+            &mut row_tracks,
+            &mut column_tracks,
+            false,
+            false,
+        );
+        if has_star_rows {
+            resolve_star_tracks(&mut row_tracks, available.height);
+        }
+    } else {
+        measure_group(&groups[1], &mut row_tracks, &mut column_tracks, false, true);
+        if has_star_columns {
+            resolve_star_tracks(&mut column_tracks, available.width);
+        }
+        measure_group(
+            &groups[2],
+            &mut row_tracks,
+            &mut column_tracks,
+            false,
+            false,
+        );
+        if has_star_rows {
+            resolve_star_tracks(&mut row_tracks, available.height);
+        }
+        measure_group(&groups[1], &mut row_tracks, &mut column_tracks, true, false);
+    }
+    measure_group(
+        &groups[3],
+        &mut row_tracks,
+        &mut column_tracks,
+        false,
+        false,
+    );
+
+    GridMeasureResult {
+        desired: Size {
+            width: column_tracks.iter().map(|track| track.min).sum(),
+            height: row_tracks.iter().map(|track| track.min).sum(),
+        },
+    }
+}
+
 /// `Grid::measure_override`'s first-pass measurement constraint for each child: a `Fixed` track
 /// measures its own child at the fixed size; an `Auto`/`Star` track measures unconstrained so the
 /// child's own natural size is exactly what comes back to resolve the track (mirrors

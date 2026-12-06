@@ -135,6 +135,18 @@ pub fn layout_root(root: &Rc<dyn UIElementExt>, available: Size) {
     let perf_trace = std::env::var_os("ELWINDUI_PERF_TRACE").is_some();
     let started = perf_trace.then(std::time::Instant::now);
     run_layout_pass(root, available);
+    // WinUI `UpdateLayout`: repeat while an invalidation raised during this pass (for example a
+    // DesiredSize change found by a Measure that ran during Arrange) left work behind, up to a
+    // cap. Without reuse, the single full pass keeps the pre-#288 behavior.
+    if crate::ui::layout_cache::layout_cache_enabled() {
+        let mut iterations = 1;
+        while root.as_ui_element().layout_cache.needs_layout()
+            && iterations < crate::ui::layout_cache::MAX_LAYOUT_ITERATIONS
+        {
+            run_layout_pass(root, available);
+            iterations += 1;
+        }
+    }
     if crate::ui::layout_cache::layout_cache_verify() {
         crate::ui::layout_cache::verify_against_full_pass(root, || {
             run_layout_pass(root, available)

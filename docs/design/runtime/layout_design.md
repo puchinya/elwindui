@@ -70,8 +70,8 @@ Invalidation:
 
 - `invalidate_measure` marks the element measure- and arrange-invalid, and every Visual ancestor
   on both dirty paths. `invalidate_arrange` does the same for arrange only. `invalidate()`
-  conservatively also marks measure invalid, because its unaudited call sites may guard
-  measure-affecting changes. Ancestors receive flags only; their observable `measured_size` /
+  is arrange-only, like WPF's `InvalidateVisual`; a measure-affecting change calls
+  `invalidate_measure` (audited in #288). Ancestors receive flags only; their observable `measured_size` /
   `arranged_*` stay intact.
 - Inputs inherited through the Visual tree mark the whole subtree stale: a non-`Foreground`
   text-style change, `set_environment_context`, and attaching to a new Visual parent. Starting an

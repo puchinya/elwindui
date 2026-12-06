@@ -168,7 +168,8 @@ impl TextBlock {
     }
     fn set_text_alignment(&self, alignment: TextAlignment) {
         self.alignment.set(alignment);
-        self.invalidate();
+        // Alignment is part of the text measurement (and its cache key), as in WinUI.
+        self.invalidate_measure();
     }
     fn text_wrapping(&self) -> crate::graphics::TextWrapping {
         self.wrapping.get()

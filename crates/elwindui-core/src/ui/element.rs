@@ -1297,14 +1297,11 @@ impl UIElement {
     /// `Arrange` or `Measure`; only a provably paint-only change is safe to migrate to
     /// `invalidate_render`). See `InvalidationKind::Render`'s own doc comment.
     ///
-    /// Layout result reuse (#288): because those call sites may guard a measure-affecting change,
-    /// `invalidate()` conservatively marks the cached Measure result invalid as well (validity
-    /// flags only — `measured_size()` stays as `invalidate_arrange` leaves it), so the next pass
-    /// re-runs this element's `measure_override`. Callers that know only placement changed use
-    /// `invalidate_arrange` directly.
+    /// Layout result reuse (#288) follows WinUI: like WPF's `InvalidateVisual`, this invalidates
+    /// arrange only, so a valid Measure result is reused. A change that can affect
+    /// `measure_override`'s result must call `invalidate_measure` instead.
     #[track_caller]
     fn invalidate(&self) {
-        crate::ui::layout_cache::mark_measure_invalid(self.as_ui_element());
         self.invalidate_arrange();
     }
     /// Paint-only invalidation: this element's `RenderGroup` commands must be re-recorded, but

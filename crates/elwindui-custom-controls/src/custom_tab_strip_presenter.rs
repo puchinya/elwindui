@@ -545,6 +545,8 @@ impl CustomTabStripPresenter {
                 self.sync_selection_only(&items, self.last_presented_selected_index(), selected);
             } else if presentation_changed {
                 self.sync_items(&items);
+                // `measure_override` reads these presentation properties directly.
+                self.invalidate_measure();
             }
         } else {
             self.reconcile_items();

@@ -76,6 +76,9 @@ Invalidation:
 - Inputs inherited through the Visual tree mark the whole subtree stale: a non-`Foreground`
   text-style change, `set_environment_context`, and attaching to a new Visual parent. Starting an
   exit transition marks the element measure-invalid without clearing its retained arrangement.
+- A native measurement that becomes available only after a backend readiness event must
+  invalidate the owning element when that event fires. The WinUI 3 Loaded barrier invalidates
+  every loaded native owner, whose pre-Loaded measurement was zero, not only the root.
 - Validity is set at the start of a full recompute, so an invalidation raised from inside an
   override leaves the element invalid for the next pass. A dirty-path flag with no dirty child
   is stale (a descendant was invalidated and then measured later in the same pass) and is

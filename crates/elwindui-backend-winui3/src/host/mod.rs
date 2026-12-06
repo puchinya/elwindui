@@ -4600,8 +4600,7 @@ mod tests {
             });
             assert!(
                 ran_b,
-                "a different host's relayout must execute immediately, not be blocked by host A's \
-                 in-progress pass"
+                "a different host's relayout must execute immediately, not be blocked by host A's in-progress pass"
             );
         });
 

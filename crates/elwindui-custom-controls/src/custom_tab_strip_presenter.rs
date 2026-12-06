@@ -432,6 +432,55 @@ impl CustomTabStripPresenter {
             .collect()
     }
 
+    /// Measures every visible compact header with the width Arrange will give it. As in WinUI, a
+    /// parent measures a child with the constraint it arranges it in: a header squeezed below its
+    /// natural width must resolve its Grid at that width, or its Star title column keeps the
+    /// natural width's effective min and pushes the trailing columns (the close button) out of
+    /// the header. A header that is not squeezed is measured at the natural-width ceiling again,
+    /// which the Measure cache makes free when nothing changed. The pass then records the final
+    /// DesiredSizes, so the next Measure can still reuse it.
+    fn measure_compact_items_at_arranged_width(
+        &self,
+        items: &[Rc<CustomTabViewItem>],
+        inputs: TabMeasureInputs,
+        max_width: f32,
+        available: Size,
+    ) {
+        let cache = self.last_measurement_pass();
+        let Some(natural_widths) = cache
+            .borrow()
+            .as_ref()
+            .map(|pass| pass.natural_widths.clone())
+        else {
+            return;
+        };
+        let mut widths = Self::allocated_widths(items, &natural_widths, true, max_width);
+        Self::fit_compact_widths(
+            &mut widths,
+            (available.width - TAB_STRIP_FRAME_INSET * 2.0).max(0.0),
+        );
+        for ((item, width), natural) in items.iter().zip(&widths).zip(&natural_widths) {
+            if item.visibility() != Visibility::Visible {
+                continue;
+            }
+            let logical_width = if *width < *natural {
+                *width
+            } else {
+                inputs.measure_width
+            };
+            item.measure(Size {
+                width: logical_width + 2.0 * item.header_overhang(),
+                height: inputs.height,
+            });
+        }
+        if let Some(pass) = cache.borrow_mut().as_mut() {
+            pass.layouts = items
+                .iter()
+                .map(|item| measured_layout(item.as_ui_element()).unwrap_or_default())
+                .collect();
+        }
+    }
+
     /// Resolves a point against the retained arranged tab headers. This intentionally reads only
     /// the last layout result: a drag preview must not reconcile the presenter or measure pages.
     pub(crate) fn tab_insertion_index_at(&self, point: Point) -> Option<usize> {
@@ -648,6 +697,9 @@ impl CustomTabStripPresenter {
                 .iter()
                 .sum::<f32>()
         });
+        if inputs.compact {
+            self.measure_compact_items_at_arranged_width(&items, inputs, max_width, available);
+        }
         Size {
             width: content_width + TAB_STRIP_FRAME_INSET * 2.0 + reserve,
             height: TAB_STRIP_HEIGHT,
@@ -1056,13 +1108,22 @@ mod tests {
             .collect();
         reset_counters();
 
-        for width in [300.0, 120.0, 900.0] {
+        // Widths at which every header keeps its natural width re-measure nothing.
+        for width in [300.0, 900.0] {
             presenter.measure(strip(width));
             arrange_strip(&presenter, width);
         }
-
         assert_eq!(measure_calls(), (0, 0));
         assert_eq!(probe.calls(), text_calls);
+
+        // A squeezed header is measured at the width it is arranged with (WinUI measures a child
+        // with the constraint it arranges it in), but the natural widths are still reused.
+        presenter.measure(strip(120.0));
+        arrange_strip(&presenter, 120.0);
+        assert!(probe.calls() > text_calls);
+        presenter.measure(strip(900.0));
+        arrange_strip(&presenter, 900.0);
+        assert_eq!(measure_calls(), (0, 0));
         // The last narrow-to-wide sequence ended at 900, where natural widths fit unchanged.
         for (item, natural) in items.iter().zip(&natural) {
             assert_eq!(item.arranged_width(), Some(*natural));
@@ -1080,7 +1141,29 @@ mod tests {
     }
 
     #[test]
+    fn a_squeezed_header_is_measured_with_its_arranged_width() {
+        // WinUI measures a child with the constraint it arranges it in. Otherwise the header's
+        // Star title column keeps the natural width's effective min and pushes the close button
+        // out of the squeezed header.
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) =
+            connected_compact_strip(&["Solution Explorer", "A substantially longer header"]);
+        presenter.measure(strip(160.0));
+        arrange_strip(&presenter, 160.0);
+        for item in &items {
+            let arranged = item.arranged_width().unwrap();
+            assert!(
+                arranged < 150.0,
+                "the strip squeezes every header: {arranged}"
+            );
+            assert_eq!(item.measured_size().map(|size| size.width), Some(arranged));
+        }
+    }
+
+    #[test]
     fn header_mutation_is_refreshed_by_the_next_measure_not_by_arrange() {
+        // Deterministic text widths: without a backend the result depends on the thread.
+        let _probe = TextMeasureProbe::install();
         let (presenter, items) = connected_compact_strip(&["First"]);
         let item = &items[0];
         presenter.measure(strip(640.0));
@@ -1106,6 +1189,7 @@ mod tests {
     fn activation_reserves_the_reference_marker_slot_through_measure() {
         // WinUI.Dock collapses its ActiveIndicator while inactive, so the 4 px marker and 6 px gap
         // join the header only while active. The width change goes through Measure invalidation.
+        let _probe = TextMeasureProbe::install();
         let (presenter, items) = connected_compact_strip(&["Document"]);
         let item = &items[0];
         presenter.measure(strip(640.0));

@@ -615,6 +615,13 @@ impl CustomTabStripPresenter {
 
 #[elwindui::component]
 impl CustomTabStripPresenter {
+    /// The natural-width pass reads each header row's retained measurement
+    /// (`measured_intrinsic_header_width`), not only the items' desired sizes.
+    #[overrides]
+    fn __measure_reads_descendant_geometry(&self) -> bool {
+        true
+    }
+
     #[overrides]
     fn measure_override(&self, available: Size) -> Size {
         let items = self.items();

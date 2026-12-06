@@ -780,12 +780,13 @@ impl WinUI3RelayoutHost {
             Some(relayout_cycle),
         ) = upgraded
         {
-            if std::env::var_os("ELWINDUI_PERF_TRACE").is_some() {
+            let perf_started = std::env::var_os("ELWINDUI_PERF_TRACE").is_some().then(|| {
                 eprintln!(
                     "[perf] relayout_cycle host={} source={:?} kind={:?}",
                     self.diagnostic_id, source, kind
                 );
-            }
+                std::time::Instant::now()
+            });
             realized = TreeHost::relayout_static(
                 &self.canvas,
                 &self.input_surface,
@@ -799,6 +800,14 @@ impl WinUI3RelayoutHost {
                 &relayout_cycle,
                 self.diagnostic_id,
             );
+            if let Some(started) = perf_started {
+                eprintln!(
+                    "[perf] relayout_cycle_end host={} kind={:?} elapsed_ms={:.2}",
+                    self.diagnostic_id,
+                    kind,
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             if std::env::var_os("ELWINDUI_WINUI3_DIAGNOSTICS").is_some() {
                 eprintln!(
                     "[elwindui-winui3] relayout_realization host={} source={:?} kind={:?} realized={}",

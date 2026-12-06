@@ -131,6 +131,38 @@ pub(crate) fn build_render_group<H: Clone + 'static>(
 /// Measures and arranges a host's content root. Rendering is intentionally separate: a host keeps
 /// its RenderTree and calls `RenderTree::new` once, then `RenderTree::reconcile` after each layout.
 pub fn layout_root(root: &Rc<dyn UIElementExt>, available: Size) {
+    crate::ui::layout_cache::begin_layout_pass();
+    let perf_trace = std::env::var_os("ELWINDUI_PERF_TRACE").is_some();
+    let started = perf_trace.then(std::time::Instant::now);
+    run_layout_pass(root, available);
+    if crate::ui::layout_cache::layout_cache_verify() {
+        crate::ui::layout_cache::verify_against_full_pass(root, || {
+            run_layout_pass(root, available)
+        });
+    }
+    if let Some(started) = started {
+        let counts = crate::ui::layout_cache::layout_override_counts();
+        eprintln!(
+            "[perf] layout_root group={} elapsed_ms={:.2} measure_overrides={}              arrange_overrides={} cache={}",
+            root.render_group_id(),
+            started.elapsed().as_secs_f64() * 1000.0,
+            counts.measure,
+            counts.arrange,
+            if crate::ui::layout_cache::layout_cache_enabled() {
+                "on"
+            } else {
+                "off"
+            }
+        );
+    }
+    // The target layout now reflects every structural change recorded so far, so the next
+    // reconcile may compare it against the retained RenderTree and consume the reflow intent.
+    if let Some(host) = animation_frame_host(root.as_ui_element()) {
+        host.animation_runtime().arm_layout_reflow_intent();
+    }
+}
+
+fn run_layout_pass(root: &Rc<dyn UIElementExt>, available: Size) {
     root.measure(available);
     // `available` may be infinite on an axis (e.g. `InnerScrollView`'s content host measures its
     // scrolling axis unconstrained, so the hosted tree reports its own natural size instead of
@@ -154,11 +186,6 @@ pub fn layout_root(root: &Rc<dyn UIElementExt>, available: Size) {
         },
     };
     root.arrange(allotted);
-    // The target layout now reflects every structural change recorded so far, so the next
-    // reconcile may compare it against the retained RenderTree and consume the reflow intent.
-    if let Some(host) = animation_frame_host(root.as_ui_element()) {
-        host.animation_runtime().arm_layout_reflow_intent();
-    }
 }
 
 /// Per-reconcile layout reflow state: the host runtime, the consumed armed intent (if any), and

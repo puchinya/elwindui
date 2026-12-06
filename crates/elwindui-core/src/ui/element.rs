@@ -251,6 +251,9 @@ pub struct UIElement {
     pub arranged_width: Cell<Option<f32>>,
     pub arranged_height: Cell<Option<f32>>,
     pub arranged_offset: Cell<Option<Point>>,
+    /// Measure / Arrange validity and dirty-path state used to reuse layout results (WinUI's
+    /// per-element layout flags). See `crate::ui::layout_cache`.
+    pub(crate) layout_cache: LayoutCacheState,
     /// `#[routed]`-tagged callback fields (`on_click`, and any future one — see
     /// `docs/specs/dsl_spec.md` §12), keyed by field name. Each value is a
     /// `Box<dyn Fn(&T, &RoutedEventArgs)>` erased to `Box<dyn Any>` (`T` is that field's own
@@ -528,6 +531,7 @@ impl UIElement {
             arranged_width: Cell::new(None),
             arranged_height: Cell::new(None),
             arranged_offset: Cell::new(None),
+            layout_cache: LayoutCacheState::default(),
             routed_handlers: Rc::new(RefCell::new(HashMap::new())),
             attached: RefCell::new(HashMap::new()),
             parent: RefCell::new(None),
@@ -990,6 +994,10 @@ impl UIElement {
     }
     fn set_environment_context(&self, env: crate::environment::EnvironmentContext) {
         *self.as_ui_element().environment.borrow_mut() = Some(env);
+        // Environment values are inherited by the whole subtree. Mark cached layout stale without
+        // scheduling a pass: this runs during construction and popup preparation, and the caller
+        // that attaches or measures the subtree already schedules the pass it needs.
+        crate::ui::layout_cache::mark_subtree_stale(self.as_ui_element());
     }
     fn effective_environment(&self) -> crate::environment::EnvironmentContext {
         if let Some(env) = self.as_ui_element().environment.borrow().as_ref() {
@@ -1062,6 +1070,16 @@ impl UIElement {
             width: 0.0,
             height: 0.0,
         }
+    }
+    /// Whether this element's `measure_override` reads geometry deeper than its direct children's
+    /// desired sizes (for example a descendant's `measured_size`). Layout result reuse (#288)
+    /// assumes, like WinUI, that a parent's Measure depends only on its children's desired sizes;
+    /// an element that returns `true` never takes the dirty-path shortcut and re-runs its full
+    /// `measure_override` whenever a descendant is invalidated.
+    #[doc(hidden)]
+    #[overridable]
+    fn __measure_reads_descendant_geometry(&self) -> bool {
+        false
     }
     /// Attempts to apply this element's template before a participating measure pass.
     ///
@@ -1278,8 +1296,15 @@ impl UIElement {
     /// `measure_override`/`arrange_override` (font/text/size/margin/visibility changes must stay
     /// `Arrange` or `Measure`; only a provably paint-only change is safe to migrate to
     /// `invalidate_render`). See `InvalidationKind::Render`'s own doc comment.
+    ///
+    /// Layout result reuse (#288): because those call sites may guard a measure-affecting change,
+    /// `invalidate()` conservatively marks the cached Measure result invalid as well (validity
+    /// flags only — `measured_size()` stays as `invalidate_arrange` leaves it), so the next pass
+    /// re-runs this element's `measure_override`. Callers that know only placement changed use
+    /// `invalidate_arrange` directly.
     #[track_caller]
     fn invalidate(&self) {
+        crate::ui::layout_cache::mark_measure_invalid(self.as_ui_element());
         self.invalidate_arrange();
     }
     /// Paint-only invalidation: this element's `RenderGroup` commands must be re-recorded, but
@@ -1296,6 +1321,7 @@ impl UIElement {
     /// big it wants to be, is in question (e.g. `UIElement::set_horizontal_alignment`).
     #[track_caller]
     fn invalidate_arrange(&self) {
+        crate::ui::layout_cache::mark_arrange_invalid(self.as_ui_element());
         self.as_ui_element().arranged_width.set(None);
         self.as_ui_element().arranged_height.set(None);
         self.as_ui_element().arranged_offset.set(None);
@@ -1308,6 +1334,7 @@ impl UIElement {
     /// `set_width`).
     #[track_caller]
     fn invalidate_measure(&self) {
+        crate::ui::layout_cache::mark_measure_invalid(self.as_ui_element());
         self.as_ui_element().measured_size.set(None);
         self.as_ui_element().arranged_width.set(None);
         self.as_ui_element().arranged_height.set(None);
@@ -1590,10 +1617,29 @@ impl UIElement {
     /// (margin-inclusive) against `available`, recursing into children as `measure_override` (still
     /// freely overridable, unlike this method) needs them, and caches the result in
     /// `measured_size()`. `void` like WinUI3's own `Measure` — callers read the result back via
-    /// `measured_size()` rather than this method's return value (there isn't one). Always
-    /// recomputes when called, regardless of whether `measured_size()` was already `Some` — see
-    /// `UIElement::measured_size`'s own doc comment for why this isn't a memoizing cache.
+    /// `measured_size()` rather than this method's return value (there isn't one).
+    ///
+    /// Like WinUI3, a call on an element whose Measure is still valid, with a bit-identical
+    /// `available`, returns without running `measure_override` or visiting children. A valid
+    /// element on a measure dirty path re-measures only its dirty children and runs its own
+    /// override only if one of their desired sizes changed. See `crate::ui::layout_cache`.
     fn measure(&self, available: Size) {
+        let base = self.as_ui_element();
+        let cache = &base.layout_cache;
+        cache.note_measure_call(available);
+        match cache.measure_reuse(available, base.measured_size.get()) {
+            crate::ui::layout_cache::MeasureReuse::Clean => return,
+            crate::ui::layout_cache::MeasureReuse::DirtyPath => {
+                if !self.__measure_reads_descendant_geometry()
+                    && crate::ui::layout_cache::remeasure_dirty_children(base)
+                {
+                    cache.clear_measure_dirty_path();
+                    return;
+                }
+            }
+            crate::ui::layout_cache::MeasureReuse::Full => {}
+        }
+        cache.begin_full_measure();
         let result = if !self.participates_in_layout() {
             Size {
                 width: 0.0,
@@ -1605,10 +1651,12 @@ impl UIElement {
                 self,
                 shrink_by_margin(available, self.presentation_margin()),
             );
+            crate::ui::layout_cache::count_measure_override();
             let desired = constrain(self, self.measure_override(inner_available));
             grow_by_margin(desired, self.presentation_margin())
         };
         self.as_ui_element().measured_size.set(Some(result));
+        cache.finish_measure(available, result);
     }
     /// WinUI3's `UIElement.Arrange(Rect finalRect)` — `finalRect` is relative to this element's own
     /// parent (not absolute screen/window coordinates — see `elwindui_core::ui::layout_root`'s
@@ -1628,6 +1676,7 @@ impl UIElement {
             if self.visual_participation() == VisualParticipation::Exiting {
                 return;
             }
+            self.as_ui_element().layout_cache.forget_arrangement();
             self.as_ui_element().arranged_width.set(Some(0.0));
             self.as_ui_element().arranged_height.set(Some(0.0));
             // `arranged_offset` is set too (unlike width/height, which the non-participating
@@ -1648,6 +1697,18 @@ impl UIElement {
                 height: final_rect.height,
             });
         }
+        let cache = &self.as_ui_element().layout_cache;
+        match cache.arrange_reusable(final_rect, self.arranged_offset().is_some()) {
+            Some(false) => return,
+            Some(true) => {
+                if crate::ui::layout_cache::rearrange_dirty_children(self.as_ui_element()) {
+                    cache.clear_arrange_dirty_path();
+                    return;
+                }
+            }
+            None => {}
+        }
+        cache.begin_full_arrange(final_rect);
         let desired_with_margin = self.measured_size().unwrap_or_default();
         let slot = shrink_rect_by_margin(final_rect, self.presentation_margin());
         let desired_without_margin =
@@ -1690,6 +1751,7 @@ impl UIElement {
             x: own_rect.x,
             y: own_rect.y,
         }));
+        crate::ui::layout_cache::count_arrange_override();
         self.arrange_override(own_size);
     }
     /// The parent property-inheritance (font, and any future inherited property) should walk from
@@ -1820,6 +1882,7 @@ fn schedule_scalar_animation(
             if let Some(owner) = owner {
                 let base = owner.as_ui_element();
                 apply(base, value);
+                crate::ui::layout_cache::mark_invalid_for_kind(base, kind);
                 request_relayout(base, kind);
             }
         }),
@@ -2337,6 +2400,9 @@ pub fn begin_exit(node: &Rc<dyn UIElementExt>) -> bool {
     }
     node.clear_focus_in_subtree();
     base.visual_participation.set(VisualParticipation::Exiting);
+    // Participation is a Measure input. Mark the cache only: the retained arranged geometry stays
+    // the transition baseline, which `invalidate_measure` would clear.
+    crate::ui::layout_cache::mark_measure_invalid(base);
     node.request_accessibility_update();
     if let Some(parent) = node.visual_parent() {
         parent.as_ui_element().visual_collection.begin_exit(node);

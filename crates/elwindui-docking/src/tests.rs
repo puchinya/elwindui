@@ -6812,7 +6812,11 @@ fn splitter_preview_remeasures_retained_children_for_live_layout() {
         "arrange-only preview should move the pane boundary: columns={:?}",
         grid.columns.borrow(),
     );
-    assert!(probes.iter().all(|probe| probe.measure_count() > 0));
+    // The two panes beside the dragged splitter change width and are re-measured; the third
+    // keeps its slot, so its measured result is reused (#288).
+    let counts: Vec<usize> = probes.iter().map(|probe| probe.measure_count()).collect();
+    assert!(counts[0] > 0 && counts[1] > 0, "measure counts {counts:?}");
+    assert_eq!(counts[2], 0, "measure counts {counts:?}");
     assert!(dispatcher.cancel());
 }
 

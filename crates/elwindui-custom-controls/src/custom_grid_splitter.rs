@@ -245,6 +245,12 @@ impl CustomGridSplitter {
         true
     }
 
+    /// The desired size is the grip's (a grandchild's) measured size, not the template root's.
+    #[overrides]
+    fn __measure_reads_descendant_geometry(&self) -> bool {
+        true
+    }
+
     /// Desired size is the grip's; the state background only fills whatever hit target the
     /// parent arranges, so it never inflates the splitter's natural size.
     #[overrides]
@@ -366,7 +372,9 @@ impl CustomGridSplitter {
                 element.presentation_min_height.set(None);
                 element.horizontal_alignment.set(horizontal_alignment);
                 element.vertical_alignment.set(vertical_alignment);
-                self.invalidate_measure();
+                // The grip's own layout inputs changed, so the grip itself must re-measure; that
+                // also puts this splitter on the dirty path.
+                grip.invalidate_measure();
             }
         }
         let (background_fill, grip_fill) = self.visual_fills();

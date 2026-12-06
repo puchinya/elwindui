@@ -126,6 +126,10 @@ ElwindUI のすべてのビジュアル要素（`UIElement`）は、**Measure（
 
 見た目やサイズに影響を与えるproperty（`width`, `height`, `margin`, `text`, `visibility` 等）が更新された場合、必要なMeasure/Arrange/Renderが次のUI更新で再実行される。同じ更新中の複数変更はobservableな中間layoutを公開せずcoalesceしてよい。
 
+WinUIと同様に、各要素はMeasure/Arrangeの結果が有効かどうかを保持する。有効な要素に対し、前回と同じ`available`（Measure）または同じ`final_rect`（Arrange）で再度呼び出した場合、`measure_override`/`arrange_override`は実行されず、前回の結果がそのまま使われる。無効化は祖先へ伝わり、次のlayoutでは無効化された経路だけが再計算される。
+
+このため、`measure_override`/`arrange_override`を上書きする要素は、自身の結果を左右する入力が変わったときに、その要素の`invalidate_measure()`（DesiredSizeに影響する場合）または`invalidate_arrange()`（配置のみに影響する場合）を呼ばなければならない。対象となる入力は、無効化を伴う組み込みpropertyや子要素のDesiredSize以外のもの（独自の状態、外部データ、子孫要素の測定結果など）である。`invalidate()`はMeasureの再実行も伴う保守的な無効化として扱われる。
+
 ### 2.6 Event routing model
 
 ElwindUI のイベント伝播はルーティングイベントモデルを採用している。`#[routed]` が指定されたイベントは、単一要素内にとどまらず視覚ツリー（Visual Tree）に沿って伝播する。

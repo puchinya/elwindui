@@ -28,8 +28,8 @@ track with an unconstrained viewport. If both axes consist entirely of Fixed tra
 Star tracks, the existing constrained track resolver can determine every cell without child
 metrics. That path measures each child once at its resolved cell size. It preserves the same
 spacing, min/max constraints, DesiredSize, and Arrange resolution while avoiding multiplicative
-natural-size probes through nested fully determined Grids. Every explicit Measure call still
-recomputes layout; this is not a subtree cache.
+natural-size probes through nested fully determined Grids. It is independent of the generic
+layout result reuse below.
 
 `Grid.row_spacing` and `Grid.column_spacing` describe gaps between adjacent tracks, not edge padding.
 For an axis with N tracks, Measure and Arrange reserve `(N - 1) * spacing` from the available
@@ -40,9 +40,55 @@ to zero when negative or non-finite. The default is zero, preserving existing Gr
 
 ## Invalidation
 
-Property changes declare whether they affect measure, arrange, or paint. `RelayoutHost` coalesces repeated requests and runs a new root pass; elements do not synchronously recurse into layout from a setter.
+Property changes declare whether they affect measure, arrange, or paint. `RelayoutHost` coalesces repeated requests and runs a new root pass; elements do not synchronously recurse into layout from a setter. The root pass reuses every result that is still valid; see "Layout result reuse".
 
 Inactive subtrees do not schedule independent layout. Reactivation invalidates from their host boundary.
+
+## Layout result reuse
+
+Each `UIElement` owns a `LayoutCacheState` (`crates/elwindui-core/src/ui/layout_cache.rs`) that
+follows WinUI's per-element layout flags:
+
+- `measure_valid` / `arrange_valid`, plus the last `available`, desired size, and `final_rect`.
+- `measure_dirty_path` / `arrange_dirty_path`: some Visual descendant is invalid.
+- A generation stamp combining `text_backend_generation()` with a bump from
+  `invalidate_all_layout_caches()`, so a backend-wide metric change makes every result stale
+  without walking a tree.
+
+`measure(available)` returns immediately when the element is valid, the generation is current,
+and `available` is bit-identical to the last call. A valid element on a measure dirty path
+re-measures only its dirty children, each with that child's own last `available`. If every
+re-measured child reports its previous desired size, the element stays valid. Otherwise it runs
+its full `measure_override`. It also runs the full override when a dirty child was never
+measured, or when the child was measured with several distinct sizes in its last measuring pass
+(for example, a Grid probing a natural size and then a cell size). The parent's earlier
+decisions may depend on a probe result that a single re-measure cannot reproduce. `arrange`
+mirrors this with `final_rect` and the arrange dirty path. A full Measure always invalidates the
+element's arrangement.
+
+Invalidation:
+
+- `invalidate_measure` marks the element measure- and arrange-invalid, and every Visual ancestor
+  on both dirty paths. `invalidate_arrange` does the same for arrange only. `invalidate()`
+  conservatively also marks measure invalid, because its unaudited call sites may guard
+  measure-affecting changes. Ancestors receive flags only; their observable `measured_size` /
+  `arranged_*` stay intact.
+- Inputs inherited through the Visual tree mark the whole subtree stale: a non-`Foreground`
+  text-style change, `set_environment_context`, and attaching to a new Visual parent. Starting an
+  exit transition marks the element measure-invalid without clearing its retained arrangement.
+- Validity is set at the start of a full recompute, so an invalidation raised from inside an
+  override leaves the element invalid for the next pass. A dirty-path flag with no dirty child
+  is stale (a descendant was invalidated and then measured later in the same pass) and is
+  cleared. Every Visual-parent edge comes from the Visual collection, so the shortcut walks that
+  collection, not the overridable `visual_children()`.
+
+An element whose `measure_override` reads geometry deeper than its direct children's desired
+sizes overrides the hidden `__measure_reads_descendant_geometry()` to return `true`. It then
+never takes the measure dirty-path shortcut (`CustomTabStripPresenter`, `CustomGridSplitter`).
+
+Diagnostics: `ELWINDUI_LAYOUT_CACHE=off` restores the full pass. `ELWINDUI_LAYOUT_CACHE=verify`
+re-runs a full pass after every `layout_root` and panics if any geometry differs. Under
+`ELWINDUI_PERF_TRACE`, each `layout_root` reports how many overrides it ran.
 
 ## Host boundary
 

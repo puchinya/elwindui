@@ -1,0 +1,713 @@
+//! WinUI-style layout result reuse (Issue #288, `docs/design/runtime/layout_design.md` "Layout
+//! result reuse").
+//!
+//! Every [`UIElement`] carries a [`LayoutCacheState`]: whether its last Measure / Arrange result is
+//! still valid, the inputs that produced it, and whether some Visual descendant was invalidated
+//! (the measure / arrange *dirty path*). `UIElementExt::measure` / `arrange` consult this state to
+//! return early for clean subtrees and to walk only dirty paths, so a relayout costs the
+//! invalidated paths rather than the whole tree.
+//!
+//! The observable contract of `measured_size()` / `arranged_*()` is unchanged: only the element
+//! that is itself invalidated loses its cached geometry. Ancestors receive dirty-path flags only.
+
+use super::*;
+
+thread_local! {
+    /// Incremented by every `layout_root`. Elements record the pass of their latest Measure call
+    /// so a parent can tell whether a child was probed with several available sizes in one pass.
+    static LAYOUT_PASS: Cell<u64> = const { Cell::new(1) };
+    /// Bumped by [`invalidate_all_layout_caches`]. Combined with the text-backend generation into
+    /// the generation every cached result is stamped with.
+    static LAYOUT_GENERATION_BUMP: Cell<u64> = const { Cell::new(0) };
+    /// `None` until first read; then the `ELWINDUI_LAYOUT_CACHE` diagnostic switch (or a test
+    /// override).
+    static LAYOUT_CACHE_ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
+    /// `None` until first read; then whether `ELWINDUI_LAYOUT_CACHE=verify` is set (or a test
+    /// override).
+    static LAYOUT_CACHE_VERIFY: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Set by a dirty-path shortcut right before it re-measures a child with that child's own last
+    /// available size, and consumed by that child's `measure` entry. Such a re-measure repeats the
+    /// parent's earlier request instead of being a new probe, so it must not update probe
+    /// bookkeeping.
+    static REPEAT_MEASURE: Cell<bool> = const { Cell::new(false) };
+    /// `measure_override` / `arrange_override` invocations since the last `layout_root` began.
+    static OVERRIDE_COUNTS: Cell<LayoutOverrideCounts> = const {
+        Cell::new(LayoutOverrideCounts {
+            measure: 0,
+            arrange: 0,
+        })
+    };
+}
+
+/// How many `measure_override` / `arrange_override` calls a layout pass executed. Reported under
+/// `ELWINDUI_PERF_TRACE` and read by tests that prove clean subtrees are skipped.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayoutOverrideCounts {
+    pub measure: u64,
+    pub arrange: u64,
+}
+
+/// The override counters accumulated since the most recent `layout_root` started.
+#[doc(hidden)]
+pub fn layout_override_counts() -> LayoutOverrideCounts {
+    OVERRIDE_COUNTS.with(Cell::get)
+}
+
+/// Makes every cached Measure / Arrange result stale without walking any tree. A backend calls this
+/// when an input shared by every element changes outside the element property system (for
+/// example a font or text-metrics change). Text-backend registration already does this
+/// implicitly through `text_backend_generation`.
+#[doc(hidden)]
+pub fn invalidate_all_layout_caches() {
+    LAYOUT_GENERATION_BUMP.with(|bump| bump.set(bump.get().wrapping_add(1)));
+}
+
+/// Whether reuse is active. `ELWINDUI_LAYOUT_CACHE=off` (also `0` / `false`) restores the
+/// pre-#288 full pass for regression bisecting.
+pub(crate) fn layout_cache_enabled() -> bool {
+    LAYOUT_CACHE_ENABLED.with(|enabled| {
+        if let Some(value) = enabled.get() {
+            return value;
+        }
+        let value = !matches!(
+            std::env::var("ELWINDUI_LAYOUT_CACHE").as_deref(),
+            Ok("off" | "0" | "false")
+        );
+        enabled.set(Some(value));
+        value
+    })
+}
+
+/// `ELWINDUI_LAYOUT_CACHE=verify`: after every incremental `layout_root`, re-run a full pass with
+/// reuse disabled and panic if any element's geometry differs. A diagnostic for auditing missing
+/// invalidations (#288); never enabled by default.
+pub(crate) fn layout_cache_verify() -> bool {
+    LAYOUT_CACHE_VERIFY.with(|verify| {
+        if let Some(value) = verify.get() {
+            return value;
+        }
+        let value = matches!(
+            std::env::var("ELWINDUI_LAYOUT_CACHE").as_deref(),
+            Ok("verify")
+        );
+        verify.set(Some(value));
+        value
+    }) && layout_cache_enabled()
+}
+
+type GeometrySnapshot = Vec<(
+    u64,
+    &'static str,
+    Option<Size>,
+    Option<f32>,
+    Option<f32>,
+    Option<Point>,
+)>;
+
+fn snapshot_geometry(root: &Rc<dyn UIElementExt>) -> GeometrySnapshot {
+    fn walk(element: &Rc<dyn UIElementExt>, out: &mut GeometrySnapshot) {
+        out.push((
+            element.render_group_id(),
+            element.type_name(),
+            element.measured_size(),
+            element.arranged_width(),
+            element.arranged_height(),
+            element.arranged_offset(),
+        ));
+        for child in element.as_ui_element().visual_collection.to_vec() {
+            walk(&child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
+}
+
+/// Implements `ELWINDUI_LAYOUT_CACHE=verify` for one `layout_root` that has just run `pass`.
+pub(crate) fn verify_against_full_pass(root: &Rc<dyn UIElementExt>, pass: impl Fn()) {
+    let incremental = snapshot_geometry(root);
+    LAYOUT_CACHE_ENABLED.with(|enabled| enabled.set(Some(false)));
+    pass();
+    LAYOUT_CACHE_ENABLED.with(|enabled| enabled.set(Some(true)));
+    let full = snapshot_geometry(root);
+    if incremental != full {
+        let mismatches: Vec<String> = incremental
+            .iter()
+            .zip(full.iter())
+            .filter(|(left, right)| left != right)
+            .take(8)
+            .map(|(left, right)| {
+                format!(
+                    "incremental {left:?}
+       full {right:?}"
+                )
+            })
+            .collect();
+        panic!(
+            "ELWINDUI_LAYOUT_CACHE=verify: incremental layout differs from a full pass              ({} vs {} elements)
+{}",
+            incremental.len(),
+            full.len(),
+            mismatches.join("
+")
+        );
+    }
+}
+
+/// Test-only override of the `ELWINDUI_LAYOUT_CACHE` switch for the current thread.
+#[cfg(test)]
+pub(crate) fn set_layout_cache_enabled_for_test(enabled: bool) {
+    LAYOUT_CACHE_ENABLED.with(|cell| cell.set(Some(enabled)));
+}
+
+/// Test-only override of `ELWINDUI_LAYOUT_CACHE=verify` for the current thread; tests that count
+/// override calls disable the extra verification pass.
+#[cfg(test)]
+pub(crate) fn set_layout_cache_verify_for_test(verify: bool) {
+    LAYOUT_CACHE_VERIFY.with(|cell| cell.set(Some(verify)));
+}
+
+fn current_generation() -> (u64, u64) {
+    (
+        crate::graphics::text_backend_generation(),
+        LAYOUT_GENERATION_BUMP.with(Cell::get),
+    )
+}
+
+/// Starts a new layout pass: advances the pass counter and resets the override counters.
+pub(crate) fn begin_layout_pass() {
+    LAYOUT_PASS.with(|pass| pass.set(pass.get().wrapping_add(1)));
+    OVERRIDE_COUNTS.with(|counts| counts.set(LayoutOverrideCounts::default()));
+}
+
+pub(crate) fn count_measure_override() {
+    OVERRIDE_COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.measure += 1;
+        counts.set(value);
+    });
+}
+
+pub(crate) fn count_arrange_override() {
+    OVERRIDE_COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.arrange += 1;
+        counts.set(value);
+    });
+}
+
+/// Per-element layout validity. See the module documentation.
+#[derive(Default)]
+pub(crate) struct LayoutCacheState {
+    measure_valid: Cell<bool>,
+    arrange_valid: Cell<bool>,
+    measure_dirty_path: Cell<bool>,
+    arrange_dirty_path: Cell<bool>,
+    /// The available size of this element's latest Measure call.
+    last_available: Cell<Option<Size>>,
+    /// The desired size produced by the latest Measure call. Unlike `measured_size`, an
+    /// invalidation does not clear it, so a parent can compare a re-measure against it.
+    last_desired: Cell<Option<Size>>,
+    /// The final rect of the latest full Arrange.
+    last_final_rect: Cell<Option<Rect>>,
+    last_measure_pass: Cell<u64>,
+    /// Whether this element was measured with more than one distinct available size in
+    /// `last_measure_pass`.
+    probed: Cell<bool>,
+    generation: Cell<(u64, u64)>,
+}
+
+impl std::fmt::Debug for LayoutCacheState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LayoutCacheState")
+            .field("measure_valid", &self.measure_valid.get())
+            .field("arrange_valid", &self.arrange_valid.get())
+            .field("measure_dirty_path", &self.measure_dirty_path.get())
+            .field("arrange_dirty_path", &self.arrange_dirty_path.get())
+            .finish()
+    }
+}
+
+/// What `measure` may do for a given call.
+pub(crate) enum MeasureReuse {
+    /// The cached result is valid and nothing below is dirty.
+    Clean,
+    /// The cached result is valid but some descendant is dirty.
+    DirtyPath,
+    /// `measure_override` must run.
+    Full,
+}
+
+impl LayoutCacheState {
+    fn is_current(&self) -> bool {
+        self.generation.get() == current_generation()
+    }
+
+    /// Records a Measure call's input for probe detection. Must run for every call, cached or not.
+    pub(crate) fn note_measure_call(&self, available: Size) {
+        if REPEAT_MEASURE.with(|repeat| repeat.replace(false)) {
+            return;
+        }
+        let pass = LAYOUT_PASS.with(Cell::get);
+        if self.last_measure_pass.get() == pass {
+            if self.last_available.get() != Some(available) {
+                self.probed.set(true);
+            }
+        } else {
+            self.last_measure_pass.set(pass);
+            self.probed.set(false);
+        }
+    }
+
+    pub(crate) fn measure_reuse(&self, available: Size, measured: Option<Size>) -> MeasureReuse {
+        if !layout_cache_enabled()
+            || !self.measure_valid.get()
+            || measured.is_none()
+            || self.last_available.get() != Some(available)
+            || !self.is_current()
+        {
+            MeasureReuse::Full
+        } else if self.measure_dirty_path.get() {
+            MeasureReuse::DirtyPath
+        } else {
+            MeasureReuse::Clean
+        }
+    }
+
+    /// Called at the start of a full Measure. Validity is set *before* the override runs so an
+    /// invalidation raised from inside it leaves the element invalid for the next pass.
+    pub(crate) fn begin_full_measure(&self) {
+        self.measure_valid.set(true);
+        self.measure_dirty_path.set(false);
+        // A re-measured element must be re-arranged even if its final rect is unchanged.
+        self.arrange_valid.set(false);
+    }
+
+    pub(crate) fn finish_measure(&self, available: Size, desired: Size) {
+        self.last_available.set(Some(available));
+        self.last_desired.set(Some(desired));
+        self.generation.set(current_generation());
+    }
+
+    pub(crate) fn clear_measure_dirty_path(&self) {
+        self.measure_dirty_path.set(false);
+    }
+
+    pub(crate) fn arrange_reusable(&self, final_rect: Rect, arranged: bool) -> Option<bool> {
+        if !layout_cache_enabled()
+            || !self.arrange_valid.get()
+            || !arranged
+            || self.last_final_rect.get() != Some(final_rect)
+            || !self.is_current()
+        {
+            return None;
+        }
+        Some(self.arrange_dirty_path.get())
+    }
+
+    pub(crate) fn begin_full_arrange(&self, final_rect: Rect) {
+        self.arrange_valid.set(true);
+        self.arrange_dirty_path.set(false);
+        self.last_final_rect.set(Some(final_rect));
+    }
+
+    pub(crate) fn clear_arrange_dirty_path(&self) {
+        self.arrange_dirty_path.set(false);
+    }
+
+    /// A non-participating Arrange leaves no reusable arrangement behind.
+    pub(crate) fn forget_arrangement(&self) {
+        self.arrange_valid.set(false);
+        self.last_final_rect.set(None);
+    }
+
+    fn needs_measure(&self) -> bool {
+        !self.measure_valid.get() || self.measure_dirty_path.get() || !self.is_current()
+    }
+
+    fn needs_arrange(&self) -> bool {
+        !self.arrange_valid.get() || self.arrange_dirty_path.get() || !self.is_current()
+    }
+}
+
+/// `invalidate_measure`'s cache half: this element must re-measure and re-arrange, and every Visual
+/// ancestor lies on both dirty paths.
+pub(crate) fn mark_measure_invalid(base: &UIElement) {
+    base.layout_cache.measure_valid.set(false);
+    base.layout_cache.arrange_valid.set(false);
+    mark_ancestor_paths(base, true);
+}
+
+/// Applies the cache half of an invalidation of `kind` without touching observable geometry, for
+/// producers that change a layout input outside `invalidate_*` (for example an animation frame
+/// that writes a presentation value and then calls `request_relayout`).
+pub(crate) fn mark_invalid_for_kind(base: &UIElement, kind: InvalidationKind) {
+    match kind {
+        InvalidationKind::Measure => mark_measure_invalid(base),
+        InvalidationKind::Arrange => mark_arrange_invalid(base),
+        InvalidationKind::Render => {}
+    }
+}
+
+/// `invalidate_arrange`'s cache half: this element must re-arrange, and every Visual ancestor lies
+/// on the arrange dirty path.
+pub(crate) fn mark_arrange_invalid(base: &UIElement) {
+    base.layout_cache.arrange_valid.set(false);
+    mark_ancestor_paths(base, false);
+}
+
+/// Invalidates the cached results of `root` and its whole Visual subtree (inputs inherited from
+/// an ancestor, or a new Visual parent), and puts every ancestor on both dirty paths. Leaves the
+/// observable `measured_size` / `arranged_*` geometry untouched and requests no relayout; callers
+/// pair it with the `invalidate_*` call that schedules the pass.
+pub(crate) fn mark_subtree_stale(root: &UIElement) {
+    fn walk(base: &UIElement) {
+        base.layout_cache.measure_valid.set(false);
+        base.layout_cache.arrange_valid.set(false);
+        for child in base.visual_collection.to_vec() {
+            walk(child.as_ui_element());
+        }
+    }
+    walk(root);
+    mark_ancestor_paths(root, true);
+}
+
+/// Walks every Visual ancestor without an early stop: a flag that is already set says nothing
+/// reliable about its own ancestors when an invalidation arrives during a pass.
+fn mark_ancestor_paths(base: &UIElement, measure: bool) {
+    let mut current = base.visual_parent.borrow().as_ref().and_then(Weak::upgrade);
+    while let Some(element) = current {
+        let cache = &element.as_ui_element().layout_cache;
+        if measure {
+            cache.measure_dirty_path.set(true);
+        }
+        cache.arrange_dirty_path.set(true);
+        current = element.visual_parent();
+    }
+}
+
+/// The dirty-path Measure shortcut for a valid element: re-measures only dirty children, each with
+/// its own last available size. Returns `false` when the element must instead run its full
+/// `measure_override`: a dirty child was never measured, was probed with several sizes (the
+/// parent's earlier decisions may depend on a probe result that this re-measure cannot reproduce),
+/// or now reports a different desired size.
+pub(crate) fn remeasure_dirty_children(base: &UIElement) -> bool {
+    for child in base.visual_collection.to_vec() {
+        let cache = &child.as_ui_element().layout_cache;
+        if !cache.needs_measure() && child.measured_size().is_some() {
+            continue;
+        }
+        let (Some(available), Some(previous)) =
+            (cache.last_available.get(), cache.last_desired.get())
+        else {
+            return false;
+        };
+        if cache.probed.get() {
+            return false;
+        }
+        REPEAT_MEASURE.with(|repeat| repeat.set(true));
+        child.measure(available);
+        REPEAT_MEASURE.with(|repeat| repeat.set(false));
+        if child.measured_size() != Some(previous) {
+            return false;
+        }
+    }
+    // A path flag with no dirty child is stale: a descendant was invalidated during the previous
+    // pass and then measured later in that same pass. Every Visual-parent edge is created by the
+    // Visual collection (`UIElementVisualCollection::add`/`insert`), so no dirty descendant can
+    // hide outside it.
+    true
+}
+
+/// The dirty-path Arrange shortcut for a valid element: re-arranges only dirty children with their
+/// own last final rect. Returns `false` when a dirty child was never arranged.
+pub(crate) fn rearrange_dirty_children(base: &UIElement) -> bool {
+    for child in base.visual_collection.to_vec() {
+        let cache = &child.as_ui_element().layout_cache;
+        if !cache.needs_arrange() && child.arranged_offset().is_some() {
+            continue;
+        }
+        if !child.participates_in_layout() {
+            // Becoming non-participating is a measure change, so the parent's measure would have
+            // escalated; re-running the child's own early-return path is still correct.
+            child.arrange(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            });
+            continue;
+        }
+        let Some(final_rect) = cache.last_final_rect.get() else {
+            return false;
+        };
+        child.arrange(final_rect);
+    }
+    // See `remeasure_dirty_children` on stale path flags.
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::testsupport::{MeasureProbe, size};
+
+    fn probe(width: f32, height: f32) -> Rc<MeasureProbe> {
+        MeasureProbe::new(size(width, height))
+    }
+
+    fn calls(probe: &MeasureProbe) -> usize {
+        probe.calls.borrow().len()
+    }
+
+    fn vertical(children: &[Rc<MeasureProbe>]) -> Rc<VerticalLayout> {
+        let layout = VerticalLayout::new();
+        for child in children {
+            layout.children().add(child.clone());
+        }
+        layout
+    }
+
+    fn layout(root: &Rc<dyn UIElementExt>, available: Size) -> LayoutOverrideCounts {
+        // These tests count override calls, which the verification pass would double.
+        set_layout_cache_verify_for_test(false);
+        crate::ui::layout_root(root, available);
+        layout_override_counts()
+    }
+
+    fn geometry(
+        element: &dyn UIElementExt,
+    ) -> (Option<Size>, Option<f32>, Option<f32>, Option<Point>) {
+        (
+            element.measured_size(),
+            element.arranged_width(),
+            element.arranged_height(),
+            element.arranged_offset(),
+        )
+    }
+
+    /// Builds the same three-probe tree, applies `mutate`, and lays it out with reuse on (after a
+    /// warm pass) and with a fresh tree and reuse off, returning both probes' geometries.
+    fn assert_matches_full_pass(mutate: impl Fn(&[Rc<MeasureProbe>])) {
+        let build = || {
+            let probes = vec![probe(10.0, 10.0), probe(20.0, 20.0), probe(30.0, 30.0)];
+            let root: Rc<dyn UIElementExt> = vertical(&probes);
+            (root, probes)
+        };
+        let available = size(200.0, 200.0);
+        let (incremental_root, incremental) = build();
+        layout(&incremental_root, available);
+        mutate(&incremental);
+        layout(&incremental_root, available);
+
+        let (full_root, full) = build();
+        mutate(&full);
+        set_layout_cache_enabled_for_test(false);
+        layout(&full_root, available);
+        set_layout_cache_enabled_for_test(true);
+
+        assert_eq!(
+            geometry(incremental_root.as_ref()),
+            geometry(full_root.as_ref())
+        );
+        for (left, right) in incremental.iter().zip(&full) {
+            assert_eq!(geometry(left.as_ref()), geometry(right.as_ref()));
+        }
+    }
+
+    #[test]
+    fn a_clean_tree_runs_no_overrides_on_the_next_pass() {
+        let probes = [probe(10.0, 10.0), probe(20.0, 20.0)];
+        let root: Rc<dyn UIElementExt> = vertical(&probes);
+        let first = layout(&root, size(100.0, 100.0));
+        assert_eq!(first.measure, 3);
+        assert_eq!(first.arrange, 3);
+        assert_eq!(
+            layout(&root, size(100.0, 100.0)),
+            LayoutOverrideCounts::default()
+        );
+        assert_eq!(calls(&probes[0]), 1);
+    }
+
+    #[test]
+    fn an_invalidated_leaf_with_an_unchanged_desired_size_reruns_only_itself() {
+        let probes = [probe(10.0, 10.0), probe(20.0, 20.0), probe(30.0, 30.0)];
+        let root: Rc<dyn UIElementExt> = vertical(&probes);
+        layout(&root, size(100.0, 100.0));
+        let before = geometry(probes[1].as_ref());
+
+        probes[1].invalidate_measure();
+        let counts = layout(&root, size(100.0, 100.0));
+        assert_eq!(
+            counts,
+            LayoutOverrideCounts {
+                measure: 1,
+                arrange: 1
+            }
+        );
+        assert_eq!(calls(&probes[0]), 1);
+        assert_eq!(calls(&probes[1]), 2);
+        assert_eq!(calls(&probes[2]), 1);
+        assert_eq!(geometry(probes[1].as_ref()), before);
+    }
+
+    #[test]
+    fn a_changed_desired_size_escalates_to_the_parent_override() {
+        let probes = [probe(10.0, 10.0), probe(20.0, 20.0), probe(30.0, 30.0)];
+        let layout_node = vertical(&probes);
+        let root: Rc<dyn UIElementExt> = layout_node.clone();
+        layout(&root, size(100.0, 100.0));
+
+        probes[0].set_height(15.0);
+        let counts = layout(&root, size(100.0, 100.0));
+        assert_eq!(counts.measure, 2, "the probe and its parent");
+        assert_eq!(calls(&probes[1]), 1, "clean siblings keep their measure");
+        assert_eq!(probes[1].arranged_offset(), Some(Point { x: 0.0, y: 15.0 }));
+        assert_eq!(layout_node.measured_size(), Some(size(30.0, 65.0)));
+    }
+
+    #[test]
+    fn a_changed_available_size_recomputes() {
+        let probes = [probe(10.0, 10.0)];
+        let root: Rc<dyn UIElementExt> = vertical(&probes);
+        layout(&root, size(100.0, 100.0));
+        let counts = layout(&root, size(120.0, 100.0));
+        assert_eq!(counts.measure, 2);
+        assert_eq!(probes[0].last_available().width, 120.0);
+    }
+
+    #[test]
+    fn arrange_invalidation_skips_measure_and_rearranges_only_the_dirty_path() {
+        let probes = [probe(10.0, 10.0), probe(20.0, 20.0)];
+        let root: Rc<dyn UIElementExt> = vertical(&probes);
+        layout(&root, size(100.0, 100.0));
+
+        probes[1].set_horizontal_alignment(HorizontalAlignment::Right);
+        let counts = layout(&root, size(100.0, 100.0));
+        assert_eq!(
+            counts,
+            LayoutOverrideCounts {
+                measure: 0,
+                arrange: 1
+            }
+        );
+        assert_eq!(
+            probes[1].arranged_offset(),
+            Some(Point { x: 80.0, y: 10.0 })
+        );
+    }
+
+    #[test]
+    fn a_child_probed_with_several_sizes_escalates_its_parent() {
+        let grid = Grid::new();
+        grid.set_columns(vec![GridLength::Auto, GridLength::Star(1.0)]);
+        let auto = probe(10.0, 10.0);
+        let star = probe(10.0, 10.0);
+        auto.set_attached_if_changed("Grid", "column", 0i32);
+        star.set_attached_if_changed("Grid", "column", 1i32);
+        grid.children().add(auto.clone());
+        grid.children().add(star.clone());
+        let root: Rc<dyn UIElementExt> = grid.clone();
+        layout(&root, size(100.0, 100.0));
+        assert!(
+            star.calls.borrow().len() > 1,
+            "the Star child is probed, then measured at its column width"
+        );
+
+        star.invalidate_measure();
+        let counts = layout(&root, size(100.0, 100.0));
+        assert!(
+            counts.measure >= 2,
+            "the Grid override must re-run: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn reparenting_remeasures_the_moved_subtree() {
+        let moved = probe(10.0, 10.0);
+        let first = vertical(std::slice::from_ref(&moved));
+        let second = vertical(&[]);
+        let root_node = vertical(&[]);
+        root_node.children().add(first.clone());
+        root_node.children().add(second.clone());
+        let root: Rc<dyn UIElementExt> = root_node;
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&moved), 1);
+
+        let moved_node: Rc<dyn UIElementExt> = moved.clone();
+        assert!(first.children().remove(&moved_node));
+        second.children().add(moved.clone());
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&moved), 2);
+    }
+
+    #[test]
+    fn an_inherited_text_style_change_remeasures_descendants() {
+        let leaf = probe(10.0, 10.0);
+        let control = Control::new();
+        control.set_visual_root(vertical(std::slice::from_ref(&leaf)));
+        let root: Rc<dyn UIElementExt> = control.clone();
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&leaf), 1);
+
+        control.set_font_size(20.0);
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&leaf), 2);
+    }
+
+    #[test]
+    fn a_global_generation_bump_makes_every_result_stale() {
+        let probes = [probe(10.0, 10.0), probe(20.0, 20.0)];
+        let root: Rc<dyn UIElementExt> = vertical(&probes);
+        let first = layout(&root, size(100.0, 100.0));
+        invalidate_all_layout_caches();
+        assert_eq!(layout(&root, size(100.0, 100.0)), first);
+    }
+
+    #[test]
+    fn disabling_reuse_restores_the_full_pass() {
+        let probes = [probe(10.0, 10.0), probe(20.0, 20.0)];
+        let root: Rc<dyn UIElementExt> = vertical(&probes);
+        let first = layout(&root, size(100.0, 100.0));
+        set_layout_cache_enabled_for_test(false);
+        let second = layout(&root, size(100.0, 100.0));
+        set_layout_cache_enabled_for_test(true);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn reentrant_invalidation_during_measure_leaves_the_element_invalid() {
+        let leaf = probe(10.0, 10.0);
+        let root: Rc<dyn UIElementExt> = vertical(std::slice::from_ref(&leaf));
+        // Simulate an invalidation raised from inside the leaf's own Measure: validity is set
+        // before the override runs, so clearing it mid-measure must survive the measure's end.
+        leaf.as_ui_element().layout_cache.begin_full_measure();
+        mark_measure_invalid(leaf.as_ui_element());
+        leaf.as_ui_element()
+            .layout_cache
+            .finish_measure(size(100.0, 100.0), size(10.0, 10.0));
+        assert!(leaf.as_ui_element().layout_cache.needs_measure());
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&leaf), 1);
+    }
+
+    #[test]
+    fn collapsing_and_restoring_a_child_matches_a_full_pass() {
+        assert_matches_full_pass(|probes| probes[1].set_visibility(Visibility::Collapsed));
+        assert_matches_full_pass(|probes| {
+            probes[1].set_visibility(Visibility::Collapsed);
+            probes[1].set_visibility(Visibility::Visible);
+        });
+    }
+
+    #[test]
+    fn size_and_alignment_changes_match_a_full_pass() {
+        assert_matches_full_pass(|probes| probes[2].set_width(5.0));
+        assert_matches_full_pass(|probes| probes[0].set_margin(3.0));
+        assert_matches_full_pass(|probes| {
+            probes[1].set_vertical_alignment(VerticalAlignment::Bottom);
+        });
+    }
+}

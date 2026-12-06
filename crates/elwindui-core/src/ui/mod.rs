@@ -75,6 +75,7 @@ mod controls;
 
 mod collections;
 mod engine;
+mod layout_cache;
 pub mod native;
 pub mod popup;
 mod text_style;
@@ -94,6 +95,10 @@ pub use collections::*;
 pub use controls::*;
 pub use element::*;
 pub use engine::*;
+pub(crate) use layout_cache::LayoutCacheState;
+pub use layout_cache::{
+    LayoutOverrideCounts, invalidate_all_layout_caches, layout_override_counts,
+};
 pub use popup::*;
 pub use text_style::*;
 pub use view_factory::*;

@@ -717,19 +717,28 @@ mod tests {
     }
 
     #[test]
-    fn reentrant_invalidation_during_measure_leaves_the_element_invalid() {
+    fn reentrant_invalidation_follows_winui_measuring_self_rules() {
         let leaf = probe(10.0, 10.0);
         let root: Rc<dyn UIElementExt> = vertical(std::slice::from_ref(&leaf));
-        // Simulate an invalidation raised from inside the leaf's own Measure: validity is set
-        // before the override runs, so clearing it mid-measure must survive the measure's end.
-        leaf.as_ui_element().layout_cache.begin_full_measure();
-        mark_measure_invalid(leaf.as_ui_element());
-        leaf.as_ui_element()
-            .layout_cache
-            .finish_measure(size(100.0, 100.0), size(10.0, 10.0));
-        assert!(leaf.as_ui_element().layout_cache.needs_measure());
         layout(&root, size(100.0, 100.0));
-        assert_eq!(calls(&leaf), 1);
+        let cache = &leaf.as_ui_element().layout_cache;
+
+        // While the element measures itself, its own invalidation is ignored (WinUI
+        // `GetIsMeasuringSelf`): the Measure in progress is current.
+        cache.begin_full_measure();
+        cache.set_measuring_self(true);
+        mark_measure_invalid(leaf.as_ui_element());
+        cache.set_measuring_self(false);
+        cache.finish_measure(size(100.0, f32::INFINITY), size(10.0, 10.0));
+        assert!(!cache.needs_measure());
+
+        // Outside its own Measure (for example during Arrange), the invalidation stands, puts
+        // the ancestors on the dirty path, and the next pass re-measures the element.
+        mark_measure_invalid(leaf.as_ui_element());
+        assert!(cache.needs_measure());
+        assert!(root.as_ui_element().layout_cache.needs_layout());
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&leaf), 2);
     }
 
     #[test]

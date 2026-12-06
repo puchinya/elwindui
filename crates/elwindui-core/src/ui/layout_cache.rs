@@ -658,6 +658,21 @@ mod tests {
     }
 
     #[test]
+    fn an_environment_change_remeasures_the_subtree() {
+        let leaf = probe(10.0, 10.0);
+        let container = vertical(std::slice::from_ref(&leaf));
+        let root_node = vertical(&[]);
+        root_node.children().add(container.clone());
+        let root: Rc<dyn UIElementExt> = root_node;
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&leaf), 1);
+
+        container.set_environment_context(crate::environment::EnvironmentContext::root().derive());
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(calls(&leaf), 2);
+    }
+
+    #[test]
     fn a_global_generation_bump_makes_every_result_stale() {
         let probes = [probe(10.0, 10.0), probe(20.0, 20.0)];
         let root: Rc<dyn UIElementExt> = vertical(&probes);

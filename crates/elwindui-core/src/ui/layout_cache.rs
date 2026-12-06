@@ -280,10 +280,6 @@ impl LayoutCacheState {
         self.generation.set(current_generation());
     }
 
-    pub(crate) fn clear_measure_dirty_path(&self) {
-        self.measure_dirty_path.set(false);
-    }
-
     pub(crate) fn arrange_reusable(&self, final_rect: Rect, arranged: bool) -> Option<bool> {
         if !layout_cache_enabled()
             || !self.arrange_valid.get()
@@ -300,10 +296,6 @@ impl LayoutCacheState {
         self.arrange_valid.set(true);
         self.arrange_dirty_path.set(false);
         self.last_final_rect.set(Some(final_rect));
-    }
-
-    pub(crate) fn clear_arrange_dirty_path(&self) {
-        self.arrange_dirty_path.set(false);
     }
 
     /// A non-participating Arrange leaves no reusable arrangement behind.
@@ -324,12 +316,15 @@ impl LayoutCacheState {
 /// The constraint `arrange` must measure with first, or `None` when Measure is not pending. Measure
 /// is pending when the element has no measurement, its measurement is invalid, or a descendant is
 /// on its measure dirty path. As in WinUI `ArrangeInternal`, the previous constraint is reused and
-/// `final_size` is the fallback for a never-measured element. With reuse disabled only a missing
-/// measurement counts, matching the full pass.
+/// `final_size` is the fallback for a never-measured element. With reuse disabled the pre-#288
+/// full pass is restored exactly: only a missing measurement counts, and it is measured with
+/// `final_size`.
 pub(crate) fn pending_measure_constraint(base: &UIElement, final_size: Size) -> Option<Size> {
+    if !layout_cache_enabled() {
+        return base.measured_size.get().is_none().then_some(final_size);
+    }
     let cache = &base.layout_cache;
-    let pending =
-        base.measured_size.get().is_none() || (layout_cache_enabled() && cache.needs_measure());
+    let pending = base.measured_size.get().is_none() || cache.needs_measure();
     pending.then(|| cache.last_available.get().unwrap_or(final_size))
 }
 
@@ -417,11 +412,49 @@ fn mark_ancestor_paths(base: &UIElement, measure: bool) {
 }
 
 /// The dirty-path Measure shortcut for a valid element (WinUI `CUIElement::Measure` on the measure
-/// dirty path): re-measures only dirty children, each with its own previous constraint. Returns
-/// `false` when the element must instead run its full `measure_override`, which in WinUI is the
-/// `OnChildDesiredSizeChanged` → `InvalidateMeasure` path: a dirty child was never measured or now
-/// reports a different desired size.
-pub(crate) fn remeasure_dirty_children(base: &UIElement) -> bool {
+/// dirty path). Returns `false` when the element must instead run its full `measure_override`.
+///
+/// As in WinUI, the path flag is cleared *before* the children are walked, and the walk repeats
+/// while an invalidation raised during it (for example a child's override invalidating an earlier
+/// sibling) has set the flag again. Clearing it afterwards would discard that invalidation. If the
+/// element itself became measure-invalid during the walk, its full Measure runs instead. After
+/// `MAX_LAYOUT_ITERATIONS` walks the flag is left set, so `layout_root` runs another pass.
+pub(crate) fn remeasure_dirty_path(base: &UIElement) -> bool {
+    let cache = &base.layout_cache;
+    for _ in 0..MAX_LAYOUT_ITERATIONS {
+        cache.measure_dirty_path.set(false);
+        if !remeasure_dirty_children(base) || !cache.measure_valid.get() {
+            return false;
+        }
+        if !cache.measure_dirty_path.get() {
+            return true;
+        }
+    }
+    true
+}
+
+/// The Arrange counterpart of [`remeasure_dirty_path`] (WinUI `CUIElement::Arrange` on the arrange
+/// dirty path): the flag is cleared before the walk and the walk repeats while it is set again.
+/// Returns `false` when the element must run its full Arrange instead.
+pub(crate) fn rearrange_dirty_path(base: &UIElement) -> bool {
+    let cache = &base.layout_cache;
+    for _ in 0..MAX_LAYOUT_ITERATIONS {
+        cache.arrange_dirty_path.set(false);
+        if !rearrange_dirty_children(base) || !cache.arrange_valid.get() {
+            return false;
+        }
+        if !cache.arrange_dirty_path.get() {
+            return true;
+        }
+    }
+    true
+}
+
+/// One walk of [`remeasure_dirty_path`]: re-measures only dirty children, each with its own
+/// previous constraint. Returns `false` when the element must instead run its full
+/// `measure_override`, which in WinUI is the `OnChildDesiredSizeChanged` → `InvalidateMeasure`
+/// path: a dirty child was never measured or now reports a different desired size.
+fn remeasure_dirty_children(base: &UIElement) -> bool {
     for child in base.visual_collection.to_vec() {
         let cache = &child.as_ui_element().layout_cache;
         if !cache.needs_measure() && child.measured_size().is_some() {
@@ -444,9 +477,9 @@ pub(crate) fn remeasure_dirty_children(base: &UIElement) -> bool {
     true
 }
 
-/// The dirty-path Arrange shortcut for a valid element: re-arranges only dirty children with their
-/// own last final rect. Returns `false` when a dirty child was never arranged.
-pub(crate) fn rearrange_dirty_children(base: &UIElement) -> bool {
+/// One walk of [`rearrange_dirty_path`]: re-arranges only dirty children with their own last final
+/// rect. Returns `false` when a dirty child was never arranged.
+fn rearrange_dirty_children(base: &UIElement) -> bool {
     for child in base.visual_collection.to_vec() {
         let cache = &child.as_ui_element().layout_cache;
         if !cache.needs_arrange() && child.arranged_offset().is_some() {
@@ -475,7 +508,7 @@ pub(crate) fn rearrange_dirty_children(base: &UIElement) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::testsupport::{MeasureProbe, size};
+    use crate::ui::testsupport::{HeightDependentProbe, LayoutHookProbe, MeasureProbe, size};
 
     fn probe(width: f32, height: f32) -> Rc<MeasureProbe> {
         MeasureProbe::new(size(width, height))
@@ -757,5 +790,171 @@ mod tests {
         assert_matches_full_pass(|probes| {
             probes[1].set_vertical_alignment(VerticalAlignment::Bottom);
         });
+    }
+
+    /// A Grid with two Fixed(100) columns and one stretching child, laid out with reuse on.
+    fn two_column_grid() -> (Rc<dyn UIElementExt>, Rc<MeasureProbe>) {
+        let grid = Grid::new();
+        grid.set_columns(vec![GridLength::Fixed(100.0), GridLength::Fixed(100.0)]);
+        grid.set_rows(vec![GridLength::Fixed(50.0), GridLength::Fixed(50.0)]);
+        let child = probe(10.0, 10.0);
+        child.set_attached_if_changed("Grid", "column", 0i32);
+        grid.children().add(child.clone());
+        (grid, child)
+    }
+
+    #[test]
+    fn changing_a_grid_cell_rearranges_the_child_like_a_full_pass() {
+        // WinUI `CFrameworkElement::OnPropertyChanged` invalidates the parent Grid's Measure when
+        // Grid.Row / Grid.Column changes; the child's DesiredSize alone is unchanged.
+        let mutations: [&dyn Fn(&MeasureProbe); 3] = [
+            &|child| {
+                child.set_attached_if_changed("Grid", "column", 1i32);
+            },
+            &|child| {
+                child.set_attached_if_changed("Grid", "row", 1i32);
+            },
+            &|child| child.set_attached("Grid", "column", 1i32),
+        ];
+        for mutate in mutations {
+            let (root, child) = two_column_grid();
+            layout(&root, size(200.0, 100.0));
+            assert_eq!(child.arranged_offset(), Some(Point { x: 0.0, y: 0.0 }));
+            mutate(&child);
+            layout(&root, size(200.0, 100.0));
+            let incremental = geometry(&*child);
+
+            let (fresh_root, fresh_child) = two_column_grid();
+            mutate(&fresh_child);
+            set_layout_cache_enabled_for_test(false);
+            layout(&fresh_root, size(200.0, 100.0));
+            set_layout_cache_enabled_for_test(true);
+            assert_eq!(incremental, geometry(&*fresh_child));
+            assert_ne!(child.arranged_offset(), Some(Point { x: 0.0, y: 0.0 }));
+        }
+    }
+
+    #[test]
+    fn an_unchanged_grid_cell_does_not_invalidate_the_parent() {
+        let (root, child) = two_column_grid();
+        layout(&root, size(200.0, 100.0));
+        assert!(!child.set_attached_if_changed("Grid", "column", 0i32));
+        assert!(!root.as_ui_element().layout_cache.needs_layout());
+    }
+
+    #[test]
+    fn an_arrange_invalidation_raised_during_a_dirty_path_walk_is_not_lost() {
+        // The parent walks A, then B. B's arrange invalidates A, which the walk has already
+        // passed; WinUI clears the path flag before walking, so the new flag survives.
+        let a = probe(10.0, 10.0);
+        let b = LayoutHookProbe::new(size(10.0, 10.0));
+        let parent = VerticalLayout::new();
+        parent.children().add(a.clone());
+        parent.children().add(b.clone());
+        let root: Rc<dyn UIElementExt> = parent;
+        layout(&root, size(100.0, 100.0));
+        let a_geometry = geometry(&*a);
+
+        let a_for_hook = a.clone();
+        *b.on_arrange.borrow_mut() = Some(Box::new(move || a_for_hook.invalidate_arrange()));
+        b.invalidate_arrange();
+        layout(&root, size(100.0, 100.0));
+
+        assert_eq!(geometry(&*a), a_geometry);
+        assert!(!root.as_ui_element().layout_cache.needs_layout());
+    }
+
+    #[test]
+    fn a_measure_invalidation_raised_during_a_dirty_path_walk_is_not_lost() {
+        let a = probe(10.0, 10.0);
+        let b = LayoutHookProbe::new(size(10.0, 10.0));
+        let parent = VerticalLayout::new();
+        parent.children().add(a.clone());
+        parent.children().add(b.clone());
+        let root: Rc<dyn UIElementExt> = parent;
+        layout(&root, size(100.0, 100.0));
+        let a_geometry = geometry(&*a);
+
+        let a_for_hook = a.clone();
+        *b.on_measure.borrow_mut() = Some(Box::new(move || a_for_hook.invalidate_measure()));
+        b.invalidate_measure();
+        layout(&root, size(100.0, 100.0));
+
+        assert_eq!(calls(&a), 2, "A is re-measured in the same layout_root");
+        assert_eq!(geometry(&*a), a_geometry);
+        assert!(!root.as_ui_element().layout_cache.needs_layout());
+    }
+
+    /// The cyclic Grid of the #288 review: Auto/Star rows and columns, a group-3 cell (Auto row,
+    /// Star column) and a group-2 cell (Star row, Auto column) whose width depends on whether its
+    /// height is infinite.
+    fn cyclic_grid() -> (Rc<Grid>, Rc<HeightDependentProbe>, Rc<MeasureProbe>) {
+        let grid = Grid::new();
+        grid.set_rows(vec![GridLength::Auto, GridLength::Star(1.0)]);
+        grid.set_columns(vec![GridLength::Auto, GridLength::Star(1.0)]);
+        let group2 = HeightDependentProbe::new(size(40.0, 15.0), size(10.0, 15.0));
+        group2.set_attached_if_changed("Grid", "row", 1i32);
+        let group3 = probe(20.0, 12.0);
+        group3.set_attached_if_changed("Grid", "column", 1i32);
+        grid.children().add(group2.clone());
+        grid.children().add(group3.clone());
+        (grid, group2, group3)
+    }
+
+    #[test]
+    fn a_cyclic_grid_arranges_its_auto_column_from_the_first_measurement() {
+        // WinUI `CGrid::SetFinalSize` sizes the Auto column from the effective min size Measure
+        // left on it: the first, width-contributing measurement (40), not the second (10).
+        for enabled in [true, false] {
+            set_layout_cache_enabled_for_test(enabled);
+            let (grid, group2, group3) = cyclic_grid();
+            let root: Rc<dyn UIElementExt> = grid.clone();
+            layout(&root, size(200.0, 100.0));
+            set_layout_cache_enabled_for_test(true);
+            assert_eq!(grid.resolved_column_sizes(), vec![40.0, 160.0]);
+            assert_eq!(group2.arranged_width(), Some(40.0));
+            assert_eq!(group3.arranged_offset().map(|offset| offset.x), Some(40.0));
+            assert_eq!(grid.measured_size().map(|size| size.width), Some(60.0));
+        }
+    }
+
+    #[test]
+    fn a_cyclic_grid_cell_is_remeasured_with_its_last_constraint_like_winui() {
+        // WinUI `CUIElement::Measure` re-measures a dirty child at its PreviousConstraint, which
+        // for a group-2 cell is the finite-height second measurement, and `CGrid::MeasureOverride`
+        // ignores that measurement's width. A change to only the infinite-height width therefore
+        // does not reach the Grid until something else re-runs its Measure, in WinUI as here.
+        let (grid, group2, _) = cyclic_grid();
+        let root: Rc<dyn UIElementExt> = grid.clone();
+        layout(&root, size(200.0, 100.0));
+        group2.at_infinite_height.set(size(80.0, 15.0));
+        group2.invalidate_measure();
+        let counts = layout(&root, size(200.0, 100.0));
+        assert_eq!(counts.measure, 1, "only the cell: {counts:?}");
+        assert_eq!(grid.resolved_column_sizes(), vec![40.0, 160.0]);
+
+        // A Measure of the Grid itself picks the new width up.
+        grid.invalidate_measure();
+        layout(&root, size(200.0, 100.0));
+        assert_eq!(grid.resolved_column_sizes(), vec![80.0, 120.0]);
+        assert_eq!(grid.measured_size().map(|size| size.width), Some(100.0));
+    }
+
+    #[test]
+    fn with_reuse_off_a_pending_measure_in_arrange_uses_the_final_size() {
+        // The pre-#288 full pass measured an element whose measurement was missing with its
+        // final size, not with its previous constraint.
+        let leaf = probe(10.0, 10.0);
+        set_layout_cache_enabled_for_test(false);
+        leaf.measure(size(50.0, 50.0));
+        leaf.invalidate_measure();
+        leaf.arrange(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 80.0,
+            height: 60.0,
+        });
+        set_layout_cache_enabled_for_test(true);
+        assert_eq!(leaf.last_available(), size(80.0, 60.0));
     }
 }

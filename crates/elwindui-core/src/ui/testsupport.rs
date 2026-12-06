@@ -453,6 +453,71 @@ impl MeasureProbe {
     }
 }
 
+/// Runs a test-supplied callback once from inside its own `measure_override` or
+/// `arrange_override`, so tests can raise an invalidation in the middle of a real layout pass
+/// (#288 dirty-path reentrancy).
+#[elwindui_macros::class(inherits = crate::ui::NativeControl)]
+pub(crate) struct LayoutHookProbe {
+    reported: Size,
+    pub(crate) on_measure: RefCell<Option<Box<dyn Fn()>>>,
+    pub(crate) on_arrange: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+#[elwindui_macros::class]
+impl LayoutHookProbe {
+    #[overrides]
+    fn measure_override(&self, _available: Size) -> Size {
+        let hook = self.on_measure.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.reported
+    }
+    #[overrides]
+    fn arrange_override(&self, final_size: Size) -> Size {
+        let hook = self.on_arrange.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        final_size
+    }
+    fn construct(reported: Size) -> Self {
+        Self {
+            base: NativeControl::construct(None),
+            reported,
+            on_measure: RefCell::new(None),
+            on_arrange: RefCell::new(None),
+        }
+    }
+}
+
+/// Reports one desired size when measured with an infinite height and another otherwise, like a
+/// cell of Grid's cyclic group 2, which is measured first with infinite height and then again.
+#[elwindui_macros::class(inherits = crate::ui::NativeControl)]
+pub(crate) struct HeightDependentProbe {
+    pub(crate) at_infinite_height: Cell<Size>,
+    pub(crate) at_finite_height: Cell<Size>,
+}
+
+#[elwindui_macros::class]
+impl HeightDependentProbe {
+    #[overrides]
+    fn measure_override(&self, available: Size) -> Size {
+        if available.height.is_infinite() {
+            self.at_infinite_height.get()
+        } else {
+            self.at_finite_height.get()
+        }
+    }
+    fn construct(at_infinite_height: Size, at_finite_height: Size) -> Self {
+        Self {
+            base: NativeControl::construct(None),
+            at_infinite_height: Cell::new(at_infinite_height),
+            at_finite_height: Cell::new(at_finite_height),
+        }
+    }
+}
+
 /// A wrapping-text stand-in: its desired height grows with the number of `line_height` lines a
 /// `natural_width` run needs at the available width, so tests can observe whether a Grid measured
 /// it at its resolved column width or unconstrained.

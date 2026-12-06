@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::layout::{
-    GridTrackConstraint, grid_arrange_track_sizes, grid_arrange_with_constraints, grid_measure,
+    GridTrackConstraint, grid_arrange_track_sizes, grid_arrange_track_sizes_from_measure,
+    grid_cell_rects, grid_measure,
 };
 
 /// WPF/WinUI3-style row/column layout (`elwindui::ui::Grid`, docs/specs/dsl_spec.md §3). Each child's
@@ -50,6 +51,10 @@ pub struct Grid {
     pub column_constraints: RefCell<Vec<GridTrackConstraint>>,
     resolved_row_sizes: RefCell<Vec<f32>>,
     resolved_column_sizes: RefCell<Vec<f32>>,
+    /// Each track's effective min size from the latest Measure (WinUI `CDefinitionBase`'s
+    /// `EffectiveMinSize`), consumed by Arrange.
+    measured_row_min_sizes: RefCell<Vec<f32>>,
+    measured_column_min_sizes: RefCell<Vec<f32>>,
 }
 
 #[elwindui_macros::class]
@@ -90,19 +95,18 @@ impl Grid {
             },
         );
 
-        Size {
+        let desired = Size {
             width: result.desired.width + grid_spacing_total(columns.len().max(1), column_spacing),
             height: result.desired.height + grid_spacing_total(rows.len().max(1), row_spacing),
-        }
+        };
+        *self.measured_row_min_sizes.borrow_mut() = result.row_min_sizes;
+        *self.measured_column_min_sizes.borrow_mut() = result.column_min_sizes;
+        desired
     }
     #[overrides]
     fn arrange_override(&self, final_size: Size) -> Size {
         let children = self.children().to_vec();
         let cells: Vec<GridCell> = children.iter().map(grid_cell_of).collect();
-        let child_sizes: Vec<Size> = children
-            .iter()
-            .map(|c| c.measured_size().unwrap_or_default())
-            .collect();
         let rows = self.rows.borrow();
         let columns = self.columns.borrow();
         let row_constraints = self.row_constraints.borrow();
@@ -116,24 +120,40 @@ impl Grid {
             row_spacing,
             column_spacing,
         );
-        let (row_sizes, col_sizes) = grid_arrange_track_sizes(
-            track_area,
-            &rows,
-            &columns,
-            &cells,
-            &child_sizes,
-            &row_constraints,
-            &column_constraints,
-        );
-        let child_rects = grid_arrange_with_constraints(
-            track_area,
-            &rows,
-            &columns,
-            &cells,
-            &child_sizes,
-            &row_constraints,
-            &column_constraints,
-        );
+        // WinUI `CGrid::SetFinalSize` sizes the tracks from the effective min sizes its Measure
+        // left on the definitions. Fall back to the children's DesiredSize only when this Grid
+        // has no Measure result for the current definitions.
+        let row_min_sizes = self.measured_row_min_sizes.borrow();
+        let column_min_sizes = self.measured_column_min_sizes.borrow();
+        let (row_sizes, col_sizes) = if row_min_sizes.len() == rows.len().max(1)
+            && column_min_sizes.len() == columns.len().max(1)
+        {
+            grid_arrange_track_sizes_from_measure(
+                track_area,
+                &rows,
+                &columns,
+                &row_min_sizes,
+                &column_min_sizes,
+                &row_constraints,
+                &column_constraints,
+            )
+        } else {
+            let child_sizes: Vec<Size> = children
+                .iter()
+                .map(|c| c.measured_size().unwrap_or_default())
+                .collect();
+            grid_arrange_track_sizes(
+                track_area,
+                &rows,
+                &columns,
+                &cells,
+                &child_sizes,
+                &row_constraints,
+                &column_constraints,
+            )
+        };
+        drop((row_min_sizes, column_min_sizes));
+        let child_rects = grid_cell_rects(&rows, &columns, &cells, &row_sizes, &col_sizes);
         let row_track_count = row_sizes.len();
         let column_track_count = col_sizes.len();
         *self.resolved_row_sizes.borrow_mut() = row_sizes;
@@ -234,6 +254,8 @@ impl Grid {
             column_constraints: RefCell::new(Vec::new()),
             resolved_row_sizes: RefCell::new(Vec::new()),
             resolved_column_sizes: RefCell::new(Vec::new()),
+            measured_row_min_sizes: RefCell::new(Vec::new()),
+            measured_column_min_sizes: RefCell::new(Vec::new()),
         }
     }
 }

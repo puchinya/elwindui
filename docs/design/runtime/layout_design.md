@@ -29,8 +29,9 @@ Arrange may set explicit native width/height for positioning. A backend whose na
   tracks are treated as Auto.
 - Each track starts with an effective min size: its constraint `min`, or for a Fixed track its
   size clamped by the constraint. Every measured cell raises its track's effective min to its
-  DesiredSize. Fixed tracks keep their size, because WinUI clamps a DesiredSize to the available
-  size.
+  DesiredSize, capped by the size the cell was measured with, because WinUI
+  `CLayoutElement::MeasureCore` clamps a DesiredSize to the available size. A Star cell therefore
+  never raises its track beyond the resolved Star size, and Fixed tracks keep their size.
 - A cell is measured with infinity on an Auto axis, the Fixed size on a Fixed axis, and the
   resolved size on a Star axis. Star tracks are resolved from what remains after Fixed sizes and
   Auto effective mins, never below their effective min or above their max.
@@ -46,8 +47,17 @@ Arrange may set explicit native width/height for positioning. A backend whose na
   included. A Star Grid therefore reports its content size, and fills its slot only when its
   parent stretches it.
 
-Arrange resolves tracks from the final size: Fixed sizes, Auto tracks from the children's desired
-sizes, and Star tracks sharing the remainder within their constraints.
+Arrange resolves tracks from the final size and the effective min sizes the last Measure
+retained, as WinUI `CGrid::SetFinalSize` reads each definition's `EffectiveMinSize`: Fixed tracks
+take their size, Auto tracks their effective min, and Star tracks share the remainder by weight,
+never below their effective min. User min/max constraints clamp non-Star tracks. Reading the
+retained minima rather than the children's latest DesiredSize matters for a cyclic group-2 cell:
+its Auto column keeps the width of the first, width-contributing measurement, not the second one,
+whose width Measure ignores. A Grid without a Measure result for its current definitions falls
+back to the children's DesiredSize.
+
+Not yet WinUI-equivalent: when the non-Star tracks exceed the final size, WinUI shrinks tracks
+toward their effective min (`SortDefinitionsForOverflowSizeDistribution`); elwindui does not.
 
 ## Grid inter-track spacing
 
@@ -78,14 +88,18 @@ follows WinUI's per-element layout flags:
 `measure(available)` returns immediately when the element is valid, the generation is current,
 and `available` is bit-identical to the last call (WinUI `MeasureInternal`'s same-constraint
 bypass). A valid element on a measure dirty path re-measures only its dirty children, each with
-that child's own previous constraint. It runs its own `measure_override` only when a dirty child
+that child's own previous constraint. As in WinUI `CUIElement::Measure` / `Arrange`, the path
+flag is cleared before the children are walked, and the walk repeats while an invalidation raised
+during it (for example a child's override invalidating an earlier sibling) has set the flag
+again, so that invalidation is not lost. It runs its own `measure_override` only when a dirty child
 was never measured or reports a different DesiredSize (WinUI `OnChildDesiredSizeChanged` →
 `InvalidateMeasure`). A full Measure always invalidates the element's arrangement. `arrange`
 mirrors this with the previous `final_rect` and the arrange dirty path. As in WinUI
 `ArrangeInternal`, a pending Measure runs before Arrange, with the element's previous constraint
 (the final size if it was never measured). A pending Measure means a missing or invalid
 measurement, or a measure dirty path below. When that Measure changes a previously consumed
-DesiredSize, the parent's Measure becomes invalid.
+DesiredSize, the parent's Measure becomes invalid. With reuse disabled, Arrange measures only an
+element whose measurement is missing, and with its final size, as the pre-#288 full pass did.
 
 `layout_root` repeats the measure and arrange pass while the root still has pending work, up to
 eight passes, like WinUI's `UpdateLayout`. The work it repeats for is an invalidation raised
@@ -95,7 +109,12 @@ disabled it runs the single full pass.
 Invalidation:
 
 - `invalidate_measure` marks the element measure- and arrange-invalid, and every Visual ancestor
-  on both dirty paths. `invalidate_arrange` does the same for arrange only. `invalidate()`
+  on both dirty paths.
+- Setting an attached property (`set_attached`, and `set_attached_if_changed` when the value
+  changes) invalidates the element's Measure and its Visual parent's Measure. The parent owns and
+  reads the value (`Grid` places children by `Grid::row` / `Grid::column`), as WinUI
+  `CFrameworkElement::OnPropertyChanged` invalidates the parent Grid when `Grid.Row` /
+  `Grid.Column` changes. `invalidate_arrange` does the same for arrange only. `invalidate()`
   is arrange-only, like WPF's `InvalidateVisual`; a measure-affecting change calls
   `invalidate_measure` (audited in #288). Ancestors receive flags only; their observable `measured_size` /
   `arranged_*` stay intact.

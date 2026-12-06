@@ -560,20 +560,26 @@ fn measure_cell_extent(track: &MeasureTrack) -> f32 {
     }
 }
 
-/// A measured cell raises its track's effective min (WinUI `UpdateEffectiveMinSize`). A Fixed
-/// track keeps its size: WinUI clamps a DesiredSize to the available size, so a cell cannot grow
-/// a Fixed track there either.
-fn raise_track_min(track: &mut MeasureTrack, desired: f32) {
+/// A measured cell raises its track's effective min (WinUI `UpdateEffectiveMinSize`) to its
+/// DesiredSize. WinUI's `CUIElement::Measure` clamps a DesiredSize to the available size, so the
+/// raise is capped by the extent the cell was measured with: a Star cell never raises its track
+/// beyond the resolved Star size, and a Fixed track keeps its size.
+fn raise_track_min(track: &mut MeasureTrack, desired: f32, available: f32) {
+    let desired = desired.min(available);
     if track.kind != MeasureTrackKind::Fixed && desired.is_finite() {
         track.min = track.min.max(desired);
     }
 }
 
 /// The result of [`grid_measure`]: the Grid's inner desired size (spacing excluded), which is the
-/// sum of every track's effective min size on each axis.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// sum of every track's effective min size on each axis, and those effective min sizes. As in
+/// WinUI, where each `CDefinitionBase` keeps its `EffectiveMinSize` from Measure to Arrange, the
+/// Grid retains them for [`grid_arrange_track_sizes_from_measure`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct GridMeasureResult {
     pub desired: Size,
+    pub row_min_sizes: Vec<f32>,
+    pub column_min_sizes: Vec<f32>,
 }
 
 /// `Grid::measure_override`, following WinUI `CGrid::MeasureOverride`. `available` excludes
@@ -646,10 +652,14 @@ pub fn grid_measure(
             };
             let desired = measure(index, cell_available);
             if !ignore_column_desired {
-                raise_track_min(&mut column_tracks[column], desired.width);
+                raise_track_min(
+                    &mut column_tracks[column],
+                    desired.width,
+                    cell_available.width,
+                );
             }
             if !force_row_to_infinity {
-                raise_track_min(&mut row_tracks[row], desired.height);
+                raise_track_min(&mut row_tracks[row], desired.height, cell_available.height);
             }
         }
     };
@@ -726,6 +736,8 @@ pub fn grid_measure(
             width: column_tracks.iter().map(|track| track.min).sum(),
             height: row_tracks.iter().map(|track| track.min).sum(),
         },
+        row_min_sizes: row_tracks.iter().map(|track| track.min).collect(),
+        column_min_sizes: column_tracks.iter().map(|track| track.min).collect(),
     }
 }
 
@@ -883,6 +895,86 @@ pub fn grid_arrange_track_sizes(
         column_constraints,
     );
     (row_sizes, col_sizes)
+}
+
+/// Grid Arrange track sizes from the effective min sizes retained by the last [`grid_measure`]
+/// (WinUI `CGrid::SetFinalSize`): a Fixed track takes its size, an Auto track its effective min,
+/// and Star tracks share what remains of `final_size` by weight, never below their effective min.
+/// User min/max constraints clamp non-Star tracks as in [`grid_arrange_track_sizes`].
+///
+/// Using the retained minima rather than the children's last DesiredSize matters when a cell was
+/// measured twice (the cyclic group-2 case): WinUI sizes the Auto column from the first, width-
+/// contributing measurement, not from the second one, whose width it ignores.
+pub fn grid_arrange_track_sizes_from_measure(
+    final_size: Size,
+    rows: &[GridLength],
+    columns: &[GridLength],
+    row_min_sizes: &[f32],
+    column_min_sizes: &[f32],
+    row_constraints: &[GridTrackConstraint],
+    column_constraints: &[GridTrackConstraint],
+) -> (Vec<f32>, Vec<f32>) {
+    fn axis(
+        defs: &[GridLength],
+        min_sizes: &[f32],
+        total: f32,
+        constraints: &[GridTrackConstraint],
+    ) -> Vec<f32> {
+        let mut sizes: Vec<f32> = (0..defs.len().max(1))
+            .map(|index| match defs.get(index) {
+                Some(GridLength::Fixed(value)) => *value,
+                Some(GridLength::Star(_)) => 0.0,
+                _ => min_sizes.get(index).copied().unwrap_or(0.0),
+            })
+            .collect();
+        clamp_non_star_sizes(defs, &mut sizes, constraints);
+        let star_constraints: Vec<GridTrackConstraint> = (0..sizes.len())
+            .map(|index| {
+                let (user_min, user_max) = constraint_at(constraints, index);
+                let min = user_min.max(min_sizes.get(index).copied().unwrap_or(0.0));
+                GridTrackConstraint {
+                    min: Some(min),
+                    max: Some(user_max.max(min)),
+                }
+            })
+            .collect();
+        distribute_star_constrained(defs, &mut sizes, total, &star_constraints);
+        sizes
+    }
+    (
+        axis(rows, row_min_sizes, final_size.height, row_constraints),
+        axis(
+            columns,
+            column_min_sizes,
+            final_size.width,
+            column_constraints,
+        ),
+    )
+}
+
+/// The cell rect of every child for resolved `row_sizes` / `col_sizes` (spacing excluded).
+pub fn grid_cell_rects(
+    rows: &[GridLength],
+    columns: &[GridLength],
+    cells: &[GridCell],
+    row_sizes: &[f32],
+    col_sizes: &[f32],
+) -> Vec<Rect> {
+    let row_offsets = prefix_offsets(row_sizes);
+    let col_offsets = prefix_offsets(col_sizes);
+    cells
+        .iter()
+        .map(|cell| {
+            let row = clamp_track_index(cell.row, rows.len());
+            let column = clamp_track_index(cell.column, columns.len());
+            Rect {
+                x: col_offsets[column],
+                y: row_offsets[row],
+                width: col_sizes[column],
+                height: row_sizes[row],
+            }
+        })
+        .collect()
 }
 
 pub fn grid_arrange(

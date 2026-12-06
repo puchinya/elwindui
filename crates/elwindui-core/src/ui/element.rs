@@ -1356,6 +1356,12 @@ impl UIElement {
     /// which also picks `T` via an explicit turbofish matching the `#[attached]` field's declared
     /// type — never inferred from `value` alone, since a mismatched inferred type here would make
     /// `get_attached`'s `downcast_ref` silently miss and fall back to its caller's default.
+    ///
+    /// An attached property is a layout input of the Visual parent that owns it (`Grid` reads
+    /// `Grid::row`/`Grid::column` in both overrides), so the parent's Measure is invalidated too,
+    /// as WinUI `CFrameworkElement::OnPropertyChanged` invalidates the parent Grid's Measure when a
+    /// child's `Grid.Row`/`Grid.Column` changes. The child's own DesiredSize may be unchanged, so
+    /// its dirty path alone would let the parent reuse its old placement.
     fn set_attached<T: 'static>(&self, owner: &'static str, field: &'static str, value: T)
     where
         Self: Sized,
@@ -1365,6 +1371,15 @@ impl UIElement {
             .borrow_mut()
             .insert((owner, field), Box::new(value));
         self.invalidate_measure();
+        let parent = self
+            .as_ui_element()
+            .visual_parent
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(parent) = parent {
+            parent.invalidate_measure();
+        }
     }
     /// Stores a concrete, equality-aware attached-property value only when its effective value
     /// changes. The generic `set_attached` surface intentionally remains type-erased and accepts
@@ -1616,8 +1631,7 @@ impl UIElement {
         match cache.measure_reuse(available, base.measured_size.get()) {
             crate::ui::layout_cache::MeasureReuse::Clean => return,
             crate::ui::layout_cache::MeasureReuse::DirtyPath => {
-                if crate::ui::layout_cache::remeasure_dirty_children(base) {
-                    cache.clear_measure_dirty_path();
+                if crate::ui::layout_cache::remeasure_dirty_path(base) {
                     return;
                 }
             }
@@ -1696,8 +1710,7 @@ impl UIElement {
         match cache.arrange_reusable(final_rect, self.arranged_offset().is_some()) {
             Some(false) => return,
             Some(true) => {
-                if crate::ui::layout_cache::rearrange_dirty_children(self.as_ui_element()) {
-                    cache.clear_arrange_dirty_path();
+                if crate::ui::layout_cache::rearrange_dirty_path(self.as_ui_element()) {
                     return;
                 }
             }
@@ -2718,22 +2731,24 @@ mod tests {
             calls: Rc::clone(&calls),
         })));
 
+        // A change invalidates the child and the parent that consumes the attached value: two
+        // requests, which the host coalesces into one pass.
         assert!(
             leaf.as_ui_element()
                 .set_attached_if_changed("Grid", "row", 1i32)
         );
-        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(*calls.borrow(), 2);
         assert!(
             !leaf
                 .as_ui_element()
                 .set_attached_if_changed("Grid", "row", 1i32)
         );
-        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(*calls.borrow(), 2);
         assert!(
             leaf.as_ui_element()
                 .set_attached_if_changed("Grid", "row", 2i32)
         );
-        assert_eq!(*calls.borrow(), 2);
+        assert_eq!(*calls.borrow(), 4);
     }
 
     #[test]

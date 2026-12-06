@@ -155,7 +155,7 @@ pub fn layout_root(root: &Rc<dyn UIElementExt>, available: Size) {
     if let Some(started) = started {
         let counts = crate::ui::layout_cache::layout_override_counts();
         eprintln!(
-            "[perf] layout_root group={} elapsed_ms={:.2} measure_overrides={}              arrange_overrides={} cache={}",
+            "[perf] layout_root group={} elapsed_ms={:.2} measure_overrides={} arrange_overrides={} cache={}",
             root.render_group_id(),
             started.elapsed().as_secs_f64() * 1000.0,
             counts.measure,

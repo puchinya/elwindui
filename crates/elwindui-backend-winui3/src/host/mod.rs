@@ -800,12 +800,16 @@ impl WinUI3RelayoutHost {
                 &relayout_cycle,
                 self.diagnostic_id,
             );
-            if let Some(started) = perf_started {
+            // Only cycles of at least 1 ms are reported: a startup or a floating-window creation
+            // runs thousands of near-zero cycles, and printing each one costs more than the
+            // cycle itself, which distorted the #288 measurements.
+            if let Some(elapsed_ms) =
+                perf_started.map(|started| started.elapsed().as_secs_f64() * 1000.0)
+                && elapsed_ms >= 1.0
+            {
                 eprintln!(
                     "[perf] relayout_cycle_end host={} kind={:?} elapsed_ms={:.2}",
-                    self.diagnostic_id,
-                    kind,
-                    started.elapsed().as_secs_f64() * 1000.0
+                    self.diagnostic_id, kind, elapsed_ms
                 );
             }
             if std::env::var_os("ELWINDUI_WINUI3_DIAGNOSTICS").is_some() {

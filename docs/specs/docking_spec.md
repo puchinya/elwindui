@@ -116,9 +116,10 @@ action uses the same capability checks and one model transaction as its pointer 
 An authored empty group remains visible only when `show_when_empty` is true, like WinUI.Dock's
 `ShowWhenEmpty`. It keeps its empty tab view and frame, draws no hint text, and remains a valid drop
 target. Without `show_when_empty` an empty group is removed and its split collapses.
-`compact_tabs` selects the compact tab metrics for that group and defaults to `true`, matching
-WinUI.Dock's compact `TabView` headers. Explicitly setting it to `false` distributes available
-header width up to the 200-pixel cap. Clear/reset operations remove the live presentation without
+`compact_tabs` selects the group tab view's `Compact` width mode (`false`: `Equal`) and defaults to `true`, matching
+WinUI.Dock's compact `TabView` headers: each keeps its content width, and tabs wider than the
+group are clipped at the group's edge without scrolling. Explicitly setting it to `false`
+distributes available header width up to the 200-pixel cap. Clear/reset operations remove the live presentation without
 consulting `can_close`, preserve the authored declaration, and restore the authored default
 deterministically.
 

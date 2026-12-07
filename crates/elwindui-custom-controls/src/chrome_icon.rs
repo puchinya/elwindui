@@ -24,6 +24,11 @@ pub enum ChromeIcon {
     /// `CustomTabView`'s add-tab affordance: a plus, like the standard WinUI 3 TabView add button
     /// (Issue #334).
     Add,
+    /// `CustomTabView`'s scroll-backward affordance: a left chevron, like the standard WinUI 3
+    /// TabView `ScrollDecreaseButton`.
+    ScrollBackward,
+    /// The scroll-forward affordance: a right chevron (`ScrollIncreaseButton`).
+    ScrollForward,
 }
 
 impl ChromeIcon {
@@ -34,6 +39,8 @@ impl ChromeIcon {
             Self::Float => 2,
             Self::Pinned => 1,
             Self::Add => 3,
+            Self::ScrollBackward => 4,
+            Self::ScrollForward => 5,
         }
     }
 }
@@ -88,9 +95,28 @@ fn add_path() -> Path {
     path.build().expect("static add icon geometry is valid")
 }
 
-fn chrome_geometry() -> &'static [Path; 4] {
-    static CACHE: OnceLock<[Path; 4]> = OnceLock::new();
-    CACHE.get_or_init(|| [close_path(), pin_path(), float_path(), add_path()])
+fn chevron_path(forward: bool) -> Path {
+    let mut path = PathBuilder::new();
+    // A 5×10 chevron centered in the 16-pixel box.
+    let (tip, base) = if forward { (10.5, 5.5) } else { (5.5, 10.5) };
+    path.move_to(point(base, 3.0))
+        .line_to(point(tip, 8.0))
+        .line_to(point(base, 13.0));
+    path.build().expect("static chevron icon geometry is valid")
+}
+
+fn chrome_geometry() -> &'static [Path; 6] {
+    static CACHE: OnceLock<[Path; 6]> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        [
+            close_path(),
+            pin_path(),
+            float_path(),
+            add_path(),
+            chevron_path(false),
+            chevron_path(true),
+        ]
+    })
 }
 
 fn badge_path() -> &'static Path {

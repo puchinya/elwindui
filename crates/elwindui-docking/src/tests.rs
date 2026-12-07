@@ -4099,7 +4099,10 @@ fn group_created_hook_chooses_the_presentation_of_runtime_created_groups() {
         })
         .expect("the moved item has a runtime-created group");
     assert_eq!(generated.tab_strip_position(), TabStripPosition::Bottom);
-    assert!(generated.compact());
+    assert_eq!(
+        generated.tab_width_mode(),
+        elwindui_custom_controls::TabWidthMode::Compact
+    );
 
     // The answer is kept for the group; later relayouts do not ask again.
     docking.set_layout(
@@ -4138,7 +4141,10 @@ fn group_created_hook_chooses_the_presentation_of_runtime_created_groups() {
         })
         .expect("restored generated group");
     assert_eq!(generated.tab_strip_position(), TabStripPosition::Top);
-    assert!(!generated.compact());
+    assert_eq!(
+        generated.tab_width_mode(),
+        elwindui_custom_controls::TabWidthMode::Equal
+    );
 }
 
 #[test]
@@ -6812,7 +6818,11 @@ fn splitter_preview_remeasures_retained_children_for_live_layout() {
         "arrange-only preview should move the pane boundary: columns={:?}",
         grid.columns.borrow(),
     );
-    assert!(probes.iter().all(|probe| probe.measure_count() > 0));
+    // The two panes beside the dragged splitter change width and are re-measured; the third
+    // keeps its slot, so its measured result is reused (#288).
+    let counts: Vec<usize> = probes.iter().map(|probe| probe.measure_count()).collect();
+    assert!(counts[0] > 0 && counts[1] > 0, "measure counts {counts:?}");
+    assert_eq!(counts[2], 0, "measure counts {counts:?}");
     assert!(dispatcher.cancel());
 }
 

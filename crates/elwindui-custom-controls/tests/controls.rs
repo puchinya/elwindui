@@ -320,7 +320,8 @@ fn tab_view_owns_ordered_items_and_exposes_public_presentation_properties() {
     assert!(
         second
             .visual_parent()
-            .is_some_and(|parent| parent.type_name().contains("CustomTabStripPresenter"))
+            .and_then(|viewport| viewport.visual_parent())
+            .is_some_and(|strip| strip.type_name().contains("CustomTabStripPresenter"))
     );
 
     let replacement = CustomTabViewItem::new_item();
@@ -362,7 +363,7 @@ fn compact_tab_metrics_update_the_retained_tab_view_grid() {
         Some(GridLength::Fixed(height)) if (*height - 40.0).abs() < f32::EPSILON
     ));
 
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     assert!(matches!(
         grid.rows.borrow().first(),
         Some(GridLength::Fixed(height)) if (*height - 40.0).abs() < f32::EPSILON
@@ -398,7 +399,7 @@ fn compact_tab_widths_follow_content_under_the_normal_width_cap() {
             .all(|width| (*width - 200.0).abs() < 0.01)
     );
 
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     layout_root(&root, size);
     let compact_widths = [
         short.arranged_width().expect("short compact tab width"),
@@ -454,7 +455,7 @@ fn tab_strip_uses_reference_leading_baseline_and_header_inset() {
     item.set_header("Document".to_string());
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![item.clone()]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
@@ -608,7 +609,8 @@ fn tab_pointer_sequence_emits_drag_payloads_and_cancel() {
     assert!(
         target
             .visual_parent()
-            .is_some_and(|parent| parent.type_name().contains("CustomTabStripPresenter"))
+            .and_then(|viewport| viewport.visual_parent())
+            .is_some_and(|strip| strip.type_name().contains("CustomTabStripPresenter"))
     );
     let args = RoutedEventArgs::default();
     let press = pointer(Point { x: 1.0, y: 2.0 }, Some(MouseButton::Left));
@@ -1159,7 +1161,8 @@ fn canceled_completion_reconciliation_restarts_from_reentrant_children() {
     assert!(
         final_item
             .visual_parent()
-            .is_some_and(|parent| parent.type_name().contains("CustomTabStripPresenter"))
+            .and_then(|viewport| viewport.visual_parent())
+            .is_some_and(|strip| strip.type_name().contains("CustomTabStripPresenter"))
     );
 }
 
@@ -1246,7 +1249,7 @@ fn tab_insertion_uses_retained_unequal_header_midpoints_and_boundaries() {
     third.set_width(80.0);
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![first, second, third]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
@@ -1311,7 +1314,7 @@ fn compact_and_empty_tab_strips_share_the_retained_geometry_path() {
     first.set_width(120.0);
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![first]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
@@ -1405,7 +1408,7 @@ fn header_and_icon_property_changes_resync_the_template_subtree() {
     let item = CustomTabViewItem::new_item();
     item.set_header("a".to_string());
     let view = CustomTabView::new_view();
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![item.clone()]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
@@ -3781,4 +3784,44 @@ fn adopted_items_keep_visual_environment_and_pointer_routing() {
         "a header press still selects through routing"
     );
     assert_eq!(*selections.borrow(), [1]);
+}
+
+/// Issue #288 E2E: like WinUI's TabView `ScrollDecreaseButton` / `ScrollIncreaseButton`, the
+/// scroll buttons of an overflowing generic strip are accessible Buttons under the tab view, and
+/// the one at its end reports `disabled`.
+#[test]
+fn overflow_scroll_buttons_are_accessible_buttons() {
+    use elwindui_custom_controls::core::accessibility::AccessibilityRuntime;
+    let (view, _, _) = add_view(6);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 300.0,
+            height: 120.0,
+        },
+    );
+    let snapshot = AccessibilityRuntime::new().rebuild(&root);
+    let backward = find_button(&snapshot.roots, "Scroll tab list backward");
+    let forward = find_button(&snapshot.roots, "Scroll tab list forward");
+    assert!(backward.is_some(), "the backward scroll button is exposed");
+    assert!(forward.is_some(), "the forward scroll button is exposed");
+    fn find_state(
+        nodes: &[elwindui_custom_controls::core::accessibility::AccessibilitySnapshotNode],
+        label: &str,
+    ) -> Option<bool> {
+        nodes.iter().find_map(|node| {
+            (node.semantics.label.as_deref() == Some(label))
+                .then_some(node.semantics.state.disabled)
+                .or_else(|| find_state(&node.children, label))
+        })
+    }
+    assert_eq!(
+        find_state(&snapshot.roots, "Scroll tab list backward"),
+        Some(true)
+    );
+    assert_eq!(
+        find_state(&snapshot.roots, "Scroll tab list forward"),
+        Some(false)
+    );
 }

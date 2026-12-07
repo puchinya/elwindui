@@ -3,11 +3,10 @@ use super::core::layout::Visibility;
 use super::core::ui::{LayoutExt, UIElementExt};
 use super::{
     ChromeIcon, CloseButtonPresentation, CustomTabCloseButton, CustomTabCloseButtonExt,
-    CustomTabViewItem, TabStripPosition,
+    CustomTabViewItem, TabStripPosition, TabWidthMode,
 };
-#[cfg(test)]
 use std::cell::Cell;
-use std::cell::RefCell;
+
 use std::rc::{Rc, Weak};
 
 const TAB_STRIP_HEIGHT: f32 = 32.0;
@@ -21,79 +20,71 @@ const ADD_BUTTON_GAP: f32 = 4.0;
 const ADD_BUTTON_WIDTH: f32 = 32.0;
 const CONNECTED_ADD_BUTTON_WIDTH: f32 = 24.0;
 
-/// Inputs that decide a tab header's natural width. The available strip width is deliberately not
-/// one of them: compact headers are measured against the fixed canonical ceiling, so a strip-width
-/// change only reallocates widths.
-#[derive(Clone, Copy, PartialEq)]
-struct TabMeasureInputs {
-    measure_width: f32,
-    height: f32,
-    compact: bool,
-    connected: bool,
-    tab_strip_position: TabStripPosition,
-    close_button_presentation: CloseButtonPresentation,
+/// Width of each generic scroll button, the standard WinUI 3 TabView `ScrollDecreaseButton` /
+/// `ScrollIncreaseButton` slot.
+const SCROLL_BUTTON_WIDTH: f32 = 32.0;
+/// How far one scroll-button click or wheel step moves the strip (WinUI TabView `c_scrollAmount`).
+const SCROLL_STEP: f32 = 50.0;
+/// Room the header viewport keeps on each side for the selected outline's feet, which extend
+/// beyond a header's logical width.
+const VIEWPORT_PAD: f32 = 4.0;
+
+/// Horizontal scrolling of the generic strip (WinUI TabView's ScrollViewer). The connected
+/// (Docking) strip never scrolls: like WinUI.Dock, its overflow is clipped by its owner.
+#[derive(Default)]
+struct TabStripScroll {
+    offset: Cell<f32>,
+    overflowing: Cell<bool>,
+    content_width: Cell<f32>,
+    viewport_width: Cell<f32>,
+    last_tabs_width: Cell<f32>,
+    bring_selected_into_view: Cell<bool>,
 }
 
-/// Natural header widths captured by the last Measure pass. Arrange reads them without measuring;
-/// Measure reuses them while every retained header subtree still holds the measurement it had when
-/// they were captured.
-struct MeasuredTabStripPass {
-    item_identities: Vec<Weak<CustomTabViewItem>>,
-    layouts: Vec<Vec<Option<Size>>>,
-    inputs: TabMeasureInputs,
-    natural_widths: Vec<f32>,
+/// Private clipping viewport between the strip and its headers. It owns the headers as Visual
+/// children, so headers scrolled under the scroll buttons or the add button are clipped, as by
+/// WinUI TabView's ScrollViewer. Its Measure and Arrange are the strip's header layout.
+#[elwindui::component(inherits HorizontalLayout)]
+pub(crate) struct TabStripViewport {
+    #[state(default = None)]
+    owner: Option<std::rc::Weak<CustomTabStripPresenter>>,
+    body: view! {},
 }
 
-impl MeasuredTabStripPass {
-    fn same_items(&self, items: &[Rc<CustomTabViewItem>]) -> bool {
-        self.item_identities.len() == items.len()
-            && self
-                .item_identities
-                .iter()
-                .zip(items)
-                .all(|(identity, item)| {
-                    identity
-                        .upgrade()
-                        .is_some_and(|cached| Rc::ptr_eq(&cached, item))
-                })
+#[elwindui::component]
+impl TabStripViewport {
+    #[overrides]
+    fn measure_override(&self, available: Size) -> Size {
+        let owner: Option<Rc<CustomTabStripPresenter>> = self.owner().and_then(|o| o.upgrade());
+        owner.map_or_else(Size::default, |owner| owner.measure_headers(available))
     }
 
-    fn reusable(&self, items: &[Rc<CustomTabViewItem>], inputs: TabMeasureInputs) -> bool {
-        self.inputs == inputs
-            && self.same_items(items)
-            && items.iter().zip(&self.layouts).all(|(item, layout)| {
-                measured_layout(item.as_ui_element()).as_ref() == Some(layout)
-            })
-    }
-}
-
-/// Retained measured sizes of `element`'s subtree in visual order (`None` for an element that does
-/// not participate in layout), or `None` when a participating element has no measurement (it was
-/// invalidated and not measured again). A natural width is a sum of these sizes, so an unchanged
-/// snapshot keeps it valid even when a descendant was re-measured in between, and a header that
-/// collapsed or changed size since is caught although it leaves no invalid measurement behind.
-fn measured_layout(element: &dyn UIElementExt) -> Option<Vec<Option<Size>>> {
-    fn visit(element: &dyn UIElementExt, out: &mut Vec<Option<Size>>) -> bool {
-        if !element.participates_in_layout() {
-            out.push(None);
-            return true;
+    #[overrides]
+    fn arrange_override(&self, final_size: Size) -> Size {
+        let owner: Option<Rc<CustomTabStripPresenter>> = self.owner().and_then(|o| o.upgrade());
+        if let Some(owner) = owner {
+            owner.arrange_headers(final_size);
         }
-        let Some(size) = element.measured_size() else {
-            return false;
-        };
-        out.push(Some(size));
-        element
-            .visual_children()
-            .iter()
-            .all(|child| visit(child.as_ui_element(), out))
+        final_size
     }
-    let mut layout = Vec::new();
-    visit(element, &mut layout).then_some(layout)
 }
+
+impl TabStripViewport {
+    /// Whether `presenter` owns this viewport.
+    pub(crate) fn is_owned_by(&self, presenter: &CustomTabStripPresenter) -> bool {
+        let owner: Option<Rc<CustomTabStripPresenter>> =
+            self.owner().and_then(|owner| owner.upgrade());
+        owner.is_some_and(|owner| std::ptr::eq(owner.as_ref(), presenter))
+    }
+}
+
+/// Minimum equal-mode width of a generic header: the native WinUI 3 TabView style's
+/// `TabViewItemMinWidth` (the spec's 100–240 range).
+const GENERIC_MIN_WIDTH: f32 = 100.0;
+
 #[cfg(test)]
 std::thread_local! {
     static ITEM_MEASURE_CALLS: Cell<usize> = const { Cell::new(0) };
-    static INTRINSIC_WIDTH_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Private presenter that owns the ordered tab-header controls and delegates layout to
@@ -106,8 +97,8 @@ pub(crate) struct CustomTabStripPresenter {
     selected_index: usize,
     #[prop(default = TabStripPosition::Top)]
     tab_strip_position: TabStripPosition,
-    #[prop(default = false)]
-    compact: bool,
+    #[prop(default = TabWidthMode::Equal)]
+    tab_width_mode: TabWidthMode,
     #[state(default = false)]
     connected_chrome: bool,
     #[prop(default = CloseButtonPresentation::Always)]
@@ -130,20 +121,26 @@ pub(crate) struct CustomTabStripPresenter {
     #[state(default = Vec::new())]
     bound_items: Vec<std::rc::Weak<CustomTabViewItem>>,
     #[state(default = None)]
+    viewport: Option<Rc<TabStripViewport>>,
+    #[state(default = None)]
+    scroll_backward_button: Option<Rc<CustomTabCloseButton>>,
+    #[state(default = None)]
+    scroll_forward_button: Option<Rc<CustomTabCloseButton>>,
+    #[state(default = Rc::new(TabStripScroll::default()))]
+    scroll: Rc<TabStripScroll>,
+    #[state(default = None)]
     last_presented_selected_index: Option<usize>,
     #[state(default = None)]
     last_presented_tab_strip_position: Option<TabStripPosition>,
     #[state(default = None)]
-    last_presented_compact_tabs: Option<bool>,
+    last_presented_compact_tabs: Option<TabWidthMode>,
     #[state(default = None)]
     last_presented_close_button_presentation: Option<CloseButtonPresentation>,
-    #[state(default = Rc::new(RefCell::new(None)))]
-    last_measurement_pass: Rc<RefCell<Option<MeasuredTabStripPass>>>,
     body: view! {
         on_mount {
             this.reconcile_items();
         }
-        on_update(items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label) {
+        on_update(items, selected_index, tab_strip_position, tab_width_mode, close_button_presentation, show_add_button, add_button_label) {
             this.sync_property_update();
             this.sync_add_button();
         }
@@ -154,9 +151,11 @@ impl CustomTabStripPresenter {
     pub(crate) fn apply_connected_chrome(&self, connected: bool) {
         if self.connected_chrome() != connected {
             self.set_connected_chrome(connected);
-            self.last_measurement_pass().borrow_mut().take();
-            for item in self.items() {
+            // The header constraints depend on the chrome.
+            self.invalidate_header_layout();
+            for (index, item) in self.items().iter().enumerate() {
                 item.apply_connected_chrome(connected);
+                item.set_title_collapsed(self.title_collapsed(index));
             }
             if let Some(button) = self.add_button() {
                 button.set_connected_chrome(connected);
@@ -173,6 +172,32 @@ impl CustomTabStripPresenter {
         self.set_semantic_owner(Some(owner));
         if let Some(button) = self.add_button() {
             self.expose_add_button(&button);
+        }
+        self.expose_scroll_buttons();
+    }
+
+    /// Exposes the scroll buttons under the CustomTabView, as the add button is: their logical
+    /// parent is the semantic owner, so accessibility traversal treats them as public content of
+    /// that control rather than private template chrome (WinUI exposes the TabView's
+    /// `ScrollDecreaseButton` / `ScrollIncreaseButton` to UI Automation).
+    fn expose_scroll_buttons(&self) {
+        let Some(owner) = self.semantic_owner() else {
+            return;
+        };
+        for button in [self.scroll_backward_button(), self.scroll_forward_button()]
+            .into_iter()
+            .flatten()
+        {
+            let base = button.as_ui_element();
+            let same_owner = base
+                .parent
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| Weak::<dyn UIElementExt>::ptr_eq(current, &owner));
+            if !same_owner {
+                *base.parent.borrow_mut() = Some(owner.clone());
+                button.request_accessibility_update();
+            }
         }
     }
 
@@ -321,126 +346,80 @@ impl CustomTabStripPresenter {
         // selection-only update, an equal assignment) leaves the measured strip valid.
     }
 
-    fn effective_max_width(&self, available: f32, count: usize) -> f32 {
+    /// Whether headers keep their content width (`SizeToContent` or `Compact`) rather than an
+    /// equal share.
+    fn sizes_to_content_mode(&self) -> bool {
+        self.tab_width_mode() != TabWidthMode::Equal
+    }
+
+    /// WinUI `Compact`: an unselected generic header shows only its icon. Docking's connected
+    /// presentation keeps titles, as WinUI.Dock's TabViewItem template has no Compact state.
+    fn title_collapsed(&self, index: usize) -> bool {
+        self.tab_width_mode() == TabWidthMode::Compact
+            && !self.connected_chrome()
+            && index != self.selected_index()
+    }
+
+    /// Compact headers are measured against this ceiling and keep their content width up to it.
+    fn compact_ceiling(&self) -> f32 {
         if self.connected_chrome() {
-            return Self::max_item_width(available, count, self.compact());
+            TAB_HEADER_MAX_WIDTH
+        } else {
+            GENERIC_COMPACT_MAX_WIDTH
         }
+    }
+
+    /// The shared width of equal-mode headers in a tab area `tabs_width` wide. Connected headers
+    /// take an equal share capped at 200. Generic headers follow the native TabView `Equal` mode:
+    /// an equal share in whole pixels (native TabView rounds down too, which keeps the selected
+    /// outline's edge pieces off fractional pixels) clamped to `TabViewItemMinWidth` /
+    /// `TabViewItemMaxWidth` (100–240).
+    fn equal_width(&self, tabs_width: f32, count: usize) -> f32 {
         if count == 0 {
             return 0.0;
         }
-        if self.compact() {
-            available.min(GENERIC_COMPACT_MAX_WIDTH).max(0.0)
-        } else if available.is_finite() {
-            // Keep the current bounded strip rather than allowing offscreen headers. Whole-pixel
-            // widths (native TabView rounds down too) keep header edges off fractional pixels,
-            // where the selected outline's fixed edge pieces would show an antialiased seam.
-            (available / count as f32).floor().clamp(0.0, 240.0)
+        if self.connected_chrome() {
+            let inner = if tabs_width.is_finite() {
+                (tabs_width - TAB_STRIP_FRAME_INSET * 2.0).max(0.0)
+            } else {
+                TAB_HEADER_MAX_WIDTH * count as f32
+            };
+            (inner / count as f32).min(TAB_HEADER_MAX_WIDTH)
+        } else if tabs_width.is_finite() {
+            (tabs_width / count as f32)
+                .floor()
+                .clamp(GENERIC_MIN_WIDTH, GENERIC_COMPACT_MAX_WIDTH)
         } else {
-            240.0
+            GENERIC_COMPACT_MAX_WIDTH
         }
     }
-    fn max_item_width(available_width: f32, count: usize, compact: bool) -> f32 {
-        if count == 0 {
-            return 0.0;
-        }
-        let inner_width = if available_width.is_finite() {
-            (available_width - TAB_STRIP_FRAME_INSET * 2.0).max(0.0)
+
+    /// The width every visible header is measured with: the compact ceiling, or the equal width.
+    fn header_constraint(&self, tabs_width: f32, count: usize) -> f32 {
+        if self.sizes_to_content_mode() {
+            self.compact_ceiling()
         } else {
-            TAB_HEADER_MAX_WIDTH * count as f32
-        };
-        if compact {
-            inner_width.min(TAB_HEADER_MAX_WIDTH)
-        } else {
-            (inner_width / count as f32).min(TAB_HEADER_MAX_WIDTH)
+            self.equal_width(tabs_width, count)
         }
     }
 
-    /// Width a header is measured against: the canonical natural-width ceiling for compact tabs,
-    /// which no strip width can raise, or the equal slot for the other tabs.
-    fn measure_width(&self, max_width: f32) -> f32 {
-        match (self.compact(), self.connected_chrome()) {
-            (true, true) => TAB_HEADER_MAX_WIDTH,
-            (true, false) => GENERIC_COMPACT_MAX_WIDTH,
-            (false, _) => max_width,
-        }
-    }
-
-    fn measure_inputs(&self, max_width: f32, height: f32) -> TabMeasureInputs {
-        TabMeasureInputs {
-            measure_width: self.measure_width(max_width),
-            height,
-            compact: self.compact(),
-            connected: self.connected_chrome(),
-            tab_strip_position: self.tab_strip_position(),
-            close_button_presentation: self.close_button_presentation(),
-        }
-    }
-
-    fn measured_item_width(item: &CustomTabViewItem, maximum: f32) -> f32 {
-        #[cfg(test)]
-        INTRINSIC_WIDTH_CALLS.with(|calls| calls.set(calls.get() + 1));
-        item.measured_intrinsic_header_width(maximum).unwrap_or(0.0)
-    }
-
-    /// Strip widths for one layout: natural widths capped by the current slot, or the equal slot
-    /// itself. A collapsed header (Docking hides a dragged tab) takes no strip width, so the
-    /// remaining headers close up like the reference.
-    fn allocated_widths(
-        items: &[Rc<CustomTabViewItem>],
-        natural_widths: &[f32],
-        compact: bool,
-        max_width: f32,
-    ) -> Vec<f32> {
-        items
-            .iter()
-            .zip(natural_widths)
-            .map(|(item, natural)| {
-                if item.visibility() != Visibility::Visible {
-                    0.0
-                } else if compact {
-                    natural.min(max_width)
-                } else {
-                    max_width
-                }
-            })
-            .collect()
-    }
-
-    fn fit_compact_widths(widths: &mut [f32], available_content_width: f32) {
-        if !available_content_width.is_finite() {
-            return;
-        }
-        let content_width = widths.iter().sum::<f32>();
-        if content_width > available_content_width && content_width > 0.0 {
-            let scale = available_content_width.max(0.0) / content_width;
-            for width in widths {
-                *width *= scale;
-            }
-        }
-    }
-
-    /// Measure phase only: measures each visible header once against `inputs` and reads its
-    /// natural width from that retained measurement.
-    fn measure_natural_widths(
-        items: &[Rc<CustomTabViewItem>],
-        inputs: TabMeasureInputs,
-    ) -> Vec<f32> {
+    /// The logical width of each header, from its DesiredSize: a compact header keeps its content
+    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width. Headers
+    /// are never reduced to fit; overflow is clipped (connected, like WinUI.Dock). A collapsed
+    /// header (Docking hides a dragged tab) takes no width, so the others close up.
+    fn header_widths(&self, items: &[Rc<CustomTabViewItem>], tabs_width: f32) -> Vec<f32> {
+        let compact = self.sizes_to_content_mode();
+        let ceiling = self.compact_ceiling();
+        let equal = self.equal_width(tabs_width, visible_count(items));
         items
             .iter()
             .map(|item| {
                 if item.visibility() != Visibility::Visible {
-                    return 0.0;
-                }
-                #[cfg(test)]
-                ITEM_MEASURE_CALLS.with(|calls| calls.set(calls.get() + 1));
-                item.measure(Size {
-                    width: inputs.measure_width + 2.0 * item.header_overhang(),
-                    height: inputs.height,
-                });
-                if inputs.compact {
-                    Self::measured_item_width(item, inputs.measure_width)
+                    0.0
+                } else if compact {
+                    item.measured_intrinsic_header_width(ceiling).unwrap_or(0.0)
                 } else {
-                    inputs.measure_width
+                    equal
                 }
             })
             .collect()
@@ -469,7 +448,7 @@ impl CustomTabStripPresenter {
             return Some(0);
         }
         for (index, item) in items.iter().enumerate() {
-            let offset = item.arranged_offset()?;
+            let offset = self.header_strip_offset(item)?;
             let item_width = item.arranged_width()?;
             if !offset.x.is_finite() || !item_width.is_finite() || item_width < 0.0 {
                 return None;
@@ -499,7 +478,7 @@ impl CustomTabStripPresenter {
         }
         let (x, y, item_height) = if index == items.len() {
             let item = items.last()?;
-            let offset = item.arranged_offset()?;
+            let offset = self.header_strip_offset(item)?;
             (
                 offset.x + item.arranged_width()? - item.header_overhang(),
                 offset.y,
@@ -507,7 +486,7 @@ impl CustomTabStripPresenter {
             )
         } else {
             let item = items.get(index)?;
-            let offset = item.arranged_offset()?;
+            let offset = self.header_strip_offset(item)?;
             (
                 offset.x + item.header_overhang(),
                 offset.y,
@@ -535,7 +514,7 @@ impl CustomTabStripPresenter {
         if unchanged {
             let selected = self.selected_index();
             let position = self.tab_strip_position();
-            let compact = self.compact();
+            let compact = self.tab_width_mode();
             let close = self.close_button_presentation();
             let selection_changed = self.last_presented_selected_index() != Some(selected);
             let presentation_changed = self.last_presented_tab_strip_position() != Some(position)
@@ -545,6 +524,8 @@ impl CustomTabStripPresenter {
                 self.sync_selection_only(&items, self.last_presented_selected_index(), selected);
             } else if presentation_changed {
                 self.sync_items(&items);
+                // The strip and its viewport's header Measure read these properties directly.
+                self.invalidate_header_layout();
             }
         } else {
             self.reconcile_items();
@@ -559,13 +540,17 @@ impl CustomTabStripPresenter {
                 .iter()
                 .zip(items.iter())
                 .all(|(old, new)| old.upgrade().is_some_and(|old| Rc::ptr_eq(&old, new)));
+        self.ensure_strip_chrome();
         if !unchanged {
-            LayoutExt::children(self).clear();
+            let viewport = self.viewport().expect("strip chrome exists");
+            let children = LayoutExt::children(viewport.as_ref());
+            children.clear();
             for item in &items {
                 let visual: Rc<dyn UIElementExt> = item.clone();
-                LayoutExt::children(self).add(visual);
+                children.add(visual);
             }
             self.set_bound_items(items.iter().map(Rc::downgrade).collect());
+            self.scroll().bring_selected_into_view.set(true);
         }
         self.adopt_items(&items);
         self.sync_add_button();
@@ -575,7 +560,7 @@ impl CustomTabStripPresenter {
     fn sync_items(&self, items: &[Rc<CustomTabViewItem>]) {
         let selected = self.selected_index();
         let position = self.tab_strip_position();
-        let compact = self.compact();
+        let compact = self.tab_width_mode();
         let presentation = self.close_button_presentation();
         for (index, item) in items.iter().enumerate() {
             item.apply_connected_chrome(self.connected_chrome());
@@ -585,6 +570,7 @@ impl CustomTabStripPresenter {
                 position,
                 presentation,
             );
+            item.set_title_collapsed(self.title_collapsed(index));
         }
         self.set_last_presented_selected_index(Some(selected));
         self.set_last_presented_tab_strip_position(Some(position));
@@ -606,15 +592,262 @@ impl CustomTabStripPresenter {
                     self.tab_strip_position(),
                     self.close_button_presentation(),
                 );
+                // WinUI `Compact`: the selected header shows its title, the others their icon.
+                item.set_title_collapsed(self.title_collapsed(index));
             }
         }
         self.set_last_presented_selected_index(Some(selected));
-        self.set_last_presented_compact_tabs(Some(self.compact()));
+        self.set_last_presented_compact_tabs(Some(self.tab_width_mode()));
+        // WinUI TabView brings the newly selected tab fully into view.
+        if self.scroll().overflowing.get() {
+            self.scroll().bring_selected_into_view.set(true);
+            self.invalidate_arrange();
+        }
+    }
+
+    /// Invalidates the strip and the viewport that measures the headers. The viewport reads the
+    /// width mode and chrome from the strip, so a change to them must reach its Measure too, or
+    /// the viewport would reuse its result for the same constraint.
+    fn invalidate_header_layout(&self) {
+        if let Some(viewport) = self.viewport() {
+            viewport.invalidate_measure();
+        }
+        self.invalidate_measure();
+    }
+
+    /// Creates the header viewport and the two scroll buttons once, as the first Visual children.
+    fn ensure_strip_chrome(&self) {
+        if self.viewport().is_some() {
+            return;
+        }
+        let weak_self = super::weak_self_from_visual_owner::<Self>(self);
+        let viewport = TabStripViewport::new();
+        viewport.set_clip_to_bounds(Some(true));
+        viewport.set_owner(Some(weak_self.clone()));
+        let backward = Self::scroll_button(
+            &weak_self,
+            ChromeIcon::ScrollBackward,
+            -SCROLL_STEP,
+            "Scroll tab list backward",
+        );
+        let forward = Self::scroll_button(
+            &weak_self,
+            ChromeIcon::ScrollForward,
+            SCROLL_STEP,
+            "Scroll tab list forward",
+        );
+        let children = LayoutExt::children(self);
+        let existing = children.to_vec();
+        children.clear();
+        for chrome in [
+            viewport.clone() as Rc<dyn UIElementExt>,
+            backward.clone(),
+            forward.clone(),
+        ] {
+            children.add(chrome);
+        }
+        for child in existing {
+            children.add(child);
+        }
+        self.set_viewport(Some(viewport));
+        self.set_scroll_backward_button(Some(backward));
+        self.set_scroll_forward_button(Some(forward));
+        self.expose_scroll_buttons();
+        self.register_routed_handler::<super::core::input::PointerWheelEventArgs>(
+            "on_pointer_wheel_changed",
+            Box::new(move |event, args| {
+                let presenter: Option<Rc<CustomTabStripPresenter>> = weak_self.upgrade();
+                let Some(presenter) = presenter else {
+                    return;
+                };
+                if args.handled.get() || !presenter.scroll().overflowing.get() {
+                    return;
+                }
+                // Platform wheel units differ, so each wheel event moves one scroll step.
+                let direction = if event.delta_x != 0.0 {
+                    event.delta_x.signum()
+                } else {
+                    -event.delta_y.signum()
+                };
+                if direction != 0.0 {
+                    presenter.scroll_by(direction * SCROLL_STEP);
+                    args.handled.set(true);
+                }
+            }),
+        );
+    }
+
+    fn scroll_button(
+        weak_self: &Weak<Self>,
+        icon: ChromeIcon,
+        delta: f32,
+        label: &str,
+    ) -> Rc<CustomTabCloseButton> {
+        use super::core::accessibility::{
+            AccessibilityAction, AccessibilityActionKind, AccessibilityRole, AccessibilitySemantics,
+        };
+        let button = CustomTabCloseButton::new();
+        button.set_glyph_kind(icon);
+        button.set_glyph_visible(true);
+        button.set_visibility(Visibility::Collapsed);
+        let weak = weak_self.clone();
+        button.set_on_close(Some(Rc::new(move || {
+            let presenter: Option<Rc<CustomTabStripPresenter>> = weak.upgrade();
+            if let Some(presenter) = presenter {
+                presenter.scroll_by(delta);
+            }
+        })));
+        let weak = weak_self.clone();
+        button.set_on_accessibility_action(Box::new(move |action| {
+            if action == AccessibilityAction::Activate {
+                let presenter: Option<Rc<CustomTabStripPresenter>> = weak.upgrade();
+                if let Some(presenter) = presenter
+                    && presenter.scroll_button_enabled(delta)
+                {
+                    presenter.scroll_by(delta);
+                }
+            }
+        }));
+        let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Button);
+        semantics.label = Some(label.to_owned());
+        semantics.actions = vec![AccessibilityActionKind::Activate];
+        button.set_intrinsic_accessibility_semantics(semantics);
+        button
+    }
+
+    /// Whether the scroll button for `delta`'s direction is enabled.
+    fn scroll_button_enabled(&self, delta: f32) -> bool {
+        let button = if delta < 0.0 {
+            self.scroll_backward_button()
+        } else {
+            self.scroll_forward_button()
+        };
+        button.is_some_and(|button| button.is_action_enabled())
+    }
+
+    /// Moves the generic strip's scroll offset by `delta`, within `[0, scrollable width]`. A
+    /// scroll is arrange-only: the headers keep their measurements.
+    pub(crate) fn scroll_by(&self, delta: f32) {
+        let scroll = self.scroll();
+        if !scroll.overflowing.get() {
+            return;
+        }
+        let max_offset = (scroll.content_width.get() - scroll.viewport_width.get()).max(0.0);
+        let next = (scroll.offset.get() + delta).clamp(0.0, max_offset);
+        if next != scroll.offset.get() {
+            scroll.offset.set(next);
+            if let Some(viewport) = self.viewport() {
+                viewport.invalidate_arrange();
+            }
+            self.invalidate_arrange();
+        }
+    }
+
+    /// The current horizontal scroll offset of the generic strip.
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> f32 {
+        self.scroll().offset.get()
+    }
+
+    /// Whether the generic strip currently overflows and shows its scroll buttons.
+    #[cfg(test)]
+    pub(crate) fn is_overflowing(&self) -> bool {
+        self.scroll().overflowing.get()
+    }
+
+    /// The scroll buttons, backward then forward.
+    pub(crate) fn scroll_buttons(
+        &self,
+    ) -> Option<(Rc<CustomTabCloseButton>, Rc<CustomTabCloseButton>)> {
+        Some((
+            self.scroll_backward_button()?,
+            self.scroll_forward_button()?,
+        ))
+    }
+
+    /// The strip-relative offset of a header: the viewport's offset plus the header's own.
+    fn header_strip_offset(&self, item: &CustomTabViewItem) -> Option<Point> {
+        let local = item.arranged_offset()?;
+        let viewport = self
+            .viewport()
+            .and_then(|viewport| viewport.arranged_offset())
+            .unwrap_or(Point { x: 0.0, y: 0.0 });
+        Some(Point {
+            x: viewport.x + local.x,
+            y: viewport.y + local.y,
+        })
+    }
+
+    /// The viewport's Measure: each visible header once, with the constraint it is arranged in
+    /// (WinUI measures a child with the constraint it arranges it in). `available.width` is the
+    /// strip's tab area. Returns the content size.
+    fn measure_headers(&self, available: Size) -> Size {
+        let items = self.items();
+        let constraint = self.header_constraint(available.width, visible_count(&items));
+        for item in &items {
+            if item.visibility() != Visibility::Visible {
+                continue;
+            }
+            #[cfg(test)]
+            ITEM_MEASURE_CALLS.with(|calls| calls.set(calls.get() + 1));
+            item.measure(Size {
+                width: constraint + 2.0 * item.header_overhang(),
+                height: available.height,
+            });
+        }
+        Size {
+            width: self
+                .header_widths(&items, self.scroll().last_tabs_width.get())
+                .iter()
+                .sum::<f32>()
+                + 2.0 * VIEWPORT_PAD,
+            height: TAB_STRIP_HEIGHT,
+        }
+    }
+
+    /// The viewport's Arrange: headers left to right at their measured widths, shifted by the
+    /// scroll offset. Arrange never measures and never reduces a header.
+    fn arrange_headers(&self, final_size: Size) {
+        let items = self.items();
+        let mut x = VIEWPORT_PAD - self.scroll().offset.get();
+        for (item, width) in items
+            .iter()
+            .zip(self.header_widths(&items, self.scroll().last_tabs_width.get()))
+        {
+            let overhang = item.header_overhang();
+            item.arrange(Rect {
+                x: x - overhang,
+                y: 0.0,
+                width: width + 2.0 * overhang,
+                height: final_size.height,
+            });
+            x += width;
+        }
+    }
+
+    /// Shows the scroll buttons exactly while the generic strip overflows.
+    fn show_scroll_buttons(&self, shown: bool) {
+        let visibility = if shown {
+            Visibility::Visible
+        } else {
+            Visibility::Collapsed
+        };
+        for button in [self.scroll_backward_button(), self.scroll_forward_button()]
+            .into_iter()
+            .flatten()
+        {
+            if button.visibility() != visibility {
+                button.set_visibility(visibility);
+            }
+        }
     }
 }
 
 #[elwindui::component]
 impl CustomTabStripPresenter {
+    /// Measures the header viewport with the tab area, then decides overflow: a generic strip
+    /// whose headers are wider than the tab area scrolls and shows its scroll buttons (WinUI
+    /// TabView); a connected strip reports its full content and its owner clips it (WinUI.Dock).
     #[overrides]
     fn measure_override(&self, available: Size) -> Size {
         let items = self.items();
@@ -625,96 +858,139 @@ impl CustomTabStripPresenter {
                 height: available.height,
             });
         }
-        if items.is_empty() {
-            self.last_measurement_pass().borrow_mut().take();
-            return Size {
-                width: TAB_STRIP_FRAME_INSET * 2.0 + reserve,
-                height: TAB_STRIP_HEIGHT,
-            };
+        self.ensure_strip_chrome();
+        let tabs_width = (available.width - reserve).max(0.0);
+        let scroll = self.scroll();
+        if scroll.last_tabs_width.get() != tabs_width {
+            scroll.last_tabs_width.set(tabs_width);
+            scroll.bring_selected_into_view.set(true);
         }
-        let available = Size {
-            width: (available.width - reserve).max(0.0),
-            height: available.height,
-        };
-        let max_width = self.effective_max_width(available.width, visible_count(&items));
-        let inputs = self.measure_inputs(max_width, available.height);
-        let cache = self.last_measurement_pass();
-        let reusable = cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|pass| pass.reusable(&items, inputs));
-        if !reusable {
-            let natural_widths = Self::measure_natural_widths(&items, inputs);
-            *cache.borrow_mut() = Some(MeasuredTabStripPass {
-                item_identities: items.iter().map(Rc::downgrade).collect(),
-                layouts: items
-                    .iter()
-                    .map(|item| measured_layout(item.as_ui_element()).unwrap_or_default())
-                    .collect(),
-                inputs,
-                natural_widths,
+        let content_width: f32 = if let Some(viewport) = self.viewport() {
+            viewport.measure(Size {
+                width: tabs_width,
+                height: available.height,
             });
+            viewport
+                .measured_size()
+                .map_or(0.0, |size| size.width - 2.0 * VIEWPORT_PAD)
+        } else {
+            0.0
+        };
+        let overflowing = !items.is_empty()
+            && !self.connected_chrome()
+            && tabs_width.is_finite()
+            && content_width > tabs_width + 0.5;
+        // Arrange decides overflow from the width it actually allocates; Measure only measures
+        // the buttons and reports the size it would like.
+        if let Some((backward, forward)) = self.scroll_buttons() {
+            for button in [backward, forward] {
+                button.measure(Size {
+                    width: SCROLL_BUTTON_WIDTH,
+                    height: available.height,
+                });
+            }
         }
-        let content_width = cache.borrow().as_ref().map_or(0.0, |pass| {
-            Self::allocated_widths(&items, &pass.natural_widths, inputs.compact, max_width)
-                .iter()
-                .sum::<f32>()
-        });
+        let tabs_extent = if overflowing {
+            tabs_width
+        } else {
+            content_width
+        };
         Size {
-            width: content_width + TAB_STRIP_FRAME_INSET * 2.0 + reserve,
+            width: tabs_extent + TAB_STRIP_FRAME_INSET * 2.0 + reserve,
             height: TAB_STRIP_HEIGHT,
         }
     }
 
-    /// Positions the headers from the last Measure's natural widths. Arrange never measures: a
-    /// header changed since then has invalidated Measure, and the next Measure refreshes it.
+    /// Arranges the viewport (between the scroll buttons while overflowing), clamps the scroll
+    /// offset, brings the selected tab into view when asked, and places the add button after the
+    /// visible tab area.
     #[overrides]
     fn arrange_override(&self, final_size: Size) -> Size {
         let items = self.items();
         let reserve = self.add_button_reserve();
         let tabs_width = (final_size.width - reserve).max(0.0);
-        if items.is_empty() {
-            self.arrange_add_button(TAB_STRIP_FRAME_INSET, final_size.height);
-            return final_size;
+        let scroll = self.scroll();
+        let content_width: f32 = self
+            .header_widths(&items, scroll.last_tabs_width.get())
+            .iter()
+            .sum();
+        // Overflow follows the width actually allocated, which can differ from the measured one
+        // (WinUI updates its buttons from the presenter's arranged size). The connected strip
+        // never scrolls.
+        let overflowing = !items.is_empty()
+            && !self.connected_chrome()
+            && tabs_width.is_finite()
+            && content_width > tabs_width + 0.5;
+        scroll.overflowing.set(overflowing);
+        self.show_scroll_buttons(overflowing);
+        let (viewport_x, viewport_width) = if overflowing {
+            (
+                TAB_STRIP_FRAME_INSET + SCROLL_BUTTON_WIDTH,
+                (tabs_width - TAB_STRIP_FRAME_INSET * 2.0 - 2.0 * SCROLL_BUTTON_WIDTH).max(0.0),
+            )
+        } else {
+            (TAB_STRIP_FRAME_INSET, content_width)
+        };
+        scroll.content_width.set(content_width);
+        if scroll.viewport_width.get() != viewport_width {
+            // WinUI `OnItemsPresenterSizeChanged` brings the selected tab into view.
+            scroll.bring_selected_into_view.set(true);
         }
-        let compact = self.compact();
-        let max_width = self.effective_max_width(tabs_width, visible_count(&items));
-        let natural_widths = self
-            .last_measurement_pass()
-            .borrow()
-            .as_ref()
-            .filter(|pass| pass.same_items(&items))
-            .map(|pass| pass.natural_widths.clone())
-            .unwrap_or_else(|| {
-                let ceiling = self.measure_width(max_width);
-                items
-                    .iter()
-                    .map(|item| {
-                        if compact {
-                            item.measured_intrinsic_header_width(ceiling).unwrap_or(0.0)
-                        } else {
-                            max_width
-                        }
-                    })
-                    .collect()
-            });
-        let mut widths = Self::allocated_widths(&items, &natural_widths, compact, max_width);
-        let frame_inset = TAB_STRIP_FRAME_INSET;
-        if compact {
-            Self::fit_compact_widths(&mut widths, (tabs_width - frame_inset * 2.0).max(0.0));
+        scroll.viewport_width.set(viewport_width);
+        let previous_offset = scroll.offset.get();
+        let mut offset = if overflowing { previous_offset } else { 0.0 };
+        if overflowing && scroll.bring_selected_into_view.get() {
+            let selected = self.selected_index();
+            let widths = self.header_widths(&items, scroll.last_tabs_width.get());
+            if selected < widths.len() {
+                let start: f32 = widths[..selected].iter().sum();
+                let end = start + widths[selected];
+                if start < offset {
+                    offset = start;
+                } else if end > offset + viewport_width {
+                    offset = end - viewport_width;
+                }
+            }
         }
-        let mut x = frame_inset;
-        for (item, width) in items.iter().zip(widths) {
-            let overhang = item.header_overhang();
-            item.arrange(Rect {
-                x: x - overhang,
+        scroll.bring_selected_into_view.set(false);
+        offset = offset.clamp(0.0, (content_width - viewport_width).max(0.0));
+        scroll.offset.set(offset);
+        if let Some(viewport) = self.viewport() {
+            if offset != previous_offset {
+                viewport.invalidate_arrange();
+            }
+            viewport.arrange(Rect {
+                x: viewport_x - VIEWPORT_PAD,
                 y: 0.0,
-                width: width + 2.0 * overhang,
+                width: viewport_width + 2.0 * VIEWPORT_PAD,
                 height: final_size.height,
             });
-            x += width;
         }
-        self.arrange_add_button(x, final_size.height);
+        if overflowing && let Some((backward, forward)) = self.scroll_buttons() {
+            backward.arrange(Rect {
+                x: TAB_STRIP_FRAME_INSET,
+                y: 0.0,
+                width: SCROLL_BUTTON_WIDTH,
+                height: final_size.height,
+            });
+            forward.arrange(Rect {
+                x: viewport_x + viewport_width,
+                y: 0.0,
+                width: SCROLL_BUTTON_WIDTH,
+                height: final_size.height,
+            });
+            // WinUI TabView disables the decrease button at the start and the increase button
+            // at the end (0.1 threshold).
+            let max_offset = (content_width - viewport_width).max(0.0);
+            backward.set_action_enabled_state(offset >= 0.1);
+            forward.set_action_enabled_state((max_offset - offset).abs() >= 0.1);
+        }
+        let tabs_end = if overflowing {
+            viewport_x + viewport_width + SCROLL_BUTTON_WIDTH
+        } else {
+            TAB_STRIP_FRAME_INSET + content_width
+        };
+        self.arrange_add_button(tabs_end, final_size.height);
         final_size
     }
 }
@@ -746,32 +1022,66 @@ mod tests {
     use crate::core::ui::UIElementExt;
 
     #[test]
-    fn compact_headers_get_a_content_width_cap_instead_of_a_shared_slot() {
-        assert_eq!(
-            CustomTabStripPresenter::max_item_width(200.0, 2, true),
-            200.0
-        );
-        assert_eq!(
-            CustomTabStripPresenter::max_item_width(200.0, 2, false),
-            100.0
-        );
-        assert_eq!(
-            CustomTabStripPresenter::max_item_width(640.0, 4, true),
-            200.0
-        );
+    fn equal_headers_share_the_strip_within_each_chromes_bounds() {
+        let presenter = CustomTabStripPresenter::new();
+        // Generic: native TabView `Equal`, whole pixels clamped to 100–240.
+        assert_eq!(presenter.equal_width(452.0, 3), 150.0);
+        assert_eq!(presenter.equal_width(150.0, 3), GENERIC_MIN_WIDTH);
+        assert_eq!(presenter.equal_width(2000.0, 2), GENERIC_COMPACT_MAX_WIDTH);
+        // Connected: an equal share capped at 200.
+        presenter.apply_connected_chrome(true);
+        assert_eq!(presenter.equal_width(200.0, 2), 100.0);
+        assert_eq!(presenter.equal_width(640.0, 2), 200.0);
+        assert_eq!(presenter.compact_ceiling(), 200.0);
     }
 
     #[test]
-    fn compact_header_widths_fit_the_strip_only_when_their_sum_overflows() {
-        let mut overflowing = vec![140.0, 100.0];
-        CustomTabStripPresenter::fit_compact_widths(&mut overflowing, 188.0);
-        assert!((overflowing[0] - 188.0 * 140.0 / 240.0).abs() < 0.001);
-        assert!((overflowing[1] - 188.0 * 100.0 / 240.0).abs() < 0.001);
-        assert!((overflowing.iter().sum::<f32>() - 188.0).abs() < 0.001);
+    fn overflowing_compact_headers_keep_their_content_width() {
+        // WinUI.Dock: a compact header keeps its content width and the strip overflows (its
+        // owner clips it); nothing is reduced to fit.
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) =
+            connected_compact_strip(&["Solution Explorer", "A substantially longer header"]);
+        presenter.measure(strip(160.0));
+        arrange_strip(&presenter, 160.0);
+        let mut x = 0.0;
+        for item in &items {
+            let natural = item.measured_intrinsic_header_width(200.0).unwrap();
+            assert_eq!(item.arranged_width(), Some(natural));
+            assert_eq!(strip_x(&presenter, item) + item.header_overhang(), x);
+            x += natural;
+        }
+        assert!(x > 160.0, "the headers overflow the strip: {x}");
+    }
 
-        let mut fitting = vec![70.0, 50.0];
-        CustomTabStripPresenter::fit_compact_widths(&mut fitting, 188.0);
-        assert_eq!(fitting, vec![70.0, 50.0]);
+    #[test]
+    fn a_title_change_matches_a_fresh_strip_at_any_width() {
+        let _probe = TextMeasureProbe::install();
+        let titles = ["Solution Explorer", "Git Changes"];
+        let grown = "Git Changes with a much longer title";
+        let (presenter, items) = connected_compact_strip(&titles);
+        presenter.measure(strip(160.0));
+        arrange_strip(&presenter, 160.0);
+        items[1].set_header(grown.to_owned());
+
+        let (fresh, fresh_items) = connected_compact_strip(&[titles[0], grown]);
+        for width in [160.0, 900.0, 60.0] {
+            presenter.measure(strip(width));
+            arrange_strip(&presenter, width);
+            fresh.measure(strip(width));
+            arrange_strip(&fresh, width);
+            let geometry = |items: &[Rc<CustomTabViewItem>]| -> Vec<_> {
+                items
+                    .iter()
+                    .map(|item| (item.arranged_offset(), item.arranged_width()))
+                    .collect()
+            };
+            assert_eq!(
+                geometry(&items),
+                geometry(&fresh_items),
+                "strip width {width}"
+            );
+        }
     }
 
     /// Issue #334 review: with the add button shown, a selection-only update or an equal
@@ -837,10 +1147,14 @@ mod tests {
 
         assert_eq!(item.min_width(), None);
         assert_eq!(item.max_width(), None);
-        // Generic headers extend by the outline overhang on both sides of the logical width.
+        // Arrange without a new Measure keeps the measured 240 px header (WinUI arranges what
+        // Measure produced). Generic headers extend by the outline overhang on both sides.
         assert_eq!(
             item.arranged_width(),
-            Some(80.0 + 2.0 * crate::custom_tab_view_item::GENERIC_HEADER_OVERHANG)
+            Some(
+                GENERIC_COMPACT_MAX_WIDTH
+                    + 2.0 * crate::custom_tab_view_item::GENERIC_HEADER_OVERHANG
+            )
         );
         presenter.arrange(Rect {
             x: 0.0,
@@ -872,10 +1186,7 @@ mod tests {
         let overhang = crate::custom_tab_view_item::GENERIC_HEADER_OVERHANG;
         for (index, item) in items.iter().enumerate() {
             // 452 / 3 rounds down to the native 150 px; edges stay on whole pixels.
-            assert_eq!(
-                item.arranged_offset().unwrap().x,
-                index as f32 * 150.0 - overhang
-            );
+            assert_eq!(strip_x(&presenter, item), index as f32 * 150.0 - overhang);
             assert_eq!(item.arranged_width(), Some(150.0 + 2.0 * overhang));
         }
         assert_eq!(presenter.tab_insertion_boundary(1).unwrap().x, 150.0);
@@ -887,17 +1198,15 @@ mod tests {
         let presenter = CustomTabStripPresenter::new();
         let item = CustomTabViewItem::new_item();
         presenter.set_items(vec![item]);
-        presenter.set_compact(true);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
         presenter.reconcile_items();
         ITEM_MEASURE_CALLS.with(|calls| calls.set(0));
-        INTRINSIC_WIDTH_CALLS.with(|calls| calls.set(0));
 
         presenter.measure(Size {
             width: 200.0,
             height: TAB_STRIP_HEIGHT,
         });
         assert_eq!(ITEM_MEASURE_CALLS.with(Cell::get), 1);
-        assert_eq!(INTRINSIC_WIDTH_CALLS.with(Cell::get), 1);
 
         presenter.arrange(Rect {
             x: 0.0,
@@ -914,7 +1223,6 @@ mod tests {
         });
 
         assert_eq!(ITEM_MEASURE_CALLS.with(Cell::get), 1);
-        assert_eq!(INTRINSIC_WIDTH_CALLS.with(Cell::get), 1);
     }
 
     struct CountingTextBackend(Rc<Cell<usize>>);
@@ -964,14 +1272,16 @@ mod tests {
 
     fn reset_counters() {
         ITEM_MEASURE_CALLS.with(|calls| calls.set(0));
-        INTRINSIC_WIDTH_CALLS.with(|calls| calls.set(0));
     }
 
-    fn measure_calls() -> (usize, usize) {
-        (
-            ITEM_MEASURE_CALLS.with(Cell::get),
-            INTRINSIC_WIDTH_CALLS.with(Cell::get),
-        )
+    /// How many header Measure calls the strip's own Measure made since `reset_counters`.
+    fn measure_calls() -> usize {
+        ITEM_MEASURE_CALLS.with(Cell::get)
+    }
+
+    /// A header's x in strip coordinates (headers live in the strip's clipping viewport).
+    fn strip_x(presenter: &CustomTabStripPresenter, item: &CustomTabViewItem) -> f32 {
+        presenter.header_strip_offset(item).unwrap().x
     }
 
     fn strip(width: f32) -> Size {
@@ -1004,7 +1314,7 @@ mod tests {
             })
             .collect();
         presenter.set_items(items.clone());
-        presenter.set_compact(true);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
         presenter.reconcile_items();
         presenter.apply_connected_chrome(true);
         (presenter, items)
@@ -1026,7 +1336,7 @@ mod tests {
         assert_eq!(item.measured_intrinsic_header_width(200.0), Some(width));
         assert!(width > "Document".len() as f32 * 7.0);
         assert_eq!(probe.calls(), text_calls);
-        assert_eq!(measure_calls(), (0, 0));
+        assert_eq!(measure_calls(), 0);
         assert_eq!(item.measured_intrinsic_header_width(40.0), Some(40.0));
     }
 
@@ -1042,9 +1352,9 @@ mod tests {
             arrange_strip(&presenter, width);
         }
 
-        assert_eq!(measure_calls(), (0, 0));
+        assert_eq!(measure_calls(), 0);
         assert_eq!(probe.calls(), text_calls);
-        // The narrow pass still fit the strip; the last pass restored natural widths.
+        // Headers are never reduced: every pass arranges the content widths.
         let total: f32 = items
             .iter()
             .map(|item| item.arranged_width().unwrap())
@@ -1057,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_width_changes_reuse_natural_widths() {
+    fn strip_width_changes_measure_no_text_and_keep_content_widths() {
         let probe = TextMeasureProbe::install();
         let (presenter, items) = connected_compact_strip(&["One", "A longer title"]);
         presenter.measure(strip(640.0));
@@ -1066,33 +1376,23 @@ mod tests {
             .iter()
             .map(|item| item.measured_intrinsic_header_width(200.0).unwrap())
             .collect();
-        reset_counters();
 
-        for width in [300.0, 120.0, 900.0] {
+        // Compact headers are always measured at the same ceiling, so a strip-width change
+        // re-measures no text and arranges the same content widths.
+        for width in [300.0, 120.0, 900.0, 60.0] {
             presenter.measure(strip(width));
             arrange_strip(&presenter, width);
+            for (item, natural) in items.iter().zip(&natural) {
+                assert_eq!(item.arranged_width(), Some(*natural));
+            }
         }
-
-        assert_eq!(measure_calls(), (0, 0));
         assert_eq!(probe.calls(), text_calls);
-        // The last narrow-to-wide sequence ended at 900, where natural widths fit unchanged.
-        for (item, natural) in items.iter().zip(&natural) {
-            assert_eq!(item.arranged_width(), Some(*natural));
-        }
-        presenter.measure(strip(60.0));
-        arrange_strip(&presenter, 60.0);
-        // Each natural width is capped by the 60 px strip, then the sum is fit proportionally.
-        let capped: Vec<f32> = natural.iter().map(|width| width.min(60.0)).collect();
-        let sum = capped.iter().sum::<f32>();
-        for (item, capped) in items.iter().zip(&capped) {
-            let fitted = item.arranged_width().unwrap();
-            assert!((fitted - 60.0 * capped / sum).abs() < 0.001);
-        }
-        assert_eq!(measure_calls(), (0, 0));
     }
 
     #[test]
     fn header_mutation_is_refreshed_by_the_next_measure_not_by_arrange() {
+        // Deterministic text widths: without a backend the result depends on the thread.
+        let _probe = TextMeasureProbe::install();
         let (presenter, items) = connected_compact_strip(&["First"]);
         let item = &items[0];
         presenter.measure(strip(640.0));
@@ -1100,15 +1400,15 @@ mod tests {
         let short = item.arranged_width().unwrap();
         reset_counters();
 
+        // The header change is picked up by the pending Measure, which (as in WinUI) always runs
+        // before Arrange; `arrange_override` itself never measures.
         item.set_header("A substantially longer header".to_owned());
-        arrange_strip(&presenter, 640.0);
-        assert_eq!(measure_calls(), (0, 0));
-
+        assert_eq!(measure_calls(), 0);
         presenter.measure(strip(640.0));
-        assert_eq!(measure_calls(), (1, 1));
+        assert_eq!(measure_calls(), 1);
         arrange_strip(&presenter, 640.0);
         arrange_strip(&presenter, 640.0);
-        assert_eq!(measure_calls(), (1, 1));
+        assert_eq!(measure_calls(), 1);
         let long = item.arranged_width().unwrap();
         assert!(long > short);
         assert_eq!(item.measured_intrinsic_header_width(200.0), Some(long));
@@ -1118,6 +1418,7 @@ mod tests {
     fn activation_reserves_the_reference_marker_slot_through_measure() {
         // WinUI.Dock collapses its ActiveIndicator while inactive, so the 4 px marker and 6 px gap
         // join the header only while active. The width change goes through Measure invalidation.
+        let _probe = TextMeasureProbe::install();
         let (presenter, items) = connected_compact_strip(&["Document"]);
         let item = &items[0];
         presenter.measure(strip(640.0));
@@ -1126,8 +1427,7 @@ mod tests {
         reset_counters();
 
         item.set_active_document_marker_visible(true);
-        arrange_strip(&presenter, 640.0);
-        assert_eq!(measure_calls(), (0, 0));
+        assert_eq!(measure_calls(), 0);
         presenter.measure(strip(640.0));
         arrange_strip(&presenter, 640.0);
         assert_eq!(item.arranged_width(), Some(inactive + 10.0));
@@ -1136,7 +1436,7 @@ mod tests {
         presenter.measure(strip(640.0));
         arrange_strip(&presenter, 640.0);
         assert_eq!(item.arranged_width(), Some(inactive));
-        assert_eq!(measure_calls(), (2, 2));
+        assert_eq!(measure_calls(), 2);
     }
 
     #[test]
@@ -1168,12 +1468,403 @@ mod tests {
         items[0].set_visibility(Visibility::Collapsed);
         presenter.measure(strip(640.0));
         arrange_strip(&presenter, 640.0);
-        assert_eq!(items[1].arranged_offset().unwrap().x, 0.0);
+        assert_eq!(
+            strip_x(&presenter, &items[1]) + items[1].header_overhang(),
+            0.0
+        );
 
         items[0].set_visibility(Visibility::Visible);
         presenter.measure(strip(640.0));
         arrange_strip(&presenter, 640.0);
         assert_eq!(items[0].arranged_width(), Some(first));
-        assert_eq!(items[1].arranged_offset().unwrap().x, first);
+        assert_eq!(
+            strip_x(&presenter, &items[1]) + items[1].header_overhang(),
+            first
+        );
+    }
+
+    /// A generic equal strip of `count` headers (100 px minimum each) in a `width` strip.
+    fn generic_strip(
+        count: usize,
+        width: f32,
+    ) -> (Rc<CustomTabStripPresenter>, Vec<Rc<CustomTabViewItem>>) {
+        let presenter = CustomTabStripPresenter::new();
+        let items: Vec<_> = (0..count).map(|_| CustomTabViewItem::new_item()).collect();
+        presenter.set_items(items.clone());
+        presenter.reconcile_items();
+        presenter.measure(strip(width));
+        arrange_strip(&presenter, width);
+        (presenter, items)
+    }
+
+    #[test]
+    fn an_overflowing_generic_strip_scrolls_by_fifty_within_bounds() {
+        // 6 × 100 px headers in a 300 px strip: the viewport is 300 − 2 × 32 = 236 wide, so the
+        // scrollable width is 600 − 236 = 364 (WinUI TabView).
+        let (presenter, items) = generic_strip(6, 300.0);
+        assert!(presenter.is_overflowing());
+        let (backward, forward) = presenter.scroll_buttons().unwrap();
+        assert_eq!(backward.visibility(), Visibility::Visible);
+        assert_eq!(forward.visibility(), Visibility::Visible);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+        assert!(!backward.is_action_enabled());
+        assert!(forward.is_action_enabled());
+        let first_x = strip_x(&presenter, &items[0]);
+
+        presenter.scroll_by(SCROLL_STEP);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 50.0);
+        assert_eq!(strip_x(&presenter, &items[0]), first_x - 50.0);
+        assert!(backward.is_action_enabled());
+
+        for _ in 0..10 {
+            presenter.scroll_by(SCROLL_STEP);
+        }
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 364.0);
+        assert!(!forward.is_action_enabled());
+        presenter.scroll_by(-1000.0);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+
+        // The insertion point follows the scrolled headers.
+        presenter.scroll_by(SCROLL_STEP * 2.0);
+        arrange_strip(&presenter, 300.0);
+        let boundary = presenter.tab_insertion_boundary(2).unwrap().x;
+        assert_eq!(boundary, SCROLL_BUTTON_WIDTH + 200.0 - 100.0);
+        // Header 2 spans boundary..boundary + 100: before its midpoint inserts at 2, after at 3.
+        assert_eq!(
+            presenter.tab_insertion_index_at(Point {
+                x: boundary + 10.0,
+                y: 1.0
+            }),
+            Some(2)
+        );
+        assert_eq!(
+            presenter.tab_insertion_index_at(Point {
+                x: boundary + 60.0,
+                y: 1.0
+            }),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_fitting_generic_strip_shows_no_scroll_buttons_and_does_not_scroll() {
+        let (presenter, _) = generic_strip(2, 640.0);
+        assert!(!presenter.is_overflowing());
+        let (backward, forward) = presenter.scroll_buttons().unwrap();
+        assert_eq!(backward.visibility(), Visibility::Collapsed);
+        assert_eq!(forward.visibility(), Visibility::Collapsed);
+        presenter.scroll_by(SCROLL_STEP);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+    }
+
+    #[test]
+    fn selecting_a_hidden_tab_brings_it_into_view() {
+        let (presenter, _) = generic_strip(6, 300.0);
+        presenter.set_selected_index(5);
+        presenter.sync_property_update();
+        presenter.measure(strip(300.0));
+        arrange_strip(&presenter, 300.0);
+        // The last header (500..600) ends exactly at the viewport's end.
+        assert_eq!(presenter.scroll_offset(), 600.0 - 236.0);
+        presenter.set_selected_index(0);
+        presenter.sync_property_update();
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+    }
+
+    #[test]
+    fn a_wheel_step_scrolls_an_overflowing_strip() {
+        let (presenter, _) = generic_strip(6, 300.0);
+        let args = crate::core::input::RoutedEventArgs::default();
+        let wheel = |delta_y: f32| crate::core::input::PointerWheelEventArgs {
+            position: Point { x: 100.0, y: 10.0 },
+            delta_x: 0.0,
+            delta_y,
+            modifiers: Default::default(),
+        };
+        let target: Rc<dyn UIElementExt> = presenter.clone();
+        crate::core::ui::dispatch_routed(
+            &target,
+            "on_pointer_wheel_changed",
+            &wheel(-120.0),
+            &args,
+        );
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), SCROLL_STEP);
+        assert!(args.handled.get());
+        let args = crate::core::input::RoutedEventArgs::default();
+        crate::core::ui::dispatch_routed(&target, "on_pointer_wheel_changed", &wheel(120.0), &args);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+    }
+
+    #[test]
+    fn a_connected_strip_overflows_without_scrolling_like_winui_dock() {
+        let _probe = TextMeasureProbe::install();
+        let (presenter, _) =
+            connected_compact_strip(&["Solution Explorer", "A substantially longer header"]);
+        presenter.measure(strip(160.0));
+        arrange_strip(&presenter, 160.0);
+        assert!(!presenter.is_overflowing());
+        let (backward, _) = presenter.scroll_buttons().unwrap();
+        assert_eq!(backward.visibility(), Visibility::Collapsed);
+        assert!(presenter.measured_size().unwrap().width > 160.0);
+    }
+
+    /// A generic strip in WinUI `Compact` mode, each header with an icon.
+    fn generic_compact_strip(
+        headers: &[&str],
+    ) -> (Rc<CustomTabStripPresenter>, Vec<Rc<CustomTabViewItem>>) {
+        use crate::CustomTabViewItemExt;
+        let presenter = CustomTabStripPresenter::new();
+        let items: Vec<_> = headers
+            .iter()
+            .map(|header| {
+                let item = CustomTabViewItem::new_item();
+                item.set_header((*header).to_owned());
+                item.set_icon(Some(crate::core::graphics::IconSource::System(
+                    crate::core::graphics::SystemIcon::Add,
+                )));
+                item
+            })
+            .collect();
+        presenter.set_items(items.clone());
+        presenter.set_tab_width_mode(TabWidthMode::Compact);
+        presenter.reconcile_items();
+        (presenter, items)
+    }
+
+    #[test]
+    fn compact_mode_shows_only_the_selected_title_like_winui() {
+        let _probe = TextMeasureProbe::install();
+        let titles = ["Overview", "Inspector", "Activity"];
+        let (presenter, items) = generic_compact_strip(&titles);
+        presenter.measure(strip(640.0));
+        arrange_strip(&presenter, 640.0);
+        let unselected = items[1].arranged_width().unwrap();
+        assert!(items[0].arranged_width().unwrap() > unselected);
+        assert_eq!(items[2].arranged_width(), Some(unselected));
+
+        // Selecting another tab swaps which header shows its title; the strip matches a fresh one.
+        presenter.set_selected_index(1);
+        presenter.sync_property_update();
+        presenter.measure(strip(640.0));
+        arrange_strip(&presenter, 640.0);
+        let (fresh, fresh_items) = generic_compact_strip(&titles);
+        fresh.set_selected_index(1);
+        fresh.sync_property_update();
+        fresh.measure(strip(640.0));
+        arrange_strip(&fresh, 640.0);
+        for (item, fresh_item) in items.iter().zip(&fresh_items) {
+            assert_eq!(item.arranged_width(), fresh_item.arranged_width());
+            assert_eq!(strip_x(&presenter, item), strip_x(&fresh, fresh_item));
+        }
+        assert!(items[1].arranged_width().unwrap() > unselected);
+        assert_eq!(items[0].arranged_width(), Some(unselected));
+    }
+
+    #[test]
+    fn size_to_content_and_connected_compact_keep_every_title() {
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) = generic_compact_strip(&["Overview", "Inspector"]);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
+        presenter.sync_property_update();
+        presenter.measure(strip(640.0));
+        arrange_strip(&presenter, 640.0);
+        assert!(items[1].arranged_width().unwrap() > "Inspector".len() as f32 * 7.0);
+
+        // Docking's connected strip keeps titles in Compact, like WinUI.Dock's template.
+        let (connected, connected_items) = connected_compact_strip(&["Overview", "Inspector"]);
+        connected.set_tab_width_mode(TabWidthMode::Compact);
+        connected.sync_property_update();
+        connected.measure(strip(640.0));
+        arrange_strip(&connected, 640.0);
+        assert!(connected_items[1].arranged_width().unwrap() > "Inspector".len() as f32 * 7.0);
+    }
+
+    fn strip_geometry(
+        presenter: &CustomTabStripPresenter,
+        items: &[Rc<CustomTabViewItem>],
+    ) -> (Vec<(f32, Option<f32>)>, bool) {
+        (
+            items
+                .iter()
+                .map(|item| (strip_x(presenter, item), item.arranged_width()))
+                .collect(),
+            presenter.is_overflowing(),
+        )
+    }
+
+    fn titled_strip(
+        titles: &[&str],
+        mode: TabWidthMode,
+    ) -> (Rc<CustomTabStripPresenter>, Vec<Rc<CustomTabViewItem>>) {
+        let presenter = CustomTabStripPresenter::new();
+        let items: Vec<_> = titles
+            .iter()
+            .map(|title| {
+                let item = CustomTabViewItem::new_item();
+                item.set_header((*title).to_owned());
+                item
+            })
+            .collect();
+        presenter.set_items(items.clone());
+        presenter.set_tab_width_mode(mode);
+        presenter.reconcile_items();
+        (presenter, items)
+    }
+
+    #[test]
+    fn width_mode_changes_match_fresh_strips_at_the_same_size() {
+        // The viewport measures the headers from the strip's mode, so a mode change must reach
+        // its Measure even though its constraint is unchanged.
+        let _probe = TextMeasureProbe::install();
+        for (titles, width) in [
+            (vec!["One", "Two"], 480.0),
+            (
+                vec![
+                    "A long first title",
+                    "A long second title",
+                    "A long third title",
+                    "A long fourth title",
+                ],
+                300.0,
+            ),
+        ] {
+            let (presenter, items) = titled_strip(&titles, TabWidthMode::Equal);
+            presenter.measure(strip(width));
+            arrange_strip(&presenter, width);
+            for mode in [
+                TabWidthMode::SizeToContent,
+                TabWidthMode::Equal,
+                TabWidthMode::Compact,
+                TabWidthMode::Equal,
+            ] {
+                presenter.set_tab_width_mode(mode);
+                presenter.sync_property_update();
+                presenter.measure(strip(width));
+                arrange_strip(&presenter, width);
+                let (fresh, fresh_items) = titled_strip(&titles, mode);
+                fresh.measure(strip(width));
+                arrange_strip(&fresh, width);
+                assert_eq!(
+                    strip_geometry(&presenter, &items),
+                    strip_geometry(&fresh, &fresh_items),
+                    "{mode:?} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_follows_the_arranged_width_in_both_directions() {
+        // Measured at 640, two equal headers take 240 each (480); arranged at 300 they overflow
+        // and the strip scrolls without a new Measure.
+        let (presenter, items) = generic_strip(2, 640.0);
+        assert!(!presenter.is_overflowing());
+        presenter.set_selected_index(1);
+        presenter.sync_property_update();
+        arrange_strip(&presenter, 300.0);
+        assert!(presenter.is_overflowing());
+        let (backward, forward) = presenter.scroll_buttons().unwrap();
+        assert_eq!(backward.visibility(), Visibility::Visible);
+        assert_eq!(forward.visibility(), Visibility::Visible);
+        // The selected second header (240..480) is brought fully into the 236-wide viewport.
+        assert_eq!(presenter.scroll_offset(), 480.0 - 236.0);
+        assert_eq!(
+            strip_x(&presenter, &items[1]) + crate::custom_tab_view_item::GENERIC_HEADER_OVERHANG,
+            SCROLL_BUTTON_WIDTH + 240.0 - presenter.scroll_offset()
+        );
+
+        // Measured narrow (overflowing), arranged wide: no overflow, no buttons, no offset.
+        let (presenter, _) = generic_strip(6, 300.0);
+        assert!(presenter.is_overflowing());
+        arrange_strip(&presenter, 2000.0);
+        assert!(!presenter.is_overflowing());
+        let (backward, _) = presenter.scroll_buttons().unwrap();
+        assert_eq!(backward.visibility(), Visibility::Collapsed);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+
+        // Connected strips stay clipped and never scroll.
+        let _probe = TextMeasureProbe::install();
+        let (connected, _) = connected_compact_strip(&["Solution Explorer", "Git Changes"]);
+        connected.measure(strip(640.0));
+        arrange_strip(&connected, 60.0);
+        assert!(!connected.is_overflowing());
+    }
+
+    #[test]
+    fn a_disabled_scroll_button_ignores_activate_and_reports_disabled() {
+        use crate::core::accessibility::AccessibilityAction;
+        let (presenter, _) = generic_strip(6, 300.0);
+        let (backward, forward) = presenter.scroll_buttons().unwrap();
+        assert!(!backward.is_action_enabled());
+        assert!(
+            backward
+                .intrinsic_accessibility_semantics()
+                .is_some_and(|semantics| semantics.state.disabled)
+        );
+        assert!(forward.is_action_enabled());
+        backward.invoke_accessibility_action(AccessibilityAction::Activate);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+
+        forward.invoke_accessibility_action(AccessibilityAction::Activate);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), SCROLL_STEP);
+        assert!(backward.is_action_enabled() && forward.is_action_enabled());
+        assert!(
+            backward
+                .intrinsic_accessibility_semantics()
+                .is_some_and(|semantics| !semantics.state.disabled)
+        );
+
+        presenter.scroll_by(10_000.0);
+        arrange_strip(&presenter, 300.0);
+        assert!(!forward.is_action_enabled());
+        forward.invoke_accessibility_action(AccessibilityAction::Activate);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 364.0);
+    }
+
+    #[test]
+    fn icon_close_slot_and_marker_changes_match_a_fresh_strip() {
+        use crate::CustomTabViewItemExt;
+        let _probe = TextMeasureProbe::install();
+        let titles = ["Solution Explorer", "Git Changes"];
+        let mutate = |item: &CustomTabViewItem| {
+            item.set_icon(Some(crate::core::graphics::IconSource::System(
+                crate::core::graphics::SystemIcon::Add,
+            )));
+            item.set_closable(false);
+            item.set_active_document_marker_visible(true);
+        };
+        for connected in [true, false] {
+            let build = || {
+                let (presenter, items) = titled_strip(&titles, TabWidthMode::SizeToContent);
+                presenter.apply_connected_chrome(connected);
+                (presenter, items)
+            };
+            let (presenter, items) = build();
+            presenter.measure(strip(160.0));
+            arrange_strip(&presenter, 160.0);
+            mutate(&items[1]);
+            let (fresh, fresh_items) = build();
+            mutate(&fresh_items[1]);
+            for width in [160.0, 900.0] {
+                presenter.measure(strip(width));
+                arrange_strip(&presenter, width);
+                fresh.measure(strip(width));
+                arrange_strip(&fresh, width);
+                assert_eq!(
+                    strip_geometry(&presenter, &items),
+                    strip_geometry(&fresh, &fresh_items),
+                    "connected {connected} at {width}"
+                );
+            }
+        }
     }
 }

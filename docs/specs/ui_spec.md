@@ -126,6 +126,10 @@ ElwindUI のすべてのビジュアル要素（`UIElement`）は、**Measure（
 
 見た目やサイズに影響を与えるproperty（`width`, `height`, `margin`, `text`, `visibility` 等）が更新された場合、必要なMeasure/Arrange/Renderが次のUI更新で再実行される。同じ更新中の複数変更はobservableな中間layoutを公開せずcoalesceしてよい。
 
+WinUIと同様に、各要素はMeasure/Arrangeの結果が有効かどうかを保持する。有効な要素に対し、前回と同じ`available`（Measure）または同じ`final_rect`（Arrange）で再度呼び出した場合、`measure_override`/`arrange_override`は実行されず、前回の結果がそのまま使われる。無効化は祖先へ伝わり、次のlayoutでは無効化された経路だけが再計算される。
+
+このため、`measure_override`/`arrange_override`を上書きする要素は、自身の結果を左右する入力が変わったときに、その要素の`invalidate_measure()`（DesiredSizeに影響する場合）または`invalidate_arrange()`（配置のみに影響する場合）を呼ばなければならない。対象となる入力は、無効化を伴う組み込みpropertyや子要素のDesiredSize以外のもの（独自の状態、外部データ、子孫要素の測定結果など）である。`invalidate()`はWPFの`InvalidateVisual`と同様に、Arrangeだけを無効化する。親のMeasureは子要素のDesiredSizeだけに依存し、孫以下の測定結果を読んではならない。また、WinUIと同様に、未完了のMeasureはArrangeの前に実行される。1回のレイアウト更新では、途中で発生した無効化が解消するまで（上限あり）Measure/Arrangeを繰り返す。
+
 ### 2.6 Event routing model
 
 ElwindUI のイベント伝播はルーティングイベントモデルを採用している。`#[routed]` が指定されたイベントは、単一要素内にとどまらず視覚ツリー（Visual Tree）に沿って伝播する。
@@ -493,6 +497,23 @@ Gridの直下にある子要素は以下の添付プロパティを指定でき�
 Measure/Arrange の Fixed・Auto・Star 解決に適用され、Star は制約を満たすまで残余領域を
 反復的に比例配分する。最小値の合計が利用可能領域を超える場合はオーバーフローを許容し、
 最大値に達した Star が残る場合は余剰領域を未使用のままにする。
+
+Measure は WinUI の Grid と同じ手順で行う。各子要素は原則として 1 回だけ測定される。例外は
+Star 行 × Auto 列のセルで、Auto 行 × Star 列のセルと同時に存在する場合（循環ケース）に限り、2 回測定される。Auto
+トラックのセルは無限の利用可能サイズで、Fixed トラックのセルは固定サイズで、Star トラックのセルは解決済みの
+Star サイズで測定される。利用可能サイズが無限の軸では、Star トラックを Auto として扱う。各トラックの有効最小サイズは、制約の `min`
+（Fixed トラックは制約で丸めた固定サイズ）から始まり、そのトラックで測定された子要素の DesiredSize まで
+引き上げられる。WinUI と同じく、引き上げ幅はそのセルの測定に使った利用可能サイズで頭打ちになる。したがって
+Star トラックは解決済みの Star サイズを超えて引き上げられず、Fixed トラックは引き上げられない。Grid の DesiredSize は、各軸のトラックの有効最小サイズの合計に
+spacing を加えたものであり、Star トラックも含む。したがって、Star トラックを持つ Grid は、親によって引き伸ばされない場合、
+利用可能サイズいっぱいではなく内容のサイズになる。
+
+Arrange は、直近の Measure が求めた各トラックの有効最小サイズを使う（WinUI の Grid と同じ）。Fixed トラックは
+固定サイズ、Auto トラックは有効最小サイズになり、Star トラックは残りの領域を比率で分け合う。Star トラックは
+有効最小サイズを下回らない。Star トラックは WinUI と同じ順序（最大サイズ÷比率の昇順）で残りの領域を
+分け合い、比率 0 の Star トラックは有効最小サイズになる。トラックの合計が最終サイズを超える場合は、
+有効最小サイズを上回っている分を WinUI と同じ順序で差し引いて収める（有効最小サイズは下回らない）。
+子要素の `Grid::row` / `Grid::column` を変更すると、親 Grid のレイアウトも無効化される。
 
 Spacing は隣接トラック間の空白として Measure/Arrange に含まれ、各軸で `track_count - 1`
 個だけ加算される。Track sizing に渡す利用可能サイズから spacing 合計を差し引き、Grid の

@@ -780,12 +780,13 @@ impl WinUI3RelayoutHost {
             Some(relayout_cycle),
         ) = upgraded
         {
-            if std::env::var_os("ELWINDUI_PERF_TRACE").is_some() {
+            let perf_started = std::env::var_os("ELWINDUI_PERF_TRACE").is_some().then(|| {
                 eprintln!(
                     "[perf] relayout_cycle host={} source={:?} kind={:?}",
                     self.diagnostic_id, source, kind
                 );
-            }
+                std::time::Instant::now()
+            });
             realized = TreeHost::relayout_static(
                 &self.canvas,
                 &self.input_surface,
@@ -799,6 +800,18 @@ impl WinUI3RelayoutHost {
                 &relayout_cycle,
                 self.diagnostic_id,
             );
+            // Only cycles of at least 1 ms are reported: a startup or a floating-window creation
+            // runs thousands of near-zero cycles, and printing each one costs more than the
+            // cycle itself, which distorted the #288 measurements.
+            if let Some(elapsed_ms) =
+                perf_started.map(|started| started.elapsed().as_secs_f64() * 1000.0)
+                && elapsed_ms >= 1.0
+            {
+                eprintln!(
+                    "[perf] relayout_cycle_end host={} kind={:?} elapsed_ms={:.2}",
+                    self.diagnostic_id, kind, elapsed_ms
+                );
+            }
             if std::env::var_os("ELWINDUI_WINUI3_DIAGNOSTICS").is_some() {
                 eprintln!(
                     "[elwindui-winui3] relayout_realization host={} source={:?} kind={:?} realized={}",
@@ -4587,8 +4600,7 @@ mod tests {
             });
             assert!(
                 ran_b,
-                "a different host's relayout must execute immediately, not be blocked by host A's \
-                 in-progress pass"
+                "a different host's relayout must execute immediately, not be blocked by host A's in-progress pass"
             );
         });
 

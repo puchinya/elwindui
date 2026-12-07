@@ -62,6 +62,10 @@ struct NativeLoadBatch {
     completed: Cell<bool>,
     host_id: Option<u64>,
     root: Option<Weak<dyn elwindui_core::ui::UIElementExt>>,
+    /// The Core owners of members that reported Loaded. Their pre-Loaded Measure returned zero,
+    /// so each one, not only the root, must be invalidated: layout result reuse (#288) would
+    /// otherwise keep that zero as a valid cached measurement.
+    loaded_owners: RefCell<Vec<Weak<dyn elwindui_core::ui::UIElementExt>>>,
     #[cfg(test)]
     ready_completion_count: Cell<u32>,
 }
@@ -79,6 +83,7 @@ impl NativeLoadBatch {
             completed: Cell::new(false),
             host_id,
             root,
+            loaded_owners: RefCell::new(Vec::new()),
             #[cfg(test)]
             ready_completion_count: Cell::new(0),
         }
@@ -89,11 +94,22 @@ impl NativeLoadBatch {
 /// callback so either the callback or teardown can resolve it exactly once, and resolution drops
 /// the ticket's strong batch reference immediately.
 #[derive(Clone)]
-struct NativeLoadTicket(Rc<RefCell<Option<Rc<NativeLoadBatch>>>>);
+struct NativeLoadTicket(
+    Rc<RefCell<Option<Rc<NativeLoadBatch>>>>,
+    Option<Weak<dyn elwindui_core::ui::UIElementExt>>,
+);
 
 impl NativeLoadTicket {
+    #[cfg(test)]
     fn new(batch: &Rc<NativeLoadBatch>) -> Self {
-        Self(Rc::new(RefCell::new(Some(Rc::clone(batch)))))
+        Self(Rc::new(RefCell::new(Some(Rc::clone(batch)))), None)
+    }
+
+    fn for_owner(
+        batch: &Rc<NativeLoadBatch>,
+        owner: Weak<dyn elwindui_core::ui::UIElementExt>,
+    ) -> Self {
+        Self(Rc::new(RefCell::new(Some(Rc::clone(batch)))), Some(owner))
     }
 
     fn resolve_loaded(&self) {
@@ -123,6 +139,9 @@ impl NativeLoadTicket {
         }
         if loaded {
             batch.saw_loaded.set(true);
+            if let Some(owner) = self.1.as_ref() {
+                batch.loaded_owners.borrow_mut().push(owner.clone());
+            }
         }
         let remaining = batch.remaining.get().saturating_sub(1);
         batch.remaining.set(remaining);
@@ -153,6 +172,10 @@ impl NativeLoadTicket {
         // This is intentionally the Core RelayoutHost path, not a direct TreeHost call. It
         // preserves per-host pending/ticket coalescing and turns a reentrant completion into the
         // existing RelayoutCycleState rerun.
+        let owners = std::mem::take(&mut *batch.loaded_owners.borrow_mut());
+        for owner in owners.iter().filter_map(Weak::upgrade) {
+            owner.invalidate_measure();
+        }
         root.invalidate_measure();
         root.flush_interactive_relayout();
     }
@@ -740,7 +763,7 @@ pub(crate) fn reconcile_native_children(
                             .ok();
                         let loaded_ticket = native_load_batch
                             .as_ref()
-                            .map(|batch| NativeLoadTicket::new(batch));
+                            .map(|batch| NativeLoadTicket::for_owner(batch, owner_element.clone()));
                         let loaded_callback_id = loaded_ticket.as_ref().map(|ticket| {
                             let ticket_for_loaded = ticket.clone();
                             callback_owner.register_one_shot_event(Rc::new(move || {

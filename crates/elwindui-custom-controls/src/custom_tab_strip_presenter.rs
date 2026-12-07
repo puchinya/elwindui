@@ -1802,4 +1802,42 @@ mod tests {
         arrange_strip(&presenter, 300.0);
         assert_eq!(presenter.scroll_offset(), 364.0);
     }
+
+    #[test]
+    fn icon_close_slot_and_marker_changes_match_a_fresh_strip() {
+        use crate::CustomTabViewItemExt;
+        let _probe = TextMeasureProbe::install();
+        let titles = ["Solution Explorer", "Git Changes"];
+        let mutate = |item: &CustomTabViewItem| {
+            item.set_icon(Some(crate::core::graphics::IconSource::System(
+                crate::core::graphics::SystemIcon::Add,
+            )));
+            item.set_closable(false);
+            item.set_active_document_marker_visible(true);
+        };
+        for connected in [true, false] {
+            let build = || {
+                let (presenter, items) = titled_strip(&titles, TabWidthMode::SizeToContent);
+                presenter.apply_connected_chrome(connected);
+                (presenter, items)
+            };
+            let (presenter, items) = build();
+            presenter.measure(strip(160.0));
+            arrange_strip(&presenter, 160.0);
+            mutate(&items[1]);
+            let (fresh, fresh_items) = build();
+            mutate(&fresh_items[1]);
+            for width in [160.0, 900.0] {
+                presenter.measure(strip(width));
+                arrange_strip(&presenter, width);
+                fresh.measure(strip(width));
+                arrange_strip(&fresh, width);
+                assert_eq!(
+                    strip_geometry(&presenter, &items),
+                    strip_geometry(&fresh, &fresh_items),
+                    "connected {connected} at {width}"
+                );
+            }
+        }
+    }
 }

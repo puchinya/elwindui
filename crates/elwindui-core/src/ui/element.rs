@@ -1637,6 +1637,7 @@ impl UIElement {
             }
             crate::ui::layout_cache::MeasureReuse::Full => {}
         }
+        let previous_desired = cache.last_desired();
         cache.begin_full_measure();
         // WinUI `GetIsMeasuringSelf`: template application and the override may invalidate this
         // element while it measures itself; the result produced here is already current.
@@ -1659,6 +1660,7 @@ impl UIElement {
         cache.set_measuring_self(false);
         self.as_ui_element().measured_size.set(Some(result));
         cache.finish_measure(available, result);
+        crate::ui::layout_cache::notify_parent_of_desired_change(base, previous_desired);
     }
     /// WinUI3's `UIElement.Arrange(Rect finalRect)` — `finalRect` is relative to this element's own
     /// parent (not absolute screen/window coordinates — see `elwindui_core::ui::layout_root`'s
@@ -1703,7 +1705,10 @@ impl UIElement {
             },
         ) {
             let previous = self.as_ui_element().layout_cache.last_desired();
+            let cache = &self.as_ui_element().layout_cache;
+            cache.set_measuring_during_arrange(true);
             self.measure(constraint);
+            cache.set_measuring_during_arrange(false);
             crate::ui::layout_cache::note_measure_during_arrange(self.as_ui_element(), previous);
         }
         let cache = &self.as_ui_element().layout_cache;

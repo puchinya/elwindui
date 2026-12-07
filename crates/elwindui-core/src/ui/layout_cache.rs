@@ -207,6 +207,9 @@ pub(crate) struct LayoutCacheState {
     /// invalidation of the element during that time is ignored: the Measure in progress produces
     /// the up-to-date result.
     measuring_self: Cell<bool>,
+    /// Set while Arrange runs this element's pending Measure (WinUI `GetIsMeasureDuringArrange`),
+    /// which does not notify the parent of a DesiredSize change from Measure itself.
+    measuring_during_arrange: Cell<bool>,
 }
 
 impl std::fmt::Debug for LayoutCacheState {
@@ -262,6 +265,10 @@ impl LayoutCacheState {
 
     pub(crate) fn set_measuring_self(&self, measuring: bool) {
         self.measuring_self.set(measuring);
+    }
+
+    pub(crate) fn set_measuring_during_arrange(&self, measuring: bool) {
+        self.measuring_during_arrange.set(measuring);
     }
 
     /// The desired size of the latest Measure, kept across invalidations.
@@ -335,6 +342,25 @@ pub(crate) fn note_measure_during_arrange(base: &UIElement, previous: Option<Siz
     // A never-measured element's DesiredSize was not consumed by its parent, so its first
     // measurement changes nothing the parent decided.
     if !layout_cache_enabled() || previous.is_none() || base.measured_size.get() == previous {
+        return;
+    }
+    if let Some(parent) = base.visual_parent.borrow().as_ref().and_then(Weak::upgrade) {
+        mark_measure_invalid(parent.as_ui_element());
+    }
+}
+
+/// After a full Measure that is not Arrange's pending Measure: when the DesiredSize changed, the
+/// parent's Measure becomes invalid, as WinUI `CUIElement::MeasureInternal` calls the parent's
+/// `OnChildDesiredSizeChanged` (an `InvalidateMeasure`). A parent measuring itself ignores it
+/// (`GetIsMeasuringSelf`): it is the caller and consumes the new DesiredSize now. This covers a
+/// child measured on its own (outside its parent's Measure), which the parent's dirty-path walk
+/// would otherwise skip as already valid. A never-measured element has no consumed DesiredSize.
+pub(crate) fn notify_parent_of_desired_change(base: &UIElement, previous: Option<Size>) {
+    if !layout_cache_enabled()
+        || base.layout_cache.measuring_during_arrange.get()
+        || previous.is_none()
+        || base.measured_size.get() == previous
+    {
         return;
     }
     if let Some(parent) = base.visual_parent.borrow().as_ref().and_then(Weak::upgrade) {
@@ -956,5 +982,109 @@ mod tests {
         });
         set_layout_cache_enabled_for_test(true);
         assert_eq!(leaf.last_available(), size(80.0, 60.0));
+    }
+
+    #[test]
+    fn an_auto_columns_effective_min_wins_over_its_user_max() {
+        // WinUI `CGrid::SetFinalSize`: max(effective min, min(user size, user max)), where an
+        // Auto track's user size is its effective min.
+        let grid = Grid::new();
+        grid.set_columns(vec![GridLength::Auto, GridLength::Star(1.0)]);
+        grid.set_column_constraints(vec![crate::layout::GridTrackConstraint {
+            min: None,
+            max: Some(50.0),
+        }]);
+        let auto = probe(80.0, 10.0);
+        let star = probe(10.0, 10.0);
+        star.set_attached_if_changed("Grid", "column", 1i32);
+        grid.children().add(auto.clone());
+        grid.children().add(star.clone());
+        let root: Rc<dyn UIElementExt> = grid.clone();
+        layout(&root, size(200.0, 100.0));
+        assert_eq!(grid.resolved_column_sizes(), vec![80.0, 120.0]);
+        assert_eq!(star.arranged_offset().map(|offset| offset.x), Some(80.0));
+
+        let (rows, columns) = crate::layout::grid_arrange_track_sizes_from_measure(
+            size(200.0, 100.0),
+            &[GridLength::Auto],
+            &[GridLength::Auto, GridLength::Star(1.0)],
+            &[10.0],
+            &[80.0, 0.0],
+            &[],
+            &[crate::layout::GridTrackConstraint {
+                min: None,
+                max: Some(50.0),
+            }],
+        );
+        assert_eq!(rows, vec![10.0]);
+        assert_eq!(columns, vec![80.0, 120.0]);
+    }
+
+    #[test]
+    fn a_zero_weight_star_takes_its_min_and_leaves_the_rest_to_weighted_stars() {
+        // WinUI `DistributeStarSpace`: 100 wide, 0* (min 30) and 1* (min 0) resolve to 30 / 70
+        // in Measure and Arrange.
+        let build = |with_child: bool| {
+            let grid = Grid::new();
+            grid.set_columns(vec![GridLength::Star(0.0), GridLength::Star(1.0)]);
+            grid.set_column_constraints(vec![crate::layout::GridTrackConstraint {
+                min: Some(30.0),
+                max: None,
+            }]);
+            let child = probe(10.0, 10.0);
+            if with_child {
+                child.set_attached_if_changed("Grid", "column", 1i32);
+                grid.children().add(child.clone());
+            }
+            (grid, child)
+        };
+        let (empty, _) = build(false);
+        let root: Rc<dyn UIElementExt> = empty.clone();
+        layout(&root, size(100.0, 50.0));
+        assert_eq!(empty.resolved_column_sizes(), vec![30.0, 70.0]);
+
+        let (grid, child) = build(true);
+        let root: Rc<dyn UIElementExt> = grid.clone();
+        layout(&root, size(100.0, 50.0));
+        assert_eq!(grid.resolved_column_sizes(), vec![30.0, 70.0]);
+        assert_eq!(child.last_available().width, 70.0, "Measure constraint");
+        assert_eq!(child.arranged_offset().map(|offset| offset.x), Some(30.0));
+        assert_eq!(child.arranged_width(), Some(70.0));
+
+        let (rows, columns) = crate::layout::grid_arrange_track_sizes_from_measure(
+            size(100.0, 50.0),
+            &[GridLength::Auto],
+            &[GridLength::Star(0.0), GridLength::Star(1.0)],
+            &[0.0],
+            &[30.0, 0.0],
+            &[],
+            &[],
+        );
+        assert_eq!(rows, vec![0.0]);
+        assert_eq!(columns, vec![30.0, 70.0]);
+    }
+
+    #[test]
+    fn a_child_measured_on_its_own_notifies_its_parent_like_winui() {
+        // WinUI `MeasureInternal` calls the parent's `OnChildDesiredSizeChanged` after an
+        // ordinary Measure that changes the DesiredSize, so the parent re-measures even though
+        // the child is already valid when the parent's pass reaches it.
+        let a = probe(10.0, 10.0);
+        let b = probe(10.0, 10.0);
+        let parent = vertical(&[a.clone(), b.clone()]);
+        let root: Rc<dyn UIElementExt> = parent.clone();
+        layout(&root, size(100.0, 100.0));
+        let previous_constraint = a.as_ui_element().layout_cache.last_available.get().unwrap();
+
+        a.set_height(15.0);
+        a.measure(previous_constraint);
+        layout(&root, size(100.0, 100.0));
+        assert_eq!(b.arranged_offset().map(|offset| offset.y), Some(15.0));
+        assert_eq!(parent.measured_size().map(|size| size.height), Some(25.0));
+        assert!(!root.as_ui_element().layout_cache.needs_layout());
+
+        // A clean pass still runs no override.
+        let counts = layout(&root, size(100.0, 100.0));
+        assert_eq!(counts, LayoutOverrideCounts::default());
     }
 }

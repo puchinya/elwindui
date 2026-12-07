@@ -369,6 +369,15 @@ fn distribute_star_constrained(
     total_final: f32,
     constraints: &[GridTrackConstraint],
 ) {
+    // WinUI `DistributeStarSpace`: a zero-weight Star track takes its effective min, and that
+    // space is no longer available to the weighted Star tracks.
+    for (index, definition) in defs.iter().enumerate() {
+        if let GridLength::Star(weight) = definition
+            && !(weight.is_finite() && *weight > 0.0)
+        {
+            sizes[index] = constraint_at(constraints, index).0;
+        }
+    }
     let used: f32 = sizes.iter().sum();
     let mut remaining = (total_final - used).max(0.0);
     let mut active: Vec<usize> = defs
@@ -898,9 +907,11 @@ pub fn grid_arrange_track_sizes(
 }
 
 /// Grid Arrange track sizes from the effective min sizes retained by the last [`grid_measure`]
-/// (WinUI `CGrid::SetFinalSize`): a Fixed track takes its size, an Auto track its effective min,
-/// and Star tracks share what remains of `final_size` by weight, never below their effective min.
-/// User min/max constraints clamp non-Star tracks as in [`grid_arrange_track_sizes`].
+/// (WinUI `CGrid::SetFinalSize`): a non-Star track takes `max(effective min, min(user size, user
+/// max))`, where an Auto track's user size is its effective min, so its effective min wins over a
+/// smaller user max. A Fixed track's effective min is its user min, so it is its size clamped by
+/// the user constraint. Star tracks share what remains of `final_size` by weight, never below
+/// their effective min; a zero-weight Star track takes exactly its effective min.
 ///
 /// Using the retained minima rather than the children's last DesiredSize matters when a cell was
 /// measured twice (the cyclic group-2 case): WinUI sizes the Auto column from the first, width-
@@ -923,11 +934,18 @@ pub fn grid_arrange_track_sizes_from_measure(
         let mut sizes: Vec<f32> = (0..defs.len().max(1))
             .map(|index| match defs.get(index) {
                 Some(GridLength::Fixed(value)) => *value,
-                Some(GridLength::Star(_)) => 0.0,
-                _ => min_sizes.get(index).copied().unwrap_or(0.0),
+                _ => 0.0,
             })
             .collect();
         clamp_non_star_sizes(defs, &mut sizes, constraints);
+        for (index, size) in sizes.iter_mut().enumerate() {
+            if !matches!(
+                defs.get(index),
+                Some(GridLength::Fixed(_)) | Some(GridLength::Star(_))
+            ) {
+                *size = min_sizes.get(index).copied().unwrap_or(0.0);
+            }
+        }
         let star_constraints: Vec<GridTrackConstraint> = (0..sizes.len())
             .map(|index| {
                 let (user_min, user_max) = constraint_at(constraints, index);

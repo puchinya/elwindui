@@ -25,8 +25,6 @@ const CONNECTED_ADD_BUTTON_WIDTH: f32 = 24.0;
 const SCROLL_BUTTON_WIDTH: f32 = 32.0;
 /// How far one scroll-button click or wheel step moves the strip (WinUI TabView `c_scrollAmount`).
 const SCROLL_STEP: f32 = 50.0;
-/// Opacity of a disabled scroll button's glyph.
-const DISABLED_OPACITY: f32 = 0.4;
 /// Room the header viewport keeps on each side for the selected outline's feet, which extend
 /// beyond a header's logical width.
 const VIEWPORT_PAD: f32 = 4.0;
@@ -154,7 +152,7 @@ impl CustomTabStripPresenter {
         if self.connected_chrome() != connected {
             self.set_connected_chrome(connected);
             // The header constraints depend on the chrome.
-            self.invalidate_measure();
+            self.invalidate_header_layout();
             for (index, item) in self.items().iter().enumerate() {
                 item.apply_connected_chrome(connected);
                 item.set_title_collapsed(self.title_collapsed(index));
@@ -500,8 +498,8 @@ impl CustomTabStripPresenter {
                 self.sync_selection_only(&items, self.last_presented_selected_index(), selected);
             } else if presentation_changed {
                 self.sync_items(&items);
-                // `measure_override` reads these presentation properties directly.
-                self.invalidate_measure();
+                // The strip and its viewport's header Measure read these properties directly.
+                self.invalidate_header_layout();
             }
         } else {
             self.reconcile_items();
@@ -579,6 +577,16 @@ impl CustomTabStripPresenter {
             self.scroll().bring_selected_into_view.set(true);
             self.invalidate_arrange();
         }
+    }
+
+    /// Invalidates the strip and the viewport that measures the headers. The viewport reads the
+    /// width mode and chrome from the strip, so a change to them must reach its Measure too, or
+    /// the viewport would reuse its result for the same constraint.
+    fn invalidate_header_layout(&self) {
+        if let Some(viewport) = self.viewport() {
+            viewport.invalidate_measure();
+        }
+        self.invalidate_measure();
     }
 
     /// Creates the header viewport and the two scroll buttons once, as the first Visual children.
@@ -666,7 +674,9 @@ impl CustomTabStripPresenter {
         button.set_on_accessibility_action(Box::new(move |action| {
             if action == AccessibilityAction::Activate {
                 let presenter: Option<Rc<CustomTabStripPresenter>> = weak.upgrade();
-                if let Some(presenter) = presenter {
+                if let Some(presenter) = presenter
+                    && presenter.scroll_button_enabled(delta)
+                {
                     presenter.scroll_by(delta);
                 }
             }
@@ -676,6 +686,16 @@ impl CustomTabStripPresenter {
         semantics.actions = vec![AccessibilityActionKind::Activate];
         button.set_intrinsic_accessibility_semantics(semantics);
         button
+    }
+
+    /// Whether the scroll button for `delta`'s direction is enabled.
+    fn scroll_button_enabled(&self, delta: f32) -> bool {
+        let button = if delta < 0.0 {
+            self.scroll_backward_button()
+        } else {
+            self.scroll_forward_button()
+        };
+        button.is_some_and(|button| button.is_action_enabled())
     }
 
     /// Moves the generic strip's scroll offset by `delta`, within `[0, scrollable width]`. A
@@ -833,9 +853,9 @@ impl CustomTabStripPresenter {
             && !self.connected_chrome()
             && tabs_width.is_finite()
             && content_width > tabs_width + 0.5;
-        scroll.overflowing.set(overflowing);
-        self.show_scroll_buttons(overflowing);
-        if overflowing && let Some((backward, forward)) = self.scroll_buttons() {
+        // Arrange decides overflow from the width it actually allocates; Measure only measures
+        // the buttons and reports the size it would like.
+        if let Some((backward, forward)) = self.scroll_buttons() {
             for button in [backward, forward] {
                 button.measure(Size {
                     width: SCROLL_BUTTON_WIDTH,
@@ -867,7 +887,15 @@ impl CustomTabStripPresenter {
             .header_widths(&items, scroll.last_tabs_width.get())
             .iter()
             .sum();
-        let overflowing = scroll.overflowing.get();
+        // Overflow follows the width actually allocated, which can differ from the measured one
+        // (WinUI updates its buttons from the presenter's arranged size). The connected strip
+        // never scrolls.
+        let overflowing = !items.is_empty()
+            && !self.connected_chrome()
+            && tabs_width.is_finite()
+            && content_width > tabs_width + 0.5;
+        scroll.overflowing.set(overflowing);
+        self.show_scroll_buttons(overflowing);
         let (viewport_x, viewport_width) = if overflowing {
             (
                 TAB_STRIP_FRAME_INSET + SCROLL_BUTTON_WIDTH,
@@ -877,6 +905,10 @@ impl CustomTabStripPresenter {
             (TAB_STRIP_FRAME_INSET, content_width)
         };
         scroll.content_width.set(content_width);
+        if scroll.viewport_width.get() != viewport_width {
+            // WinUI `OnItemsPresenterSizeChanged` brings the selected tab into view.
+            scroll.bring_selected_into_view.set(true);
+        }
         scroll.viewport_width.set(viewport_width);
         let previous_offset = scroll.offset.get();
         let mut offset = if overflowing { previous_offset } else { 0.0 };
@@ -923,12 +955,8 @@ impl CustomTabStripPresenter {
             // WinUI TabView disables the decrease button at the start and the increase button
             // at the end (0.1 threshold).
             let max_offset = (content_width - viewport_width).max(0.0);
-            backward.set_opacity(if offset < 0.1 { DISABLED_OPACITY } else { 1.0 });
-            forward.set_opacity(if (max_offset - offset).abs() < 0.1 {
-                DISABLED_OPACITY
-            } else {
-                1.0
-            });
+            backward.set_action_enabled_state(offset >= 0.1);
+            forward.set_action_enabled_state((max_offset - offset).abs() >= 0.1);
         }
         let tabs_end = if overflowing {
             viewport_x + viewport_width + SCROLL_BUTTON_WIDTH
@@ -1452,22 +1480,22 @@ mod tests {
         assert_eq!(backward.visibility(), Visibility::Visible);
         assert_eq!(forward.visibility(), Visibility::Visible);
         assert_eq!(presenter.scroll_offset(), 0.0);
-        assert_eq!(backward.opacity(), DISABLED_OPACITY);
-        assert_eq!(forward.opacity(), 1.0);
+        assert!(!backward.is_action_enabled());
+        assert!(forward.is_action_enabled());
         let first_x = strip_x(&presenter, &items[0]);
 
         presenter.scroll_by(SCROLL_STEP);
         arrange_strip(&presenter, 300.0);
         assert_eq!(presenter.scroll_offset(), 50.0);
         assert_eq!(strip_x(&presenter, &items[0]), first_x - 50.0);
-        assert_eq!(backward.opacity(), 1.0);
+        assert!(backward.is_action_enabled());
 
         for _ in 0..10 {
             presenter.scroll_by(SCROLL_STEP);
         }
         arrange_strip(&presenter, 300.0);
         assert_eq!(presenter.scroll_offset(), 364.0);
-        assert_eq!(forward.opacity(), DISABLED_OPACITY);
+        assert!(!forward.is_action_enabled());
         presenter.scroll_by(-1000.0);
         arrange_strip(&presenter, 300.0);
         assert_eq!(presenter.scroll_offset(), 0.0);
@@ -1628,5 +1656,150 @@ mod tests {
         connected.measure(strip(640.0));
         arrange_strip(&connected, 640.0);
         assert!(connected_items[1].arranged_width().unwrap() > "Inspector".len() as f32 * 7.0);
+    }
+
+    fn strip_geometry(
+        presenter: &CustomTabStripPresenter,
+        items: &[Rc<CustomTabViewItem>],
+    ) -> (Vec<(f32, Option<f32>)>, bool) {
+        (
+            items
+                .iter()
+                .map(|item| (strip_x(presenter, item), item.arranged_width()))
+                .collect(),
+            presenter.is_overflowing(),
+        )
+    }
+
+    fn titled_strip(
+        titles: &[&str],
+        mode: TabWidthMode,
+    ) -> (Rc<CustomTabStripPresenter>, Vec<Rc<CustomTabViewItem>>) {
+        let presenter = CustomTabStripPresenter::new();
+        let items: Vec<_> = titles
+            .iter()
+            .map(|title| {
+                let item = CustomTabViewItem::new_item();
+                item.set_header((*title).to_owned());
+                item
+            })
+            .collect();
+        presenter.set_items(items.clone());
+        presenter.set_tab_width_mode(mode);
+        presenter.reconcile_items();
+        (presenter, items)
+    }
+
+    #[test]
+    fn width_mode_changes_match_fresh_strips_at_the_same_size() {
+        // The viewport measures the headers from the strip's mode, so a mode change must reach
+        // its Measure even though its constraint is unchanged.
+        let _probe = TextMeasureProbe::install();
+        for (titles, width) in [
+            (vec!["One", "Two"], 480.0),
+            (
+                vec![
+                    "A long first title",
+                    "A long second title",
+                    "A long third title",
+                    "A long fourth title",
+                ],
+                300.0,
+            ),
+        ] {
+            let (presenter, items) = titled_strip(&titles, TabWidthMode::Equal);
+            presenter.measure(strip(width));
+            arrange_strip(&presenter, width);
+            for mode in [
+                TabWidthMode::SizeToContent,
+                TabWidthMode::Equal,
+                TabWidthMode::Compact,
+                TabWidthMode::Equal,
+            ] {
+                presenter.set_tab_width_mode(mode);
+                presenter.sync_property_update();
+                presenter.measure(strip(width));
+                arrange_strip(&presenter, width);
+                let (fresh, fresh_items) = titled_strip(&titles, mode);
+                fresh.measure(strip(width));
+                arrange_strip(&fresh, width);
+                assert_eq!(
+                    strip_geometry(&presenter, &items),
+                    strip_geometry(&fresh, &fresh_items),
+                    "{mode:?} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_follows_the_arranged_width_in_both_directions() {
+        // Measured at 640, two equal headers take 240 each (480); arranged at 300 they overflow
+        // and the strip scrolls without a new Measure.
+        let (presenter, items) = generic_strip(2, 640.0);
+        assert!(!presenter.is_overflowing());
+        presenter.set_selected_index(1);
+        presenter.sync_property_update();
+        arrange_strip(&presenter, 300.0);
+        assert!(presenter.is_overflowing());
+        let (backward, forward) = presenter.scroll_buttons().unwrap();
+        assert_eq!(backward.visibility(), Visibility::Visible);
+        assert_eq!(forward.visibility(), Visibility::Visible);
+        // The selected second header (240..480) is brought fully into the 236-wide viewport.
+        assert_eq!(presenter.scroll_offset(), 480.0 - 236.0);
+        assert_eq!(
+            strip_x(&presenter, &items[1]) + crate::custom_tab_view_item::GENERIC_HEADER_OVERHANG,
+            SCROLL_BUTTON_WIDTH + 240.0 - presenter.scroll_offset()
+        );
+
+        // Measured narrow (overflowing), arranged wide: no overflow, no buttons, no offset.
+        let (presenter, _) = generic_strip(6, 300.0);
+        assert!(presenter.is_overflowing());
+        arrange_strip(&presenter, 2000.0);
+        assert!(!presenter.is_overflowing());
+        let (backward, _) = presenter.scroll_buttons().unwrap();
+        assert_eq!(backward.visibility(), Visibility::Collapsed);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+
+        // Connected strips stay clipped and never scroll.
+        let _probe = TextMeasureProbe::install();
+        let (connected, _) = connected_compact_strip(&["Solution Explorer", "Git Changes"]);
+        connected.measure(strip(640.0));
+        arrange_strip(&connected, 60.0);
+        assert!(!connected.is_overflowing());
+    }
+
+    #[test]
+    fn a_disabled_scroll_button_ignores_activate_and_reports_disabled() {
+        use crate::core::accessibility::AccessibilityAction;
+        let (presenter, _) = generic_strip(6, 300.0);
+        let (backward, forward) = presenter.scroll_buttons().unwrap();
+        assert!(!backward.is_action_enabled());
+        assert!(
+            backward
+                .intrinsic_accessibility_semantics()
+                .is_some_and(|semantics| semantics.state.disabled)
+        );
+        assert!(forward.is_action_enabled());
+        backward.invoke_accessibility_action(AccessibilityAction::Activate);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 0.0);
+
+        forward.invoke_accessibility_action(AccessibilityAction::Activate);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), SCROLL_STEP);
+        assert!(backward.is_action_enabled() && forward.is_action_enabled());
+        assert!(
+            backward
+                .intrinsic_accessibility_semantics()
+                .is_some_and(|semantics| !semantics.state.disabled)
+        );
+
+        presenter.scroll_by(10_000.0);
+        arrange_strip(&presenter, 300.0);
+        assert!(!forward.is_action_enabled());
+        forward.invoke_accessibility_action(AccessibilityAction::Activate);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(presenter.scroll_offset(), 364.0);
     }
 }

@@ -155,10 +155,16 @@ generic), equal headers at their equal width (connected: an equal share capped a
 change reaches the strip through Core's DesiredSize notification; there is no natural-width memo.
 Arrange never measures: it places the headers left to right at those widths. The connected strip
 reports its full content width and its owning tab view clips the overflow, as WinUI.Dock's
-template (no ScrollViewer). The generic strip compares its content with the tab area; while it
-overflows it shows the two scroll buttons and arranges the viewport between them, shifted by a scroll
-offset kept in `[0, content − viewport]`. A scroll changes only arrangement (`invalidate_arrange` on
-the viewport); the selected header is brought into view on selection and strip-width changes.
+template (no ScrollViewer). The generic strip decides overflow in Arrange, from the width it is
+actually allocated (WinUI updates its buttons from the items presenter's arranged size), so a
+Measure/Arrange width difference never strands headers without scrolling. While it overflows it
+shows the two scroll buttons and arranges the viewport between them, shifted by a scroll offset
+kept in `[0, content − viewport]`; Measure never toggles the buttons. A button at its end is
+disabled (pointer input and Activate ignored, accessibility `disabled`, drawn dimmed), as WinUI's
+`IsEnabled(false)`. A scroll changes only arrangement (`invalidate_arrange` on the viewport); the
+selected header is brought into view on selection, strip-width and viewport-width changes. A
+width-mode or chrome change invalidates the viewport's Measure as well as the strip's, because the
+viewport's header Measure reads them from the strip.
 Header hit testing and insertion points use the viewport's offset plus the header's own. Each header uses a Grid with a Star title column and
 Auto marker/icon/action columns between fixed edge insets, so Arrange constrains the title to
 the remaining tab width instead of preserving an unbounded horizontal-stack width. Header bounds

@@ -47,6 +47,10 @@ pub(crate) struct CustomTabCloseButton {
     action_background: BrushStyle,
     #[state(default = false)]
     handlers_bound: bool,
+    // A disabled action (WinUI `IsEnabled(false)`) ignores pointer input and Activate, reports
+    // `disabled` to accessibility, and is drawn dimmed.
+    #[state(default = true)]
+    action_enabled: bool,
     #[state(default = None)]
     last_glyph_signature: Option<(bool, ChromeIcon, Option<Brush>)>,
     #[computed(expr = if slot_visible { Visibility::Visible } else { Visibility::Collapsed })]
@@ -173,6 +177,29 @@ impl CustomTabCloseButton {
         self.set_close_callback(callback);
     }
 
+    /// Whether the action can run (WinUI `Control.IsEnabled`).
+    pub(crate) fn is_action_enabled(&self) -> bool {
+        self.action_enabled()
+    }
+
+    /// Enables or disables the action: a disabled button ignores pointer input and accessibility
+    /// Activate, reports `disabled`, and is drawn at 40% opacity.
+    pub(crate) fn set_action_enabled_state(&self, enabled: bool) {
+        if self.action_enabled() == enabled {
+            return;
+        }
+        self.set_action_enabled(enabled);
+        if !enabled {
+            self.set_pressed(false);
+        }
+        self.set_opacity(if enabled { 1.0 } else { 0.4 });
+        if let Some(mut semantics) = self.intrinsic_accessibility_semantics() {
+            semantics.state.disabled = !enabled;
+            self.set_intrinsic_accessibility_semantics(semantics);
+            self.request_accessibility_update();
+        }
+    }
+
     fn bind_pointer_handlers(&self) {
         if self.handlers_bound() {
             return;
@@ -207,7 +234,7 @@ impl CustomTabCloseButton {
                     return;
                 }
                 let button = button.expect("close button alive");
-                if !button.slot_visible() {
+                if !button.slot_visible() || !button.action_enabled() {
                     return;
                 }
                 button.set_pressed(true);
@@ -229,6 +256,7 @@ impl CustomTabCloseButton {
                 button.set_pressed(false);
                 args.handled.set(true);
                 if button.slot_visible()
+                    && button.action_enabled()
                     && button.contains_root_point(event.position)
                     && let Some(callback) = button.close_callback()
                 {

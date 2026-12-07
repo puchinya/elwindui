@@ -43,5 +43,5 @@ pub use types::{
     GridSplitterResizeCompletedEventArgs, GridSplitterResizeDeltaEventArgs,
     GridSplitterResizeStartedEventArgs, TabCloseRequested, TabCloseRequestedEventArgs,
     TabDragCompleted, TabDragCompletedEventArgs, TabDragMoved, TabDragMovedEventArgs,
-    TabDragStarted, TabDragStartedEventArgs, TabStripPosition,
+    TabDragStarted, TabDragStartedEventArgs, TabStripPosition, TabWidthMode,
 };

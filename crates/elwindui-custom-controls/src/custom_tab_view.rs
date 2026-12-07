@@ -258,8 +258,8 @@ pub struct CustomTabView {
     selected_index: usize,
     #[prop(default = TabStripPosition::Top)]
     tab_strip_position: TabStripPosition,
-    #[prop(default = false)]
-    compact: bool,
+    #[prop(default = crate::TabWidthMode::Equal)]
+    tab_width_mode: crate::TabWidthMode,
     #[state(default = false)]
     connected_chrome_internal: bool,
     // Docking's active group: like WinUI.Dock's `IsActive` state, every connected strip and
@@ -337,7 +337,7 @@ pub struct CustomTabView {
     #[state(default = None)]
     last_presented_tab_strip_position: Option<TabStripPosition>,
     #[state(default = None)]
-    last_presented_compact_tabs: Option<bool>,
+    last_presented_compact_tabs: Option<crate::TabWidthMode>,
     #[state(default = None)]
     last_presented_close_button_presentation: Option<CloseButtonPresentation>,
     #[computed(expr = template_items.clone())]
@@ -353,7 +353,7 @@ pub struct CustomTabView {
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
-        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
+        on_update(children, template_items, selected_index, tab_strip_position, tab_width_mode, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
             this.sync_palette();
             this.reconcile_children();
         }
@@ -385,7 +385,7 @@ pub struct CustomTabView {
                 items: tab_items
                 selected_index: selected_index
                 tab_strip_position: tab_strip_position
-                compact: compact
+                tab_width_mode: tab_width_mode
                 close_button_presentation: close_button_presentation
                 show_add_button: show_add_button
                 add_button_label: add_button_label
@@ -981,7 +981,7 @@ impl CustomTabView {
     fn sync_presenters_structural(&self, children: &[Rc<CustomTabViewItem>]) {
         let selected = self.selected_index();
         let position = self.tab_strip_position();
-        let compact = self.compact();
+        let compact = self.tab_width_mode();
         let close = self.close_button_presentation();
 
         self.sync_grid_rows();
@@ -991,7 +991,7 @@ impl CustomTabView {
             presenter.set_items(children.to_vec());
             presenter.set_selected_index(selected);
             presenter.set_tab_strip_position(position);
-            presenter.set_compact(compact);
+            presenter.set_tab_width_mode(compact);
             presenter.set_close_button_presentation(close);
             presenter
                 .as_ui_element()
@@ -1020,7 +1020,7 @@ impl CustomTabView {
     fn sync_presentation(&self, children: &[Rc<CustomTabViewItem>]) {
         let selected = self.selected_index();
         let position = self.tab_strip_position();
-        let compact = self.compact();
+        let compact = self.tab_width_mode();
         let close = self.close_button_presentation();
         let previous = self.last_presented_selected_index();
         let presentation_unchanged = previous == Some(selected)
@@ -1053,7 +1053,7 @@ impl CustomTabView {
             if let Some(presenter) = strip_presenter.as_ref() {
                 presenter.set_selected_index(selected);
                 presenter.set_tab_strip_position(position);
-                presenter.set_compact(compact);
+                presenter.set_tab_width_mode(compact);
                 presenter.set_close_button_presentation(close);
                 presenter
                     .as_ui_element()

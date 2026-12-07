@@ -4099,7 +4099,10 @@ fn group_created_hook_chooses_the_presentation_of_runtime_created_groups() {
         })
         .expect("the moved item has a runtime-created group");
     assert_eq!(generated.tab_strip_position(), TabStripPosition::Bottom);
-    assert!(generated.compact());
+    assert_eq!(
+        generated.tab_width_mode(),
+        elwindui_custom_controls::TabWidthMode::Compact
+    );
 
     // The answer is kept for the group; later relayouts do not ask again.
     docking.set_layout(
@@ -4138,7 +4141,10 @@ fn group_created_hook_chooses_the_presentation_of_runtime_created_groups() {
         })
         .expect("restored generated group");
     assert_eq!(generated.tab_strip_position(), TabStripPosition::Top);
-    assert!(!generated.compact());
+    assert_eq!(
+        generated.tab_width_mode(),
+        elwindui_custom_controls::TabWidthMode::Equal
+    );
 }
 
 #[test]

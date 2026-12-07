@@ -363,7 +363,7 @@ fn compact_tab_metrics_update_the_retained_tab_view_grid() {
         Some(GridLength::Fixed(height)) if (*height - 40.0).abs() < f32::EPSILON
     ));
 
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     assert!(matches!(
         grid.rows.borrow().first(),
         Some(GridLength::Fixed(height)) if (*height - 40.0).abs() < f32::EPSILON
@@ -399,7 +399,7 @@ fn compact_tab_widths_follow_content_under_the_normal_width_cap() {
             .all(|width| (*width - 200.0).abs() < 0.01)
     );
 
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     layout_root(&root, size);
     let compact_widths = [
         short.arranged_width().expect("short compact tab width"),
@@ -455,7 +455,7 @@ fn tab_strip_uses_reference_leading_baseline_and_header_inset() {
     item.set_header("Document".to_string());
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![item.clone()]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
@@ -1249,7 +1249,7 @@ fn tab_insertion_uses_retained_unequal_header_midpoints_and_boundaries() {
     third.set_width(80.0);
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![first, second, third]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
@@ -1314,7 +1314,7 @@ fn compact_and_empty_tab_strips_share_the_retained_geometry_path() {
     first.set_width(120.0);
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![first]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
@@ -1408,7 +1408,7 @@ fn header_and_icon_property_changes_resync_the_template_subtree() {
     let item = CustomTabViewItem::new_item();
     item.set_header("a".to_string());
     let view = CustomTabView::new_view();
-    view.set_compact(true);
+    view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
     view.set_children(vec![item.clone()]);
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(

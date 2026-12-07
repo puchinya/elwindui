@@ -3,7 +3,7 @@ use super::core::layout::Visibility;
 use super::core::ui::{LayoutExt, UIElementExt};
 use super::{
     ChromeIcon, CloseButtonPresentation, CustomTabCloseButton, CustomTabCloseButtonExt,
-    CustomTabViewItem, TabStripPosition,
+    CustomTabViewItem, TabStripPosition, TabWidthMode,
 };
 use std::cell::Cell;
 
@@ -99,8 +99,8 @@ pub(crate) struct CustomTabStripPresenter {
     selected_index: usize,
     #[prop(default = TabStripPosition::Top)]
     tab_strip_position: TabStripPosition,
-    #[prop(default = false)]
-    compact: bool,
+    #[prop(default = TabWidthMode::Equal)]
+    tab_width_mode: TabWidthMode,
     #[state(default = false)]
     connected_chrome: bool,
     #[prop(default = CloseButtonPresentation::Always)]
@@ -135,14 +135,14 @@ pub(crate) struct CustomTabStripPresenter {
     #[state(default = None)]
     last_presented_tab_strip_position: Option<TabStripPosition>,
     #[state(default = None)]
-    last_presented_compact_tabs: Option<bool>,
+    last_presented_compact_tabs: Option<TabWidthMode>,
     #[state(default = None)]
     last_presented_close_button_presentation: Option<CloseButtonPresentation>,
     body: view! {
         on_mount {
             this.reconcile_items();
         }
-        on_update(items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label) {
+        on_update(items, selected_index, tab_strip_position, tab_width_mode, close_button_presentation, show_add_button, add_button_label) {
             this.sync_property_update();
             this.sync_add_button();
         }
@@ -155,8 +155,9 @@ impl CustomTabStripPresenter {
             self.set_connected_chrome(connected);
             // The header constraints depend on the chrome.
             self.invalidate_measure();
-            for item in self.items() {
+            for (index, item) in self.items().iter().enumerate() {
                 item.apply_connected_chrome(connected);
+                item.set_title_collapsed(self.title_collapsed(index));
             }
             if let Some(button) = self.add_button() {
                 button.set_connected_chrome(connected);
@@ -321,6 +322,20 @@ impl CustomTabStripPresenter {
         // selection-only update, an equal assignment) leaves the measured strip valid.
     }
 
+    /// Whether headers keep their content width (`SizeToContent` or `Compact`) rather than an
+    /// equal share.
+    fn sizes_to_content_mode(&self) -> bool {
+        self.tab_width_mode() != TabWidthMode::Equal
+    }
+
+    /// WinUI `Compact`: an unselected generic header shows only its icon. Docking's connected
+    /// presentation keeps titles, as WinUI.Dock's TabViewItem template has no Compact state.
+    fn title_collapsed(&self, index: usize) -> bool {
+        self.tab_width_mode() == TabWidthMode::Compact
+            && !self.connected_chrome()
+            && index != self.selected_index()
+    }
+
     /// Compact headers are measured against this ceiling and keep their content width up to it.
     fn compact_ceiling(&self) -> f32 {
         if self.connected_chrome() {
@@ -357,7 +372,7 @@ impl CustomTabStripPresenter {
 
     /// The width every visible header is measured with: the compact ceiling, or the equal width.
     fn header_constraint(&self, tabs_width: f32, count: usize) -> f32 {
-        if self.compact() {
+        if self.sizes_to_content_mode() {
             self.compact_ceiling()
         } else {
             self.equal_width(tabs_width, count)
@@ -369,7 +384,7 @@ impl CustomTabStripPresenter {
     /// are never reduced to fit; overflow is clipped (connected, like WinUI.Dock). A collapsed
     /// header (Docking hides a dragged tab) takes no width, so the others close up.
     fn header_widths(&self, items: &[Rc<CustomTabViewItem>], tabs_width: f32) -> Vec<f32> {
-        let compact = self.compact();
+        let compact = self.sizes_to_content_mode();
         let ceiling = self.compact_ceiling();
         let equal = self.equal_width(tabs_width, visible_count(items));
         items
@@ -475,7 +490,7 @@ impl CustomTabStripPresenter {
         if unchanged {
             let selected = self.selected_index();
             let position = self.tab_strip_position();
-            let compact = self.compact();
+            let compact = self.tab_width_mode();
             let close = self.close_button_presentation();
             let selection_changed = self.last_presented_selected_index() != Some(selected);
             let presentation_changed = self.last_presented_tab_strip_position() != Some(position)
@@ -521,7 +536,7 @@ impl CustomTabStripPresenter {
     fn sync_items(&self, items: &[Rc<CustomTabViewItem>]) {
         let selected = self.selected_index();
         let position = self.tab_strip_position();
-        let compact = self.compact();
+        let compact = self.tab_width_mode();
         let presentation = self.close_button_presentation();
         for (index, item) in items.iter().enumerate() {
             item.apply_connected_chrome(self.connected_chrome());
@@ -531,6 +546,7 @@ impl CustomTabStripPresenter {
                 position,
                 presentation,
             );
+            item.set_title_collapsed(self.title_collapsed(index));
         }
         self.set_last_presented_selected_index(Some(selected));
         self.set_last_presented_tab_strip_position(Some(position));
@@ -552,10 +568,12 @@ impl CustomTabStripPresenter {
                     self.tab_strip_position(),
                     self.close_button_presentation(),
                 );
+                // WinUI `Compact`: the selected header shows its title, the others their icon.
+                item.set_title_collapsed(self.title_collapsed(index));
             }
         }
         self.set_last_presented_selected_index(Some(selected));
-        self.set_last_presented_compact_tabs(Some(self.compact()));
+        self.set_last_presented_compact_tabs(Some(self.tab_width_mode()));
         // WinUI TabView brings the newly selected tab fully into view.
         if self.scroll().overflowing.get() {
             self.scroll().bring_selected_into_view.set(true);
@@ -1125,7 +1143,7 @@ mod tests {
         let presenter = CustomTabStripPresenter::new();
         let item = CustomTabViewItem::new_item();
         presenter.set_items(vec![item]);
-        presenter.set_compact(true);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
         presenter.reconcile_items();
         ITEM_MEASURE_CALLS.with(|calls| calls.set(0));
 
@@ -1241,7 +1259,7 @@ mod tests {
             })
             .collect();
         presenter.set_items(items.clone());
-        presenter.set_compact(true);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
         presenter.reconcile_items();
         presenter.apply_connected_chrome(true);
         (presenter, items)
@@ -1539,5 +1557,76 @@ mod tests {
         let (backward, _) = presenter.scroll_buttons().unwrap();
         assert_eq!(backward.visibility(), Visibility::Collapsed);
         assert!(presenter.measured_size().unwrap().width > 160.0);
+    }
+
+    /// A generic strip in WinUI `Compact` mode, each header with an icon.
+    fn generic_compact_strip(
+        headers: &[&str],
+    ) -> (Rc<CustomTabStripPresenter>, Vec<Rc<CustomTabViewItem>>) {
+        use crate::CustomTabViewItemExt;
+        let presenter = CustomTabStripPresenter::new();
+        let items: Vec<_> = headers
+            .iter()
+            .map(|header| {
+                let item = CustomTabViewItem::new_item();
+                item.set_header((*header).to_owned());
+                item.set_icon(Some(crate::core::graphics::IconSource::System(
+                    crate::core::graphics::SystemIcon::Add,
+                )));
+                item
+            })
+            .collect();
+        presenter.set_items(items.clone());
+        presenter.set_tab_width_mode(TabWidthMode::Compact);
+        presenter.reconcile_items();
+        (presenter, items)
+    }
+
+    #[test]
+    fn compact_mode_shows_only_the_selected_title_like_winui() {
+        let _probe = TextMeasureProbe::install();
+        let titles = ["Overview", "Inspector", "Activity"];
+        let (presenter, items) = generic_compact_strip(&titles);
+        presenter.measure(strip(640.0));
+        arrange_strip(&presenter, 640.0);
+        let unselected = items[1].arranged_width().unwrap();
+        assert!(items[0].arranged_width().unwrap() > unselected);
+        assert_eq!(items[2].arranged_width(), Some(unselected));
+
+        // Selecting another tab swaps which header shows its title; the strip matches a fresh one.
+        presenter.set_selected_index(1);
+        presenter.sync_property_update();
+        presenter.measure(strip(640.0));
+        arrange_strip(&presenter, 640.0);
+        let (fresh, fresh_items) = generic_compact_strip(&titles);
+        fresh.set_selected_index(1);
+        fresh.sync_property_update();
+        fresh.measure(strip(640.0));
+        arrange_strip(&fresh, 640.0);
+        for (item, fresh_item) in items.iter().zip(&fresh_items) {
+            assert_eq!(item.arranged_width(), fresh_item.arranged_width());
+            assert_eq!(strip_x(&presenter, item), strip_x(&fresh, fresh_item));
+        }
+        assert!(items[1].arranged_width().unwrap() > unselected);
+        assert_eq!(items[0].arranged_width(), Some(unselected));
+    }
+
+    #[test]
+    fn size_to_content_and_connected_compact_keep_every_title() {
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) = generic_compact_strip(&["Overview", "Inspector"]);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
+        presenter.sync_property_update();
+        presenter.measure(strip(640.0));
+        arrange_strip(&presenter, 640.0);
+        assert!(items[1].arranged_width().unwrap() > "Inspector".len() as f32 * 7.0);
+
+        // Docking's connected strip keeps titles in Compact, like WinUI.Dock's template.
+        let (connected, connected_items) = connected_compact_strip(&["Overview", "Inspector"]);
+        connected.set_tab_width_mode(TabWidthMode::Compact);
+        connected.sync_property_update();
+        connected.measure(strip(640.0));
+        arrange_strip(&connected, 640.0);
+        assert!(connected_items[1].arranged_width().unwrap() > "Inspector".len() as f32 * 7.0);
     }
 }

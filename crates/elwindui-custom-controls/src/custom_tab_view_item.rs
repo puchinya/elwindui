@@ -130,6 +130,14 @@ pub struct CustomTabViewItem {
     header_weight: core::graphics::FontWeight,
     #[computed(expr = if icon.is_some() { Visibility::Visible } else { Visibility::Collapsed })]
     icon_visibility: Visibility,
+    // WinUI TabView `Compact` visual state of an unselected header: the title collapses and the
+    // icon keeps no trailing gap.
+    #[state(default = false)]
+    compact_title_collapsed: bool,
+    #[computed(expr = if compact_title_collapsed { Visibility::Collapsed } else { Visibility::Visible })]
+    title_visibility: Visibility,
+    #[computed(expr = if icon.is_some() && !compact_title_collapsed { Visibility::Visible } else { Visibility::Collapsed })]
+    icon_gap_visibility: Visibility,
     #[computed(expr = closable && close_button_presentation != CloseButtonPresentation::Never)]
     close_slot_visible: bool,
     #[computed(expr = closable && match close_button_presentation {
@@ -277,11 +285,12 @@ pub struct CustomTabViewItem {
                     width: icon_gap
                     height: header_height
                     fill: transparent_brush
-                    visibility: icon_visibility
+                    visibility: icon_gap_visibility
                     hit_test_visible: false
                 }
                 TextBlock {
                     Grid::column: 5
+                    visibility: title_visibility
                     text: header
                     font_size: 12.0
                     font_weight: header_weight
@@ -514,6 +523,13 @@ impl CustomTabViewItem {
             self.set_close_button_presentation(close_button_presentation);
         }
         self.sync_close_button();
+    }
+
+    /// Applies WinUI TabView's `Compact` visual state (title hidden) or the standard one.
+    pub(crate) fn set_title_collapsed(&self, collapsed: bool) {
+        if self.compact_title_collapsed() != collapsed {
+            self.set_compact_title_collapsed(collapsed);
+        }
     }
 
     pub(crate) fn pointer_over(&self) -> bool {

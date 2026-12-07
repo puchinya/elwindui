@@ -2271,7 +2271,11 @@ impl RuntimeRealization {
         }
         replace_group_items(&planned.view, planned.tabs.clone());
         planned.view.set_tab_strip_position(planned.tab_position);
-        planned.view.set_compact(planned.compact_tabs);
+        planned.view.set_tab_width_mode(if planned.compact_tabs {
+            elwindui_custom_controls::TabWidthMode::Compact
+        } else {
+            elwindui_custom_controls::TabWidthMode::Equal
+        });
         planned.view.set_close_button_presentation(
             if planned.tab_position == TabStripPosition::Top {
                 CloseButtonPresentation::OnPointerOver

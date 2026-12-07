@@ -56,8 +56,14 @@ its Auto column keeps the width of the first, width-contributing measurement, no
 whose width Measure ignores. A Grid without a Measure result for its current definitions falls
 back to the children's DesiredSize.
 
-Not yet WinUI-equivalent: when the non-Star tracks exceed the final size, WinUI shrinks tracks
-toward their effective min (`SortDefinitionsForOverflowSizeDistribution`); elwindui does not.
+Star space follows WinUI `DistributeStarSpace` in both Measure and Arrange: Star tracks are
+visited in a stable order of ascending max-size-to-weight ratio, each takes its weight's share of
+what remains, clamped to its effective min and user max, and a zero-weight Star takes its
+effective min. When the tracks then exceed the final size, Arrange takes the difference away in a
+stable order of ascending room above the effective min
+(`SortDefinitionsForOverflowSizeDistribution`), never below a track's effective min. A Fixed
+track's effective min is its clamped size and an Auto track sits at its effective min, so only
+Star tracks above their min shrink; otherwise the Grid overflows.
 
 ## Grid inter-track spacing
 

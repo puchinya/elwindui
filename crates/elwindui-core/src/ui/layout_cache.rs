@@ -1087,4 +1087,61 @@ mod tests {
         let counts = layout(&root, size(100.0, 100.0));
         assert_eq!(counts, LayoutOverrideCounts::default());
     }
+
+    fn arrange_columns(
+        columns: &[GridLength],
+        column_min_sizes: &[f32],
+        width: f32,
+        constraints: &[crate::layout::GridTrackConstraint],
+    ) -> Vec<f32> {
+        crate::layout::grid_arrange_track_sizes_from_measure(
+            size(width, 10.0),
+            &[GridLength::Auto],
+            columns,
+            &[0.0],
+            column_min_sizes,
+            &[],
+            constraints,
+        )
+        .1
+    }
+
+    #[test]
+    fn grid_arrange_shrinks_overflow_toward_effective_minima_like_winui() {
+        // WinUI `SetFinalSize` + `DistributeStarSpace`: 100 wide, 1* (min 0) and 1* (min 90).
+        // The first star takes half (50), the second its min (90); the 40 px overflow is taken
+        // from the track with room above its min.
+        let stars = [GridLength::Star(1.0), GridLength::Star(1.0)];
+        assert_eq!(
+            arrange_columns(&stars, &[0.0, 90.0], 100.0, &[]),
+            vec![10.0, 90.0]
+        );
+
+        // Fixed and Auto tracks sit at their effective min, so they never shrink; the Grid
+        // overflows instead.
+        assert_eq!(
+            arrange_columns(
+                &[GridLength::Fixed(100.0), GridLength::Auto],
+                &[100.0, 80.0],
+                150.0,
+                &[]
+            ),
+            vec![100.0, 80.0]
+        );
+
+        // A Star with a smaller max/weight ratio is resolved first (`SortDefinitionsForStar
+        // SizeDistribution`): 1* (max 30) takes 30, the other 1* the remaining 70.
+        assert_eq!(
+            arrange_columns(
+                &stars,
+                &[0.0, 0.0],
+                100.0,
+                &[crate::layout::GridTrackConstraint {
+                    min: None,
+                    max: Some(30.0),
+                }],
+            ),
+            vec![30.0, 70.0]
+        );
+    }
 }

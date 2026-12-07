@@ -524,40 +524,94 @@ fn validate_measure_tracks(
 /// Star tracks share what remains of `available` by weight, never below their effective min nor
 /// above their max.
 fn resolve_star_tracks(tracks: &mut [MeasureTrack], available: f32) {
-    let defs: Vec<GridLength> = tracks
-        .iter()
-        .map(|track| match track.kind {
-            MeasureTrackKind::Star(weight) => GridLength::Star(weight),
-            MeasureTrackKind::Fixed => GridLength::Fixed(track.size),
-            MeasureTrackKind::Auto => GridLength::Auto,
-        })
-        .collect();
-    let constraints: Vec<GridTrackConstraint> = tracks
-        .iter()
-        .map(|track| GridTrackConstraint {
-            min: Some(track.min),
-            max: Some(track.user_max.max(track.min)),
-        })
-        .collect();
-    let mut sizes: Vec<f32> = tracks
+    let taken: f32 = tracks
         .iter()
         .map(|track| match track.kind {
             MeasureTrackKind::Star(_) => 0.0,
             MeasureTrackKind::Fixed => track.size,
             MeasureTrackKind::Auto => track.min,
         })
+        .sum();
+    let stars: Vec<StarDefinition> = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| match track.kind {
+            MeasureTrackKind::Star(weight) => Some(StarDefinition {
+                index,
+                weight,
+                effective_min: track.min,
+                user_max: track.user_max,
+            }),
+            _ => None,
+        })
         .collect();
-    distribute_star_constrained(&defs, &mut sizes, available, &constraints);
-    for (track, size) in tracks.iter_mut().zip(sizes) {
-        if let MeasureTrackKind::Star(weight) = track.kind {
-            // A zero-weight Star track keeps its effective min (WinUI `DistributeStarSpace`).
-            track.size = if weight.is_finite() && weight > 0.0 {
-                size.max(track.min)
-            } else {
-                track.min
-            };
-        }
+    let mut sizes: Vec<f32> = tracks.iter().map(|track| track.size).collect();
+    distribute_star_space(&stars, available - taken, &mut sizes);
+    for star in &stars {
+        tracks[star.index].size = sizes[star.index];
     }
+}
+
+/// `GRID_STARVALUE_MAX` of WinUI's `Grid.h`: star weights and max/weight ratios are clipped to it
+/// so their sums cannot overflow.
+const GRID_STARVALUE_MAX: f32 = f32::MAX / u32::MAX as f32 - 1.0;
+
+/// One Star definition for [`distribute_star_space`].
+struct StarDefinition {
+    index: usize,
+    weight: f32,
+    effective_min: f32,
+    user_max: f32,
+}
+
+/// WinUI `CGrid::DistributeStarSpace`, shared by Measure (`ResolveStar`) and Arrange
+/// (`SetFinalSize`). The Star definitions are visited in a stable order by ascending
+/// max-size-to-weight ratio (`SortDefinitionsForStarSizeDistribution`); each takes its weight's
+/// share of what is still available, never below its effective min nor above its user max. A
+/// zero-weight definition takes its effective min. Writes each resolved size into `sizes` at its
+/// track index and returns their sum.
+fn distribute_star_space(stars: &[StarDefinition], available: f32, sizes: &mut [f32]) -> f32 {
+    let mut order: Vec<(usize, f32, f32)> = stars
+        .iter()
+        .enumerate()
+        .map(|(position, star)| {
+            let weight = if star.weight.is_finite() && star.weight >= f32::EPSILON {
+                star.weight.min(GRID_STARVALUE_MAX)
+            } else {
+                0.0
+            };
+            let cache = if weight == 0.0 {
+                0.0
+            } else {
+                GRID_STARVALUE_MAX.min(star.effective_min.max(star.user_max)) / weight
+            };
+            (position, weight, cache)
+        })
+        .collect();
+    order.sort_by(|left, right| {
+        left.2
+            .partial_cmp(&right.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut remaining_weights = vec![0.0_f32; order.len()];
+    let mut sum = 0.0_f32;
+    for (slot, &(_, weight, _)) in order.iter().enumerate().rev() {
+        sum += weight;
+        remaining_weights[slot] = sum;
+    }
+    let mut total = 0.0_f32;
+    for (slot, &(position, weight, _)) in order.iter().enumerate() {
+        let star = &stars[position];
+        let resolved = if weight == 0.0 {
+            star.effective_min
+        } else {
+            let share = (available - total).max(0.0) * (weight / remaining_weights[slot]);
+            star.effective_min.max(share.min(star.user_max))
+        };
+        sizes[star.index] = resolved;
+        total += resolved;
+    }
+    total
 }
 
 /// The available size a cell is measured with on one axis (WinUI `MeasureCell`): infinity for an
@@ -928,35 +982,65 @@ pub fn grid_arrange_track_sizes_from_measure(
     fn axis(
         defs: &[GridLength],
         min_sizes: &[f32],
-        total: f32,
+        final_size: f32,
         constraints: &[GridTrackConstraint],
     ) -> Vec<f32> {
-        let mut sizes: Vec<f32> = (0..defs.len().max(1))
-            .map(|index| match defs.get(index) {
-                Some(GridLength::Fixed(value)) => *value,
-                _ => 0.0,
-            })
-            .collect();
-        clamp_non_star_sizes(defs, &mut sizes, constraints);
-        for (index, size) in sizes.iter_mut().enumerate() {
-            if !matches!(
-                defs.get(index),
-                Some(GridLength::Fixed(_)) | Some(GridLength::Star(_))
-            ) {
-                *size = min_sizes.get(index).copied().unwrap_or(0.0);
+        let count = defs.len().max(1);
+        let retained_min = |index: usize| min_sizes.get(index).copied().unwrap_or(0.0);
+        // Each track's size and effective min. A Fixed track's effective min is its size clamped
+        // by the user constraint (WinUI `ValidateDefinitions`); an Auto track takes its effective
+        // min, which wins over a smaller user max.
+        let mut sizes = vec![0.0_f32; count];
+        let mut minima = vec![0.0_f32; count];
+        let mut stars = Vec::new();
+        for index in 0..count {
+            let (user_min, user_max) = constraint_at(constraints, index);
+            match defs.get(index) {
+                Some(GridLength::Fixed(value)) => {
+                    let size = user_min.max(value.min(user_max));
+                    sizes[index] = size;
+                    minima[index] = size;
+                }
+                Some(GridLength::Star(weight)) => {
+                    let effective_min = user_min.max(retained_min(index));
+                    minima[index] = effective_min;
+                    stars.push(StarDefinition {
+                        index,
+                        weight: *weight,
+                        effective_min,
+                        user_max,
+                    });
+                }
+                _ => {
+                    let effective_min = user_min.max(retained_min(index));
+                    sizes[index] = effective_min;
+                    minima[index] = effective_min;
+                }
             }
         }
-        let star_constraints: Vec<GridTrackConstraint> = (0..sizes.len())
-            .map(|index| {
-                let (user_min, user_max) = constraint_at(constraints, index);
-                let min = user_min.max(min_sizes.get(index).copied().unwrap_or(0.0));
-                GridTrackConstraint {
-                    min: Some(min),
-                    max: Some(user_max.max(min)),
-                }
-            })
-            .collect();
-        distribute_star_constrained(defs, &mut sizes, total, &star_constraints);
+        let preferred: f32 = sizes.iter().sum();
+        let total = preferred + distribute_star_space(&stars, final_size - preferred, &mut sizes);
+        // WinUI: when the definitions exceed the final size, take the difference away, in a
+        // stable order by ascending room above the effective min
+        // (`SortDefinitionsForOverflowSizeDistribution`), never below a track's effective min.
+        if final_size.is_finite() && total > final_size && (total - final_size).abs() > f32::EPSILON
+        {
+            let mut order: Vec<usize> = (0..count).collect();
+            order.sort_by(|&left, &right| {
+                (sizes[left] - minima[left])
+                    .partial_cmp(&(sizes[right] - minima[right]))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut to_distribute = final_size - total;
+            for (slot, &index) in order.iter().enumerate() {
+                let size = sizes[index];
+                let shrunk = (size + to_distribute / (count - slot) as f32)
+                    .max(minima[index])
+                    .min(size);
+                to_distribute -= shrunk - size;
+                sizes[index] = shrunk;
+            }
+        }
         sizes
     }
     (

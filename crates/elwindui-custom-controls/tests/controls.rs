@@ -3785,3 +3785,43 @@ fn adopted_items_keep_visual_environment_and_pointer_routing() {
     );
     assert_eq!(*selections.borrow(), [1]);
 }
+
+/// Issue #288 E2E: like WinUI's TabView `ScrollDecreaseButton` / `ScrollIncreaseButton`, the
+/// scroll buttons of an overflowing generic strip are accessible Buttons under the tab view, and
+/// the one at its end reports `disabled`.
+#[test]
+fn overflow_scroll_buttons_are_accessible_buttons() {
+    use elwindui_custom_controls::core::accessibility::AccessibilityRuntime;
+    let (view, _, _) = add_view(6);
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 300.0,
+            height: 120.0,
+        },
+    );
+    let snapshot = AccessibilityRuntime::new().rebuild(&root);
+    let backward = find_button(&snapshot.roots, "Scroll tab list backward");
+    let forward = find_button(&snapshot.roots, "Scroll tab list forward");
+    assert!(backward.is_some(), "the backward scroll button is exposed");
+    assert!(forward.is_some(), "the forward scroll button is exposed");
+    fn find_state(
+        nodes: &[elwindui_custom_controls::core::accessibility::AccessibilitySnapshotNode],
+        label: &str,
+    ) -> Option<bool> {
+        nodes.iter().find_map(|node| {
+            (node.semantics.label.as_deref() == Some(label))
+                .then_some(node.semantics.state.disabled)
+                .or_else(|| find_state(&node.children, label))
+        })
+    }
+    assert_eq!(
+        find_state(&snapshot.roots, "Scroll tab list backward"),
+        Some(true)
+    );
+    assert_eq!(
+        find_state(&snapshot.roots, "Scroll tab list forward"),
+        Some(false)
+    );
+}

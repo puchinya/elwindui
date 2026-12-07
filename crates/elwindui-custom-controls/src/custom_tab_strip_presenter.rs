@@ -173,6 +173,32 @@ impl CustomTabStripPresenter {
         if let Some(button) = self.add_button() {
             self.expose_add_button(&button);
         }
+        self.expose_scroll_buttons();
+    }
+
+    /// Exposes the scroll buttons under the CustomTabView, as the add button is: their logical
+    /// parent is the semantic owner, so accessibility traversal treats them as public content of
+    /// that control rather than private template chrome (WinUI exposes the TabView's
+    /// `ScrollDecreaseButton` / `ScrollIncreaseButton` to UI Automation).
+    fn expose_scroll_buttons(&self) {
+        let Some(owner) = self.semantic_owner() else {
+            return;
+        };
+        for button in [self.scroll_backward_button(), self.scroll_forward_button()]
+            .into_iter()
+            .flatten()
+        {
+            let base = button.as_ui_element();
+            let same_owner = base
+                .parent
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| Weak::<dyn UIElementExt>::ptr_eq(current, &owner));
+            if !same_owner {
+                *base.parent.borrow_mut() = Some(owner.clone());
+                button.request_accessibility_update();
+            }
+        }
     }
 
     /// Requests one add, as a pointer click or an accessibility Activate does.
@@ -626,6 +652,7 @@ impl CustomTabStripPresenter {
         self.set_viewport(Some(viewport));
         self.set_scroll_backward_button(Some(backward));
         self.set_scroll_forward_button(Some(forward));
+        self.expose_scroll_buttons();
         self.register_routed_handler::<super::core::input::PointerWheelEventArgs>(
             "on_pointer_wheel_changed",
             Box::new(move |event, args| {

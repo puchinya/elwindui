@@ -1213,12 +1213,11 @@ impl CustomTabView {
                     owner
                         .as_ref()
                         .is_some_and(|owner: &Rc<CustomTabStripPresenter>| {
+                            // Headers live in the strip's private clipping viewport.
                             parent
                                 .as_any()
-                                .downcast_ref::<CustomTabStripPresenter>()
-                                .is_some_and(|parent: &CustomTabStripPresenter| {
-                                    std::ptr::eq(parent, owner.as_ref())
-                                })
+                                .downcast_ref::<crate::custom_tab_strip_presenter::TabStripViewport>()
+                                .is_some_and(|viewport| viewport.is_owned_by(owner))
                         }),
                     "CustomTabViewItem is already owned by another Visual parent; detach it before attaching"
                 );

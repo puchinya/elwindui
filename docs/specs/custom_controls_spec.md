@@ -106,9 +106,19 @@ one canceled completion and item removal cancels an active drag before detach.
 
 The default presentation follows standard WinUI 3 TabView: a 40 logical-pixel
 strip includes an 8-pixel outer inset and a 32-pixel item header; the first header
-also starts 8 pixels after the leading edge. Normal headers use a 100–240-pixel
-width range, constrained by the available strip when narrower, and resolve to
-whole logical pixels. The selected outline's lower feet extend 4 pixels beyond
+also starts 8 pixels after the leading edge. Normal headers share the strip
+equally within a 100–240-pixel range (the native `TabViewItemMinWidth` /
+`TabViewItemMaxWidth`) and resolve to whole logical pixels. Headers are never
+reduced below that range or their compact content width. When they are wider
+than the strip, the strip scrolls horizontally like the native TabView: a
+scroll-backward and a scroll-forward button (32 pixels each, accessible names
+"Scroll tab list backward" / "Scroll tab list forward") appear at the leading
+and trailing edges only while the strip overflows. Each click or wheel step
+moves the headers by 50 pixels within the scrollable range, the backward button
+is disabled at the start and the forward button at the end, and the selected
+header is brought fully into view when the selection or the strip width
+changes. Headers scrolled under the buttons are clipped. The add button stays
+after the visible tab area. The selected outline's lower feet extend 4 pixels beyond
 each logical header edge, as in the native TabView.
 Titles use 12-pixel type and selected titles are semibold. Closable headers use
 8/4-pixel leading/trailing insets and a 32×24 close-button slot. Selected outlines
@@ -143,11 +153,12 @@ content.
 
 In the connected presentation, `compact = false` distributes available tab-strip width among the current items,
 with each header capped at 200 logical pixels. `compact = true` measures each
-header from its content and applies the same computed maximum width; long titles
-therefore do not take the entire strip. If compact header widths together exceed
-the finite strip width, Arrange reduces them proportionally to fit the strip and
-clips each header's content to its own bounds. Compact mode changes width behavior
-only, not strip height, header height, selection, or content arrangement.
+header from its content, capped at 200 logical pixels; long titles therefore do
+not take the entire strip. Like WinUI.Dock's `TabView` template, the connected
+strip never reduces headers and never scrolls: headers wider than the strip
+extend past it and are clipped at the tab view's edge. Compact mode changes width
+behavior only, not strip height, header height, selection, or content
+arrangement.
 
 The default template is a `Grid` containing a private non-rendering tab-strip
 presenter and a private non-rendering content presenter. The strip uses the

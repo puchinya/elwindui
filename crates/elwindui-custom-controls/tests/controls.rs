@@ -320,7 +320,8 @@ fn tab_view_owns_ordered_items_and_exposes_public_presentation_properties() {
     assert!(
         second
             .visual_parent()
-            .is_some_and(|parent| parent.type_name().contains("CustomTabStripPresenter"))
+            .and_then(|viewport| viewport.visual_parent())
+            .is_some_and(|strip| strip.type_name().contains("CustomTabStripPresenter"))
     );
 
     let replacement = CustomTabViewItem::new_item();
@@ -608,7 +609,8 @@ fn tab_pointer_sequence_emits_drag_payloads_and_cancel() {
     assert!(
         target
             .visual_parent()
-            .is_some_and(|parent| parent.type_name().contains("CustomTabStripPresenter"))
+            .and_then(|viewport| viewport.visual_parent())
+            .is_some_and(|strip| strip.type_name().contains("CustomTabStripPresenter"))
     );
     let args = RoutedEventArgs::default();
     let press = pointer(Point { x: 1.0, y: 2.0 }, Some(MouseButton::Left));
@@ -1159,7 +1161,8 @@ fn canceled_completion_reconciliation_restarts_from_reentrant_children() {
     assert!(
         final_item
             .visual_parent()
-            .is_some_and(|parent| parent.type_name().contains("CustomTabStripPresenter"))
+            .and_then(|viewport| viewport.visual_parent())
+            .is_some_and(|strip| strip.type_name().contains("CustomTabStripPresenter"))
     );
 }
 

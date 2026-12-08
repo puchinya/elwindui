@@ -1022,6 +1022,7 @@ pub fn lookup_same_crate_environment_key(name: &str) -> Option<(String, String)>
 pub fn lookup_environment_key(name: &str) -> Option<(String, String)> {
     lookup_same_crate_environment_key(name)
         .or_else(|| lookup_builtin_semantic_style_key(name))
+        .or_else(|| lookup_builtin_appearance_key(name))
         .or_else(|| lookup_builtin_popup_dismiss_key(name))
 }
 
@@ -1034,7 +1035,22 @@ pub fn lookup_environment_key(name: &str) -> Option<(String, String)> {
 /// is still writable — this only excludes the *framework builtin* fallback, exactly mirroring how a
 /// user key of any other builtin name already shadows that builtin for both resolvers.
 pub fn lookup_writable_environment_key(name: &str) -> Option<(String, String)> {
-    lookup_same_crate_environment_key(name).or_else(|| lookup_builtin_semantic_style_key(name))
+    lookup_same_crate_environment_key(name)
+        .or_else(|| lookup_builtin_semantic_style_key(name))
+        .or_else(|| lookup_builtin_appearance_key(name))
+}
+
+/// `appearance` — the framework built-in key selecting the native light/dark appearance
+/// (`theme_environment_spec.md` §6a, Issue #370). Readable and writable like the Semantic Style
+/// keys, but with its own `Value = Appearance`.
+fn lookup_builtin_appearance_key(name: &str) -> Option<(String, String)> {
+    if name != "appearance" {
+        return None;
+    }
+    Some((
+        "elwindui::core::theme::AppearanceEnvironment".to_string(),
+        "elwindui::core::theme::Appearance".to_string(),
+    ))
 }
 
 /// The framework's fixed Semantic Style keys (`theme_environment_spec.md` §7, Issue #97) — every
@@ -1491,6 +1507,24 @@ mod tests {
         assert!(
             lookup_writable_environment_key("primary").is_some(),
             "Semantic Style Brush keys must remain writable via EnvironmentScope/Theme"
+        );
+    }
+
+    #[test]
+    fn appearance_builtin_key_resolves_for_read_and_write() {
+        for resolved in [
+            lookup_environment_key("appearance"),
+            lookup_writable_environment_key("appearance"),
+        ] {
+            let (key_type, value_type) = resolved.expect("appearance must resolve");
+            assert_eq!(key_type, "elwindui::core::theme::AppearanceEnvironment");
+            assert_eq!(value_type, "elwindui::core::theme::Appearance");
+        }
+        // Adding the key must not change how the other built-ins resolve.
+        assert!(lookup_writable_environment_key("popup_dismiss").is_none());
+        assert_eq!(
+            lookup_environment_key("foreground").map(|(_, value)| value),
+            Some("elwindui::core::theme::BrushStyle".to_string())
         );
     }
 

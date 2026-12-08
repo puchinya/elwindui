@@ -1,0 +1,61 @@
+# Native appearance follows a Theme switch
+
+Issue [#370](https://github.com/puchinya/elwindui/issues/370) durable product E2E case for the
+`appearance` Environment key (`docs/specs/theme_environment_spec.md` §6a). A Theme that sets
+`appearance` must switch the native light/dark appearance, so native control visual states
+(PointerOver, Pressed) stay readable after the switch, including on the button that triggered it.
+
+Required backend: WinUI3. AppKit can consume the same semantics; its pending verification is
+recorded on [#316](https://github.com/puchinya/elwindui/issues/316).
+
+## Fixture and scope
+
+Use `examples/docking-demo` on the final candidate HEAD. It starts with `DarkDockingTheme`
+(`appearance: Dark`); the toolbar opened by **Tools** has native Buttons **Light theme**
+(`VisualStudioTheme`, `appearance: Light`) and **Dark theme**. Every toolbar Button sets
+`foreground: theme_foreground`.
+
+Use `tools/windows-ui-driver/windows-ui-driver.ps1` and the tester procedure in
+[`docs/agents/winui3-e2e.md`](../../docs/agents/winui3-e2e.md), in host context. Store evidence in
+`.agent-state/issues/<issue>/e2e/<head-short>/<run-id>/`.
+
+All theme switches use a real `point-click` at the button's current UIA bounds center, and the
+pointer is left on the button (no move afterwards). UIA invoke is not an acceptance action.
+
+## NAT-01 — Light switch, clicked button under the pointer
+
+1. Launch, open **Tools** (UIA invoke is allowed for this setup step), wait 1.5 s.
+2. Real-click **Light theme**; wait 1.5 s; capture the window.
+
+PASS requires, in the capture, the toolbar to be light and the **Light theme** label to be drawn in
+dark text that is clearly distinguishable from the button background (it is in the PointerOver
+state), and the other toolbar labels to be dark too. A white or near-background label on the
+clicked button is FAIL.
+
+## NAT-02 — Dark switch, clicked button under the pointer
+
+Continue the same process: real-click **Dark theme**; wait 1.5 s; capture.
+
+PASS requires a dark toolbar and the **Dark theme** label in light text clearly distinguishable from
+its background, with the other toolbar labels light too.
+
+## NAT-03 — Pressed state after a switch
+
+Continue: real-click **Light theme** again so the light appearance is active. Then start a
+`drag --from <center> --to <center> --hold-ms 2000` on **Dark theme** as a background process,
+wait 700 ms, capture the window while the button is held, and wait for the drag to finish.
+
+PASS requires the held **Dark theme** label to be readable (dark text on the light appearance's
+pressed background) in the mid-hold capture. If the capture cannot be taken while the press is
+held, classify NOT RUN with the reason.
+
+## NAT-04 — unthemed default is unchanged
+
+Covered by unit tests rather than GUI input: `Appearance::System` maps to
+`ElementTheme::Default`, and no Theme in an unthemed app writes `appearance`. Report N/A here.
+
+## Reporting and cleanup
+
+Report each row as exactly PASS, FAIL, NOT RUN, or BLOCKED, with HEAD, PID/HWND, click
+coordinates, capture paths, and the visual observation that supports the verdict. Terminate the
+process with the driver's `terminate` command.

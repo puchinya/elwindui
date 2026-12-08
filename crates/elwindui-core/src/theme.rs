@@ -150,6 +150,46 @@ semantic_brush_environment_key!(
     "Environment Key for [`BrushStyle::Link`]."
 );
 
+/// The native light/dark appearance an application requests (`theme_environment_spec.md` §6a).
+///
+/// `System` leaves the native toolkit's own default; `Light` and `Dark` force it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Appearance {
+    /// Follow the platform default appearance.
+    #[default]
+    System,
+    /// Force the native light appearance.
+    Light,
+    /// Force the native dark appearance.
+    Dark,
+}
+
+/// Framework built-in Environment Key `appearance`, default [`Appearance::System`].
+///
+/// Backends apply the effective value of the application environment to every native surface;
+/// a value set on a derived context is readable but does not change native appearance.
+pub struct AppearanceEnvironment;
+
+impl EnvironmentKey for AppearanceEnvironment {
+    type Value = Appearance;
+
+    fn default_value() -> Self::Value {
+        Appearance::System
+    }
+}
+
+/// Backend integration hook: calls `apply` with the application environment's current
+/// [`Appearance`] now and again after every change. Dropping the returned subscription stops it.
+#[doc(hidden)]
+pub fn observe_application_appearance(apply: Rc<dyn Fn(Appearance)>) -> Subscription {
+    let environment = crate::environment::application_environment();
+    apply(environment.get::<AppearanceEnvironment>());
+    let observed = environment.clone();
+    environment.subscribe::<AppearanceEnvironment>(move || {
+        apply(observed.get::<AppearanceEnvironment>());
+    })
+}
+
 impl BrushStyle {
     /// Resolves this style against the explicitly supplied effective Environment.
     ///
@@ -310,5 +350,48 @@ mod tests {
             BrushStyle::Primary.resolve(&environment),
             ResolvedValue::PlatformDefault
         );
+    }
+
+    #[test]
+    fn appearance_defaults_to_system() {
+        assert_eq!(
+            EnvironmentContext::root().get::<AppearanceEnvironment>(),
+            Appearance::System
+        );
+    }
+
+    #[test]
+    fn application_appearance_observer_applies_now_and_on_change_until_dropped() {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let environment = crate::environment::application_environment();
+        let subscription = {
+            let seen = seen.clone();
+            observe_application_appearance(Rc::new(move |appearance| {
+                seen.borrow_mut().push(appearance)
+            }))
+        };
+        environment.set::<AppearanceEnvironment>(Appearance::Light);
+        environment.set::<AppearanceEnvironment>(Appearance::Dark);
+        drop(subscription);
+        environment.set::<AppearanceEnvironment>(Appearance::Light);
+        assert_eq!(
+            *seen.borrow(),
+            vec![Appearance::System, Appearance::Light, Appearance::Dark]
+        );
+    }
+
+    #[test]
+    fn derived_appearance_does_not_reach_the_application_observer() {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = {
+            let seen = seen.clone();
+            observe_application_appearance(Rc::new(move |appearance| {
+                seen.borrow_mut().push(appearance)
+            }))
+        };
+        let scope = crate::environment::application_environment().derive();
+        scope.set::<AppearanceEnvironment>(Appearance::Dark);
+        assert_eq!(scope.get::<AppearanceEnvironment>(), Appearance::Dark);
+        assert_eq!(*seen.borrow(), vec![Appearance::System]);
     }
 }

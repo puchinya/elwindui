@@ -79,7 +79,19 @@ shadowing rules as other Environment keys apply.
 ## 6. Application to UI properties
 
 - Theme適用の効果はEnvironment値のoverrideとして観測される。公開propertyの意味はTheme適用によって変化しない。
-- NativeControlの既定外観(背景色・フォント等)はThemeの適用対象ではない。ElwindUIはNativeControlへ既定のnative外観以外の値を自動供給しない(#96時点)。個別のNative Control外観のEnvironment経由での上書きは別仕様(Native Style / Control Style)の対象である。
+- NativeControlの既定外観(背景色・フォント等)はThemeの適用対象ではない。ElwindUIはNativeControlへ既定のnative外観以外の値を自動供給しない(#96時点)。個別のNative Control外観のEnvironment経由での上書きは別仕様(Native Style / Control Style)の対象である。ただしnative外観のライト/ダークの別は§6aの`appearance`で選択できる。
+
+## 6a. Native appearance
+
+```rust
+pub enum Appearance { System, Light, Dark } // 既定値 System
+```
+
+- フレームワーク組み込みEnvironment Key `appearance`(`elwindui::core::theme::AppearanceEnvironment`、`Value = Appearance`、既定値`Appearance::System`)は、native toolkitのライト/ダーク外観を選択する(Issue #370)。`#[environment(appearance)]`で読み取れ、`#[elwindui::theme]`のfieldと`EnvironmentScope`から書き込める。同一crate内の同名ユーザー定義Keyはこれをシャドーイングする(§4)。
+- native外観は**application environment**(§5)の有効な`appearance`に従う: `System`はnative toolkitの既定(OS設定)のままにし、`Light`/`Dark`はそれを強制する。値の変更は実行中のすべてのnative surface(全Window、Docking floating windowを含む、およびそれらが所有するpopup・flyout・context menu)へ反映される。
+- 派生context(`EnvironmentScope`、popup context)に設定した`appearance`は読み取れるが、native外観は変更しない。subtree単位・Window単位のnative外観は提供しない。
+- Native control(Button等)のPointerOver/Pressed等の状態外観はnative外観に従う。明示した`foreground`等の値は、toolkit自身の規則が許す範囲(WinUIでは通常状態)でのみ適用される。
+- `appearance`は`platform_prefers_dark()`(§8)の結果やself-drawn chromeの配色を変更しない。WinUIのタイトルバーは対象外である。
 
 ## 7. Semantic Style
 

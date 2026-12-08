@@ -60,3 +60,9 @@ fn native_tab_view_add_and_close_surface_is_removed() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/native_tab_view_add_close_removed.rs");
 }
+
+#[test]
+fn appearance_theme_field_rejects_a_wrong_value_type() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/appearance_wrong_value_type.rs");
+}

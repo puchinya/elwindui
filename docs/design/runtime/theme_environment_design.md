@@ -118,6 +118,16 @@ No backend API is added by #97. Native properties already expose `clear_*` paths
 - facade integration tests compile and execute `TextBlock.foreground`, layout/native `background`, and shape `fill`/`stroke`, including Theme/Environment changes and `EnvironmentScope`;
 - existing concrete Brush/Color/string tests remain unchanged as compatibility evidence.
 
+## Native appearance (Issue #370)
+
+`theme_environment_spec.md` §6a. `Appearance` and the framework key `AppearanceEnvironment` live in `crates/elwindui-core/src/theme.rs`; codegen resolves the bare name `appearance` for both reads and writes (`component_frontend::lookup_builtin_appearance_key`), after same-crate user keys and the Semantic Style keys, so a Theme carries the native appearance like any other preset value.
+
+Core does not interpret the value. `observe_application_appearance` (hidden backend hook) calls the backend's apply function with the application environment's current value and again on every change, and returns the `Subscription` that owns the listener. Only the application environment is observed, so a value written into a derived context is readable but has no native effect; subtree appearance would need a native anchor element that `EnvironmentScope` deliberately does not create.
+
+Backend mapping: WinUI 3 writes `FrameworkElement.RequestedTheme` on its theme roots (see `winui3_backend_design.md`, "Theme and text"); AppKit writes `NSApp.appearance` (`nil` / Aqua / DarkAqua); GTK4 has no mapping yet.
+
+Alternatives rejected: a demo-only change (every app keeps the mismatch); making an explicit `foreground` override every native visual state (not WinUI semantics); a separate imperative `set_appearance()` (a Theme preset could not carry it).
+
 ## Environment
 
 ### Context

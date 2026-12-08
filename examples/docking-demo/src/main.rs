@@ -11,6 +11,8 @@ use elwindui::core::ui::WindowExt;
 // (`docs/specs/docking_spec.md`), as in the WinUI.Dock reference.
 #[elwindui::theme]
 struct VisualStudioTheme {
+    #[theme(value = elwindui::core::theme::Appearance::Light)]
+    appearance: elwindui::core::theme::Appearance,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(243, 243, 243))))]
     secondary: BrushStyle,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(250, 250, 250))))]
@@ -35,6 +37,8 @@ struct VisualStudioTheme {
 
 #[elwindui::theme]
 struct DarkDockingTheme {
+    #[theme(value = elwindui::core::theme::Appearance::Dark)]
+    appearance: elwindui::core::theme::Appearance,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(31, 31, 31))))]
     secondary: BrushStyle,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(24, 24, 24))))]

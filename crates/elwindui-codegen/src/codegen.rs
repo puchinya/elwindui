@@ -24262,6 +24262,42 @@ struct NotepadWindow {
     }
 
     #[test]
+    fn environment_scope_writes_the_appearance_builtin_key() {
+        let module = crate::test_module(&[(
+            Some("VerticalLayout"),
+            r#"
+                struct EnvironmentScopeAppearanceFixture {
+                    body: view! {
+                        EnvironmentScope {
+                            appearance: elwindui::core::theme::Appearance::Dark
+                            TextBlock { text: "hi" }
+                        }
+                    },
+                }
+            "#,
+            None,
+        )])
+        .expect("source should parse");
+        let table = build_symbol_table_with_builtins(&[module.clone()]);
+        let rendered = generate_module(&module, &table).to_string();
+        assert!(
+            !rendered
+                .split("compile_error")
+                .skip(1)
+                .any(|message| message[..message.len().min(200)].contains("appearance")),
+            "appearance must be writable through EnvironmentScope
+---
+{rendered}"
+        );
+        assert!(
+            rendered.contains("AppearanceEnvironment"),
+            "the write must target the framework appearance key
+---
+{rendered}"
+        );
+    }
+
+    #[test]
     fn foreground_hex_literal_coerces_to_brush_solid() {
         let module = crate::test_module(&[(
             None,

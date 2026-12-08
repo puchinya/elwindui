@@ -69,9 +69,9 @@ matching the main window, with the same floating HWND throughout.
 
 For each direction (first **Light theme**, then **Dark theme**), after the real-click switch:
 
-1. Real right-click **Menu target**; capture the native menu; press Escape.
+1. Real right-click **Menu target**; capture the native menu; dismiss it by left-clicking an empty area of the document surface.
 2. Real right-click **Popup target**; capture the popup (it hosts **Popup button**, a native Button
-   with the default appearance); press Escape.
+   with the default appearance); dismiss it the same way. Escape does not dismiss these surfaces with the driver's `send-keys`, and a switch click on an unclosed surface is consumed by its light dismiss.
 
 PASS requires the menu surface and **Popup button** to be light after the Light switch and dark
 after the Dark switch.

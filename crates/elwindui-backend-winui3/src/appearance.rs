@@ -61,10 +61,46 @@ pub(crate) fn register_root(root: &impl Interface) {
 }
 
 fn apply(element: &FrameworkElement, appearance: Appearance) {
-    let theme = element_theme(appearance);
-    if element.RequestedTheme().ok() != Some(theme) {
+    let current = element.RequestedTheme().ok();
+    if let Some(theme) = target_theme(appearance, current, os_prefers_dark) {
         let _ = element.SetRequestedTheme(theme);
     }
+}
+
+/// The `RequestedTheme` to write for `appearance` on an element whose current value is `current`,
+/// or `None` to leave it untouched.
+///
+/// `System` never writes to an element still at `Default`, so an unthemed app gets no local value.
+/// Returning a forced element to `Default` does not make WinUI re-resolve its theme resources (Windows
+/// host E2E NAT-07, PR #372), so a forced element is given the concrete theme matching the OS app
+/// mode instead.
+fn target_theme(
+    appearance: Appearance,
+    current: Option<ElementTheme>,
+    os_prefers_dark: impl Fn() -> Option<bool>,
+) -> Option<ElementTheme> {
+    let wanted = match appearance {
+        Appearance::System => match current {
+            None | Some(ElementTheme::Default) => return None,
+            Some(_) => match os_prefers_dark() {
+                Some(true) => ElementTheme::Dark,
+                Some(false) => ElementTheme::Light,
+                None => ElementTheme::Default,
+            },
+        },
+        forced => element_theme(forced),
+    };
+    (current != Some(wanted)).then_some(wanted)
+}
+
+/// Whether the OS app mode is dark, read from the system background color.
+fn os_prefers_dark() -> Option<bool> {
+    let settings = windows::UI::ViewManagement::UISettings::new().ok()?;
+    let background = settings
+        .GetColorValue(windows::UI::ViewManagement::UIColorType::Background)
+        .ok()?;
+    let luminance = u32::from(background.R) + u32::from(background.G) + u32::from(background.B);
+    Some(luminance < 3 * 128)
 }
 
 fn apply_all(appearance: Appearance) {
@@ -109,6 +145,53 @@ mod tests {
         assert_eq!(element_theme(Appearance::System), ElementTheme::Default);
         assert_eq!(element_theme(Appearance::Light), ElementTheme::Light);
         assert_eq!(element_theme(Appearance::Dark), ElementTheme::Dark);
+    }
+
+    #[test]
+    fn system_leaves_an_unforced_element_alone() {
+        let never = || -> Option<bool> { panic!("the OS mode must not be queried") };
+        assert_eq!(
+            target_theme(Appearance::System, Some(ElementTheme::Default), never),
+            None
+        );
+        assert_eq!(target_theme(Appearance::System, None, never), None);
+    }
+
+    #[test]
+    fn system_restores_a_forced_element_to_the_os_mode() {
+        let dark_os = || Some(true);
+        let light_os = || Some(false);
+        assert_eq!(
+            target_theme(Appearance::System, Some(ElementTheme::Light), dark_os),
+            Some(ElementTheme::Dark)
+        );
+        assert_eq!(
+            target_theme(Appearance::System, Some(ElementTheme::Dark), light_os),
+            Some(ElementTheme::Light)
+        );
+        // Already matching the OS mode: nothing to write.
+        assert_eq!(
+            target_theme(Appearance::System, Some(ElementTheme::Dark), dark_os),
+            None
+        );
+        // Unknown OS mode: fall back to Default.
+        assert_eq!(
+            target_theme(Appearance::System, Some(ElementTheme::Light), || None),
+            Some(ElementTheme::Default)
+        );
+    }
+
+    #[test]
+    fn forced_appearances_write_only_on_change() {
+        let never = || -> Option<bool> { panic!("the OS mode must not be queried") };
+        assert_eq!(
+            target_theme(Appearance::Light, Some(ElementTheme::Default), never),
+            Some(ElementTheme::Light)
+        );
+        assert_eq!(
+            target_theme(Appearance::Dark, Some(ElementTheme::Dark), never),
+            None
+        );
     }
 
     #[test]

@@ -85,9 +85,13 @@ reason.
 Record the OS app mode (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
 `AppsUseLightTheme`, read only). From Light, real-click **System appearance**; capture.
 
-PASS requires the native Search TextBox and the **Popup button** (opened after the click) to match
-the OS app mode, not the previously forced Light. The other OS mode requires changing an OS setting
-and is NOT RUN unless the owner switches it for the run.
+PASS requires the native controls to match the OS app mode, not the previously forced Light. Judge
+by the colors the native toolkit draws itself: the **Popup button** label, the clicked toolbar
+button's PointerOver label, and the Search TextBox border and placeholder. With OS dark these are
+light (white or light gray). Fluent dark control fills are translucent, so their surfaces still look
+light over the unchanged light ElwindUI Theme colors; a light surface alone is not a failure. The
+other OS mode requires changing an OS setting and is NOT RUN unless the owner switches it for the
+run.
 
 ## NAT-04 — unthemed default is unchanged
 

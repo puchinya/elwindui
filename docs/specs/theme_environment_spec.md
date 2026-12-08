@@ -91,7 +91,7 @@ pub enum Appearance { System, Light, Dark } // 既定値 System
 - native外観は**application environment**(§5)の有効な`appearance`に従う: `System`はnative toolkitの既定(OS設定)のままにし、`Light`/`Dark`はそれを強制する。値の変更は実行中のすべてのnative surface(全Window、Docking floating windowを含む、およびそれらが所有するpopup・flyout・context menu)へ反映される。
 - 派生context(`EnvironmentScope`、popup context)に設定した`appearance`は読み取れるが、native外観は変更しない。subtree単位・Window単位のnative外観は提供しない。
 - Native control(Button等)のPointerOver/Pressed等の状態外観はnative外観に従う。明示した`foreground`等の値は、toolkit自身の規則が許す範囲(WinUIでは通常状態)でのみ適用される。
-- `appearance`は`platform_prefers_dark()`(§8)の結果やself-drawn chromeの配色を変更しない。WinUIのタイトルバーは対象外である。
+- `appearance`はself-drawn chromeの配色を直接指定しない。ただし`platform_prefers_dark()`(§8)はアプリの実効native外観を返すため、`appearance`でnative外観を強制したbackendではその結果も強制後の外観になる(AppKit。§8参照)。WinUIのタイトルバーは対象外である。
 
 ## 7. Semantic Style
 
@@ -135,7 +135,7 @@ pub enum ResolvedValue<T> {
 - semantic Brush propertyを含むmount済みComponentは組み込みsemantic Keyの変更を購読し、同じeffective Environmentからpropertyを再解決する。`EnvironmentScope`内ではその派生Contextを用いる。
 - 既存の`Brush`、`Color`、16進文字列カラー指定は`BrushStyle::Value`相当として引き続き利用できる。
 - Rust setterの既存concrete `Brush` contractは変更しない。Semantic Styleからconcrete setter/clearへの変換はDSL codegen境界で行う。
-- `core::theme::platform_prefers_dark() -> Option<bool>` は、プラットフォームの外観がダークかどうかを返す問い合わせであり、解決手順ではない（`PlatformDefault` を materialize しない）。backend が判定を提供しない場合は `None` を返す。`PlatformDefault` の前景で描かれる self-drawn chrome（`CustomTabView` のタブ・グリフ）は、これに合わせてライト/ダークの配色を選ぶ（Issue #347）。現時点で提供するのは AppKit のみで、実行中の外観変更への自動追従は行わない。
+- `core::theme::platform_prefers_dark() -> Option<bool>` は、アプリの実効native外観がダークかどうかを返す問い合わせであり(OS設定に加え、§6aの`appearance`による強制を反映する。`PlatformDefault`前景の動的色も同じ実効外観で解決されるため、配色と文字色が一致する)、解決手順ではない（`PlatformDefault` を materialize しない）。backend が判定を提供しない場合は `None` を返す。`PlatformDefault` の前景で描かれる self-drawn chrome（`CustomTabView` のタブ・グリフ）は、これに合わせてライト/ダークの配色を選ぶ（Issue #347）。現時点で提供するのは AppKit のみで、実行中の外観変更への自動追従は行わない。
 
 ## 9. 使用例
 

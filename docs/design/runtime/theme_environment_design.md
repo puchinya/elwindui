@@ -124,6 +124,8 @@ No backend API is added by #97. Native properties already expose `clear_*` paths
 
 Core does not interpret the value. `observe_application_appearance` (hidden backend hook) calls the backend's apply function with the application environment's current value and again on every change, and returns the `Subscription` that owns the listener. Only the application environment is observed, so a value written into a derived context is readable but has no native effect; subtree appearance would need a native anchor element that `EnvironmentScope` deliberately does not create.
 
+On AppKit the forced appearance also changes `NSApp.effectiveAppearance`, which is what the `platform_prefers_dark()` provider reads (#347). This is intentional and specified (§8): the self-drawn chrome palette must match the dynamic label color, which resolves against the same effective appearance. The owner chose this over pinning the provider to the OS preference (PR #372 review).
+
 Backend mapping: WinUI 3 writes `FrameworkElement.RequestedTheme` on its theme roots (see `winui3_backend_design.md`, "Theme and text"); AppKit writes `NSApp.appearance` (`nil` / Aqua / DarkAqua); GTK4 has no mapping yet.
 
 Alternatives rejected: a demo-only change (every app keeps the mismatch); making an explicit `foreground` override every native visual state (not WinUI semantics); a separate imperative `set_appearance()` (a Theme preset could not carry it).

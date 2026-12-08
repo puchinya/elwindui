@@ -12,8 +12,9 @@ recorded on [#316](https://github.com/puchinya/elwindui/issues/316).
 
 Use `examples/docking-demo` on the final candidate HEAD. It starts with `DarkDockingTheme`
 (`appearance: Dark`); the toolbar opened by **Tools** has native Buttons **Light theme**
-(`VisualStudioTheme`, `appearance: Light`) and **Dark theme**. Every toolbar Button sets
-`foreground: theme_foreground`.
+(`VisualStudioTheme`, `appearance: Light`) and **Dark theme**, plus **System appearance** (clears
+`appearance` on the application environment), **Menu target** (native context menu) and **Popup
+target** (custom windowed popup). Every toolbar Button sets `foreground: theme_foreground`.
 
 Use `tools/windows-ui-driver/windows-ui-driver.ps1` and the tester procedure in
 [`docs/agents/winui3-e2e.md`](../../docs/agents/winui3-e2e.md), in host context. Store evidence in
@@ -48,6 +49,45 @@ wait 700 ms, capture the window while the button is held, and wait for the drag 
 PASS requires the held **Dark theme** label to be readable (dark text on the light appearance's
 pressed background) in the mid-hold capture. If the capture cannot be taken while the press is
 held, classify NOT RUN with the reason.
+
+## NAT-05 — an already-open floating window follows both directions
+
+The **Solution Explorer** item hosts a native TextBox (**Search**), whose default native
+background shows the native appearance.
+
+1. Start from Dark (relaunch or click **Dark theme**). Real-drag the **Solution Explorer** tab
+   header to a point outside the main window and on the same monitor, so exactly one floating
+   window appears (the tear-out of `docking-native-parity.md` DNP-06). Capture the floating window.
+2. Without closing or re-creating it, real-click **Light theme** in the main window; capture both
+   windows.
+3. Real-click **Dark theme**; capture both windows.
+
+PASS requires the floating window's Search TextBox to be light after step 2 and dark after step 3,
+matching the main window, with the same floating HWND throughout.
+
+## NAT-06 — context menu and custom popup opened after a switch
+
+For each direction (first **Light theme**, then **Dark theme**), after the real-click switch:
+
+1. Real right-click **Menu target**; capture the native menu; press Escape.
+2. Real right-click **Popup target**; capture the popup (it hosts **Popup button**, a native Button
+   with the default appearance); press Escape.
+
+PASS requires the menu surface and **Popup button** to be light after the Light switch and dark
+after the Dark switch.
+
+An already-open custom popup is light-dismissed by the click that switches the theme, so a switch
+while it stays open cannot be produced with real input; record that sub-case as NOT RUN with this
+reason.
+
+## NAT-07 — System restores the OS appearance
+
+Record the OS app mode (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
+`AppsUseLightTheme`, read only). From Light, real-click **System appearance**; capture.
+
+PASS requires the native Search TextBox and the **Popup button** (opened after the click) to match
+the OS app mode, not the previously forced Light. The other OS mode requires changing an OS setting
+and is NOT RUN unless the owner switches it for the run.
 
 ## NAT-04 — unthemed default is unchanged
 

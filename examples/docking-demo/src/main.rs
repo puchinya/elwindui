@@ -5,7 +5,7 @@
 use elwindui::core::environment::application_environment;
 use elwindui::core::graphics::{Brush, Color};
 use elwindui::core::theme::{BrushStyle, Theme};
-use elwindui::core::ui::WindowExt;
+use elwindui::core::ui::{UIElementExt, ViewBuildContext, ViewFactory, WindowExt};
 
 // `primary` is left unset so Docking accent chrome follows the platform accent
 // (`docs/specs/docking_spec.md`), as in the WinUI.Dock reference.
@@ -154,6 +154,8 @@ struct DockingDemoSurface {
     theme_foreground: BrushStyle,
     #[environment(placeholder)]
     theme_placeholder: BrushStyle,
+    #[computed(expr = Some(ViewFactory::new(build_appearance_popup)))]
+    appearance_popup: Option<ViewFactory>,
     #[computed(expr = elwindui_docking::DockItemId::from("document-a"))]
     document_a: elwindui_docking::DockItemId,
     #[computed(expr = elwindui_docking::DockItemId::from("document-b"))]
@@ -387,6 +389,30 @@ struct DockingDemoSurface {
                 foreground: theme_foreground
                 on_click: || { DarkDockingTheme.apply(&application_environment()); }
             }
+            // Native appearance checks (#370): back to the OS appearance, a native context menu and
+            // a windowed custom popup that hosts a native Button with the default appearance.
+            Button {
+                text: "System appearance"
+                foreground: theme_foreground
+                on_click: || {
+                    application_environment()
+                        .clear::<elwindui::core::theme::AppearanceEnvironment>();
+                }
+            }
+            TextBlock {
+                text: "Menu target"
+                foreground: theme_foreground
+                vertical_alignment: elwindui::core::layout::VerticalAlignment::Center
+                context_menu: Menu {
+                    MenuItem { text: "Native menu item" }
+                }
+            }
+            TextBlock {
+                text: "Popup target"
+                foreground: theme_foreground
+                vertical_alignment: elwindui::core::layout::VerticalAlignment::Center
+                context_popup: appearance_popup
+            }
             TextBlock {
                 text: vm.active_status
                 foreground: theme_foreground
@@ -438,6 +464,15 @@ struct DockingDemoWindow {
 
 #[elwindui::component]
 impl DockingDemoWindow {}
+
+/// Content of the toolbar's custom popup: a native Button left at its default appearance, so the
+/// popup's native light/dark appearance is visible.
+fn build_appearance_popup(_context: ViewBuildContext) -> Option<std::rc::Rc<dyn UIElementExt>> {
+    use elwindui::core::ui::ButtonExt as _;
+    let button = elwindui::ui::Button::new();
+    button.set_text("Popup button");
+    Some(button as std::rc::Rc<dyn UIElementExt>)
+}
 
 #[elwindui::main]
 fn main() {

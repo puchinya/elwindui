@@ -208,6 +208,9 @@ pub struct CustomGridSplitter {
             this.set_tab_stop(true);
             this.bind_input_handlers();
             this.sync_visual(true);
+            super::support::follow_platform_appearance(this.as_ref(), |splitter: &CustomGridSplitter| {
+                splitter.sync_visual(false);
+            });
             let weak_self = weak_self_from_visual_owner(this.as_ref());
             this.add_unmount_hook(Box::new(move || {
                 let splitter: Option<Rc<CustomGridSplitter>> = weak_self.upgrade();

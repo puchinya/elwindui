@@ -4892,6 +4892,38 @@ fn selection_does_not_remeasure_an_unrelated_sibling() {
     );
 }
 
+/// Issue #370: a published platform appearance change refreshes the retained runtime chrome once,
+/// with no brush change, and an unchanged notification refreshes nothing.
+#[test]
+fn a_platform_appearance_change_refreshes_runtime_chrome() {
+    use crate::core::theme::{
+        notify_platform_appearance_changed, set_platform_appearance_provider,
+    };
+    let dark = Rc::new(std::cell::Cell::new(false));
+    let provider_dark = Rc::clone(&dark);
+    set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+    let docking = mounted_default_docking();
+    let realization = docking
+        .realization_for_test()
+        .expect("mounted docking has a realization");
+    let initial_refreshes = realization.borrow().theme_refresh_count_for_test();
+
+    notify_platform_appearance_changed();
+    assert_eq!(
+        realization.borrow().theme_refresh_count_for_test(),
+        initial_refreshes,
+        "an unchanged appearance must not refresh"
+    );
+    dark.set(true);
+    notify_platform_appearance_changed();
+    assert_eq!(
+        realization.borrow().theme_refresh_count_for_test(),
+        initial_refreshes + 1,
+        "a changed appearance must refresh exactly once"
+    );
+    set_platform_appearance_provider(None);
+}
+
 #[test]
 fn runtime_theme_refresh_gate_is_idempotent() {
     let docking = mounted_default_docking();

@@ -242,6 +242,24 @@ pub(crate) fn native_tab_edge(
     ))
 }
 
+/// Re-runs `refresh` on a mounted self-drawn control after each change of the effective platform
+/// appearance (the OS app mode or a forced `appearance`), so chrome left at the platform default
+/// foreground re-selects its palette at runtime (Issue #370). Call from `on_mount`; the
+/// subscription is released when the control unmounts and taken again on the next mount.
+pub(crate) fn follow_platform_appearance<T: UIElementExt + 'static>(element: &T, refresh: fn(&T)) {
+    let weak = weak_self_from_visual_owner(element);
+    let subscription = std::cell::RefCell::new(Some(
+        super::core::theme::observe_platform_appearance(move || {
+            if let Some(element) = weak.upgrade() {
+                refresh(&element);
+            }
+        }),
+    ));
+    element.add_unmount_hook(Box::new(move || {
+        subscription.borrow_mut().take();
+    }));
+}
+
 /// Recovers the concrete self handle from the Visual collection's owner weak reference.
 ///
 /// Generated component storage is intentionally private to the #[component] expansion. The

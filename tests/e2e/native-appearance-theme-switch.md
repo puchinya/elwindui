@@ -93,6 +93,31 @@ light over the unchanged light ElwindUI Theme colors; a light surface alone is n
 other OS mode requires changing an OS setting and is NOT RUN unless the owner switches it for the
 run.
 
+## NAT-08 — unthemed app follows a live OS app-mode change
+
+Fixture: `examples/notepad` (no Theme; a `CustomTabView` with a native editor in each tab). This
+row changes an OS setting and runs only with the owner's approval. Record
+`AppsUseLightTheme` first, and restore it afterwards. Change only `AppsUseLightTheme`, followed by
+a `WM_SETTINGCHANGE` `ImmersiveColorSet` broadcast.
+
+1. With the OS app mode dark, launch notepad; capture.
+2. While it runs, set the app mode light; wait 2 s; capture.
+3. Set the app mode dark again; wait 2 s; capture.
+
+PASS requires, after each switch and without a restart:
+- the native editor to follow the OS mode;
+- the tab strip chrome (the selected and unselected tab backgrounds, the content frame and the add
+  button) to switch with it;
+- the tab header text and the close and add glyphs to stay readable against their backgrounds.
+
+## NAT-09 — System follows a live OS app-mode change (themed app)
+
+Fixture: docking-demo. Owner approval and restoration apply as in NAT-08. Click
+**System appearance**, then switch the OS app mode light and back to dark, capturing after each
+switch. PASS requires the native controls (the **Popup button** label in a popup opened after the
+switch, and the floating Search box, if one is open) to follow the OS mode. The Theme-authored
+colors stay as authored.
+
 ## NAT-04 — unthemed default is unchanged
 
 Covered by unit tests rather than GUI input: `Appearance::System` maps to

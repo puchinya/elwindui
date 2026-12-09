@@ -20,7 +20,7 @@ Application startup runs on the main thread. Window and tree hosts own AppKit vi
 
 `Window.transparent` is applied by `InnerWindow` through `NSWindow.opaque` and a clear/window background color; decorations remain untouched. `Window.always_on_top` switches the same native window between `NSFloatingWindowLevel` and `NSNormalWindowLevel`, so both properties can change before or after display without recreating the host tree.
 
-Native appearance (`theme_environment_spec.md` §6a): `init()` subscribes to the application environment's `appearance` and sets `NSApp.appearance` (`nil` for `System`, Aqua, DarkAqua). The subscription lives for the main thread's lifetime. Windows, popups and menus inherit the application appearance natively.
+Native appearance (`theme_environment_spec.md` §6a): `init()` subscribes to the application environment's `appearance` and sets `NSApp.appearance` (`nil` for `System`, Aqua, DarkAqua). The subscription lives for the main thread's lifetime. Windows, popups and menus inherit the application appearance natively. After each apply, and on `AppleInterfaceThemeChangedNotification` (observed for the process on the main operation queue), it calls `notify_platform_appearance_changed()` so self-drawn chrome re-selects its palette (Issue #370).
 
 Owner mapping associates native views and event targets with weak ElwindUI owners. Disposal removes delegates, notifications, and mappings before releasing the view.
 

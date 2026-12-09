@@ -24,6 +24,40 @@ thread_local! {
 #[doc(hidden)]
 pub fn set_platform_appearance_provider(provider: Option<Rc<dyn Fn() -> Option<bool>>>) {
     PLATFORM_APPEARANCE.set(provider);
+    notify_platform_appearance_changed();
+}
+
+/// Framework-internal application-environment key carrying the last published
+/// [`platform_prefers_dark`] value. Not resolvable from the DSL; it changes only through
+/// [`notify_platform_appearance_changed`] (`docs/specs/theme_environment_spec.md` §8).
+#[doc(hidden)]
+pub struct PlatformAppearanceKey;
+
+impl EnvironmentKey for PlatformAppearanceKey {
+    type Value = Option<bool>;
+    fn default_value() -> Self::Value {
+        None
+    }
+}
+
+/// Backend integration hook: the effective platform appearance may have changed (the OS app mode
+/// or a forced `appearance`). Re-queries the provider and publishes the value to
+/// [`PlatformAppearanceKey`] only when it differs, so an unchanged notification repaints nothing.
+/// Call on the main thread.
+#[doc(hidden)]
+pub fn notify_platform_appearance_changed() {
+    let value = platform_prefers_dark();
+    let environment = crate::environment::application_environment();
+    if environment.get::<PlatformAppearanceKey>() != value {
+        environment.set::<PlatformAppearanceKey>(value);
+    }
+}
+
+/// Self-drawn chrome integration: calls `listener` after each published change of the effective
+/// platform appearance, until the returned subscription is dropped. Not called immediately.
+#[doc(hidden)]
+pub fn observe_platform_appearance(listener: impl Fn() + 'static) -> Subscription {
+    crate::environment::application_environment().subscribe::<PlatformAppearanceKey>(listener)
 }
 
 /// Whether the current platform appearance is dark, or `None` when no backend provides it.
@@ -393,5 +427,31 @@ mod tests {
         scope.set::<AppearanceEnvironment>(Appearance::Dark);
         assert_eq!(scope.get::<AppearanceEnvironment>(), Appearance::Dark);
         assert_eq!(*seen.borrow(), vec![Appearance::System]);
+    }
+
+    #[test]
+    fn platform_appearance_is_published_only_when_it_changes() {
+        let dark = Rc::new(std::cell::Cell::new(false));
+        let provider_dark = dark.clone();
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let counted = calls.clone();
+        let subscription = observe_platform_appearance(move || counted.set(counted.get() + 1));
+
+        notify_platform_appearance_changed();
+        assert_eq!(calls.get(), 0, "an unchanged value is not republished");
+        dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            crate::environment::application_environment().get::<PlatformAppearanceKey>(),
+            Some(true)
+        );
+
+        drop(subscription);
+        dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(calls.get(), 1, "a dropped subscription is not called");
+        set_platform_appearance_provider(None);
     }
 }

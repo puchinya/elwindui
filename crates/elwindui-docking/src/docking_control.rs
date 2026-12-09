@@ -57,6 +57,9 @@ pub struct RuntimeThemeSignature {
     separator: crate::core::theme::BrushStyle,
     placeholder: crate::core::theme::BrushStyle,
     link: crate::core::theme::BrushStyle,
+    /// The effective platform appearance: chrome left at the platform-default foreground picks
+    /// its palette from it, so a change must refresh the runtime even when no brush changed.
+    platform_dark: Option<bool>,
 }
 
 /// Private marker used to distinguish the visible retained runtime host from the collapsed
@@ -122,6 +125,7 @@ pub struct DockingControl {
     template: template_view!(|this: Self| {
         on_mount {
             this.capture_authored_default();
+            this.follow_platform_appearance();
         }
         on_unmount {
             this.dispose_runtime();
@@ -318,7 +322,24 @@ impl DockingControl {
             separator: self.separator_brush(),
             placeholder: self.placeholder_brush(),
             link: self.link_brush(),
+            platform_dark: crate::core::theme::platform_prefers_dark(),
         }
+    }
+
+    /// Refreshes the retained runtime chrome after each change of the effective platform
+    /// appearance (Issue #370). The subscription lives until this control unmounts.
+    fn follow_platform_appearance(&self) {
+        let weak = crate::runtime::weak_self_from_visual_owner(self);
+        let subscription = std::cell::RefCell::new(Some(
+            crate::core::theme::observe_platform_appearance(move || {
+                if let Some(control) = weak.upgrade() {
+                    control.refresh_runtime_theme_if_changed();
+                }
+            }),
+        ));
+        self.add_unmount_hook(Box::new(move || {
+            subscription.borrow_mut().take();
+        }));
     }
 
     fn refresh_runtime_theme_if_changed(&self) {

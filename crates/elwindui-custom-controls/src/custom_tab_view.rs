@@ -353,6 +353,9 @@ pub struct CustomTabView {
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
+        on_mount {
+            super::support::follow_platform_appearance(this.as_ref(), CustomTabView::refresh_theme);
+        }
         on_update(children, template_items, selected_index, tab_strip_position, tab_width_mode, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
             this.sync_palette();
             this.reconcile_children();
@@ -1478,6 +1481,52 @@ mod tests {
     use crate::core::ui::{ContentControlExt, UIElement, UIElementExt, layout_root};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// Issue #370: a published platform appearance change repaints a mounted view without an
+    /// explicit refresh, and the view stops following once it unmounts.
+    #[test]
+    fn a_published_platform_appearance_change_repaints_until_unmounted() {
+        use crate::core::theme::{
+            notify_platform_appearance_changed, set_platform_appearance_provider,
+        };
+        let dark = Rc::new(Cell::new(false));
+        let provider_dark = Rc::clone(&dark);
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+
+        let first = CustomTabViewItem::new_item();
+        let view = CustomTabView::new_view();
+        view.set_children(vec![first.clone(), CustomTabViewItem::new_item()]);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        let size = Size {
+            width: 600.0,
+            height: 200.0,
+        };
+        layout_root(&root, size);
+        let light = (view.content_background(), first.chrome_background());
+
+        dark.set(true);
+        notify_platform_appearance_changed();
+        layout_root(&root, size);
+        let after = (view.content_background(), first.chrome_background());
+        assert_ne!(
+            after.0, light.0,
+            "content background follows without refresh_theme"
+        );
+        assert_ne!(
+            after.1, light.1,
+            "header background follows without refresh_theme"
+        );
+
+        crate::core::ui::unmount_subtree(&root);
+        dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            view.content_background(),
+            after.0,
+            "an unmounted view no longer follows"
+        );
+        set_platform_appearance_provider(None);
+    }
 
     /// Issue #347 review: with the foreground left at the platform default, an explicit
     /// `refresh_theme` after the platform appearance changes repaints the view's content

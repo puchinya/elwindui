@@ -332,7 +332,9 @@ impl DockingControl {
         let weak = crate::runtime::weak_self_from_visual_owner(self);
         let subscription = std::cell::RefCell::new(Some(
             crate::core::theme::observe_platform_appearance(move || {
-                if let Some(control) = weak.upgrade() {
+                // Explicitly typed (issue #239): rust-analyzer cannot infer the upgraded handle here.
+                let control: Option<Rc<DockingControl>> = weak.upgrade();
+                if let Some(control) = control {
                     control.refresh_runtime_theme_if_changed();
                 }
             }),

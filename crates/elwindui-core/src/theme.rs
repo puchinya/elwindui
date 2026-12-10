@@ -53,9 +53,12 @@ pub fn notify_platform_appearance_changed() {
     }
 }
 
-/// Self-drawn chrome integration: calls `listener` after each published change of the effective
-/// platform appearance, until the returned subscription is dropped. Not called immediately.
-#[doc(hidden)]
+/// Calls `listener` after each change of [`platform_prefers_dark`], the effective native
+/// appearance (`docs/specs/theme_environment_spec.md` §8). The effective appearance changes when
+/// `appearance` changes or, under [`Appearance::System`], when the OS app mode changes; under a
+/// forced appearance an OS change is not reported because the effective value stays the same.
+/// The listener is not called at subscription time; read the new value with
+/// [`platform_prefers_dark`]. Dropping the returned subscription stops the calls. Main thread.
 pub fn observe_platform_appearance(listener: impl Fn() + 'static) -> Subscription {
     crate::environment::application_environment().subscribe::<PlatformAppearanceKey>(listener)
 }
@@ -67,6 +70,60 @@ pub fn observe_platform_appearance(listener: impl Fn() + 'static) -> Subscriptio
 pub fn platform_prefers_dark() -> Option<bool> {
     let provider = PLATFORM_APPEARANCE.with_borrow(Clone::clone);
     provider.and_then(|provider| provider())
+}
+
+thread_local! {
+    /// The active [`follow_system_theme`] follower: its generation and its appearance subscription.
+    static SYSTEM_THEME: std::cell::RefCell<Option<(u64, Subscription)>> =
+        const { std::cell::RefCell::new(None) };
+    static SYSTEM_THEME_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes the application Theme follow the OS light/dark mode
+/// (`docs/specs/theme_environment_spec.md` §8): clears `appearance` so the native appearance is
+/// [`Appearance::System`], applies `dark` when [`platform_prefers_dark`] is `Some(true)` and `light`
+/// otherwise, and applies the matching Theme again after every effective-appearance change.
+///
+/// An `appearance` value a Theme carries is cleared again after each apply, so the native
+/// appearance stays `System`. There is one follower per application: a new call replaces the
+/// previous one, and dropping a replaced handle does not stop the new follower. Dropping or
+/// cancelling the returned subscription stops following and keeps the colors last applied.
+/// Applying another Theme does not stop following by itself. Main thread.
+pub fn follow_system_theme(
+    light: impl Theme + 'static,
+    dark: impl Theme + 'static,
+) -> Subscription {
+    let apply: Rc<dyn Fn()> = Rc::new(move || {
+        let environment = crate::environment::application_environment();
+        environment.clear::<AppearanceEnvironment>();
+        if platform_prefers_dark() == Some(true) {
+            dark.apply(&environment);
+        } else {
+            light.apply(&environment);
+        }
+        environment.clear::<AppearanceEnvironment>();
+    });
+    let generation = SYSTEM_THEME_GENERATION.get() + 1;
+    SYSTEM_THEME_GENERATION.set(generation);
+    // Release the previous follower before applying, outside the borrow.
+    let previous = SYSTEM_THEME.take();
+    drop(previous);
+    apply();
+    let subscription = observe_platform_appearance(move || apply());
+    SYSTEM_THEME.set(Some((generation, subscription)));
+    Subscription::new(move || {
+        let current = SYSTEM_THEME.with_borrow_mut(|slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|(active, _)| *active == generation)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        drop(current);
+    })
 }
 
 /// Backend integration hook: registers the query for the platform accent color (the Windows user
@@ -452,6 +509,94 @@ mod tests {
         dark.set(false);
         notify_platform_appearance_changed();
         assert_eq!(calls.get(), 1, "a dropped subscription is not called");
+        set_platform_appearance_provider(None);
+    }
+
+    struct FollowMarker;
+    impl EnvironmentKey for FollowMarker {
+        type Value = &'static str;
+        fn default_value() -> Self::Value {
+            "none"
+        }
+    }
+
+    /// A Theme that writes a marker and, like the demo Themes, a forced `appearance`.
+    struct MarkerTheme(&'static str, Appearance);
+    impl Theme for MarkerTheme {
+        fn apply(&self, env: &EnvironmentContext) {
+            env.set::<FollowMarker>(self.0);
+            env.set::<AppearanceEnvironment>(self.1);
+        }
+    }
+
+    fn follow_fixture() -> (Rc<std::cell::Cell<bool>>, EnvironmentContext) {
+        let dark = Rc::new(std::cell::Cell::new(false));
+        let provider_dark = dark.clone();
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+        (dark, crate::environment::application_environment())
+    }
+
+    #[test]
+    fn follow_system_theme_applies_the_matching_theme_now_and_on_change() {
+        let (dark, environment) = follow_fixture();
+        let follower = follow_system_theme(
+            MarkerTheme("light", Appearance::Light),
+            MarkerTheme("dark", Appearance::Dark),
+        );
+        assert_eq!(environment.get::<FollowMarker>(), "light");
+        assert_eq!(
+            environment.get::<AppearanceEnvironment>(),
+            Appearance::System,
+            "a Theme-carried appearance is cleared"
+        );
+
+        dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(environment.get::<FollowMarker>(), "dark");
+        assert_eq!(
+            environment.get::<AppearanceEnvironment>(),
+            Appearance::System
+        );
+
+        drop(follower);
+        dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            environment.get::<FollowMarker>(),
+            "dark",
+            "a dropped follower keeps the last colors and stops following"
+        );
+        environment.clear::<FollowMarker>();
+        set_platform_appearance_provider(None);
+    }
+
+    #[test]
+    fn a_new_follower_replaces_the_previous_one_and_a_stale_handle_is_inert() {
+        let (dark, environment) = follow_fixture();
+        let first = follow_system_theme(
+            MarkerTheme("first-light", Appearance::Light),
+            MarkerTheme("first-dark", Appearance::Dark),
+        );
+        let second = follow_system_theme(
+            MarkerTheme("second-light", Appearance::Light),
+            MarkerTheme("second-dark", Appearance::Dark),
+        );
+        assert_eq!(environment.get::<FollowMarker>(), "second-light");
+
+        drop(first);
+        dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            environment.get::<FollowMarker>(),
+            "second-dark",
+            "only the newest follower runs, and the stale handle did not stop it"
+        );
+
+        drop(second);
+        dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(environment.get::<FollowMarker>(), "second-dark");
+        environment.clear::<FollowMarker>();
         set_platform_appearance_provider(None);
     }
 }

@@ -32,6 +32,31 @@ pub(crate) fn themed_brush(style: BrushStyle) -> Option<Brush> {
     }
 }
 
+/// Whether runtime chrome follows the effective platform appearance: the application foreground
+/// resolves to the platform default. With a concrete foreground, appearance-only notifications do
+/// nothing (Issue #370).
+pub(crate) fn chrome_follows_platform_appearance() -> bool {
+    matches!(
+        BrushStyle::Foreground.resolve(&application_environment()),
+        ResolvedValue::PlatformDefault
+    )
+}
+
+/// Recolors the single chrome glyph hosted in `host` in place (no child replacement).
+pub(crate) fn repaint_hosted_icon(
+    host: &crate::core::ui::Grid,
+    kind: elwindui_custom_controls::ChromeIcon,
+) {
+    use crate::core::ui::LayoutExt as _;
+    if let Some(icon) = host.children().to_vec().into_iter().next() {
+        elwindui_custom_controls::repaint_chrome_icon(
+            &icon,
+            kind,
+            themed_brush(BrushStyle::Foreground),
+        );
+    }
+}
+
 /// Whether the current application foreground is light, i.e. the effective theme is dark.
 fn theme_is_dark() -> bool {
     let foreground = themed_brush(BrushStyle::Foreground).unwrap_or_else(|| {

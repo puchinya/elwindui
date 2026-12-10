@@ -242,10 +242,21 @@ pub(crate) fn native_tab_edge(
     ))
 }
 
-/// Re-runs `refresh` on a mounted self-drawn control after each change of the effective platform
-/// appearance (the OS app mode or a forced `appearance`), so chrome left at the platform default
-/// foreground re-selects its palette at runtime (Issue #370). Call from `on_mount`; the
-/// subscription is released when the control unmounts and taken again on the next mount.
+/// Whether chrome painted against `style` follows the effective platform appearance: the style
+/// resolves (through any semantic aliases) to the platform default, not a concrete brush. A
+/// concrete style ignores appearance-only notifications entirely (Issue #370).
+pub(crate) fn follows_platform_appearance(style: super::core::theme::BrushStyle) -> bool {
+    matches!(
+        style.resolve(&super::core::environment::application_environment()),
+        super::core::theme::ResolvedValue::PlatformDefault
+    )
+}
+
+/// Runs the appearance-only `refresh` on a mounted self-drawn control after each change of the
+/// effective platform appearance (the OS app mode or a forced `appearance`), so chrome left at the
+/// platform-default foreground re-selects its palette at runtime (Issue #370). This is separate
+/// from the explicit Theme refresh. Call from `on_mount`; the subscription is released when the
+/// control unmounts and taken again on the next mount.
 pub(crate) fn follow_platform_appearance<T: UIElementExt + 'static>(element: &T, refresh: fn(&T)) {
     let weak = weak_self_from_visual_owner(element);
     let subscription = std::cell::RefCell::new(Some(

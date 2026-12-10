@@ -57,9 +57,6 @@ pub struct RuntimeThemeSignature {
     separator: crate::core::theme::BrushStyle,
     placeholder: crate::core::theme::BrushStyle,
     link: crate::core::theme::BrushStyle,
-    /// The effective platform appearance: chrome left at the platform-default foreground picks
-    /// its palette from it, so a change must refresh the runtime even when no brush changed.
-    platform_dark: Option<bool>,
 }
 
 /// Private marker used to distinguish the visible retained runtime host from the collapsed
@@ -322,20 +319,22 @@ impl DockingControl {
             separator: self.separator_brush(),
             placeholder: self.placeholder_brush(),
             link: self.link_brush(),
-            platform_dark: crate::core::theme::platform_prefers_dark(),
         }
     }
 
-    /// Refreshes the retained runtime chrome after each change of the effective platform
-    /// appearance (Issue #370). The subscription lives until this control unmounts.
+    /// Runs the appearance-only runtime refresh after each change of the effective platform
+    /// appearance (Issue #370), separate from the Theme signature refresh. The subscription lives
+    /// until this control unmounts.
     fn follow_platform_appearance(&self) {
         let weak = crate::runtime::weak_self_from_visual_owner(self);
         let subscription = std::cell::RefCell::new(Some(
             crate::core::theme::observe_platform_appearance(move || {
                 // Explicitly typed (issue #239): rust-analyzer cannot infer the upgraded handle here.
                 let control: Option<Rc<DockingControl>> = weak.upgrade();
-                if let Some(control) = control {
-                    control.refresh_runtime_theme_if_changed();
+                if let Some(control) = control
+                    && let Some(realization) = control.runtime_realization()
+                {
+                    realization.borrow().refresh_appearance();
                 }
             }),
         ));

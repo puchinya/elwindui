@@ -307,6 +307,15 @@ impl GroupRuntimeHost {
         view.set_active_chrome(is_active);
     }
 
+    /// Appearance-only refresh (Issue #370): the caller has checked that the chrome follows the
+    /// platform appearance. Repaints in place; children keep their identity.
+    fn refresh_appearance(&self) {
+        self.content_header
+            .set_background(Some(super::dock_fill_brush()));
+        super::support::repaint_hosted_icon(&self.pin_button, ChromeIcon::Pin);
+        super::support::repaint_hosted_icon(&self.close_button, ChromeIcon::Close);
+    }
+
     fn refresh_theme(&self) {
         self.content_header
             .set_background(Some(super::dock_fill_brush()));
@@ -423,6 +432,8 @@ pub struct RuntimeRealization {
     full_reconcile_count: usize,
     #[cfg(test)]
     theme_refresh_count: Cell<usize>,
+    #[cfg(test)]
+    appearance_refresh_count: Cell<usize>,
 }
 
 /// Source updates use a latest-only queue while a realization is being applied.
@@ -519,6 +530,8 @@ impl RuntimeRealization {
             full_reconcile_count: 0,
             #[cfg(test)]
             theme_refresh_count: Cell::new(0),
+            #[cfg(test)]
+            appearance_refresh_count: Cell::new(0),
         })
     }
 
@@ -586,6 +599,25 @@ impl RuntimeRealization {
 
     pub(crate) fn native_bounds_syncing(&self) -> bool {
         self.native_bounds_syncing.get()
+    }
+
+    /// Appearance-only refresh after the effective platform appearance changed (Issue #370).
+    /// Separate from [`Self::refresh_theme`]: does nothing when the application foreground is
+    /// concrete, and never refreshes the tab views, which follow the appearance themselves.
+    pub(crate) fn refresh_appearance(&self) {
+        if !super::support::chrome_follows_platform_appearance() {
+            return;
+        }
+        #[cfg(test)]
+        self.appearance_refresh_count
+            .set(self.appearance_refresh_count.get() + 1);
+        self.main_surface.refresh_appearance();
+        for floating in &self.floating {
+            floating.surface.refresh_appearance();
+        }
+        for host in self.group_hosts.values() {
+            host.refresh_appearance();
+        }
     }
 
     pub(crate) fn refresh_theme(&self) {
@@ -1214,6 +1246,11 @@ impl RuntimeRealization {
     #[cfg(test)]
     pub(crate) fn full_reconcile_count_for_test(&self) -> usize {
         self.full_reconcile_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn appearance_refresh_count_for_test(&self) -> usize {
+        self.appearance_refresh_count.get()
     }
 
     #[cfg(test)]

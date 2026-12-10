@@ -12,8 +12,8 @@ recorded on [#316](https://github.com/puchinya/elwindui/issues/316).
 
 Use `examples/docking-demo` on the final candidate HEAD. It starts with `DarkDockingTheme`
 (`appearance: Dark`); the toolbar opened by **Tools** has native Buttons **Light theme**
-(`VisualStudioTheme`, `appearance: Light`) and **Dark theme**, plus **System appearance** (clears
-`appearance` on the application environment), **Menu target** (native context menu) and **Popup
+(`VisualStudioTheme`, `appearance: Light`) and **Dark theme**, plus **System appearance** (`follow_system_theme(VisualStudioTheme, DarkDockingTheme)`: the Theme
+matching the OS mode, native appearance `System`), **Menu target** (native context menu) and **Popup
 target** (custom windowed popup). Every toolbar Button sets `foreground: theme_foreground`.
 
 Use `tools/windows-ui-driver/windows-ui-driver.ps1` and the tester procedure in
@@ -80,18 +80,16 @@ An already-open custom popup is light-dismissed by the click that switches the t
 while it stays open cannot be produced with real input; record that sub-case as NOT RUN with this
 reason.
 
-## NAT-07 — System restores the OS appearance
+## NAT-07 — System follows the OS mode
 
 Record the OS app mode (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
-`AppsUseLightTheme`, read only). From Light, real-click **System appearance**; capture.
+`AppsUseLightTheme`, read only). Start from the opposite forced Theme (with OS dark, real-click
+**Light theme**), then real-click **System appearance**; capture.
 
-PASS requires the native controls to match the OS app mode, not the previously forced Light. Judge
-by the colors the native toolkit draws itself: the **Popup button** label, the clicked toolbar
-button's PointerOver label, and the Search TextBox border and placeholder. With OS dark these are
-light (white or light gray). Fluent dark control fills are translucent, so their surfaces still look
-light over the unchanged light ElwindUI Theme colors; a light surface alone is not a failure. The
-other OS mode requires changing an OS setting and is NOT RUN unless the owner switches it for the
-run.
+PASS requires the Theme colors and the native controls to both match the OS app mode: with OS
+dark, the toolbar and panes are dark, and the **Popup button** label and the Search placeholder
+are light. The other OS mode requires changing an OS setting and is NOT RUN unless the owner
+switches it for the run.
 
 ## NAT-08 — unthemed app follows a live OS app-mode change
 
@@ -114,9 +112,17 @@ PASS requires, after each switch and without a restart:
 
 Fixture: docking-demo. Owner approval and restoration apply as in NAT-08. Click
 **System appearance**, then switch the OS app mode light and back to dark, capturing after each
-switch. PASS requires the native controls (the **Popup button** label in a popup opened after the
-switch, and the floating Search box, if one is open) to follow the OS mode. The Theme-authored
-colors stay as authored.
+switch. PASS requires the Theme colors (toolbar, panes) and the native controls (the **Popup
+button** label in a popup opened after the switch, the Search box) to switch together with each OS
+change and stay readable.
+
+## NAT-10 — toolbar buttons stay visible after System
+
+Fixture: docking-demo. From **Light theme**, real-click **System appearance**. Then hover each
+toolbar button (**Clear layout**, **Light theme**, **Dark theme**, **System appearance**) with the
+driver's `hover`, capturing each. PASS requires every hovered button to keep a visible fill and a
+readable label (regression for the owner-reported vanishing buttons). Repeat once under each OS
+mode when the owner approves an OS switch.
 
 ## NAT-04 — unthemed default is unchanged
 

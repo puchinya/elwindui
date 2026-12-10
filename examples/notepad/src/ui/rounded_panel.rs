@@ -26,8 +26,11 @@ struct RoundedPanel {
                 fill: "#3a3a3c"
                 corner_radius: 8.0
             }
+            // The fill is a fixed dark color, so the label is fixed light too; the platform
+            // default text color would turn dark under the OS light mode (Issue #370).
             TextBlock {
                 text: templated_parent.label
+                foreground: "#ffffff"
                 text_alignment: elwindui::core::ui::TextAlignment::Center
             }
         }

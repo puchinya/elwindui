@@ -72,11 +72,68 @@ pub fn platform_prefers_dark() -> Option<bool> {
     provider.and_then(|provider| provider())
 }
 
+/// The active [`follow_system_theme`] follower.
+struct SystemThemeFollower {
+    generation: u64,
+    /// Applies the light (`false`) or dark (`true`) Theme to the application environment.
+    apply: Rc<dyn Fn(bool, &crate::environment::EnvironmentContext)>,
+    _subscription: Subscription,
+}
+
 thread_local! {
-    /// The active [`follow_system_theme`] follower: its generation and its appearance subscription.
-    static SYSTEM_THEME: std::cell::RefCell<Option<(u64, Subscription)>> =
+    static SYSTEM_THEME: std::cell::RefCell<Option<SystemThemeFollower>> =
         const { std::cell::RefCell::new(None) };
     static SYSTEM_THEME_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A follower application is running; nested requests only mark `SYSTEM_THEME_PENDING`.
+    static SYSTEM_THEME_APPLYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SYSTEM_THEME_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Resets `SYSTEM_THEME_APPLYING`, also during unwinding.
+struct ApplyingGuard;
+impl Drop for ApplyingGuard {
+    fn drop(&mut self) {
+        SYSTEM_THEME_APPLYING.set(false);
+    }
+}
+
+/// Applies the active follower's matching Theme. Non-reentrant: a request made while an
+/// application runs (an effective-appearance change, a replacement) is coalesced and served after
+/// it, with the newest follower and the latest appearance. No borrow is held across Theme code.
+fn run_system_theme_follower() {
+    if SYSTEM_THEME_APPLYING.get() {
+        SYSTEM_THEME_PENDING.set(true);
+        return;
+    }
+    SYSTEM_THEME_APPLYING.set(true);
+    let _applying = ApplyingGuard;
+    let environment = crate::environment::application_environment();
+    loop {
+        SYSTEM_THEME_PENDING.set(false);
+        let Some((generation, apply)) = SYSTEM_THEME.with_borrow(|slot| {
+            slot.as_ref()
+                .map(|follower| (follower.generation, follower.apply.clone()))
+        }) else {
+            return;
+        };
+        // A prior forced override goes first, so the choice reads the OS mode. An override that
+        // is already `System` is left alone: clearing it would only publish a no-op change.
+        if environment.get::<AppearanceEnvironment>() != Appearance::System {
+            environment.clear::<AppearanceEnvironment>();
+        }
+        let dark = platform_prefers_dark() == Some(true);
+        {
+            // The Theme's own `appearance` write never reaches the application environment.
+            let _filter = environment.filter_writes::<AppearanceEnvironment>();
+            apply(dark, &environment);
+        }
+        let current = SYSTEM_THEME.with_borrow(|slot| slot.as_ref().map(|f| f.generation));
+        let replaced = current.is_some_and(|active| active != generation);
+        let moved = (platform_prefers_dark() == Some(true)) != dark;
+        if !(SYSTEM_THEME_PENDING.get() && (replaced || moved || current.is_none())) {
+            return;
+        }
+    }
 }
 
 /// Makes the application Theme follow the OS light/dark mode
@@ -84,38 +141,51 @@ thread_local! {
 /// [`Appearance::System`], applies `dark` when [`platform_prefers_dark`] is `Some(true)` and `light`
 /// otherwise, and applies the matching Theme again after every effective-appearance change.
 ///
-/// An `appearance` value a Theme carries is cleared again after each apply, so the native
-/// appearance stays `System`. There is one follower per application: a new call replaces the
-/// previous one, and dropping a replaced handle does not stop the new follower. Dropping or
-/// cancelling the returned subscription stops following and keeps the colors last applied.
-/// Applying another Theme does not stop following by itself. Main thread.
+/// While a supplied Theme is applied, its `appearance` write is dropped at the application
+/// environment, so the native appearance stays `System` throughout and nothing observes a
+/// temporary forced value. Applications never nest: a change raised while one runs is served
+/// once afterwards with the latest value. There is one follower per application: a new call
+/// (even from inside a Theme being applied) replaces the previous one, and dropping a replaced
+/// handle does not stop the new follower. Dropping the returned subscription stops following
+/// and keeps the colors last applied. Applying another Theme does not stop following by itself.
+/// Main thread.
 pub fn follow_system_theme(
     light: impl Theme + 'static,
     dark: impl Theme + 'static,
 ) -> Subscription {
-    let apply: Rc<dyn Fn()> = Rc::new(move || {
-        let environment = crate::environment::application_environment();
-        environment.clear::<AppearanceEnvironment>();
-        if platform_prefers_dark() == Some(true) {
-            dark.apply(&environment);
-        } else {
-            light.apply(&environment);
-        }
-        environment.clear::<AppearanceEnvironment>();
-    });
     let generation = SYSTEM_THEME_GENERATION.get() + 1;
     SYSTEM_THEME_GENERATION.set(generation);
-    // Release the previous follower before applying, outside the borrow.
-    let previous = SYSTEM_THEME.take();
+    let apply: Rc<dyn Fn(bool, &crate::environment::EnvironmentContext)> =
+        Rc::new(move |prefers_dark, environment| {
+            if prefers_dark {
+                dark.apply(environment);
+            } else {
+                light.apply(environment);
+            }
+        });
+    let subscription = observe_platform_appearance(move || {
+        let active = SYSTEM_THEME.with_borrow(|slot| slot.as_ref().map(|f| f.generation));
+        if active == Some(generation) {
+            run_system_theme_follower();
+        }
+    });
+    let previous = SYSTEM_THEME.replace(Some(SystemThemeFollower {
+        generation,
+        apply,
+        _subscription: subscription,
+    }));
     drop(previous);
-    apply();
-    let subscription = observe_platform_appearance(move || apply());
-    SYSTEM_THEME.set(Some((generation, subscription)));
+    if SYSTEM_THEME_APPLYING.get() {
+        // Replaced from inside an application: serve the newest follower once it returns.
+        SYSTEM_THEME_PENDING.set(true);
+    } else {
+        run_system_theme_follower();
+    }
     Subscription::new(move || {
         let current = SYSTEM_THEME.with_borrow_mut(|slot| {
             if slot
                 .as_ref()
-                .is_some_and(|(active, _)| *active == generation)
+                .is_some_and(|follower| follower.generation == generation)
             {
                 slot.take()
             } else {
@@ -598,5 +668,205 @@ mod tests {
         assert_eq!(environment.get::<FollowMarker>(), "second-dark");
         environment.clear::<FollowMarker>();
         set_platform_appearance_provider(None);
+    }
+
+    /// A provider wired like the real backends: the forced `appearance`, else the OS mode, with
+    /// `observe_application_appearance` publishing synchronously. Records every `appearance` value
+    /// the application environment publishes.
+    struct BackendLike {
+        os_dark: Rc<std::cell::Cell<bool>>,
+        published: Rc<std::cell::RefCell<Vec<Appearance>>>,
+        _forced: Subscription,
+        _published: Subscription,
+    }
+
+    fn backend_like() -> BackendLike {
+        let environment = crate::environment::application_environment();
+        let os_dark = Rc::new(std::cell::Cell::new(false));
+        let provider_os = os_dark.clone();
+        set_platform_appearance_provider(Some(Rc::new(move || {
+            Some(
+                match crate::environment::application_environment().get::<AppearanceEnvironment>() {
+                    Appearance::System => provider_os.get(),
+                    Appearance::Light => false,
+                    Appearance::Dark => true,
+                },
+            )
+        })));
+        let published = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = published.clone();
+        let observed = environment.clone();
+        let forced = environment.subscribe::<AppearanceEnvironment>(move || {
+            record
+                .borrow_mut()
+                .push(observed.get::<AppearanceEnvironment>());
+        });
+        let notify =
+            observe_application_appearance(Rc::new(|_| notify_platform_appearance_changed()));
+        BackendLike {
+            os_dark,
+            published,
+            _forced: forced,
+            _published: notify,
+        }
+    }
+
+    /// Counts its applications and carries a contradictory `appearance`.
+    struct CountingTheme {
+        marker: &'static str,
+        appearance: Appearance,
+        applied: Rc<std::cell::Cell<u32>>,
+    }
+    impl Theme for CountingTheme {
+        fn apply(&self, env: &EnvironmentContext) {
+            self.applied.set(self.applied.get() + 1);
+            env.set::<FollowMarker>(self.marker);
+            env.set::<AppearanceEnvironment>(self.appearance);
+        }
+    }
+
+    fn reset_follow_fixture() {
+        let environment = crate::environment::application_environment();
+        environment.clear::<FollowMarker>();
+        environment.clear::<AppearanceEnvironment>();
+        set_platform_appearance_provider(None);
+    }
+
+    /// Issue #370 re-review: with a backend-like provider and Themes carrying the opposite
+    /// `appearance`, the follower terminates, selects by the OS mode, never publishes a forced
+    /// appearance, and applies the matching Theme once per OS transition.
+    #[test]
+    fn follower_drops_a_contradictory_theme_appearance_without_recursion() {
+        let backend = backend_like();
+        let environment = crate::environment::application_environment();
+        let light_count = Rc::new(std::cell::Cell::new(0));
+        let dark_count = Rc::new(std::cell::Cell::new(0));
+        let follower = follow_system_theme(
+            CountingTheme {
+                marker: "light",
+                appearance: Appearance::Dark,
+                applied: light_count.clone(),
+            },
+            CountingTheme {
+                marker: "dark",
+                appearance: Appearance::Light,
+                applied: dark_count.clone(),
+            },
+        );
+        assert_eq!(environment.get::<FollowMarker>(), "light");
+        assert_eq!((light_count.get(), dark_count.get()), (1, 0));
+
+        backend.os_dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(environment.get::<FollowMarker>(), "dark");
+        assert_eq!(
+            (light_count.get(), dark_count.get()),
+            (1, 1),
+            "one application, no recursion"
+        );
+
+        backend.os_dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(environment.get::<FollowMarker>(), "light");
+        assert_eq!((light_count.get(), dark_count.get()), (2, 1));
+        assert_eq!(
+            environment.get::<AppearanceEnvironment>(),
+            Appearance::System
+        );
+        assert!(
+            backend.published.borrow().is_empty(),
+            "no forced appearance was ever published: {:?}",
+            backend.published.borrow()
+        );
+
+        drop(follower);
+        reset_follow_fixture();
+    }
+
+    /// Issue #370 re-review: a prior explicit override is cleared once, before the Theme is chosen.
+    #[test]
+    fn follower_clears_a_prior_forced_appearance_before_choosing() {
+        let backend = backend_like();
+        let environment = crate::environment::application_environment();
+        environment.set::<AppearanceEnvironment>(Appearance::Dark);
+        backend.published.borrow_mut().clear();
+        let light_count = Rc::new(std::cell::Cell::new(0));
+        let dark_count = Rc::new(std::cell::Cell::new(0));
+        let follower = follow_system_theme(
+            CountingTheme {
+                marker: "light",
+                appearance: Appearance::Light,
+                applied: light_count.clone(),
+            },
+            CountingTheme {
+                marker: "dark",
+                appearance: Appearance::Dark,
+                applied: dark_count.clone(),
+            },
+        );
+        assert_eq!(
+            environment.get::<FollowMarker>(),
+            "light",
+            "chosen by the OS (light)"
+        );
+        assert_eq!(
+            (light_count.get(), dark_count.get()),
+            (1, 0),
+            "no duplicate application"
+        );
+        assert_eq!(*backend.published.borrow(), vec![Appearance::System]);
+        drop(follower);
+        reset_follow_fixture();
+    }
+
+    thread_local! {
+        static REPLACEMENT: std::cell::RefCell<Option<Subscription>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Replaces the follower from inside its own application.
+    struct ReplacingTheme;
+    impl Theme for ReplacingTheme {
+        fn apply(&self, env: &EnvironmentContext) {
+            env.set::<FollowMarker>("replacing");
+            if REPLACEMENT.with_borrow(Option::is_none) {
+                let newer = follow_system_theme(
+                    MarkerTheme("newer-light", Appearance::Dark),
+                    MarkerTheme("newer-dark", Appearance::Light),
+                );
+                REPLACEMENT.set(Some(newer));
+            }
+        }
+    }
+
+    /// Issue #370 re-review: a replacement made during the initial application owns the final
+    /// state, and the older handle can neither stop nor overwrite it.
+    #[test]
+    fn a_follower_replaced_during_its_application_yields_to_the_newer_one() {
+        let backend = backend_like();
+        let environment = crate::environment::application_environment();
+        let older = follow_system_theme(ReplacingTheme, ReplacingTheme);
+        assert_eq!(environment.get::<FollowMarker>(), "newer-light");
+
+        drop(older);
+        backend.os_dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            environment.get::<FollowMarker>(),
+            "newer-dark",
+            "the stale handle is inert"
+        );
+        assert!(backend.published.borrow().is_empty());
+
+        REPLACEMENT.take();
+        backend.os_dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(environment.get::<FollowMarker>(), "newer-dark", "stopped");
+
+        // An ordinary fixed Theme still forces the appearance after the follower is gone.
+        MarkerTheme("fixed", Appearance::Dark).apply(&environment);
+        assert_eq!(environment.get::<AppearanceEnvironment>(), Appearance::Dark);
+        assert_eq!(platform_prefers_dark(), Some(true));
+        reset_follow_fixture();
     }
 }

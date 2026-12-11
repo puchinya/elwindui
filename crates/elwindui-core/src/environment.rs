@@ -148,6 +148,29 @@ fn downcast_cell<K: EnvironmentKey>(erased: &ErasedCell) -> Rc<EnvironmentCell<K
         })
 }
 
+thread_local! {
+    /// Active [`WriteFilter`]s: the filtered context's state and key.
+    static WRITE_FILTERS: RefCell<Vec<(*const EnvironmentState, TypeId)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Guard returned by [`EnvironmentContext::filter_writes`]; ends the filter when dropped.
+pub(crate) struct WriteFilter {
+    entry: (*const EnvironmentState, TypeId),
+    /// Keeps the state alive so its address cannot be reused while filtered.
+    _state: Rc<EnvironmentState>,
+}
+
+impl Drop for WriteFilter {
+    fn drop(&mut self) {
+        WRITE_FILTERS.with_borrow_mut(|filters| {
+            if let Some(index) = filters.iter().rposition(|entry| *entry == self.entry) {
+                filters.remove(index);
+            }
+        });
+    }
+}
+
 /// Shared, cheaply-`Clone`-able handle to the Environment values inherited at one point in the
 /// component tree (`docs/specs/theme_environment_spec.md` §2).
 #[derive(Clone)]
@@ -194,6 +217,9 @@ impl EnvironmentContext {
     /// (`docs/design/runtime/theme_environment_design.md`, "Change propagation").
     pub fn set<K: EnvironmentKey>(&self, value: K::Value) {
         let type_id = TypeId::of::<K>();
+        if self.write_is_filtered(type_id) {
+            return;
+        }
         let existing = self
             .state
             .own
@@ -210,6 +236,29 @@ impl EnvironmentContext {
             .insert(type_id, Rc::new(EnvironmentCell::new(value)));
         // Subscribers here and below that resolved through an ancestor now resolve to this cell.
         self.state.topology_changed(type_id);
+    }
+
+    /// Whether an active [`WriteFilter`] drops writes of `type_id` on this exact context.
+    fn write_is_filtered(&self, type_id: TypeId) -> bool {
+        let state = Rc::as_ptr(&self.state);
+        WRITE_FILTERS.with_borrow(|filters| {
+            filters
+                .iter()
+                .any(|(filtered, key)| std::ptr::eq(*filtered, state) && *key == type_id)
+        })
+    }
+
+    /// Drops every [`set`](Self::set) of `K` on this exact context while the returned guard lives
+    /// (Issue #370: `follow_system_theme` applies a Theme without its `appearance`). Derived
+    /// contexts, other keys and same-name user keys (distinct types) are unaffected; nothing is
+    /// published for a dropped write. Dropping the guard, also during unwinding, ends the filter.
+    pub(crate) fn filter_writes<K: EnvironmentKey>(&self) -> WriteFilter {
+        let entry = (Rc::as_ptr(&self.state), TypeId::of::<K>());
+        WRITE_FILTERS.with_borrow_mut(|filters| filters.push(entry));
+        WriteFilter {
+            entry,
+            _state: self.state.clone(),
+        }
     }
 
     /// Removes this context's own override of `K` (Issue #138), so `K` resolves through the parent
@@ -433,6 +482,49 @@ mod tests {
         fn default_value() -> Self::Value {
             1.0
         }
+    }
+
+    /// Issue #370: a write filter drops only `K` on the exact context, publishes nothing, and
+    /// ends with its guard, also when the guarded code unwinds.
+    #[test]
+    fn a_write_filter_drops_only_its_key_on_its_context_until_dropped() {
+        let root = EnvironmentContext::root();
+        let child = root.derive();
+        let notified = Rc::new(Cell::new(0));
+        let count = notified.clone();
+        let _subscription = root.subscribe::<LocaleKey>(move || count.set(count.get() + 1));
+        {
+            let _filter = root.filter_writes::<LocaleKey>();
+            root.set::<LocaleKey>("ja-JP");
+            root.set::<ScaleKey>(2.0);
+            child.set::<LocaleKey>("fr-FR");
+            assert_eq!(root.get::<LocaleKey>(), "en-US", "filtered write dropped");
+            assert_eq!(notified.get(), 0, "nothing published");
+            assert_eq!(root.get::<ScaleKey>(), 2.0, "other keys unaffected");
+            assert_eq!(
+                child.get::<LocaleKey>(),
+                "fr-FR",
+                "derived contexts unaffected"
+            );
+        }
+        root.set::<LocaleKey>("ja-JP");
+        assert_eq!(
+            root.get::<LocaleKey>(),
+            "ja-JP",
+            "filter ended with its guard"
+        );
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _filter = root.filter_writes::<LocaleKey>();
+            panic!("theme code failed");
+        }));
+        assert!(unwound.is_err());
+        root.set::<LocaleKey>("de-DE");
+        assert_eq!(
+            root.get::<LocaleKey>(),
+            "de-DE",
+            "filter ended during unwinding"
+        );
     }
 
     #[test]

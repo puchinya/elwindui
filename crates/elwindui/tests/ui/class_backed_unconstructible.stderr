@@ -6,8 +6,6 @@ error: `InternalOnly` cannot be constructed by new! or a view: its `construct` t
 ...
 28 |     let _ = crate::__elwindui_ctor_InternalOnly!(@new InternalOnly, props = []);
    |             ------------------------------------------------------------------- in this macro invocation
-   |
-   = note: this error originates in the macro `crate::__elwindui_ctor_InternalOnly` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `NativeControl` cannot be constructed by new! or a view: it is an abstract class
   --> tests/ui/class_backed_unconstructible.rs:29:13

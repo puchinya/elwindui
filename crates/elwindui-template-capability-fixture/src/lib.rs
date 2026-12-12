@@ -14,7 +14,7 @@
 
 use elwindui_template_capability_class_fixture::{
     ControlExt as _, TemplatableExt as _, has_template_capability, has_template_property,
-    has_writable_template_property,
+    has_writable_template_property, template_property_key,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -60,6 +60,15 @@ const _: () = assert!(has_template_capability!(
 // ---------------------------------------------------------------------------------------------
 // Generated components: the real bridge and the rust-analyzer shadow both gate on the base's query.
 // ---------------------------------------------------------------------------------------------
+
+const KEY_CACHE: u64 = template_property_key("cache");
+const KEY_CLICKS: u64 = template_property_key("clicks");
+const KEY_COUNT: u64 = template_property_key("count");
+const KEY_DEPTH: u64 = template_property_key("depth");
+const KEY_FIXED: u64 = template_property_key("fixed");
+const KEY_FLAGGED: u64 = template_property_key("flagged");
+const KEY_LABEL: u64 = template_property_key("label");
+const KEY_TITLE: u64 = template_property_key("title");
 
 /// A private type that must never become a public associated `TemplateProperty::Value`.
 struct PrivateCache;
@@ -131,34 +140,40 @@ pub struct CapabilityTemplated {
 #[elwindui::component]
 impl CapabilityTemplated {}
 
-const _: () = assert!(!has_template_property!(CapabilityLayout, "cache"));
-const _: () = assert!(!has_template_property!(CapabilityLayout, "count"));
+const _: () = assert!(!has_template_property!(CapabilityLayout, KEY_CACHE));
+const _: () = assert!(!has_template_property!(CapabilityLayout, KEY_COUNT));
 
-const _: () = assert!(has_template_property!(CapabilityControl, "title"));
-const _: () = assert!(has_writable_template_property!(CapabilityControl, "title"));
-const _: () = assert!(has_template_property!(CapabilityControl, "clicks"));
+const _: () = assert!(has_template_property!(CapabilityControl, KEY_TITLE));
+const _: () = assert!(has_writable_template_property!(
+    CapabilityControl,
+    KEY_TITLE
+));
+const _: () = assert!(has_template_property!(CapabilityControl, KEY_CLICKS));
 const _: () = assert!(!has_writable_template_property!(
     CapabilityControl,
-    "clicks"
+    KEY_CLICKS
 ));
 
-const _: () = assert!(has_template_property!(CapabilityControlChild, "flagged"));
+const _: () = assert!(has_template_property!(CapabilityControlChild, KEY_FLAGGED));
 const _: () = assert!(has_writable_template_property!(
     CapabilityControlChild,
-    "flagged"
+    KEY_FLAGGED
 ));
-const _: () = assert!(has_template_property!(CapabilityControlChild, "title"));
+const _: () = assert!(has_template_property!(CapabilityControlChild, KEY_TITLE));
 const _: () = assert!(has_writable_template_property!(
     CapabilityControlChild,
-    "title"
+    KEY_TITLE
 ));
 
-const _: () = assert!(!has_template_property!(CapabilityControlLeaf, "depth"));
-const _: () = assert!(!has_template_property!(CapabilityControlLeaf, "flagged"));
+const _: () = assert!(!has_template_property!(CapabilityControlLeaf, KEY_DEPTH));
+const _: () = assert!(!has_template_property!(CapabilityControlLeaf, KEY_FLAGGED));
 
-const _: () = assert!(!has_writable_template_property!(CapabilityControl, "fixed"));
-const _: () = assert!(has_template_property!(CapabilityTemplated, "label"));
+const _: () = assert!(!has_writable_template_property!(
+    CapabilityControl,
+    KEY_FIXED
+));
+const _: () = assert!(has_template_property!(CapabilityTemplated, KEY_LABEL));
 const _: () = assert!(has_writable_template_property!(
     CapabilityTemplated,
-    "label"
+    KEY_LABEL
 ));

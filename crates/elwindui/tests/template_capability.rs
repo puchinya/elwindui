@@ -50,6 +50,7 @@ const TITLE: u64 = template_property_key("title");
 const FLAGGED: u64 = template_property_key("flagged");
 const CAPTION: u64 = template_property_key("caption");
 const LABEL: u64 = template_property_key("label");
+const LEVEL: u64 = template_property_key("level");
 
 #[test]
 fn the_capability_query_crosses_crate_boundaries() {
@@ -71,13 +72,10 @@ fn the_capability_query_crosses_crate_boundaries() {
 fn a_cross_crate_component_bridges_its_properties() {
     assert!(has_writable_template_property!(
         ThirdCrateTemplated,
-        "caption"
+        CAPTION
     ));
-    assert!(has_template_property!(ThirdCrateTemplated, "level"));
-    assert!(!has_writable_template_property!(
-        ThirdCrateTemplated,
-        "level"
-    ));
+    assert!(has_template_property!(ThirdCrateTemplated, LEVEL));
+    assert!(!has_writable_template_property!(ThirdCrateTemplated, LEVEL));
 
     let third = ThirdCrateTemplated::__new_unmounted();
     assert_eq!(

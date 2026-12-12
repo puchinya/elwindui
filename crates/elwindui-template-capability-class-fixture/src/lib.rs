@@ -24,45 +24,51 @@ macro_rules! has_template_capability {
     }};
 }
 
-/// Evaluates to whether `$ty: TemplateProperty<template_property_key($name)>` holds, at compile
-/// time. An inherent associated const shadows the trait fallback only when the bound is met.
+/// Compile-time trait probes for [`has_template_property!`]/[`has_writable_template_property!`].
+/// An inherent associated const shadows the trait fallback only when the bound is met. They are
+/// top-level generic items keyed by a named `u64` constant, so no item or anonymous const is
+/// declared inside an expression.
+#[doc(hidden)]
+pub mod probe {
+    use elwindui::core::ui::{TemplateProperty, WritableTemplateProperty};
+    use std::marker::PhantomData;
+
+    pub struct Readable<T: ?Sized, const KEY: u64>(PhantomData<T>);
+    pub struct Writable<T: ?Sized, const KEY: u64>(PhantomData<T>);
+
+    pub trait ReadableFallback {
+        const HAS: bool = false;
+    }
+    pub trait WritableFallback {
+        const HAS: bool = false;
+    }
+    impl<T: ?Sized, const KEY: u64> ReadableFallback for Readable<T, KEY> {}
+    impl<T: ?Sized, const KEY: u64> WritableFallback for Writable<T, KEY> {}
+
+    impl<T: ?Sized + TemplateProperty<KEY>, const KEY: u64> Readable<T, KEY> {
+        pub const HAS: bool = true;
+    }
+    impl<T: ?Sized + WritableTemplateProperty<KEY>, const KEY: u64> Writable<T, KEY> {
+        pub const HAS: bool = true;
+    }
+}
+
+/// Evaluates to whether `$ty: TemplateProperty<$key>` holds, at compile time. `$key` is a named
+/// constant computed with [`template_property_key`].
 #[macro_export]
 macro_rules! has_template_property {
-    ($ty:ty, $name:literal) => {{
-        struct Probe<T>(::std::marker::PhantomData<T>);
-        trait Fallback {
-            const HAS: bool = false;
-        }
-        impl<T> Fallback for Probe<T> {}
-        impl<T: ::elwindui::core::ui::TemplateProperty<{ $crate::template_property_key($name) }>>
-            Probe<T>
-        {
-            #[allow(dead_code)]
-            const HAS: bool = true;
-        }
-        <Probe<$ty>>::HAS
+    ($ty:ty, $key:path) => {{
+        use $crate::probe::ReadableFallback as _;
+        $crate::probe::Readable::<$ty, $key>::HAS
     }};
 }
 
 /// Same as [`has_template_property!`], for `WritableTemplateProperty`.
 #[macro_export]
 macro_rules! has_writable_template_property {
-    ($ty:ty, $name:literal) => {{
-        struct Probe<T>(::std::marker::PhantomData<T>);
-        trait Fallback {
-            const HAS: bool = false;
-        }
-        impl<T> Fallback for Probe<T> {}
-        impl<
-            T: ::elwindui::core::ui::WritableTemplateProperty<
-                    { $crate::template_property_key($name) },
-                >,
-        > Probe<T>
-        {
-            #[allow(dead_code)]
-            const HAS: bool = true;
-        }
-        <Probe<$ty>>::HAS
+    ($ty:ty, $key:path) => {{
+        use $crate::probe::WritableFallback as _;
+        $crate::probe::Writable::<$ty, $key>::HAS
     }};
 }
 

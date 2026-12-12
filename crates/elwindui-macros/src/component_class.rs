@@ -451,8 +451,8 @@ fn rust_analyzer_shape_stub(
             (@impl $target:ty) => {
                 #base_capability_exported!(@impl $target);
             };
-            (@if_control { $($tokens:tt)* }) => {
-                #base_capability_exported!(@if_control { $($tokens)* });
+            (@if_capability template_properties { $($tokens:tt)* }) => {
+                #base_capability_exported!(@if_capability template_properties { $($tokens)* });
             };
         }
     }

@@ -24,6 +24,11 @@
 - `implements(...)` は追加interface contractを指定する。
 - `supertrait(...)` は生成されるextension traitの公開supertrait制約を指定する。
 - root/abstract/sealedに関する指定は互いに矛盾しない組み合わせでなければならない。
+- `capabilities(name, ...)` はclassが宣言するcompile-time capabilityを指定する。現在定義されているcapabilityは
+  `template_properties`だけで、生成componentの`TemplateProperty`/`WritableTemplateProperty` bridgeを
+  そのclassとdescendantへ許可する([`control_template_spec.md`](control_template_spec.md) §2.2)。
+  capabilityは宣言したclassから`inherits` chainを通じて継承され、class名では判定しない。未知のcapability名、
+  同じcapabilityの重複、`capabilities(..)`の重複指定、空の`capabilities()`はcompile-time errorとなる。
 - class、ancestor、interfaceはmacro expansion地点から解決可能なpathで指定する。
 
 不明なargument、重複した単一値argument、矛盾するclass formはcompile-time errorとなる。

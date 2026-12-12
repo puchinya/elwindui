@@ -223,6 +223,8 @@ dependencies = [
  "elwindui-i18n",
  "elwindui-macros",
  "elwindui-svg",
+ "elwindui-template-capability-class-fixture",
+ "elwindui-template-capability-fixture",
  "tokio",
  "trybuild",
 ]
@@ -402,6 +404,21 @@ dependencies = [
  "resvg",
  "tiny-skia-path",
  "usvg",
+]
+
+[[package]]
+name = "elwindui-template-capability-class-fixture"
+version = "0.1.0"
+dependencies = [
+ "elwindui",
+]
+
+[[package]]
+name = "elwindui-template-capability-fixture"
+version = "0.1.0"
+dependencies = [
+ "elwindui",
+ "elwindui-template-capability-class-fixture",
 ]
 
 [[package]]

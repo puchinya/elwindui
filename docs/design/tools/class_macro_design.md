@@ -137,6 +137,25 @@ struct、`construct`だけで判定されるstruct)を、引数を`#[class]`の�
 宣言として扱う。`inherits`のないrootでも同じで、constructor ABIと派生componentはこのmacroに問い合わせる
 (Issue #313 review A1、回帰テストは`crates/elwindui/tests/constructor_inputs_only_root.rs`)。
 
+## Template capability protocol (`__elwindui_template_capabilities_*!`)
+
+Every class that owns its bare name (and any later same-crate declaration that declares properties,
+a parent, or a capability) also emits `__elwindui_template_capabilities_{Name}!` (Issue #310):
+
+- `@if_capability template_properties { tokens }` — the class declaring
+  `#[class(capabilities(template_properties))]` expands `tokens`; any other class forwards the query
+  to its parent's macro; a root without the declaration discards `tokens`. It exists under both
+  normal rustc and `cfg(rust_analyzer)`, so real `generate_view` gates its `TemplateProperty` bridge
+  on it. No class name is compared and no registry is consulted.
+- `@impl $target` — `cfg(rust_analyzer)` only: `unreachable!()` `TemplateProperty`/
+  `WritableTemplateProperty` shapes for the class's own properties, forwarding to the parent. It
+  never exists in a normal build.
+
+Parent forwarding uses `$crate::` for a same-crate parent and the parent's
+`__elwindui_macros_of_{Name}` module (which re-exports this macro) for an external one, the same
+route as `__elwindui_inherit_*!`. Generated components forward both arms to their immediate base
+through their own `#[class]` expansion (normal rustc) or the component shadow (rust-analyzer).
+
 ## Validation boundary
 
 Publicly observable accepted/rejected forms remain in the specification. Parser representation, token generation, registry layout, shadow expansion, and debugging strategy belong only here.

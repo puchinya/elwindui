@@ -37,6 +37,12 @@ fn new_of_an_unknown_local_type_is_rejected() {
 }
 
 #[test]
+fn invalid_class_capability_declarations_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/class_capability_args.rs");
+}
+
+#[test]
 fn removed_class_modes_are_rejected_by_name() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/removed_class_modes.rs");

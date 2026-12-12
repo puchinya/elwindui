@@ -130,24 +130,64 @@ fn append_tokens<T: quote::ToTokens>(out: &mut TokenStream2, value: &T) {
     quote::ToTokens::to_tokens(value, out);
 }
 
-/// Parsed `#[class(inherits = .., abstract_class, sealed)]` arguments — every key is optional and
-/// any subset/order is accepted.
+/// Parsed `#[class(inherits = .., abstract_class, sealed, capabilities(..))]` arguments — every key
+/// is optional and any subset/order is accepted.
 #[derive(Default)]
 struct ClassArgs {
     inherits: Option<Type>,
     abstract_class: bool,
     sealed: bool,
+    /// `capabilities(template_properties)` (Issue #310): this class declares the compile-time
+    /// template-property capability. Descendants inherit it through their `inherits` chain via the
+    /// generated `__elwindui_template_capabilities_*!(@if_capability template_properties { .. })`
+    /// query; no class name is compared anywhere.
+    template_properties: bool,
 }
+
+/// The capability names `capabilities(..)` accepts. Unknown or repeated names are a compile error.
+const TEMPLATE_PROPERTIES_CAPABILITY: &str = "template_properties";
 
 impl Parse for ClassArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut args = ClassArgs::default();
+        let mut seen_capabilities = false;
         let items = Punctuated::<ClassArg, Token![,]>::parse_terminated(input)?;
         for item in items {
             match item {
                 ClassArg::Inherits(ty) => args.inherits = Some(ty),
                 ClassArg::AbstractClass => args.abstract_class = true,
                 ClassArg::Sealed => args.sealed = true,
+                ClassArg::Capabilities(span, names) => {
+                    if seen_capabilities {
+                        return Err(syn::Error::new(
+                            span,
+                            "#[class]: duplicate `capabilities(..)` argument",
+                        ));
+                    }
+                    seen_capabilities = true;
+                    for name in names {
+                        match name.to_string().as_str() {
+                            TEMPLATE_PROPERTIES_CAPABILITY => {
+                                if args.template_properties {
+                                    return Err(syn::Error::new(
+                                        name.span(),
+                                        "#[class]: duplicate capability `template_properties`",
+                                    ));
+                                }
+                                args.template_properties = true;
+                            }
+                            other => {
+                                return Err(syn::Error::new(
+                                    name.span(),
+                                    format!(
+                                        "#[class]: unknown capability `{other}` (expected \
+                                         `template_properties`)"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(args)
@@ -158,6 +198,8 @@ enum ClassArg {
     Inherits(Type),
     AbstractClass,
     Sealed,
+    /// `capabilities(name, ..)`: the argument's span and the raw names, validated by `ClassArgs`.
+    Capabilities(proc_macro2::Span, Vec<Ident>),
 }
 
 /// The error for a class mode that Issue #313 removed. Shared by `#[class]` and `#[component]`;
@@ -192,6 +234,21 @@ impl Parse for ClassArg {
             }
             "abstract_class" => Ok(ClassArg::AbstractClass),
             "sealed" => Ok(ClassArg::Sealed),
+            "capabilities" => {
+                let content;
+                syn::parenthesized!(content in input);
+                let names = Punctuated::<Ident, Token![,]>::parse_terminated(&content)?;
+                if names.is_empty() {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "#[class]: `capabilities(..)` must name at least one capability",
+                    ));
+                }
+                Ok(ClassArg::Capabilities(
+                    ident.span(),
+                    names.into_iter().collect(),
+                ))
+            }
             removed if REMOVED_CLASS_MODES.contains(&removed) => {
                 Err(removed_mode_error(ident.span(), removed, "#[class]: "))
             }
@@ -210,6 +267,7 @@ struct StoredClassArgs {
     inherits: Option<String>,
     abstract_class: bool,
     sealed: bool,
+    template_properties: bool,
     /// See `register_same_crate_class`'s own doc comment — `true` unless this class's bare name
     /// collided with an earlier same-crate declaration.
     owns_inherit_macros: bool,
@@ -253,6 +311,7 @@ fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: boo
         inherits: args.inherits.as_ref().map(|t| quote! { #t }.to_string()),
         abstract_class: args.abstract_class,
         sealed: args.sealed,
+        template_properties: args.template_properties,
         owns_inherit_macros,
     };
     class_arg_store()
@@ -280,6 +339,7 @@ fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool)> {
             inherits: stored.inherits.as_ref().map(parse_type),
             abstract_class: stored.abstract_class,
             sealed: stored.sealed,
+            template_properties: stored.template_properties,
         },
         stored.owns_inherit_macros,
     ))
@@ -2811,6 +2871,20 @@ fn template_capability_macro_ident(bare_name: &str) -> Ident {
     format_ident!("__elwindui_template_capabilities_{bare_name}")
 }
 
+/// Whether a class declaration emits its `__elwindui_template_capabilities_*!` macro (Issue #310).
+/// Every class that owns its bare name does, so a descendant can always forward the capability
+/// query to it, even a root without properties or a marker; the impl expansion re-exports it from
+/// `__elwindui_macros_of_*` (the cross-crate route) under the same ownership condition. A later
+/// same-crate declaration sharing the bare name (Issue #196's boundary) emits it only when it
+/// already did before Issue #310: when it declares properties or a parent.
+fn emits_template_capability_macro(
+    has_prop_decls: bool,
+    args: &ClassArgs,
+    owns_inherit_macros: bool,
+) -> bool {
+    owns_inherit_macros || has_prop_decls || args.inherits.is_some() || args.template_properties
+}
+
 /// Builds the source-local, `cfg(rust_analyzer)` capability macro for one class declaration.
 ///
 /// The class declaration is the authoritative source for builtin property names, keys, value
@@ -2818,13 +2892,18 @@ fn template_capability_macro_ident(bare_name: &str) -> Ident {
 /// capabilities without a compiler-side builtin registry or a runtime implementation. Parent
 /// forwarding uses the same `$crate`/external-path rules as the existing exported property macros.
 ///
-/// `@if_control { .. }` answers "is this class in the Control family?" from the declared hierarchy
-/// alone: `Control` expands the tokens, any other class asks its parent, and a root class drops
-/// them. A component shadow uses it to mirror `generate_view`'s Control-only template bridge.
+/// `@if_capability template_properties { .. }` (Issue #310) answers "does this class declare or
+/// inherit the template-property capability?" from the declared hierarchy alone: a class whose own
+/// `#[class(..)]` carries `capabilities(template_properties)` expands the tokens, any other class
+/// asks its parent, and a root class without the declaration drops them. No class name is compared.
+/// Real `generate_view` and the rust-analyzer component shadow both gate their `TemplateProperty`
+/// bridge on this query, so the query arm exists under both cfgs; the `@impl` arm (analysis-only
+/// `unreachable!()` impls) exists only under `cfg(rust_analyzer)` and can never reach a normal build.
 fn build_template_capability_macro(
     bare_name: &str,
     shape: &PropDecls,
     parent: Option<(&str, &Type)>,
+    declares_template_properties: bool,
 ) -> TokenStream2 {
     let macro_ident = template_capability_macro_ident(bare_name);
     let framework_path = exported_framework_path();
@@ -2876,7 +2955,7 @@ fn build_template_capability_macro(
             #parent_macro!(@impl $target);
         }
     });
-    let if_control_body = if bare_name == "Control" {
+    let if_capability_body = if declares_template_properties {
         quote! { $($tokens)* }
     } else {
         parent
@@ -2886,7 +2965,7 @@ fn build_template_capability_macro(
                     parent_ty,
                     template_capability_macro_ident(parent_bare),
                 );
-                quote! { #parent_macro!(@if_control { $($tokens)* }); }
+                quote! { #parent_macro!(@if_capability template_properties { $($tokens)* }); }
             })
             .unwrap_or_default()
     };
@@ -2902,8 +2981,19 @@ fn build_template_capability_macro(
                 #own_impls
                 #parent_impls
             };
-            (@if_control { $($tokens:tt)* }) => {
-                #if_control_body
+            (@if_capability template_properties { $($tokens:tt)* }) => {
+                #if_capability_body
+            };
+        }
+
+        #[doc(hidden)]
+        #[cfg(not(rust_analyzer))]
+        #[allow(unexpected_cfgs)]
+        #[macro_export]
+        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+        macro_rules! #macro_ident {
+            (@if_capability template_properties { $($tokens:tt)* }) => {
+                #if_capability_body
             };
         }
     }
@@ -3599,7 +3689,7 @@ pub fn expand(attr: TokenStream2, item: TokenStream2) -> TokenStream2 {
             }
             let owns_inherit_macros = register_same_crate_class(&item_struct.ident.to_string());
             store_class_args(&item_struct.ident.to_string(), &args, owns_inherit_macros);
-            expand_struct(&args, item_struct)
+            expand_struct(&args, item_struct, owns_inherit_macros)
         }
         Item::Impl(item_impl) => expand_impl(args, item_impl, attr_is_empty),
         Item::Trait(item_trait) => {
@@ -3638,7 +3728,11 @@ pub(crate) fn core_path() -> TokenStream2 {
     }
 }
 
-fn expand_struct(args: &ClassArgs, item: syn::ItemStruct) -> TokenStream2 {
+fn expand_struct(
+    args: &ClassArgs,
+    item: syn::ItemStruct,
+    owns_inherit_macros: bool,
+) -> TokenStream2 {
     let class_name = &item.ident;
     let vis = &item.vis;
     // Struct-level `#[prop(..)]` declarations are inert markers split off here: a builtin
@@ -3701,17 +3795,20 @@ fn expand_struct(args: &ClassArgs, item: syn::ItemStruct) -> TokenStream2 {
         )
     });
     let template_capability_macro =
-        (prop_decls.is_declared() || args.inherits.is_some()).then(|| {
-            let parent = args
-                .inherits
-                .as_ref()
-                .and_then(|ty| last_segment_name(ty).map(|name| (name, ty)));
-            build_template_capability_macro(
-                &class_name.to_string(),
-                &prop_decls,
-                parent.as_ref().map(|(name, ty)| (name.as_str(), *ty)),
-            )
-        });
+        emits_template_capability_macro(prop_decls.is_declared(), args, owns_inherit_macros).then(
+            || {
+                let parent = args
+                    .inherits
+                    .as_ref()
+                    .and_then(|ty| last_segment_name(ty).map(|name| (name, ty)));
+                build_template_capability_macro(
+                    &class_name.to_string(),
+                    &prop_decls,
+                    parent.as_ref().map(|(name, ty)| (name.as_str(), *ty)),
+                    args.template_properties,
+                )
+            },
+        );
 
     let deref_shadow = args.inherits.as_ref().map(|ty| {
         quote! {
@@ -4652,6 +4749,11 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             .inherits
             .is_some()
             .then(|| quote! { pub use crate::#props_ident; });
+        // The template-capability query must be reachable cross-crate by a descendant's own
+        // forwarding arm (`inherit_macro_self_ref_path`) and by generated components (Issue #310).
+        // A class that owns its bare name always emits that macro (`emits_template_capability_macro`).
+        let capability_ident = template_capability_macro_ident(&bare_name);
+        let capability_reexport = quote! { pub use crate::#capability_ident; };
         let own_ext_alias = quote! { pub use super::#ext_ident as #own_ext_alias_ident_val; };
         let own_ext_target_trait = quote! { #ext_ident #ty_generics };
         let own_ext_blanket_impl = own_ext_bound_blanket_impl(
@@ -4689,6 +4791,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
                 pub use crate::#classify_ident;
                 pub use crate::#sealed_ident;
                 #props_reexport
+                #capability_reexport
                 #own_ext_alias
                 pub use crate::#policy_ident;
                 pub use super::#bound_trait_ident;
@@ -5399,6 +5502,102 @@ mod class_expansion_tests {
                 "the error must name `{mode}`: {out}"
             );
         }
+    }
+
+    /// Issue #310: `capabilities(..)` rejects unknown, repeated, empty, and doubled declarations
+    /// with a compile diagnostic, never a silent fallback.
+    #[test]
+    fn invalid_capability_declarations_are_rejected() {
+        let cases = [
+            (
+                quote! { capabilities(templates) },
+                "unknown capability `templates`",
+            ),
+            (
+                quote! { capabilities(template_properties, template_properties) },
+                "duplicate capability `template_properties`",
+            ),
+            (
+                quote! { capabilities(template_properties), capabilities(template_properties) },
+                "duplicate `capabilities(..)` argument",
+            ),
+            (
+                quote! { capabilities() },
+                "`capabilities(..)` must name at least one capability",
+            ),
+        ];
+        for (attr, message) in cases {
+            let out = expand(attr.clone(), quote! { pub struct CapabilityArgProbe {} }).to_string();
+            assert!(
+                out.contains("compile_error") && out.contains(message),
+                "`{attr}` must be rejected with `{message}`: {out}"
+            );
+        }
+    }
+
+    /// Issue #310: the capability query expands its tokens for a class declaring the marker,
+    /// forwards to the parent otherwise, and drops them at a root without the marker. The decision
+    /// never depends on the class name: an unmarked class named `Control` drops them too.
+    #[test]
+    fn the_capability_query_follows_the_declaration_not_the_name() {
+        let marked = expand(
+            quote! { capabilities(template_properties) },
+            quote! { pub struct AnyName {} },
+        )
+        .to_string();
+        assert!(
+            marked.contains(
+                "(@ if_capability template_properties { $ ($ tokens : tt) * }) => { $ ($ tokens) * }"
+            ),
+            "a marked class must expand the query tokens: {marked}"
+        );
+
+        let unmarked_control = expand(quote! {}, quote! { pub struct Control {} }).to_string();
+        assert!(
+            unmarked_control
+                .contains("(@ if_capability template_properties { $ ($ tokens : tt) * }) => { }"),
+            "an unmarked root named `Control` must drop the query tokens: {unmarked_control}"
+        );
+
+        let child = expand(
+            quote! { inherits = some_crate::SomeBase },
+            quote! { pub struct CapabilityChild {} },
+        )
+        .to_string();
+        assert!(
+            child.contains(
+                "some_crate :: __elwindui_macros_of_SomeBase :: __elwindui_template_capabilities_SomeBase ! (@ if_capability template_properties { $ ($ tokens) * })"
+            ),
+            "an unmarked child must forward the query to its parent: {child}"
+        );
+    }
+
+    /// Issue #310: the query arm exists under both cfgs; the analysis-only `@impl` arm only under
+    /// `cfg(rust_analyzer)`.
+    #[test]
+    fn the_capability_query_is_available_outside_rust_analyzer() {
+        let out = expand(
+            quote! { capabilities(template_properties) },
+            quote! { pub struct CfgProbe {} },
+        )
+        .to_string();
+        let normal_start = out
+            .find("# [cfg (not (rust_analyzer))]")
+            .expect("a normal-cfg capability macro must exist");
+        let normal = &out[normal_start..];
+        let normal = &normal[..normal.find("} }").map_or(normal.len(), |end| end + 3)];
+        assert!(
+            normal.contains("macro_rules ! __elwindui_template_capabilities_CfgProbe"),
+            "{out}"
+        );
+        assert!(
+            normal.contains("@ if_capability template_properties"),
+            "{out}"
+        );
+        assert!(
+            !normal.contains("@ impl"),
+            "the @impl arm must stay analysis-only: {out}"
+        );
     }
 
     /// Issue #313: a bare `trait` item is no longer a class shape.

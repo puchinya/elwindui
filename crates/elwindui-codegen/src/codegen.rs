@@ -336,11 +336,22 @@ pub(crate) fn dsl_props_macro_path(type_path: &str, info: Option<&TypeInfo>) -> 
 /// This is intentionally separate from the runtime/property-shape macro: the capability macro is
 /// emitted only for analysis and its impl bodies are `unreachable!()`.
 pub(crate) fn dsl_template_capability_macro_path(type_path: &str) -> TokenStream {
+    dsl_template_capability_macro_path_with_info(type_path, None)
+}
+
+/// [`dsl_template_capability_macro_path`] with the symbol-table entry for `type_path`, so a bare
+/// same-crate name (DSL text frontend) resolves to `crate::` rather than the framework facade.
+/// Used by real `generate_view`'s `@if_capability template_properties` gate (Issue #310), whose
+/// query arm exists under every cfg.
+pub(crate) fn dsl_template_capability_macro_path_with_info(
+    type_path: &str,
+    info: Option<&TypeInfo>,
+) -> TokenStream {
     let ident = format_ident!(
         "__elwindui_template_capabilities_{}",
         dsl_type_ident(type_path)
     );
-    match dsl_type_origin(type_path, None) {
+    match dsl_type_origin(type_path, info) {
         DslTypeOrigin::Builtin | DslTypeOrigin::UnresolvedUnqualified => {
             quote! { elwindui::core::#ident }
         }
@@ -6902,174 +6913,193 @@ fn generate_view(
     // An explicit-target `template_view!` body cannot assume an inherent getter on every possible
     // target spelling. Expose the generated getter and property-notification surface through a
     // compile-time, hashed property bridge instead. The bridge is emitted for explicit template
-    // declarations and structurally-resolved Control-family components, so a reusable function or
-    // standalone template may target a Control-derived component whose default is supplied
-    // elsewhere. It remains entirely static: no strings, maps, or erased target values participate
-    // at runtime.
-    let template_property_impls: TokenStream = if is_control_template_enabled
-        || table
-            .resolve(from, &target_name)
-            // `composed_shape` is the symbol-table's structural class-family result.  Only the
-            // Control-family components can be targets of a typed ControlTemplate; host/window
-            // and ordinary layout components must not receive a public associated-type bridge
-            // for their private fields.  This is a capability check, not a template/codegen
-            // dispatch path.
-            .is_some_and(|info| info.composed_shape.as_deref() == Some("Control"))
-    {
-        // Keep the real bridge's readable/writable membership and associated `Value` type in the
-        // same metadata object consumed by the rust-analyzer shadow. A full `Option<T>` Prop keeps
-        // that same `Option<T>` type in both surfaces; private state and fixed Params remain
-        // read-only or absent exactly as `component_public_shape` says.
-        let _notified_property_names: HashSet<String> = component_property_variants
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        // The bridge receiver is the concrete `base` field of a composed target.  Use that
-        // immediate base's trait for inherited accessors rather than a bare method call: a
-        // consumer-defined base may live in another module, and a multi-hop base still exposes
-        // its ancestor accessors through the immediate base trait's supertrait chain.  This keeps
-        // the bridge path-qualified without adding a runtime dispatch table.
-        let template_base_ext_path = if let Some(base_name) = if is_shape_composition {
-            Some(resolved_root.type_path.as_str())
-        } else {
-            component.base.as_deref()
-        } {
-            if let Some(qualified) = immediate_base_qualified_ext_path(component, base_name) {
-                Some(qualified)
+    // declarations unconditionally, and for structurally composed components only when their
+    // immediate base declares or inherits the `template_properties` class capability (Issue #310),
+    // so a reusable function or standalone template may target a capability-bearing component whose
+    // default is supplied elsewhere. Host/window and ordinary layout components never receive a
+    // public associated-type bridge for their private fields. It remains entirely static: no
+    // strings, maps, or erased target values participate at runtime.
+    //
+    // The capability answer is not source-local (the base may live in another crate), so the
+    // structural case wraps the existing bridge tokens in the base's compile-time
+    // `__elwindui_template_capabilities_<Base>!(@if_capability template_properties { .. })` query:
+    // the base's class expands them when the capability is declared on its chain and discards
+    // them otherwise. No class name is compared.
+    let template_capability_gate: Option<TokenStream> = if is_control_template_enabled {
+        None
+    } else if composed_shape.is_some() {
+        component.base.as_deref().map(|base_name| {
+            let base_type_path = component.base_path.as_deref().unwrap_or(base_name);
+            dsl_template_capability_macro_path_with_info(
+                base_type_path,
+                table.resolve(from, base_name),
+            )
+        })
+    } else {
+        None
+    };
+    let template_property_impls: TokenStream =
+        if is_control_template_enabled || template_capability_gate.is_some() {
+            // Keep the real bridge's readable/writable membership and associated `Value` type in the
+            // same metadata object consumed by the rust-analyzer shadow. A full `Option<T>` Prop keeps
+            // that same `Option<T>` type in both surfaces; private state and fixed Params remain
+            // read-only or absent exactly as `component_public_shape` says.
+            let _notified_property_names: HashSet<String> = component_property_variants
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            // The bridge receiver is the concrete `base` field of a composed target.  Use that
+            // immediate base's trait for inherited accessors rather than a bare method call: a
+            // consumer-defined base may live in another module, and a multi-hop base still exposes
+            // its ancestor accessors through the immediate base trait's supertrait chain.  This keeps
+            // the bridge path-qualified without adding a runtime dispatch table.
+            let template_base_ext_path = if let Some(base_name) = if is_shape_composition {
+                Some(resolved_root.type_path.as_str())
             } else {
-                Some(dsl_ext_path(base_name, table.resolve(from, base_name)))
-            }
-        } else {
-            None
-        };
-        crate::component_frontend::template_capability_shapes(source_component, component)
-            .into_iter()
-            .map(|capability| {
-                let name = capability.name;
-                let ty = syn::parse_str::<syn::Type>(&capability.value_type)
-                    .expect("template property field type must parse");
-                let ident = format_ident!("{name}");
-                let key = crate::template_property_key(&name);
-                let getter = &ident;
-                let inherited_owner = table
-                    .resolve(from, &target_name)
-                    .and_then(|info| info.declaring_types.get(&name))
-                    .filter(|owner| *owner != &target_name)
-                    .cloned();
-                let inherited = inherited_owner.is_some();
-                let getter_body = if inherited {
-                    if let Some(base_ext_path) = &template_base_ext_path {
-                        quote! { #base_ext_path::#getter(&self.base) }
-                    } else {
-                        quote! { self.base.#getter() }
-                    }
-                } else if is_composed
-                    && source_component.content_field.as_deref() == Some(name.as_str())
-                {
-                    // A component may expose both its typed generated content getter and an
-                    // erased collection convenience method under the same name. Keep the
-                    // template-property bridge on the generated trait so its associated value
-                    // type remains the authored content type.
-                    quote! { <Self as #target_ext>::#getter(self) }
+                component.base.as_deref()
+            } {
+                if let Some(qualified) = immediate_base_qualified_ext_path(component, base_name) {
+                    Some(qualified)
                 } else {
-                    quote! { self.#getter() }
-                };
-                let _setter_body = if capability.writable {
-                    let setter = format_ident!("set_{name}");
-                    if inherited_owner.is_some() {
+                    Some(dsl_ext_path(base_name, table.resolve(from, base_name)))
+                }
+            } else {
+                None
+            };
+            crate::component_frontend::template_capability_shapes(source_component, component)
+                .into_iter()
+                .map(|capability| {
+                    let name = capability.name;
+                    let ty = syn::parse_str::<syn::Type>(&capability.value_type)
+                        .expect("template property field type must parse");
+                    let ident = format_ident!("{name}");
+                    let key = crate::template_property_key(&name);
+                    let getter = &ident;
+                    let inherited_owner = table
+                        .resolve(from, &target_name)
+                        .and_then(|info| info.declaring_types.get(&name))
+                        .filter(|owner| *owner != &target_name)
+                        .cloned();
+                    let inherited = inherited_owner.is_some();
+                    let getter_body = if inherited {
                         if let Some(base_ext_path) = &template_base_ext_path {
-                            quote! { #base_ext_path::#setter(&self.base, value); }
+                            quote! { #base_ext_path::#getter(&self.base) }
                         } else {
-                            quote! { self.base.#setter(value); }
+                            quote! { self.base.#getter() }
                         }
                     } else if is_composed
                         && source_component.content_field.as_deref() == Some(name.as_str())
                     {
-                        quote! { <Self as #target_ext>::#setter(self, value); }
+                        // A component may expose both its typed generated content getter and an
+                        // erased collection convenience method under the same name. Keep the
+                        // template-property bridge on the generated trait so its associated value
+                        // type remains the authored content type.
+                        quote! { <Self as #target_ext>::#getter(self) }
                     } else {
-                        quote! { self.#setter(value); }
-                    }
-                } else {
-                    TokenStream::new()
-                };
-                let bindable = component
-                    .fields
-                    .iter()
-                    .find(|field| field.name == name)
-                    .is_some_and(|field| {
-                        field
-                            .attrs
-                            .iter()
-                            .any(|attr| matches!(attr, Attr::Bindable))
-                    });
-                let subscription = if bindable {
-                    // A bindable field is an owned observable object (normally `Rc<ViewModel>`).
-                    // Subscribe to that nested stream so a template expression such as
-                    // `<alias>.vm.show_child` refreshes when the view-model property
-                    // changes; this is the same owner-level dependency used by ordinary `view!`
-                    // generation and remains metadata-driven.
-                    quote! {
+                        quote! { self.#getter() }
+                    };
+                    let _setter_body = if capability.writable {
+                        let setter = format_ident!("set_{name}");
+                        if inherited_owner.is_some() {
+                            if let Some(base_ext_path) = &template_base_ext_path {
+                                quote! { #base_ext_path::#setter(&self.base, value); }
+                            } else {
+                                quote! { self.base.#setter(value); }
+                            }
+                        } else if is_composed
+                            && source_component.content_field.as_deref() == Some(name.as_str())
                         {
-                            let owner = self.#getter();
-                            elwindui::core::reactive::ObservableExt::subscribe_property_changed(
-                                &*owner,
-                                move |_| listener(),
-                            )
+                            quote! { <Self as #target_ext>::#setter(self, value); }
+                        } else {
+                            quote! { self.#setter(value); }
                         }
-                    }
-                } else if inherited_owner
-                    .as_deref()
-                    .and_then(|owner| table.resolve(from, owner))
-                    .is_some_and(|info| !info.is_builtin)
-                {
-                    // A component-derived template reads inherited values through its composed
-                    // base.  The base's typed stream is sufficient here; the property bridge is
-                    // intentionally static and does not introduce a second runtime lookup table.
-                    quote! { self.base.subscribe_property_changed(move |_| listener()) }
-                } else if _notified_property_names.contains(&name) {
-                    quote! {
-                        self.subscribe_property_changed(move |property| {
-                            if matches!(property, #component_property_enum::#ident) {
-                                listener();
-                            }
-                        })
-                    }
-                } else {
-                    quote! { elwindui::core::reactive::Subscription::new(|| {}) }
-                };
-                let readable_impl = quote! {
-                    impl elwindui::core::ui::TemplateProperty<#key> for #target {
-                        type Value = #ty;
-
-                        fn __template_get(&self) -> Self::Value {
-                            #getter_body
-                        }
-
-                        fn __template_subscribe(
-                            &self,
-                            listener: impl Fn() + 'static,
-                        ) -> elwindui::core::reactive::Subscription {
-                            #subscription
-                        }
-                    }
-                };
-                let writable_impl = capability.writable.then(|| {
-                    quote! {
-                        impl elwindui::core::ui::WritableTemplateProperty<#key> for #target {
-                            fn __template_set(&self, value: Self::Value) {
-                                #_setter_body
+                    } else {
+                        TokenStream::new()
+                    };
+                    let bindable = component
+                        .fields
+                        .iter()
+                        .find(|field| field.name == name)
+                        .is_some_and(|field| {
+                            field
+                                .attrs
+                                .iter()
+                                .any(|attr| matches!(attr, Attr::Bindable))
+                        });
+                    let subscription = if bindable {
+                        // A bindable field is an owned observable object (normally `Rc<ViewModel>`).
+                        // Subscribe to that nested stream so a template expression such as
+                        // `<alias>.vm.show_child` refreshes when the view-model property
+                        // changes; this is the same owner-level dependency used by ordinary `view!`
+                        // generation and remains metadata-driven.
+                        quote! {
+                            {
+                                let owner = self.#getter();
+                                elwindui::core::reactive::ObservableExt::subscribe_property_changed(
+                                    &*owner,
+                                    move |_| listener(),
+                                )
                             }
                         }
+                    } else if inherited_owner
+                        .as_deref()
+                        .and_then(|owner| table.resolve(from, owner))
+                        .is_some_and(|info| !info.is_builtin)
+                    {
+                        // A component-derived template reads inherited values through its composed
+                        // base.  The base's typed stream is sufficient here; the property bridge is
+                        // intentionally static and does not introduce a second runtime lookup table.
+                        quote! { self.base.subscribe_property_changed(move |_| listener()) }
+                    } else if _notified_property_names.contains(&name) {
+                        quote! {
+                            self.subscribe_property_changed(move |property| {
+                                if matches!(property, #component_property_enum::#ident) {
+                                    listener();
+                                }
+                            })
+                        }
+                    } else {
+                        quote! { elwindui::core::reactive::Subscription::new(|| {}) }
+                    };
+                    let readable_impl = quote! {
+                        impl elwindui::core::ui::TemplateProperty<#key> for #target {
+                            type Value = #ty;
+
+                            fn __template_get(&self) -> Self::Value {
+                                #getter_body
+                            }
+
+                            fn __template_subscribe(
+                                &self,
+                                listener: impl Fn() + 'static,
+                            ) -> elwindui::core::reactive::Subscription {
+                                #subscription
+                            }
+                        }
+                    };
+                    let writable_impl = capability.writable.then(|| {
+                        quote! {
+                            impl elwindui::core::ui::WritableTemplateProperty<#key> for #target {
+                                fn __template_set(&self, value: Self::Value) {
+                                    #_setter_body
+                                }
+                            }
+                        }
+                    });
+                    quote! {
+                        #readable_impl
+                        #writable_impl
                     }
-                });
-                quote! {
-                    #readable_impl
-                    #writable_impl
-                }
-            })
-            .collect()
-    } else {
-        TokenStream::new()
+                })
+                .collect::<TokenStream>()
+        } else {
+            TokenStream::new()
+        };
+    let template_property_impls = match &template_capability_gate {
+        Some(gate) if !template_property_impls.is_empty() => quote! {
+            #gate!(@if_capability template_properties { #template_property_impls });
+        },
+        _ => template_property_impls,
     };
     let mutable_required_types: Vec<syn::Type> = required_own_names
         .iter()
@@ -23640,6 +23670,85 @@ mod tests {
             rendered.contains("TemplateBaseExt :: set_value"),
             "the writable bridge must delegate to the declaring base setter: {rendered}"
         );
+    }
+
+    /// Issue #310: a structurally composed target's real bridge is gated on its immediate base's
+    /// `@if_capability template_properties` query, never on the base's name; an explicit
+    /// `template_view!` target keeps its ungated bridge.
+    #[test]
+    fn structural_template_bridge_is_gated_on_the_base_capability_query() {
+        let module = multi_item_module(&[
+            TestItem::Component(
+                Some("HorizontalLayout"),
+                r#"
+                struct GatedLayout {
+                    #[state(default = 0)]
+                    cache: i32,
+                    body: view! {
+                        TextBlock { text: "x" }
+                    },
+                }
+                "#,
+            ),
+            TestItem::Component(
+                Some("Control"),
+                r#"
+                struct GatedControl {
+                    #[prop]
+                    value: String,
+                    body: view! {
+                        TextBlock { text: value }
+                    },
+                }
+                "#,
+            ),
+            TestItem::Component(
+                Some("GatedControl"),
+                r#"
+                struct ExplicitTemplate {
+                    #[prop]
+                    extra: String,
+                    template: template_view!(|button: Self| {
+                        TextBlock { text: button.extra }
+                    }),
+                }
+                "#,
+            ),
+        ]);
+        let table = build_symbol_table_with_builtins(std::slice::from_ref(&module));
+        let generated = generate_module(&module, &table);
+        assert_valid_rust("structural_template_bridge_gate", &generated);
+        let rendered = generated.to_string();
+        let gate = |base: &str| {
+            format!(
+                "elwindui :: core :: __elwindui_template_capabilities_{base} ! (@ if_capability template_properties {{"
+            )
+        };
+        let layout_gate = rendered
+            .find(&gate("HorizontalLayout"))
+            .unwrap_or_else(|| panic!("the layout bridge must be gated: {rendered}"));
+        let cache_key = crate::template_property_key("cache");
+        let cache_impl = rendered
+            .find(&format!(
+                "TemplateProperty < {cache_key}u64 > for GatedLayout"
+            ))
+            .expect("the gated tokens keep the existing bridge");
+        assert!(layout_gate < cache_impl, "{rendered}");
+        assert!(
+            rendered.contains(&gate("Control")),
+            "the Control-derived bridge is gated through the same query: {rendered}"
+        );
+        let extra_key = crate::template_property_key("extra");
+        let extra_impl = rendered
+            .find(&format!(
+                "TemplateProperty < {extra_key}u64 > for ExplicitTemplate"
+            ))
+            .expect("an explicit template keeps its bridge");
+        assert!(
+            !rendered.contains(&gate("GatedControl")),
+            "an explicit template target is never gated: {rendered}"
+        );
+        assert!(extra_impl > 0);
     }
 
     #[test]

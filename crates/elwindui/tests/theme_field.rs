@@ -153,3 +153,50 @@ fn reapplying_the_same_theme_instance_is_a_no_op_observably() {
     ThemeFieldReapplyOceanTheme.apply(&application_environment);
     assert_eq!(view.tint(), 1);
 }
+
+// Issue #370: the framework built-in `appearance` key is writable from a Theme and readable from a
+// component field without any Key declaration.
+#[elwindui::theme]
+struct ThemeFieldAppearanceDarkTheme {
+    #[theme(value = elwindui::core::theme::Appearance::Dark)]
+    appearance: elwindui::core::theme::Appearance,
+}
+
+#[test]
+fn a_theme_writes_the_builtin_appearance_key() {
+    let scoped = EnvironmentContext::root();
+    assert_eq!(
+        scoped.get::<elwindui::core::theme::AppearanceEnvironment>(),
+        elwindui::core::theme::Appearance::System
+    );
+    ThemeFieldAppearanceDarkTheme.apply(&scoped);
+    assert_eq!(
+        scoped.get::<elwindui::core::theme::AppearanceEnvironment>(),
+        elwindui::core::theme::Appearance::Dark
+    );
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct ThemeFieldAppearanceReader {
+    #[environment(appearance)]
+    appearance: elwindui::core::theme::Appearance,
+
+    body: view! {
+        TextBlock { text: format!("{appearance:?}") }
+    },
+}
+
+#[elwindui::component]
+impl ThemeFieldAppearanceReader {}
+
+#[test]
+fn a_component_reads_the_builtin_appearance_key() {
+    let view = ThemeFieldAppearanceReader::new();
+    // Other tests on this thread may have applied a Theme; reading must follow the application
+    // environment either way.
+    assert_eq!(
+        view.appearance(),
+        elwindui::core::environment::application_environment()
+            .get::<elwindui::core::theme::AppearanceEnvironment>()
+    );
+}

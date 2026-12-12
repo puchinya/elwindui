@@ -93,6 +93,18 @@ impl CustomTabCloseButton {
         }
     }
 
+    /// Appearance-only refresh (Issue #370): with a platform-default palette foreground, re-selects
+    /// the palette and recolors the glyph in place. Returns whether this button follows the
+    /// platform appearance; a concrete foreground does nothing.
+    pub(crate) fn refresh_appearance(&self) -> bool {
+        if !super::support::follows_platform_appearance(self.palette_foreground()) {
+            return false;
+        }
+        self.sync_palette();
+        self.sync_glyph_paint();
+        true
+    }
+
     /// Re-evaluates the palette (the platform appearance may have changed while the foreground
     /// stayed the platform default) and repaints the glyph with it. Explicit theme refresh only.
     pub(crate) fn refresh_palette(&self) {
@@ -144,6 +156,20 @@ impl CustomTabCloseButton {
             slot.children().len() == 0
         };
         if self.last_glyph_signature() == Some(signature.clone()) && structure_matches {
+            return;
+        }
+        // Only the color changed (a palette or appearance change): repaint the retained glyph in
+        // place, keeping its identity, instead of replacing it (Issue #370).
+        let recolor_only = signature.0
+            && structure_matches
+            && self
+                .last_glyph_signature()
+                .is_some_and(|(visible, kind, _)| visible && kind == signature.1);
+        if recolor_only
+            && let Some(glyph) = slot.children().to_vec().into_iter().next()
+            && super::repaint_chrome_icon(&glyph, self.glyph_kind(), foreground.clone())
+        {
+            self.set_last_glyph_signature(Some(signature));
             return;
         }
         slot.children().clear();

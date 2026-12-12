@@ -277,6 +277,25 @@ pub(crate) fn perf_measure_text_totals() -> (u64, f64) {
     (count, nanos as f64 / 1e6)
 }
 
+/// WinUI Fluent `TextFillColorPrimary`: `#E4000000` in Light, `#FFFFFFFF` in Dark.
+fn primary_text_fill(dark: bool) -> Brush {
+    Brush::Solid(if dark {
+        Color {
+            a: 0xFF,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        }
+    } else {
+        Color {
+            a: 0xE4,
+            r: 0,
+            g: 0,
+            b: 0,
+        }
+    })
+}
+
 impl TextBackend for WinUi3TextBackend {
     fn default_text_style(&self) -> ComputedTextStyle {
         // Read the untouched scratch `TextBlock`'s live XAML defaults rather than hardcoding
@@ -284,20 +303,27 @@ impl TextBackend for WinUi3TextBackend {
         // resolution picked is used verbatim.
         DEFAULT_STYLE_TEXT_BLOCK.with(|scratch| {
             let fallback = ComputedTextStyle::fallback();
-            let foreground = scratch
-                .Foreground()
-                .ok()
-                .and_then(|brush| brush.cast::<SolidColorBrush>().ok())
-                .and_then(|brush| brush.Color().ok())
-                .map(|color| {
-                    Brush::Solid(Color {
-                        a: color.A,
-                        r: color.R,
-                        g: color.G,
-                        b: color.B,
+            // The scratch is outside every tree, so its brush keeps the theme the application
+            // started with. When the effective appearance is known (forced `appearance` or the
+            // live OS app mode, Issue #370), use the Fluent `TextFillColorPrimary` of that
+            // appearance instead, so self-drawn text matches the chrome palette chosen from it.
+            let effective = elwindui_core::theme::platform_prefers_dark().map(primary_text_fill);
+            let foreground = effective.unwrap_or_else(|| {
+                scratch
+                    .Foreground()
+                    .ok()
+                    .and_then(|brush| brush.cast::<SolidColorBrush>().ok())
+                    .and_then(|brush| brush.Color().ok())
+                    .map(|color| {
+                        Brush::Solid(Color {
+                            a: color.A,
+                            r: color.R,
+                            g: color.G,
+                            b: color.B,
+                        })
                     })
-                })
-                .unwrap_or_else(|| fallback.foreground.clone());
+                    .unwrap_or_else(|| fallback.foreground.clone())
+            });
             ComputedTextStyle {
                 // Keep the dedicated sentinel: every later application asks WinUI for
                 // `XamlAutoFontFamily()` again instead of pinning today's resolved family name.

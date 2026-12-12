@@ -155,6 +155,7 @@ impl InnerWindow {
         let xaml = XamlWindow::new().expect("Window::new");
         let content_host = Rc::new(TreeHost::new());
         let _ = xaml.SetContent(&content_host.as_element());
+        crate::appearance::register_root(&content_host.as_element());
         let menu_wrapper: Rc<RefCell<Option<Canvas>>> = Rc::new(RefCell::new(None));
         let top_inset = Rc::new(Cell::new(0.0f64));
         let callback_owner = UiCallbackRegistryOwner::default();
@@ -516,6 +517,7 @@ impl InnerWindow {
         outer.Children()?.Append(&self.content_host.as_element())?;
         Canvas::SetTop(&self.content_host.as_element(), 32.0)?;
         self.xaml.SetContent(&outer)?;
+        crate::appearance::register_root(&outer);
         self.top_inset.set(32.0);
         *self.menu_wrapper.borrow_mut() = Some(outer);
         *self.floating_title.borrow_mut() = Some(text);
@@ -602,6 +604,7 @@ impl InnerWindow {
         self.top_inset.set(MENU_BAR_HEIGHT);
         *self.menu_wrapper.borrow_mut() = Some(outer.clone());
         let _ = self.xaml.SetContent(&outer);
+        crate::appearance::register_root(&outer);
         self.sync_content_host_to_window_bounds();
     }
 

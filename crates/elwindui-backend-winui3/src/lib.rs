@@ -29,6 +29,7 @@
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 mod app;
+mod appearance;
 mod bindings;
 mod ffi;
 mod host;
@@ -85,6 +86,10 @@ pub fn init() -> windows::core::Result<()> {
             color.R, color.G, color.B, color.A,
         ))
     })));
+
+    // Native light/dark appearance follows the application environment's `appearance`
+    // (`theme_environment_spec.md` §6a, Issue #370).
+    appearance::install();
 
     static BOOTSTRAP: OnceLock<std::result::Result<(), HRESULT>> = OnceLock::new();
     let result = BOOTSTRAP.get_or_init(|| unsafe {

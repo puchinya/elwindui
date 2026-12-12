@@ -79,7 +79,19 @@ shadowing rules as other Environment keys apply.
 ## 6. Application to UI properties
 
 - Theme適用の効果はEnvironment値のoverrideとして観測される。公開propertyの意味はTheme適用によって変化しない。
-- NativeControlの既定外観(背景色・フォント等)はThemeの適用対象ではない。ElwindUIはNativeControlへ既定のnative外観以外の値を自動供給しない(#96時点)。個別のNative Control外観のEnvironment経由での上書きは別仕様(Native Style / Control Style)の対象である。
+- NativeControlの既定外観(背景色・フォント等)はThemeの適用対象ではない。ElwindUIはNativeControlへ既定のnative外観以外の値を自動供給しない(#96時点)。個別のNative Control外観のEnvironment経由での上書きは別仕様(Native Style / Control Style)の対象である。ただしnative外観のライト/ダークの別は§6aの`appearance`で選択できる。
+
+## 6a. Native appearance
+
+```rust
+pub enum Appearance { System, Light, Dark } // 既定値 System
+```
+
+- フレームワーク組み込みEnvironment Key `appearance`(`elwindui::core::theme::AppearanceEnvironment`、`Value = Appearance`、既定値`Appearance::System`)は、native toolkitのライト/ダーク外観を選択する(Issue #370)。`#[environment(appearance)]`で読み取れ、`#[elwindui::theme]`のfieldと`EnvironmentScope`から書き込める。同一crate内の同名ユーザー定義Keyはこれをシャドーイングする(§4)。
+- native外観は**application environment**(§5)の有効な`appearance`に従う: `System`はnative toolkitの既定(OS設定)のままにし、`Light`/`Dark`はそれを強制する。値の変更は実行中のすべてのnative surface(全Window、Docking floating windowを含む、およびそれらが所有するpopup・flyout・context menu)へ反映される。
+- 派生context(`EnvironmentScope`、popup context)に設定した`appearance`は読み取れるが、native外観は変更しない。subtree単位・Window単位のnative外観は提供しない。
+- Native control(Button等)のPointerOver/Pressed等の状態外観はnative外観に従う。明示した`foreground`等の値は、toolkit自身の規則が許す範囲(WinUIでは通常状態)でのみ適用される。
+- `appearance`はself-drawn chromeの配色を直接指定しない。ただし`platform_prefers_dark()`(§8)はアプリの実効native外観を返すため、`appearance`でnative外観を強制するとその結果も強制後の外観になり、`PlatformDefault`前景のself-drawn chromeはそれに従う(§8)。WinUIのタイトルバーは対象外である。
 
 ## 7. Semantic Style
 
@@ -123,7 +135,9 @@ pub enum ResolvedValue<T> {
 - semantic Brush propertyを含むmount済みComponentは組み込みsemantic Keyの変更を購読し、同じeffective Environmentからpropertyを再解決する。`EnvironmentScope`内ではその派生Contextを用いる。
 - 既存の`Brush`、`Color`、16進文字列カラー指定は`BrushStyle::Value`相当として引き続き利用できる。
 - Rust setterの既存concrete `Brush` contractは変更しない。Semantic Styleからconcrete setter/clearへの変換はDSL codegen境界で行う。
-- `core::theme::platform_prefers_dark() -> Option<bool>` は、プラットフォームの外観がダークかどうかを返す問い合わせであり、解決手順ではない（`PlatformDefault` を materialize しない）。backend が判定を提供しない場合は `None` を返す。`PlatformDefault` の前景で描かれる self-drawn chrome（`CustomTabView` のタブ・グリフ）は、これに合わせてライト/ダークの配色を選ぶ（Issue #347）。現時点で提供するのは AppKit のみで、実行中の外観変更への自動追従は行わない。
+- `core::theme::platform_prefers_dark() -> Option<bool>` は、アプリの実効native外観がダークかどうかを返す問い合わせであり(OS設定に加え、§6aの`appearance`による強制を反映する。`PlatformDefault`前景の動的色も同じ実効外観で解決されるため、配色と文字色が一致する)、解決手順ではない（`PlatformDefault` を materialize しない）。backend が判定を提供しない場合は `None` を返す。`PlatformDefault` の前景で描かれる self-drawn chrome（`CustomTabView` のタブ・グリフ、`CustomGridSplitter`、Docking chrome）は、これに合わせてライト/ダークの配色を選ぶ（Issue #347）。WinUI 3 と AppKit が提供する。実効外観が実行中に変わったとき（OS のアプリモード変更、または `appearance` の変更）、mount 中のこれらの chrome は再起動なしに配色を選び直す（Issue #370）。backend の既定の文字色も同じ実効外観に従うため、self-drawn の文字・グリフと配色は一致する。Theme が具体値を設定した色は OS 設定では変わらない。前景が具体値に解決される self-drawn chrome は、実効外観の変化だけでは再描画しない（alias は解決結果で判定する）。
+- `core::theme::observe_platform_appearance(listener) -> Subscription` は、`platform_prefers_dark()` の値が変わるたびに `listener` を呼ぶ（Issue #370）。登録時には呼ばない。新しい値は `platform_prefers_dark()` で読む。`appearance` が強制されている間は OS のモードが変わっても実効値は変わらないため呼ばれない。`Subscription` を破棄すると止まる。
+- `core::theme::follow_system_theme(light, dark) -> Subscription` は、アプリの Theme を OS のライト/ダークに追従させる（Issue #370）。application environment の `appearance` を `System` に戻し、`platform_prefers_dark()` が `Some(true)` なら `dark`、それ以外は `light` を適用し、実効外観が変わるたびに対応する Theme を適用し直す。適用前に、強制されている `appearance` を1回だけ消去してから Theme を選ぶ。供給された Theme が書き込む `appearance` は application environment への書き込みの時点で捨てるため、適用中も native 外観は `System` のままで、一時的な強制外観は公開されない（通常の `Theme::apply` と同名のユーザー定義 Key の意味は変えない）。適用は入れ子にならず、適用中に起きた実効外観の変化は、適用後に最新の値で1回だけ処理する。追従はアプリにつき1つで、再度呼ぶと（Theme の適用中からでも）前の追従を置き換える（置き換えられた側の `Subscription` を破棄しても新しい追従は止まらず、古い追従が新しい追従の結果を上書きすることもない）。返された `Subscription` を破棄すると追従を止め、最後に適用した色はそのまま残る。別の Theme を適用しても追従は止まらない。ライト用の色からダーク用の色を導出することはしない。
 
 ## 9. 使用例
 

@@ -208,6 +208,7 @@ pub struct CustomGridSplitter {
             this.set_tab_stop(true);
             this.bind_input_handlers();
             this.sync_visual(true);
+            super::support::follow_platform_appearance(this.as_ref(), CustomGridSplitter::refresh_appearance);
             let weak_self = weak_self_from_visual_owner(this.as_ref());
             this.add_unmount_hook(Box::new(move || {
                 let splitter: Option<Rc<CustomGridSplitter>> = weak_self.upgrade();
@@ -320,6 +321,17 @@ impl CustomGridSplitter {
             Color::rgba(0, 0, 0, 0x72)
         };
         (Brush::Solid(background), Brush::Solid(grip))
+    }
+
+    /// Appearance-only refresh (Issue #370): repaints the fills (render only) when the
+    /// application foreground is the platform default; a concrete foreground does nothing.
+    fn refresh_appearance(&self) {
+        if !super::support::follows_platform_appearance(BrushStyle::Foreground) {
+            return;
+        }
+        #[cfg(test)]
+        SPLITTER_APPEARANCE_REFRESHES.with(|count| count.set(count.get() + 1));
+        self.sync_visual(false);
     }
 
     fn sync_visual(&self, invalidate_layout: bool) {
@@ -836,6 +848,16 @@ impl CustomGridSplitter {
 }
 
 #[cfg(test)]
+thread_local! {
+    static SPLITTER_APPEARANCE_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn splitter_appearance_refresh_count_for_test() -> usize {
+    SPLITTER_APPEARANCE_REFRESHES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -843,6 +865,56 @@ mod tests {
     fn snap_uses_truncation_for_negative_cumulative_delta() {
         assert_eq!(snap_delta(-15.0, 16.0), Some(0.0));
         assert_eq!(snap_delta(-17.0, 16.0), Some(-16.0));
+    }
+
+    /// Issue #370 re-review: the splitter repaints on an appearance change only with the
+    /// platform-default foreground; a concrete foreground does nothing.
+    #[test]
+    fn splitter_appearance_refresh_is_gated_by_the_resolved_foreground() {
+        use crate::core::graphics::{Brush, Color};
+        use crate::core::theme::{
+            ForegroundBrushEnvironment, notify_platform_appearance_changed,
+            set_platform_appearance_provider,
+        };
+        use crate::core::ui::{UIElementExt, layout_root, unmount_subtree};
+        let environment = crate::core::environment::application_environment();
+        let dark = Rc::new(std::cell::Cell::new(false));
+        let provider_dark = Rc::clone(&dark);
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+        let splitter = CustomGridSplitter::new_splitter();
+        let root: Rc<dyn UIElementExt> = splitter.clone();
+        layout_root(
+            &root,
+            crate::core::base::Size {
+                width: 100.0,
+                height: 100.0,
+            },
+        );
+
+        let before = splitter_appearance_refresh_count_for_test();
+        dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            splitter_appearance_refresh_count_for_test(),
+            before + 1,
+            "default follows"
+        );
+
+        environment.set::<ForegroundBrushEnvironment>(BrushStyle::Value(Brush::Solid(Color::rgb(
+            9, 9, 9,
+        ))));
+        let before = splitter_appearance_refresh_count_for_test();
+        dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            splitter_appearance_refresh_count_for_test(),
+            before,
+            "concrete ignores"
+        );
+
+        unmount_subtree(&root);
+        environment.clear::<ForegroundBrushEnvironment>();
+        set_platform_appearance_provider(None);
     }
 
     #[test]

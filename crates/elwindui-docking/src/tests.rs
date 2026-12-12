@@ -4892,6 +4892,72 @@ fn selection_does_not_remeasure_an_unrelated_sibling() {
     );
 }
 
+/// Issue #370 re-review: with the platform-default foreground, an appearance change runs exactly
+/// one appearance-only refresh, never the Theme refresh, and keeps the runtime chrome glyph
+/// identities; a concrete foreground runs nothing.
+#[test]
+fn an_appearance_change_runs_only_the_appearance_refresh() {
+    use crate::core::graphics::{Brush, Color};
+    use crate::core::theme::{
+        ForegroundBrushEnvironment, notify_platform_appearance_changed,
+        set_platform_appearance_provider,
+    };
+    let glyphs = |docking: &Rc<DockingControl>| -> Vec<Rc<dyn UIElementExt>> {
+        crate::core::visual_tree::find_all::<crate::core::ui::IconSourceElement>(docking.as_ref())
+    };
+    let dark = Rc::new(std::cell::Cell::new(false));
+    let provider_dark = Rc::clone(&dark);
+    set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+
+    let docking = mounted_default_docking();
+    let realization = docking
+        .realization_for_test()
+        .expect("mounted docking has a realization");
+    let themes = realization.borrow().theme_refresh_count_for_test();
+    let appearances = realization.borrow().appearance_refresh_count_for_test();
+    let before = glyphs(&docking);
+    assert!(!before.is_empty(), "runtime chrome paints glyphs");
+
+    notify_platform_appearance_changed();
+    assert_eq!(
+        realization.borrow().appearance_refresh_count_for_test(),
+        appearances,
+        "unchanged value"
+    );
+    dark.set(true);
+    notify_platform_appearance_changed();
+    assert_eq!(
+        realization.borrow().appearance_refresh_count_for_test(),
+        appearances + 1
+    );
+    assert_eq!(
+        realization.borrow().theme_refresh_count_for_test(),
+        themes,
+        "no Theme refresh"
+    );
+    let after = glyphs(&docking);
+    assert_eq!(after.len(), before.len());
+    assert!(
+        before.iter().zip(&after).all(|(a, b)| Rc::ptr_eq(a, b)),
+        "glyphs are recolored in place"
+    );
+
+    let environment = crate::core::environment::application_environment();
+    environment.set::<ForegroundBrushEnvironment>(crate::core::theme::BrushStyle::Value(
+        Brush::Solid(Color::rgb(30, 30, 30)),
+    ));
+    let appearances = realization.borrow().appearance_refresh_count_for_test();
+    dark.set(false);
+    notify_platform_appearance_changed();
+    assert_eq!(
+        realization.borrow().appearance_refresh_count_for_test(),
+        appearances,
+        "a concrete foreground runs no appearance refresh"
+    );
+    environment.clear::<ForegroundBrushEnvironment>();
+    set_platform_appearance_provider(None);
+}
+
 #[test]
 fn runtime_theme_refresh_gate_is_idempotent() {
     let docking = mounted_default_docking();

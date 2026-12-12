@@ -84,3 +84,7 @@ second click/drag protocol. AppKit execution is required for Issue [#259](https:
 Native TabView (page switching only) and CustomTabView add/close requests are covered by
 [`tabview-native-custom.md`](tabview-native-custom.md); WinUI3 execution is owned by Issue
 [#350](https://github.com/puchinya/elwindui/issues/350).
+
+Native light/dark appearance after a Theme switch, including the clicked button's PointerOver and
+Pressed states, is covered by [`native-appearance-theme-switch.md`](native-appearance-theme-switch.md);
+WinUI3 execution is owned by Issue [#370](https://github.com/puchinya/elwindui/issues/370).

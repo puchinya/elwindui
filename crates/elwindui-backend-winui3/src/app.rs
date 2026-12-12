@@ -159,6 +159,7 @@ pub(crate) fn release_window(id: u64) {
 
     let is_empty = WINDOWS.with(|windows| windows.borrow().is_empty());
     if is_empty {
+        crate::appearance::uninstall();
         bindings::Microsoft::UI::Xaml::Application::Current()
             .expect("Microsoft.UI.Xaml.Application::Current")
             .Exit()

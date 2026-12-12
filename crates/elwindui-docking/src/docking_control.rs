@@ -122,6 +122,7 @@ pub struct DockingControl {
     template: template_view!(|this: Self| {
         on_mount {
             this.capture_authored_default();
+            this.follow_platform_appearance();
         }
         on_unmount {
             this.dispose_runtime();
@@ -319,6 +320,27 @@ impl DockingControl {
             placeholder: self.placeholder_brush(),
             link: self.link_brush(),
         }
+    }
+
+    /// Runs the appearance-only runtime refresh after each change of the effective platform
+    /// appearance (Issue #370), separate from the Theme signature refresh. The subscription lives
+    /// until this control unmounts.
+    fn follow_platform_appearance(&self) {
+        let weak = crate::runtime::weak_self_from_visual_owner(self);
+        let subscription = std::cell::RefCell::new(Some(
+            crate::core::theme::observe_platform_appearance(move || {
+                // Explicitly typed (issue #239): rust-analyzer cannot infer the upgraded handle here.
+                let control: Option<Rc<DockingControl>> = weak.upgrade();
+                if let Some(control) = control
+                    && let Some(realization) = control.runtime_realization()
+                {
+                    realization.borrow().refresh_appearance();
+                }
+            }),
+        ));
+        self.add_unmount_hook(Box::new(move || {
+            subscription.borrow_mut().take();
+        }));
     }
 
     fn refresh_runtime_theme_if_changed(&self) {

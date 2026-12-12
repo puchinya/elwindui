@@ -536,6 +536,24 @@ impl CustomTabViewItem {
         self.is_pointer_over()
     }
 
+    /// Appearance-only refresh (Issue #370): re-selects the palette when the tab's foreground is
+    /// the platform default (the computed chrome brushes follow `palette_dark`), and recolors its
+    /// close and pin glyphs in place. No palette replay, no measure invalidation, no child
+    /// replacement. Returns whether anything in this tab follows the platform appearance.
+    pub(crate) fn refresh_appearance(&self) -> bool {
+        let mut follows = false;
+        if super::support::follows_platform_appearance(self.palette_foreground()) {
+            self.sync_palette();
+            follows = true;
+        }
+        for node in core::visual_tree::find_all::<CustomTabCloseButton>(self) {
+            if let Some(button) = node.as_any().downcast_ref::<CustomTabCloseButton>() {
+                follows |= button.refresh_appearance();
+            }
+        }
+        follows
+    }
+
     pub(crate) fn refresh_theme(&self) {
         // The tab edge images bake the current Background/stroke brushes; replay the palette so
         // a runtime theme change rebuilds them even when the light/dark classification is equal.

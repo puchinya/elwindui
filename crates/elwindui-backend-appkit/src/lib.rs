@@ -55,6 +55,7 @@ pub fn init() -> Result<(), std::convert::Infallible> {
         let best = appearance.bestMatchFromAppearancesWithNames(&names)?;
         Some(unsafe { best.isEqualToString(NSAppearanceNameDarkAqua) })
     })));
+    install_native_appearance();
     elwindui_core::theme::set_platform_accent_provider(Some(std::rc::Rc::new(|| {
         use objc2_app_kit::{NSColor, NSColorSpace};
         #[allow(unused_unsafe)]
@@ -387,4 +388,63 @@ pub fn run_accessibility_active_host_regression() {
             NSApplication::sharedApplication(crate::ffi::mtm()).terminate(None);
         });
     });
+}
+
+thread_local! {
+    /// Keeps `NSApp.appearance` following the application environment's `appearance`
+    /// (`theme_environment_spec.md` §6a, Issue #370) for the main thread's lifetime.
+    static NATIVE_APPEARANCE: std::cell::RefCell<Option<elwindui_core::reactive::Subscription>> =
+        const { std::cell::RefCell::new(None) };
+    /// The `AppleInterfaceThemeChangedNotification` observer token, kept for the process.
+    static SYSTEM_APPEARANCE_OBSERVER: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Maps the application environment's `appearance` to `NSApp.appearance`: `System` clears it
+/// (`nil`, follow the system), `Light` / `Dark` select Aqua / DarkAqua. Idempotent.
+fn install_native_appearance() {
+    if NATIVE_APPEARANCE.with_borrow(Option::is_some) {
+        return;
+    }
+    let subscription =
+        elwindui_core::theme::observe_application_appearance(std::rc::Rc::new(|appearance| {
+            use elwindui_core::theme::Appearance;
+            use objc2_app_kit::{
+                NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+            };
+            let name = match appearance {
+                Appearance::System => None,
+                Appearance::Light => Some(unsafe { NSAppearanceNameAqua }),
+                Appearance::Dark => Some(unsafe { NSAppearanceNameDarkAqua }),
+            };
+            let native = name.and_then(NSAppearance::appearanceNamed);
+            let app = NSApplication::sharedApplication(crate::ffi::mtm());
+            app.setAppearance(native.as_deref());
+            // Self-drawn chrome follows the new effective appearance (Issue #370).
+            elwindui_core::theme::notify_platform_appearance_changed();
+        }));
+    NATIVE_APPEARANCE.set(Some(subscription));
+    observe_system_appearance();
+}
+
+/// Tells self-drawn chrome about OS appearance changes (`AppleInterfaceThemeChangedNotification`,
+/// delivered on the main queue). The observer lives for the process.
+fn observe_system_appearance() {
+    use objc2_foundation::{NSDistributedNotificationCenter, NSOperationQueue, NSString};
+    if SYSTEM_APPEARANCE_OBSERVER.with_borrow(Option::is_some) {
+        return;
+    }
+    let name = NSString::from_str("AppleInterfaceThemeChangedNotification");
+    let block = block2::RcBlock::new(|_notification| {
+        elwindui_core::theme::notify_platform_appearance_changed();
+    });
+    let observer = unsafe {
+        NSDistributedNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(&name),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
+    SYSTEM_APPEARANCE_OBSERVER.set(Some(observer));
 }

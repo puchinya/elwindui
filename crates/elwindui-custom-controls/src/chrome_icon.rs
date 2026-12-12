@@ -155,8 +155,11 @@ fn stroke_node(
     })
 }
 
-/// Creates a crisp, backend-neutral vector glyph with a centered 16x16 drawing box.
-pub fn chrome_icon(kind: ChromeIcon, foreground: Option<Brush>) -> Rc<dyn UIElementExt> {
+/// The 16x16 vector image of `kind` stroked with `foreground` (the text default when `None`).
+fn chrome_icon_source(
+    kind: ChromeIcon,
+    foreground: Option<Brush>,
+) -> super::core::graphics::IconSource {
     let brush = foreground.unwrap_or_else(|| {
         super::core::graphics::text_backend()
             .default_text_style()
@@ -202,11 +205,13 @@ pub fn chrome_icon(kind: ChromeIcon, foreground: Option<Brush>) -> Rc<dyn UIElem
     })
     .finish()
     .expect("static chrome icon scene is valid");
+    super::core::graphics::IconSource::Image(ImageSource::Vector(image))
+}
 
+/// Creates a crisp, backend-neutral vector glyph with a centered 16x16 drawing box.
+pub fn chrome_icon(kind: ChromeIcon, foreground: Option<Brush>) -> Rc<dyn UIElementExt> {
     let icon = IconSourceElement::new();
-    icon.set_icon_source(Some(super::core::graphics::IconSource::Image(
-        ImageSource::Vector(image),
-    )));
+    icon.set_icon_source(Some(chrome_icon_source(kind, foreground)));
     icon.set_width(16.0);
     icon.set_height(16.0);
     icon.set_horizontal_alignment(HorizontalAlignment::Center);
@@ -234,4 +239,20 @@ mod tests {
         assert_eq!(first[ChromeIcon::Float.index()].commands().len(), 10);
         assert_eq!(first[ChromeIcon::Add.index()].commands().len(), 4);
     }
+}
+
+/// Repaints an icon made by [`chrome_icon`] in place with a new foreground: the element keeps its
+/// identity and size, so only rendering is invalidated. Returns `false` when `icon` is not a
+/// chrome icon element.
+#[doc(hidden)]
+pub fn repaint_chrome_icon(
+    icon: &Rc<dyn UIElementExt>,
+    kind: ChromeIcon,
+    foreground: Option<Brush>,
+) -> bool {
+    let Some(element) = icon.as_any().downcast_ref::<IconSourceElement>() else {
+        return false;
+    };
+    element.set_icon_source(Some(chrome_icon_source(kind, foreground)));
+    true
 }

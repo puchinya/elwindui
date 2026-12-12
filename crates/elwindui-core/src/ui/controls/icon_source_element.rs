@@ -80,10 +80,24 @@ impl IconSourceElement {
         }
     }
 
-    /// Replaces the displayed value. Passing `None` clears the icon.
+    /// Replaces the displayed value. Passing `None` clears the icon. A replacement with the same
+    /// desired size (a repaint, such as a new glyph color) only invalidates rendering.
     fn set_icon_source(&self, icon_source: Option<IconSource>) {
+        let unavailable = Size {
+            width: f32::INFINITY,
+            height: f32::INFINITY,
+        };
+        let had_source = self.icon_source.borrow().is_some();
+        let before = self.measure_override(unavailable);
         *self.icon_source.borrow_mut() = icon_source;
-        self.invalidate_measure();
+        let same_size = had_source
+            && self.icon_source.borrow().is_some()
+            && self.measure_override(unavailable) == before;
+        if same_size {
+            self.invalidate_render();
+        } else {
+            self.invalidate_measure();
+        }
     }
 
     #[inherent]

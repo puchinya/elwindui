@@ -1,0 +1,23 @@
+error: #[class]: unknown capability `templates` (expected `template_properties`)
+ --> tests/ui/class_capability_args.rs:6:32
+  |
+6 | #[elwindui::class(capabilities(templates))]
+  |                                ^^^^^^^^^
+
+error: #[class]: duplicate capability `template_properties`
+ --> tests/ui/class_capability_args.rs:9:53
+  |
+9 | #[elwindui::class(capabilities(template_properties, template_properties))]
+  |                                                     ^^^^^^^^^^^^^^^^^^^
+
+error: #[class]: duplicate `capabilities(..)` argument
+  --> tests/ui/class_capability_args.rs:12:54
+   |
+12 | #[elwindui::class(capabilities(template_properties), capabilities(template_properties))]
+   |                                                      ^^^^^^^^^^^^
+
+error: #[class]: `capabilities(..)` must name at least one capability
+  --> tests/ui/class_capability_args.rs:15:19
+   |
+15 | #[elwindui::class(capabilities())]
+   |                   ^^^^^^^^^^^^

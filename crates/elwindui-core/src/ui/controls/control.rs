@@ -40,7 +40,7 @@ impl Drop for TemplateApplyGuard<'_> {
 /// `Control`'s own class trait (docs/design/runtime/ui_tree_design.md) — exposes the fields a
 /// DSL-level subclass composed via `base: Control` (e.g. `elwindui::ui::ContentControl`,
 /// `elwindui-core::ui`) delegates to.
-#[elwindui_macros::class(inherits = crate::ui::UIElement)]
+#[elwindui_macros::class(inherits = crate::ui::UIElement, capabilities(template_properties))]
 #[text_style]
 #[content(visual_root)]
 #[prop(padding: Option<f32>)]

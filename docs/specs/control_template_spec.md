@@ -77,7 +77,13 @@ Typed template-parent property paths are capability-gated:
   `WritableTemplateProperty<KEY>`.
 
 Generated Control-derived `#[component]` types export these capabilities from
-their effective property metadata. Raw framework/class-managed `ControlExt`
+their effective property metadata. "Control-derived" means that the target's
+class chain carries the explicit `#[class(capabilities(template_properties))]`
+declaration ([`macro_class_spec.md`](macro_class_spec.md) §3); the framework's
+`Control` declares it, so every class inheriting `Control` has it. A class
+outside such a chain receives no automatic bridge, whatever its name, and a
+class inheriting the declaration receives the bridge once. An explicit
+`template_view!` target keeps its bridge regardless. Raw framework/class-managed `ControlExt`
 types are not required by this contract to export a template-property bridge;
 the absence of that capability is a compile-time boundary, not a runtime
 reflection or string-lookup fallback. PR #187 does not add class-wide reactive

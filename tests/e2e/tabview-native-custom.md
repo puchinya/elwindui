@@ -26,6 +26,12 @@ Use `tools/windows-ui-driver/windows-ui-driver.ps1` and the tester procedure in
 recomputed from a fresh `list-windows`/`search` before every real-input action. Tooltips and flyouts
 are captured with `capture-window --capture-screen`.
 
+On AppKit, [`tabview-native-custom/run-appkit.py`](tabview-native-custom/run-appkit.py) runs CT-05
+(custom-controls-demo and notepad), NP-01 and CT-06 with real input through `macos-ui-driver`,
+judging them from the AX tree (tabs are `AXRadioButton`/`AXTabButton`, Issue #359). Its `G-AX` row
+adds the AppKit checks of #316 G: only the selected document's editor is exposed, and selecting a
+document again returns the same editor element (kept in place, not recreated).
+
 ## Rows
 
 Every row records PASS / FAIL / NOT RUN / BLOCKED with a screenshot and the named UIA/status

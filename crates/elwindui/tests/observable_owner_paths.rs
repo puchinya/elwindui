@@ -801,10 +801,13 @@ fn rebinding_rebuilds_only_the_fixed_input_receiver_and_keeps_its_siblings() {
     );
     shell.set_selected(None);
     shell.set_selected(Some(OwnerPathDocument::new()));
+    // Issue #360 (`docs/specs/dsl_spec.md` §5): a branch that is left is discarded, so selecting
+    // it again builds the sibling afresh too. This used to read (1, 3) only because a branch whose
+    // receiver became a nested region fell back to eager construction and kept the sibling.
     assert_eq!(
         (siblings(), editors()),
-        (1, 3),
-        "switching the arm away and back re-materializes only what was dropped"
+        (2, 3),
+        "switching the arm away and back builds the whole arm afresh"
     );
     drop(view);
 }

@@ -145,7 +145,7 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   drops that leaf's cache on an identity change and the region refresh rebuilds it (unmounting the
   old one); enclosing layouts and siblings keep their identity.
   - A receiver is materialized in place with its whole subtree as one **receiver unit**
-    (`lazy_branch_plan`; Issue #360 made every literal-only `if`/`match` branch such a unit): the
+    (`lazy_branch_plan`; Issue #360 made the literal elements of every `if`/`match` branch such a unit, whatever their siblings are): the
     receiver itself is the element its parent holds,
     so layout attributes, attached properties (`Grid::row`/`Grid::column`), modifiers and the
     content destination keep their meaning, and no wrapper element exists. Every element of the

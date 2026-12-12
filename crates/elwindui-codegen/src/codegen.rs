@@ -6489,6 +6489,8 @@ fn generate_view(
     // Issue #360: each view `let` element is owned by this component, not by the dynamic region
     // it is placed in, so a region's teardown detaches it instead of unmounting it
     // (`elwindui::core::ui::unmount_region_subtree`).
+    // The view keeps every `let` element (not only an `#[id]` one) so a region rebuilt after
+    // `__build_view` can place it again.
     let mut let_roots: Vec<syn::Ident> = Vec::new();
     for let_binding in &view.lets {
         let resolved = plan_element(
@@ -6497,7 +6499,7 @@ fn generate_view(
             from,
             table,
             &mut plan,
-            let_binding.id.is_some(),
+            true,
             &lets_map,
         );
         if let_binding.id.is_some() {
@@ -10996,6 +10998,7 @@ pub(crate) fn lower_template_body(
     let mut lets_map: HashMap<String, (syn::Ident, String)> = HashMap::new();
     let mut prelude = TokenStream::new();
     let mut statements = TokenStream::new();
+    let mut let_aliases: Vec<syn::Ident> = Vec::new();
 
     // Keep `let` construction in source order.  The aliases are lexical values used by later
     // `ChildEntry::Ref` nodes, while the planned nodes themselves remain in the shared flat plan
@@ -11021,7 +11024,28 @@ pub(crate) fn lower_template_body(
         prelude.extend(quote! {
             let #alias = #root_binding.clone();
         });
+        let_aliases.push(alias.clone());
         lets_map.insert(binding.name.clone(), (alias, resolved.1));
+    }
+    // Issue #360: a template `let` element belongs to the template, not to the branch it is placed
+    // in — a region teardown only detaches it, and it is unmounted with the templated control
+    // (the template's lifetime, whichever presentation root is current).
+    if !let_aliases.is_empty() {
+        prelude.extend(quote! {
+            if let Some(__elwindui_owner) =
+                elwindui::core::ui::UIElementExt::as_ui_element(&*#parent_ident)
+                    .visual_collection
+                    .owner_rc()
+            {
+                #(
+                    elwindui::core::ui::set_view_let_owner(
+                        &__elwindui_owner,
+                        &(std::rc::Rc::clone(&#let_aliases)
+                            as std::rc::Rc<dyn elwindui::core::ui::UIElementExt>),
+                    );
+                )*
+            }
+        });
     }
 
     let root_start = plan.len();
@@ -11715,12 +11739,14 @@ enum DynamicPlan {
     },
 }
 
-/// Eligibility + planning for one `if`/`match` branch's lazy materialization: the branch is built
+/// Plans one `if`/`match` branch for lazy materialization: the branch's inline elements are built
 /// only when it becomes the selected one, and (Issue #360, `docs/specs/dsl_spec.md` §5) built
-/// afresh each time it is selected again — `emit_drop_lazy_caches` discards a branch's cache once
-/// it is left. A branch qualifies when every one of its top-level entries is a literal element
-/// (with any subtree); a nested `if`/`match`/`for` region or a `ChildEntry::Ref` at the top level
-/// falls back to eager construction.
+/// afresh each time it is selected again — `emit_drop_branch_caches` discards a branch's caches
+/// once it is left. Every top-level literal element (with any subtree) is planned into the
+/// branch's own lazy unit, whatever its siblings are; a `ChildEntry::Ref` stays the view-owned
+/// `let` element, and a nested `if`/`match`/`for` region is planned into the shared `out` as a
+/// marker (owning no element itself; its own branches are planned lazily the same way, and a
+/// `for` keeps its own item-identity rules). The returned bindings keep the authored order.
 ///
 /// The whole branch is a lazily materialized unit (Issue #138's "receiver unit"): every node of
 /// the unit is cache-backed; nested regions' markers stay in the unit with slots of their own
@@ -11729,14 +11755,10 @@ enum DynamicPlan {
 /// region (`desugar_receiver_refs`) so it moves to the rebuilt unit. Inside an `EnvironmentScope`
 /// the unit's leaves mount against the scope's retained context (`emit_lazy_leaf_value`).
 ///
-/// `unique_prefix` disambiguates this branch's own leaf bindings from every other branch's: each
-/// call plans into its own fresh, branch-local `Vec` (starting its own binding-name counter back
-/// at 0 — unlike the shared `plan` every *other* planning path threads through), so a `then`
-/// branch's first leaf and an `else` branch's first leaf would otherwise both be named
-/// `__rectangle_0` — a real collision once both become distinct struct fields (`lazy_branch_
-/// cache_ident` derives each field's name from its own leaf's binding). The caller passes
-/// something derived from the enclosing marker's own about-to-be-assigned `plan` position (already
-/// unique per `if`/`match` region) plus which branch this is.
+/// The unit's leaves are planned into a fresh, branch-local `Vec` (starting its own binding-name
+/// counter back at 0), so a `then` branch's first leaf and an `else` branch's first leaf are both
+/// named `__rectangle_0` here; the caller renames the unit with `prefix_lazy_branch` before the
+/// names become distinct cache fields (`lazy_branch_cache_ident`).
 #[allow(clippy::too_many_arguments)]
 fn lazy_branch_plan(
     branch: &[ChildEntry],
@@ -11745,36 +11767,62 @@ fn lazy_branch_plan(
     from: &Module,
     table: &SymbolTable,
     lets: &HashMap<String, (syn::Ident, String)>,
-    unique_prefix: &str,
     environment_scope: Option<&syn::Ident>,
-) -> Option<(Vec<(syn::Ident, String)>, Vec<PlannedNode>)> {
+    out: &mut Vec<PlannedNode>,
+) -> (Vec<(syn::Ident, String)>, Option<Vec<PlannedNode>>) {
     // Ordinary generated views store lazy branch caches as component fields; template factories
     // store the same caches as lexical `Rc<RefCell<Option<Rc<_>>>>` bindings.  The branch planner
     // is therefore shared by both storage adapters instead of making template bodies eager.
-    if branch.is_empty()
-        || !branch
-            .iter()
-            .all(|entry| matches!(entry, ChildEntry::Literal(_)))
-    {
-        return None;
-    }
-    let branch = desugar_receiver_refs(branch, from, table);
     let mut leaves = Vec::new();
     let mut roots = Vec::new();
-    for entry in &branch {
-        roots.push(plan_child_entry(
-            entry,
-            parent_type_path,
-            ctx,
-            from,
-            table,
-            &mut leaves,
-            lets,
-            environment_scope,
-        ));
+    for entry in branch {
+        let root = match entry {
+            ChildEntry::Literal(_) => {
+                let desugared = desugar_receiver_refs(std::slice::from_ref(entry), from, table);
+                plan_child_entry(
+                    &desugared[0],
+                    parent_type_path,
+                    ctx,
+                    from,
+                    table,
+                    &mut leaves,
+                    lets,
+                    environment_scope,
+                )
+            }
+            _ => plan_child_entry(
+                entry,
+                parent_type_path,
+                ctx,
+                from,
+                table,
+                out,
+                lets,
+                environment_scope,
+            ),
+        };
+        roots.push(root);
     }
-    // Every node defined in the unit — including those of its nested regions' own branch plans —
-    // is renamed under this region's unique prefix; `let` references stay untouched.
+    if leaves.is_empty() {
+        return (roots, None);
+    }
+    (roots, Some(leaves))
+}
+
+/// Renames a branch's lazy unit (`lazy_branch_plan`'s result) under `unique_prefix`: every node
+/// defined in the unit — including those of its nested regions' own branch plans — gets the
+/// prefix; `let` references and markers planned into the shared plan stay untouched.
+///
+/// The caller derives the prefix from its marker's final position in the shared plan, which no
+/// other marker shares: a nested region planned into the shared plan while this branch was
+/// planned takes an earlier position, so its own branches never collide with this one's.
+fn prefix_lazy_branch(
+    (roots, leaves): (Vec<(syn::Ident, String)>, Option<Vec<PlannedNode>>),
+    unique_prefix: &str,
+) -> (Vec<(syn::Ident, String)>, Option<Vec<PlannedNode>>) {
+    let Some(mut leaves) = leaves else {
+        return (roots, None);
+    };
     let mut defined = HashSet::new();
     unit_defined_bindings(&leaves, &mut defined);
     rename_unit_nodes(&mut leaves, &defined, unique_prefix);
@@ -11782,7 +11830,7 @@ fn lazy_branch_plan(
         .into_iter()
         .map(|(binding, ty)| (rename_unit_binding(&binding, &defined, unique_prefix), ty))
         .collect();
-    Some((bindings, leaves))
+    (bindings, Some(leaves))
 }
 
 /// Issue #138: the condition of the one-child region a `let` reference inside a receiver unit is
@@ -12347,6 +12395,65 @@ fn emit_drop_lazy_caches(lazy: Option<&[PlannedNode]>, ctx: &ViewCtx) -> TokenSt
             }
         })
         .collect()
+}
+
+/// Issue #360: drops every cache a branch that is left owns — its own lazy unit and, recursively,
+/// every branch of each nested `if`/`match` region placed directly in it (those regions live in the
+/// shared plan as markers, so the branch's own unit does not reach them). Without the recursion a
+/// nested region whose selector did not change would hand back its old element when the enclosing
+/// branch is selected again.
+fn emit_drop_branch_caches(
+    plan: &[PlannedNode],
+    bindings: &[(syn::Ident, String)],
+    lazy: Option<&[PlannedNode]>,
+    ctx: &ViewCtx,
+) -> TokenStream {
+    let mut out = emit_drop_lazy_caches(lazy, ctx);
+    for (binding, ty) in bindings {
+        if ty != DYNAMIC_CHILD_SLOT_MARKER {
+            continue;
+        }
+        if let Some(node) = plan.iter().find(|n| &n.binding == binding) {
+            out.extend(emit_drop_dynamic_node_caches(plan, node, ctx));
+        }
+    }
+    out
+}
+
+/// Every cache owned by a dynamic region's branches, nested regions included.
+fn emit_drop_dynamic_node_caches(
+    plan: &[PlannedNode],
+    node: &PlannedNode,
+    ctx: &ViewCtx,
+) -> TokenStream {
+    let Some(dynamic) = &node.dynamic else {
+        return TokenStream::new();
+    };
+    match dynamic {
+        DynamicPlan::If {
+            then_bindings,
+            else_bindings,
+            then_lazy,
+            else_lazy,
+            ..
+        } => {
+            let mut out = emit_drop_branch_caches(plan, then_bindings, then_lazy.as_deref(), ctx);
+            out.extend(emit_drop_branch_caches(
+                plan,
+                else_bindings,
+                else_lazy.as_deref(),
+                ctx,
+            ));
+            out
+        }
+        DynamicPlan::Match { arms, .. } => arms
+            .iter()
+            .map(|(_, children, lazy)| {
+                emit_drop_branch_caches(plan, children, lazy.as_deref(), ctx)
+            })
+            .collect(),
+        DynamicPlan::For { .. } => TokenStream::new(),
+    }
 }
 
 /// The "construct once, then reuse" value expression for one lazily-materialized `if`/`match`
@@ -14228,7 +14335,21 @@ fn dynamic_content_value(
                 table,
                 mode,
             );
-            quote! { if #condition { #then_value } else { #else_value } }
+            // Issue #360: the branch not selected — nested regions included — is built afresh when
+            // it is selected again.
+            let drop_else = emit_drop_branch_caches(plan, else_bindings, else_lazy.as_deref(), ctx);
+            let drop_then = emit_drop_branch_caches(plan, then_bindings, then_lazy.as_deref(), ctx);
+            quote! {
+                if #condition {
+                    let __elwindui_branch_value = #then_value;
+                    #drop_else
+                    __elwindui_branch_value
+                } else {
+                    let __elwindui_branch_value = #else_value;
+                    #drop_then
+                    __elwindui_branch_value
+                }
+            }
         }
         DynamicPlan::Match { value, arms } => {
             let value = emit_expr(value, ctx, mode);
@@ -14253,7 +14374,20 @@ fn dynamic_content_value(
                         )
                     },
                 );
-                quote! { #[allow(unused_variables)] #pattern => #arm_value }
+                let drop_other_arms: TokenStream = arms
+                    .iter()
+                    .filter(|(other_pattern, _, _)| !std::ptr::eq(other_pattern, pattern))
+                    .map(|(_, other_children, other_lazy)| {
+                        emit_drop_branch_caches(plan, other_children, other_lazy.as_deref(), ctx)
+                    })
+                    .collect();
+                quote! {
+                    #[allow(unused_variables)] #pattern => {
+                        let __elwindui_branch_value = #arm_value;
+                        #drop_other_arms
+                        __elwindui_branch_value
+                    }
+                }
             });
             quote! { match #value { #(#arm_stmts)* } }
         }
@@ -14827,9 +14961,10 @@ fn emit_scalar_dynamic_node_refresh(
                 table,
                 template_presentation,
             );
-            // Issue #360: the branch that is not shown is built afresh when it is selected again.
-            let drop_else = emit_drop_lazy_caches(else_lazy.as_deref(), ctx);
-            let drop_then = emit_drop_lazy_caches(then_lazy.as_deref(), ctx);
+            // Issue #360: the branch that is not shown — nested regions included — is built afresh
+            // when it is selected again.
+            let drop_else = emit_drop_branch_caches(plan, else_bindings, else_lazy.as_deref(), ctx);
+            let drop_then = emit_drop_branch_caches(plan, then_bindings, then_lazy.as_deref(), ctx);
             quote! {
                 if #condition { #then_value #drop_else } else { #else_value #drop_then }
             }
@@ -14864,7 +14999,9 @@ fn emit_scalar_dynamic_node_refresh(
                 let drop_other_arms: TokenStream = arms
                     .iter()
                     .filter(|(other_pattern, _, _)| !std::ptr::eq(other_pattern, pattern))
-                    .map(|(_, _, other_lazy)| emit_drop_lazy_caches(other_lazy.as_deref(), ctx))
+                    .map(|(_, other_children, other_lazy)| {
+                        emit_drop_branch_caches(plan, other_children, other_lazy.as_deref(), ctx)
+                    })
                     .collect();
                 quote! { #[allow(unused_variables)] #pattern => { #arm_value #drop_other_arms } }
             });
@@ -15022,73 +15159,33 @@ fn plan_dynamic_entry(
             then_branch,
             else_branch,
         } => {
-            // Fixed before either branch is planned: lazy planning never grows `out` (a lazy
-            // branch's own leaves live in its own local plan instead), so this stays a stable,
-            // collision-free seed for both branches' `lazy_branch_plan` calls regardless of which
-            // one (if either) ends up falling back to eager and pushing into `out` itself.
-            let marker_index = out.len();
-            let then_lazy_prefix = format!("__lazyif{marker_index}_then");
-            let (then_bindings, then_lazy) = match lazy_branch_plan(
+            let then_plan = lazy_branch_plan(
                 then_branch,
                 parent_type_path,
                 ctx,
                 from,
                 table,
                 lets,
-                &then_lazy_prefix,
                 environment_scope,
-            ) {
-                Some((bindings, leaves)) => (bindings, Some(leaves)),
-                None => (
-                    then_branch
-                        .iter()
-                        .map(|e| {
-                            plan_child_entry(
-                                e,
-                                parent_type_path,
-                                ctx,
-                                from,
-                                table,
-                                out,
-                                lets,
-                                environment_scope,
-                            )
-                        })
-                        .collect(),
-                    None,
-                ),
-            };
-            let else_lazy_prefix = format!("__lazyif{marker_index}_else");
-            let (else_bindings, else_lazy) = match lazy_branch_plan(
+                out,
+            );
+            let else_plan = lazy_branch_plan(
                 else_branch,
                 parent_type_path,
                 ctx,
                 from,
                 table,
                 lets,
-                &else_lazy_prefix,
                 environment_scope,
-            ) {
-                Some((bindings, leaves)) => (bindings, Some(leaves)),
-                None => (
-                    else_branch
-                        .iter()
-                        .map(|e| {
-                            plan_child_entry(
-                                e,
-                                parent_type_path,
-                                ctx,
-                                from,
-                                table,
-                                out,
-                                lets,
-                                environment_scope,
-                            )
-                        })
-                        .collect(),
-                    None,
-                ),
-            };
+                out,
+            );
+            // This marker's own position in `out`, unique among all markers (see
+            // `prefix_lazy_branch`).
+            let marker_index = out.len();
+            let (then_bindings, then_lazy) =
+                prefix_lazy_branch(then_plan, &format!("__lazyif{marker_index}_then"));
+            let (else_bindings, else_lazy) =
+                prefix_lazy_branch(else_plan, &format!("__lazyif{marker_index}_else"));
             let binding = format_ident!("__node_{}", out.len());
             out.push(PlannedNode {
                 binding: binding.clone(),
@@ -15113,49 +15210,38 @@ fn plan_dynamic_entry(
             (binding, DYNAMIC_CHILD_SLOT_MARKER.to_string())
         }
         ChildEntry::Match { value, arms } => {
-            // See the `If` arm's matching comment: fixed before any arm is planned, stable across
-            // however many of them do or don't end up lazy.
-            let marker_index = out.len();
-            let arms = arms
+            let planned_arms: Vec<_> = arms
                 .iter()
-                .enumerate()
-                .map(|(arm_index, arm)| {
+                .map(|arm| {
                     let pattern =
                         syn::parse::Parser::parse_str(syn::Pat::parse_single, &arm.pattern)
                             .unwrap_or_else(|error| {
                                 panic!("invalid match pattern `{}`: {error}", arm.pattern)
                             });
-                    let lazy_prefix = format!("__lazymatch{marker_index}_arm{arm_index}");
-                    let (children, lazy) = match lazy_branch_plan(
+                    let plan = lazy_branch_plan(
                         &arm.body,
                         parent_type_path,
                         ctx,
                         from,
                         table,
                         lets,
-                        &lazy_prefix,
                         environment_scope,
-                    ) {
-                        Some((bindings, leaves)) => (bindings, Some(leaves)),
-                        None => (
-                            arm.body
-                                .iter()
-                                .map(|e| {
-                                    plan_child_entry(
-                                        e,
-                                        parent_type_path,
-                                        ctx,
-                                        from,
-                                        table,
-                                        out,
-                                        lets,
-                                        environment_scope,
-                                    )
-                                })
-                                .collect(),
-                            None,
-                        ),
-                    };
+                        out,
+                    );
+                    (pattern, plan)
+                })
+                .collect();
+            // This marker's own position in `out`, unique among all markers (see
+            // `prefix_lazy_branch`).
+            let marker_index = out.len();
+            let arms = planned_arms
+                .into_iter()
+                .enumerate()
+                .map(|(arm_index, (pattern, plan))| {
+                    let (children, lazy) = prefix_lazy_branch(
+                        plan,
+                        &format!("__lazymatch{marker_index}_arm{arm_index}"),
+                    );
                     (pattern, children, lazy)
                 })
                 .collect();

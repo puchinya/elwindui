@@ -469,3 +469,342 @@ fn a_branch_inside_a_control_template_is_rebuilt_on_reentry() {
     );
     assert_eq!(texts(&as_element(&view)), ["templated"]);
 }
+
+// ---------------------------------------------------------------------------
+// Review of PR #374: inline elements are branch-owned whatever their siblings are, a nested
+// scalar region inside a left branch is rebuilt, and a ControlTemplate's `let` element belongs to
+// the template.
+// ---------------------------------------------------------------------------
+
+/// The element whose own visual children show `label` (e.g. the `FreshLeaf` holding "fresh").
+fn holder(element: &Rc<dyn UIElementExt>, label: &str) -> Option<Rc<dyn UIElementExt>> {
+    for child in element.visual_children() {
+        let shows_label = child
+            .accessibility_semantics()
+            .and_then(|semantics| semantics.label)
+            .is_some_and(|text| text == label);
+        if shows_label {
+            return Some(Rc::clone(element));
+        }
+        if let Some(found) = holder(&child, label) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn fresh_mounts() -> u32 {
+    FRESH_MOUNTS.with(Cell::get)
+}
+
+fn nested_mounts() -> u32 {
+    NESTED_MOUNTS.with(Cell::get)
+}
+
+/// Branches whose inline elements sit next to a `let` reference and a nested region (no wrapping
+/// element), for both `if` and `match`.
+#[elwindui::component(inherits VerticalLayout)]
+struct MixedBranchView {
+    #[prop(default = false)]
+    show: bool,
+    #[prop(default = 0)]
+    pick: u8,
+    #[prop(default = true)]
+    inner: bool,
+
+    body: view! {
+        #[id("mixcard")]
+        let mixcard = ReentryCard { };
+
+        if show {
+            mixcard
+            FreshLeaf { }
+            if inner {
+                NestedLeaf { }
+            }
+        }
+        match pick {
+            1 => {
+                FreshLeaf { }
+                if inner {
+                    NestedLeaf { }
+                }
+            }
+            _ => {
+                TextBlock { text: "other" }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl MixedBranchView {}
+
+#[test]
+fn inline_elements_next_to_a_let_reference_and_a_nested_region_are_rebuilt() {
+    reset();
+    let view = elwindui::new!(MixedBranchView());
+    let root = as_element(&view);
+    let card = as_element(&view.mixcard());
+    assert_eq!(fresh_mounts(), 0, "an unselected branch builds nothing");
+    assert_eq!(nested_mounts(), 0);
+    assert!(card.visual_parent().is_none());
+
+    view.set_show(true);
+    assert_eq!((fresh_mounts(), nested_mounts()), (1, 1));
+    let first_fresh = holder(&root, "fresh").expect("FreshLeaf is shown");
+    let first_nested = holder(&root, "nested").expect("NestedLeaf is shown");
+    assert!(same(&card.visual_parent().expect("placed"), &root));
+    assert_eq!(texts(&root), ["card", "fresh", "nested", "other"]);
+
+    view.set_show(false);
+    assert!(card.visual_parent().is_none());
+    assert_eq!(CARD_UNMOUNTS.with(Cell::get), 0);
+    assert_eq!(texts(&root), ["other"]);
+
+    view.set_show(true);
+    assert_eq!(
+        (fresh_mounts(), nested_mounts()),
+        (2, 2),
+        "the inline element and the nested region are built afresh"
+    );
+    let fresh = holder(&root, "fresh").expect("FreshLeaf is shown again");
+    let nested = holder(&root, "nested").expect("NestedLeaf is shown again");
+    assert!(
+        !same(&fresh, &first_fresh),
+        "a retired inline element is not reused"
+    );
+    assert!(
+        !same(&nested, &first_nested),
+        "a retired nested element is not reused"
+    );
+    assert!(
+        same(&card, &as_element(&view.mixcard())) && card.visual_parent().is_some(),
+        "the `let` element is the same instance, placed again"
+    );
+    assert_eq!(texts(&root), ["card", "fresh", "nested", "other"]);
+
+    view.unmount();
+    assert_eq!(CARD_UNMOUNTS.with(Cell::get), 1);
+}
+
+#[test]
+fn match_arm_inline_elements_next_to_a_nested_region_are_rebuilt() {
+    reset();
+    let view = elwindui::new!(MixedBranchView());
+    let root = as_element(&view);
+    assert_eq!(texts(&root), ["other"]);
+    assert_eq!((fresh_mounts(), nested_mounts()), (0, 0));
+
+    view.set_pick(1);
+    assert_eq!((fresh_mounts(), nested_mounts()), (1, 1));
+    let first_fresh = holder(&root, "fresh").expect("FreshLeaf is shown");
+    let first_nested = holder(&root, "nested").expect("NestedLeaf is shown");
+
+    view.set_pick(0);
+    assert_eq!(texts(&root), ["other"]);
+    view.set_pick(1);
+    assert_eq!((fresh_mounts(), nested_mounts()), (2, 2));
+    assert!(!same(&holder(&root, "fresh").expect("shown"), &first_fresh));
+    assert!(!same(
+        &holder(&root, "nested").expect("shown"),
+        &first_nested
+    ));
+    assert_eq!(texts(&root), ["fresh", "nested"]);
+}
+
+/// A nested region in a single-content slot, its inner selector unchanged while the outer one
+/// leaves and re-enters.
+#[elwindui::component(inherits VerticalLayout)]
+struct NestedScalarView {
+    #[prop(default = true)]
+    outer: bool,
+    #[prop(default = 1)]
+    pick: u8,
+    #[prop(default = true)]
+    inner: bool,
+
+    body: view! {
+        ContentControl {
+            if outer {
+                if inner {
+                    FreshLeaf { }
+                } else {
+                    TextBlock { text: "inner off" }
+                }
+            } else {
+                TextBlock { text: "off" }
+            }
+        }
+        ContentControl {
+            match pick {
+                1 => {
+                    if inner {
+                        NestedLeaf { }
+                    } else {
+                        TextBlock { text: "inner off" }
+                    }
+                }
+                _ => {
+                    TextBlock { text: "other" }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl NestedScalarView {}
+
+#[test]
+fn a_nested_scalar_region_is_rebuilt_when_its_outer_branch_is_reentered() {
+    reset();
+    let view = elwindui::new!(NestedScalarView());
+    let root = as_element(&view);
+    assert_eq!(texts(&root), ["fresh", "nested"]);
+    let first_fresh = holder(&root, "fresh").expect("FreshLeaf is shown");
+    let first_nested = holder(&root, "nested").expect("NestedLeaf is shown");
+    assert_eq!((fresh_mounts(), nested_mounts()), (1, 1));
+
+    view.set_outer(false);
+    view.set_pick(0);
+    assert_eq!(texts(&root), ["off", "other"]);
+
+    view.set_outer(true);
+    view.set_pick(1);
+    assert_eq!(texts(&root), ["fresh", "nested"]);
+    assert_eq!(
+        (fresh_mounts(), nested_mounts()),
+        (2, 2),
+        "the inner branch is built afresh although its own selector did not change"
+    );
+    assert!(!same(&holder(&root, "fresh").expect("shown"), &first_fresh));
+    assert!(!same(
+        &holder(&root, "nested").expect("shown"),
+        &first_nested
+    ));
+}
+
+/// A ControlTemplate `let` element placed in a branch of the template.
+#[elwindui::component(inherits ContentControl)]
+struct TemplateLetView {
+    #[prop(default = true)]
+    show: bool,
+    #[prop(default = String::from("label"))]
+    label: String,
+
+    template: template_view!(|templated_parent: Self| {
+        let card = ReentryCard { };
+        let caption = TextBlock { text: templated_parent.label };
+        VerticalLayout {
+            if show {
+                card
+                VerticalLayout { caption }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplateLetView {}
+
+#[test]
+fn a_control_template_let_element_belongs_to_the_template() {
+    reset();
+    let view = TemplateLetView::new();
+    assert!(view.apply_template());
+    let root = as_element(&view);
+    assert_eq!(texts(&root), ["card", "label"]);
+    let card = holder(&root, "card").expect("the template's card is shown");
+    let caption_host = holder(&root, "label").expect("the caption is shown");
+    let caption = Rc::clone(&caption_host.visual_children()[0]);
+    let card_host = card.visual_parent().expect("placed in the branch");
+
+    view.set_show(false);
+    assert!(texts(&root).is_empty());
+    assert!(card.visual_parent().is_none() && card.parent().is_none());
+    assert!(caption.visual_parent().is_none() && caption.parent().is_none());
+    assert_eq!(
+        CARD_UNMOUNTS.with(Cell::get),
+        0,
+        "leaving the branch does not unmount the template's `let` element"
+    );
+
+    view.set_label("relabeled".to_string());
+    view.set_show(true);
+    assert_eq!(
+        texts(&root),
+        ["card", "relabeled"],
+        "the retained `let` element keeps following the templated parent"
+    );
+    let card_again = holder(&root, "card").expect("shown again");
+    assert!(
+        same(&card_again, &card),
+        "the same `let` instance is placed again"
+    );
+    assert!(same(
+        &holder(&root, "relabeled").expect("shown").visual_children()[0],
+        &caption
+    ));
+    assert!(same(
+        &card.visual_parent().expect("placed again"),
+        &card_host
+    ));
+    assert_eq!(CARD_UNMOUNTS.with(Cell::get), 0);
+
+    view.set_show(false);
+    view.unmount();
+    assert_eq!(
+        CARD_UNMOUNTS.with(Cell::get),
+        1,
+        "the template's `let` element is unmounted once with the templated control"
+    );
+}
+
+/// A `let` element that is a single-content slot's whole branch.
+#[elwindui::component(inherits VerticalLayout)]
+struct ScalarLetView {
+    #[prop(default = true)]
+    show: bool,
+
+    body: view! {
+        let slotcard = ReentryCard { };
+        ContentControl {
+            if show {
+                slotcard
+            } else {
+                TextBlock { text: "off" }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ScalarLetView {}
+
+#[test]
+fn a_let_element_in_a_single_content_slot_is_detached_and_placed_again() {
+    reset();
+    let view = elwindui::new!(ScalarLetView());
+    let root = as_element(&view);
+    let card = holder(&root, "card").expect("the card fills the slot");
+    let slot = card.visual_parent().expect("placed in the slot");
+
+    view.set_show(false);
+    assert_eq!(texts(&root), ["off"]);
+    assert!(card.visual_parent().is_none() && card.parent().is_none());
+    assert_eq!(
+        CARD_UNMOUNTS.with(Cell::get),
+        0,
+        "replacing the content only detaches it"
+    );
+
+    view.set_show(true);
+    assert_eq!(texts(&root), ["card"]);
+    assert!(same(&holder(&root, "card").expect("shown"), &card));
+    assert!(same(&card.visual_parent().expect("placed again"), &slot));
+
+    view.set_show(false);
+    view.unmount();
+    assert_eq!(CARD_UNMOUNTS.with(Cell::get), 1);
+}

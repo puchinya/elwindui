@@ -145,7 +145,8 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   drops that leaf's cache on an identity change and the region refresh rebuilds it (unmounting the
   old one); enclosing layouts and siblings keep their identity.
   - A receiver is materialized in place with its whole subtree as one **receiver unit**
-    (`lazy_branch_plan` with `lazy_in_scope`): the receiver itself is the element its parent holds,
+    (`lazy_branch_plan`; Issue #360 made every literal-only `if`/`match` branch such a unit): the
+    receiver itself is the element its parent holds,
     so layout attributes, attached properties (`Grid::row`/`Grid::column`), modifiers and the
     content destination keep their meaning, and no wrapper element exists. Every element of the
     unit has its own lazy cache, so it is re-synchronized like any lazy leaf; on rebuild every cache
@@ -166,8 +167,8 @@ The parser desugars `if let Some(name) = subject { A } else { B }` into
   - Only genuine fixed inputs (`#[bindable]`/`#[param]` of a type known here) make an element a
     receiver; an ordinary mutable `#[prop]` fed by a binding is updated in place. For a type not
     known here, passing the bound value itself counts.
-  - Inside an `EnvironmentScope` the receiver region stays lazy (`lazy_branch_plan`'s
-    `lazy_in_scope`); the leaf restores the scope's retained `EnvironmentContext` before mounting.
+  - Inside an `EnvironmentScope` the region stays lazy like any other; the leaf restores the
+    scope's retained `EnvironmentContext` before mounting.
   - Under a single-content parent the region's other arm holds a UI-less placeholder.
   - A component-default ControlTemplate's body is isolated by `lower_template_body` only.
 - `OwnerSlot::rebind` commits the new binding before releasing the old subscription and owner; a

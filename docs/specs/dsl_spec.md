@@ -946,6 +946,8 @@ impl ItemList {}
 
 実際にUI要素として構築されるのは、選択された1つの分岐だけである——選択されなかった分岐は構築されない。条件/`match`対象の値が変わって選択される分岐が切り替わると、それまで構築されていた要素は破棄され、新しく選択された分岐が構築される(分岐間で要素が使い回されることはない)。
 
+ただし、分岐の中に子要素として置いた`let`要素(§3)は分岐ではなくviewが持つ要素なので、分岐が切り替わっても破棄されない。その分岐から外れるだけで(状態・購読はそのまま保たれる)、その分岐が再び選ばれると同じインスタンスが分岐内の元の位置に付き直す。`let`要素がunmountされるのは、それを持つcomponentがunmountされるときである。
+
 ### `if let` / `match`の束縛(Issue #138)
 
 SwiftUIの`if let`/`switch`と同じく(構文はRust標準の`if let Some(..) =`)、Optionalやvariant payloadのObservableを分岐内で非Optionalのownerとして扱える:
@@ -1010,7 +1012,7 @@ body: view! {
 - `EnvironmentScope`自身はUI要素・Render nodeを生成しない——親のEnvironmentをderiveし、指定したKeyだけを上書きした派生Environmentをchildrenの`mount`に渡すだけである(構築時ではない——`docs/design/runtime/component_lifecycle_design.md`参照)
 - 上書きされなかったKeyは親のEnvironment値をそのまま参照する(`docs/specs/theme_environment_spec.md`の継承規則を参照)
 - `EnvironmentScope`は入れ子にできる——内側の`EnvironmentScope`は自身を囲む(外側の)`EnvironmentScope`の派生Environmentからさらにderiveする(コンポーネント自身の`__mount_environment`から直接deriveするわけではない)
-- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`if`/`match`分岐が(分岐内が子要素を持たない単一の裸要素のみで構成されるなど)本来ならlazy-once化(初回到達時まで構築を遅延)の対象になる形であっても、`EnvironmentScope`の内側にある場合は常に即時(eager)構築される(例外: `if let`/`match`の束縛を固定入力として受け取る要素の作り直し用の領域は、scopeが保持するEnvironmentContextでmountされるlazy要素になる、§5「`if let` / `match`の束縛」)——lazy化された枝は`__build_view()`とは別の生成メソッド(`__refresh_dynamic_regions`)から後で構築されるため、scopeが導出した`EnvironmentContext`を保持するローカル変数を参照できないための制約であり、mount先のEnvironmentが誤る(scopeが適用されない)ことはない
+- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`EnvironmentScope`の内側の`if`/`match`分岐も、ほかの分岐と同じく選ばれたときに構築され(§5「`if`/`match`:条件分岐」)、scopeが保持するEnvironmentContextでmountされる。
 - `EnvironmentScope`の直下に`for`を直接書いた場合もscope付きmountの対象になる。初回構築時の各itemと、collectionの後続refreshで追加される各itemは、scopeがderiveした同じEnvironmentContextにmountされる。rendererはscopeの保持済みcontextを後から取得するため、scope overrideの値が変化した後に追加されたitemも現在の値を観測する
 
 ---

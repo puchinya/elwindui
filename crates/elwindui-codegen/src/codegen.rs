@@ -12915,7 +12915,13 @@ fn plan_element_in_scope(
     // component may subscribe to the derived Environment (including semantic brush roles), so
     // dropping the only concrete `Rc` after `__build_view()` would also drop those subscriptions
     // and make later scope-override updates disappear.
-    let stored = is_root || environment_scope.is_some() || !attributes.is_empty();
+    // A host of a dynamic region is read again by every region refresh (Issue #360: e.g. a
+    // `ContentControl { if .. }` nested below the view root), so it is retained too.
+    let hosts_dynamic_region = child_bindings
+        .iter()
+        .any(|(_, ty)| ty == DYNAMIC_CHILD_SLOT_MARKER);
+    let stored =
+        is_root || environment_scope.is_some() || !attributes.is_empty() || hosts_dynamic_region;
 
     out.push(PlannedNode {
         binding: binding.clone(),

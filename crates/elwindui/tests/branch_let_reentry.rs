@@ -808,3 +808,40 @@ fn a_let_element_in_a_single_content_slot_is_detached_and_placed_again() {
     view.unmount();
     assert_eq!(CARD_UNMOUNTS.with(Cell::get), 1);
 }
+
+/// A single-content slot hosting a region below the view root, with no attribute of its own.
+#[elwindui::component(inherits VerticalLayout)]
+struct DeepSlotView {
+    #[prop(default = true)]
+    outer: bool,
+
+    body: view! {
+        VerticalLayout {
+            spacing: 2.0
+            ContentControl {
+                if outer {
+                    FreshLeaf { }
+                } else {
+                    TextBlock { text: "off" }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl DeepSlotView {}
+
+#[test]
+fn a_slot_below_the_view_root_is_refreshed_and_rebuilt() {
+    reset();
+    let view = elwindui::new!(DeepSlotView());
+    let root = as_element(&view);
+    let first = holder(&root, "fresh").expect("shown");
+    view.set_outer(false);
+    assert_eq!(texts(&root), ["off"]);
+    view.set_outer(true);
+    assert_eq!(texts(&root), ["fresh"]);
+    assert_eq!(fresh_mounts(), 2);
+    assert!(!same(&holder(&root, "fresh").expect("shown again"), &first));
+}

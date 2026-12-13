@@ -70,6 +70,48 @@ pub struct ThirdCrateOrdinary {
 #[elwindui::component]
 impl ThirdCrateOrdinary {}
 
+/// Issue #310 addendum D2: a default template whose event closure writes through the parent alias.
+#[elwindui::component(inherits Control)]
+pub struct TappingBase {
+    #[prop(default = String::from("initial"))]
+    label: String,
+    template: template_view!(|templated_parent: Self| {
+        TextBlock {
+            text: templated_parent.label,
+            on_tapped: |_event| {
+                templated_parent.set_label("tapped".to_string());
+            },
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TappingBase {}
+
+/// Authors no template: inherits `TappingBase`'s default template, instantiated for itself.
+#[elwindui::component(inherits crate::TappingBase)]
+pub struct TappingDerived {
+    #[prop(default = 0)]
+    extra: i32,
+}
+
+#[elwindui::component]
+impl TappingDerived {}
+
+/// The single visual child of an applied template, as a `TextBlock`'s current text.
+fn template_text(control: &dyn elwindui::core::ui::UIElementExt) -> String {
+    let children = control.visual_children();
+    assert_eq!(children.len(), 1, "the template has one root");
+    let text = children[0]
+        .as_any()
+        .downcast_ref::<elwindui::ui::TextBlock>()
+        .expect("the template root is a TextBlock")
+        .text
+        .borrow()
+        .clone();
+    text
+}
+
 #[test]
 fn the_capability_query_crosses_crate_boundaries() {
     assert!(has_template_capability!(
@@ -188,4 +230,116 @@ fn a_delegated_bridge_reads_writes_and_notifies_through_the_declaring_ancestor()
     );
     assert!(<OrdinaryCardGrandChild as TemplateProperty<MARKED>>::__template_get(&*grand_child));
     assert_eq!(note_notified.get(), 1);
+}
+
+/// Issue #310 addendum D1/D2: a view-less component below a typed-template parent is a Control and
+/// renders the nearest ancestor's default template against its own instance.
+#[test]
+fn a_view_less_derived_control_renders_its_ancestor_default_template() {
+    use elwindui::core::ui::UIElementExt as _;
+    let leaf = elwindui_template_capability_fixture::CapabilityControlLeaf::new();
+    <elwindui_template_capability_fixture::CapabilityControlLeaf as WritableTemplateProperty<
+        { template_property_key("title") },
+    >>::__template_set(&leaf, "leaf".to_string());
+    assert!(
+        leaf.apply_template(),
+        "the inherited default template applies"
+    );
+    assert_eq!(template_text(&*leaf), "leaf");
+    <elwindui_template_capability_fixture::CapabilityControlLeaf as WritableTemplateProperty<
+        { template_property_key("title") },
+    >>::__template_set(&leaf, "again".to_string());
+    assert_eq!(
+        template_text(&*leaf),
+        "again",
+        "the inherited template resyncs"
+    );
+    assert!(!leaf.apply_template(), "a template applies once");
+}
+
+/// The #166 cross-crate composition inherits the external base's default template too, at every
+/// further hop and crate.
+#[test]
+fn a_cross_crate_derived_control_renders_the_external_default_template() {
+    use elwindui::core::ui::UIElementExt as _;
+    let card = elwindui_template_capability_fixture::OrdinaryCard::new();
+    <elwindui_template_capability_fixture::OrdinaryCard as WritableTemplateProperty<
+        { template_property_key("title") },
+    >>::__template_set(&card, "card".to_string());
+    assert!(card.apply_template());
+    assert_eq!(template_text(&*card), "card");
+
+    let third = ThirdCrateOrdinary::new();
+    <ThirdCrateOrdinary as WritableTemplateProperty<{ template_property_key("title") }>>::__template_set(
+        &third,
+        "third".to_string(),
+    );
+    assert!(third.apply_template());
+    assert_eq!(template_text(&*third), "third");
+}
+
+/// Environment templates stay exact-type (WinUI implicit-style rule): an override for the base does
+/// not reach the derived control, while an override for the derived control wins over the
+/// inherited default.
+#[test]
+fn environment_templates_stay_exact_type_for_derived_controls() {
+    use elwindui::core::environment::EnvironmentContext;
+    use elwindui::core::ui::UIElementExt as _;
+    use elwindui_template_capability_fixture::{CapabilityControlChild, CapabilityControlLeaf};
+
+    let environment = EnvironmentContext::root();
+    environment.set_control_template::<CapabilityControlChild>(Some(elwindui::template_view!(
+        |templated_parent: CapabilityControlChild| {
+            TextBlock {
+                text: "base override",
+            }
+        }
+    )));
+    let leaf = CapabilityControlLeaf::__new_unmounted();
+    leaf.__mount(environment.clone());
+    assert!(leaf.apply_template());
+    assert_eq!(
+        template_text(&*leaf),
+        "",
+        "the base override does not reach the derived control"
+    );
+
+    environment.set_control_template::<CapabilityControlLeaf>(Some(elwindui::template_view!(
+        |templated_parent: CapabilityControlLeaf| {
+            TextBlock {
+                text: "leaf override",
+            }
+        }
+    )));
+    let overridden = CapabilityControlLeaf::__new_unmounted();
+    overridden.__mount(environment);
+    assert!(overridden.apply_template());
+    assert_eq!(template_text(&*overridden), "leaf override");
+}
+
+/// An inherited template's event closure writes through the derived target's delegated bridge, and
+/// the change resyncs the inherited template.
+#[test]
+fn an_inherited_template_writes_through_the_derived_target() {
+    use elwindui::core::ui::UIElementExt as _;
+    let derived = TappingDerived::new();
+    assert!(derived.apply_template());
+    assert_eq!(template_text(&*derived), "initial");
+    let root = derived.visual_children()[0].clone();
+    elwindui::core::ui::dispatch_routed(
+        &root,
+        "on_tapped",
+        &elwindui::core::input::TappedEventArgs {
+            position: elwindui::core::base::Point { x: 0.0, y: 0.0 },
+            modifiers: elwindui::core::input::KeyModifiers::default(),
+        },
+        &elwindui::core::input::RoutedEventArgs::default(),
+    );
+    assert_eq!(
+        <TappingDerived as TemplateProperty<{ template_property_key("label") }>>::__template_get(
+            &derived
+        ),
+        "tapped"
+    );
+    assert_eq!(template_text(&*derived), "tapped");
 }

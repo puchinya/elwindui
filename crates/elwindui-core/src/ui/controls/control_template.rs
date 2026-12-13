@@ -83,6 +83,19 @@ pub trait WritableTemplateProperty<const KEY: u64>: TemplateProperty<KEY> {
     fn __template_set(&self, value: Self::Value);
 }
 
+/// Names the immediate generated base of a generated Control-derived component (Issue #310,
+/// addendum D2).
+///
+/// The `#[class]` macro implements it in the declaring crate, where the `inherits` type path is
+/// valid, so a further-derived component in any crate can walk its ancestor chain at compile time
+/// (`<<Derived as __InheritedTemplateBase>::Base as __InheritedTemplateBase>::Base`) to the
+/// nearest ancestor that declares a default template, without spelling that ancestor's module
+/// path.
+#[doc(hidden)]
+pub trait __InheritedTemplateBase {
+    type Base;
+}
+
 /// Type-erased internal operations for one typed ControlTemplate provider.
 ///
 /// The provider deliberately erases only the operation closure at the Core boundary.  The

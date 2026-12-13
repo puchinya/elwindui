@@ -255,35 +255,30 @@ pub(crate) fn build_component_struct_shadow(
     // `Self` for a view-less Component (`codegen::generate_component`), `std::rc::Rc<Self>` for a
     // `has_view` one (`codegen::generate_view`) — is read from `shape.constructor_return`, not
     // decided independently here.
-    let mut methods = TokenStream::new();
-    methods.extend(match shape.constructor_return {
-        ComponentConstructorReturn::SelfValue => quote! {
-            pub fn new(#ctor_params) -> Self {
-                unreachable!()
-            }
-        },
-        ComponentConstructorReturn::RcSelf => quote! {
-            pub fn new(#ctor_params) -> std::rc::Rc<Self> {
-                unreachable!()
-            }
-        },
-    });
-    if shape.constructor_return == ComponentConstructorReturn::RcSelf {
-        methods.extend(quote! {
-            #[doc(hidden)]
-            pub fn __new_unmounted(#ctor_params) -> std::rc::Rc<Self> {
-                unreachable!()
-            }
+    let value_constructor = quote! {
+        pub fn new(#ctor_params) -> Self {
+            unreachable!()
+        }
+    };
+    let rc_constructors = quote! {
+        pub fn new(#ctor_params) -> std::rc::Rc<Self> {
+            unreachable!()
+        }
 
-            #[doc(hidden)]
-            pub fn __mount(
-                self: &std::rc::Rc<Self>,
-                _environment: elwindui::core::environment::EnvironmentContext,
-            ) {
-                unreachable!()
-            }
-        });
-    }
+        #[doc(hidden)]
+        pub fn __new_unmounted(#ctor_params) -> std::rc::Rc<Self> {
+            unreachable!()
+        }
+
+        #[doc(hidden)]
+        pub fn __mount(
+            self: &std::rc::Rc<Self>,
+            _environment: elwindui::core::environment::EnvironmentContext,
+        ) {
+            unreachable!()
+        }
+    };
+    let mut methods = TokenStream::new();
     for (name, ty) in &shape.defaulted_params {
         let setter_ident = format_ident!("__set_initial_param_{name}");
         let ty = parse_type(ty)?;
@@ -347,6 +342,28 @@ pub(crate) fn build_component_struct_shadow(
         )
     });
     let inherits_effective_view = view.is_none() && base_is_same_crate_component;
+    // The constructor shape follows the same effective-view answer (Issue #310 addendum D4): an
+    // authored view (or a synthesized one) is `Rc<Self>`; a view-less component with a same-crate
+    // base asks that base; anything else is the value-returning data struct.
+    let constructor_items = match (view.is_some(), inherits_effective_view) {
+        (true, _) => {
+            debug_assert_eq!(shape.constructor_return, ComponentConstructorReturn::RcSelf);
+            quote! { impl #ident { #rc_constructors } }
+        }
+        (false, true) => {
+            let base_name = base.expect("a same-crate base path implies a base");
+            let base_type_path = component.base_path.as_deref().unwrap_or(base_name);
+            let path = crate::codegen::dsl_template_capability_macro_path(base_type_path);
+            quote! {
+                #path!(@if_effective_view {
+                    impl #ident { #rc_constructors }
+                } else {
+                    impl #ident { #value_constructor }
+                });
+            }
+        }
+        (false, false) => quote! { impl #ident { #value_constructor } },
+    };
     let capability_shapes = if is_window_host {
         Vec::new()
     } else {
@@ -380,12 +397,12 @@ pub(crate) fn build_component_struct_shadow(
             });
         },
         Some(path) if inherits_effective_view => quote! {
-            #path!(@if_ordinary_view {
+            #path!(@if_effective_view {
                 #path!(@if_capability template_properties {
                     #direct_capability_impls
                     #path!(@impl #ident);
                 });
-            });
+            } else {});
         },
         _ => TokenStream::new(),
     };
@@ -394,18 +411,18 @@ pub(crate) fn build_component_struct_shadow(
             #path!(@if_capability template_properties { $($tokens)* });
         }
     });
-    // `@if_ordinary_view { .. }` answers "would a view-less component deriving from this one
-    // inherit an ordinary view?", mirroring `codegen::resolve_view_for`: an authored ordinary view
-    // says yes, an authored typed template says no, and a view-less component asks its same-crate
-    // base. Raw `#[class]` types answer no.
-    let if_ordinary_view_body = match view {
-        Some(view) if !view.is_template => quote! { $($tokens)* },
-        Some(_) => TokenStream::new(),
+    // `@if_effective_view { yes } else { no }` answers "would a view-less component deriving from
+    // this one have an effective view?", mirroring `codegen::resolve_view_for` (Issue #310
+    // addendum D1): any authored view — ordinary, typed template, or a synthesized `view! {}` — says
+    // yes (an ordinary view is retargeted, a template parent gets a synthesized composition), and a
+    // view-less component asks its same-crate base. Raw `#[class]` types answer no.
+    let if_effective_view_body = match view {
+        Some(_) => quote! { $($yes)* },
         None if inherits_effective_view => parent_capability_macro_self_ref
             .as_ref()
-            .map(|path| quote! { #path!(@if_ordinary_view { $($tokens)* }); })
-            .unwrap_or_default(),
-        None => TokenStream::new(),
+            .map(|path| quote! { #path!(@if_effective_view { $($yes)* } else { $($no)* }); })
+            .unwrap_or_else(|| quote! { $($no)* }),
+        None => quote! { $($no)* },
     };
     let capability_macro = quote! {
         #[doc(hidden)]
@@ -419,8 +436,8 @@ pub(crate) fn build_component_struct_shadow(
             (@if_capability template_properties { $($tokens:tt)* }) => {
                 #parent_if_capability_in_macro
             };
-            (@if_ordinary_view { $($tokens:tt)* }) => {
-                #if_ordinary_view_body
+            (@if_effective_view { $($yes:tt)* } else { $($no:tt)* }) => {
+                #if_effective_view_body
             };
         }
     };
@@ -547,6 +564,7 @@ pub(crate) fn build_component_struct_shadow(
             #methods
         }
 
+        #constructor_items
         #deref_shadow
         #window_extension_forward
         #component_extension_shadow
@@ -1191,11 +1209,12 @@ mod tests {
         parses_as_items(&shadow.parse().expect("shadow string should tokenize"));
     }
 
-    /// Issue #310: a component that authors no view but derives from a same-crate component
-    /// inherits that base's effective ordinary view in real generation (`codegen::resolve_view_for`),
-    /// so its shadow bridges under the base's `@if_ordinary_view` answer as well as the capability.
+    /// Issue #310 (addendum D1/D4): a component that authors no view but derives from a same-crate
+    /// component has an effective view exactly when its base has one (an inherited ordinary view,
+    /// or a synthesized composition over a template parent). Its shadow asks the base's
+    /// `@if_effective_view` for both the bridge and the constructor shape.
     #[test]
-    fn inherited_view_shadow_asks_the_base_for_an_ordinary_view() {
+    fn inherited_view_shadow_asks_the_base_for_an_effective_view() {
         let mut component = demo_component(Some("OrdinaryBase"));
         component.base_path = Some("crate::OrdinaryBase".to_string());
         let item_struct: syn::ItemStruct = syn::parse_quote! {
@@ -1210,15 +1229,71 @@ mod tests {
                 .to_string();
         assert!(
             shadow.contains(
-                "crate :: __elwindui_template_capabilities_OrdinaryBase ! (@ if_ordinary_view { crate :: __elwindui_template_capabilities_OrdinaryBase ! (@ if_capability template_properties {"
+                "crate :: __elwindui_template_capabilities_OrdinaryBase ! (@ if_effective_view { crate :: __elwindui_template_capabilities_OrdinaryBase ! (@ if_capability template_properties {"
             ),
             "the bridge must be gated on the base's effective view and capability: {shadow}"
         );
         assert!(
             shadow.contains(
-                "(@ if_ordinary_view { $ ($ tokens : tt) * }) => { $ crate :: __elwindui_template_capabilities_OrdinaryBase ! (@ if_ordinary_view { $ ($ tokens) * }) ; }"
+                "(@ if_effective_view { $ ($ yes : tt) * } else { $ ($ no : tt) * }) => { $ crate :: __elwindui_template_capabilities_OrdinaryBase ! (@ if_effective_view { $ ($ yes) * } else { $ ($ no) * }) ; }"
             ),
             "a view-less component forwards the effective-view question: {shadow}"
+        );
+        let constructors = shadow
+            .split("crate :: __elwindui_template_capabilities_OrdinaryBase ! (@ if_effective_view { impl ShadowDemo {")
+            .nth(1)
+            .expect("the constructor shape must be chosen by the base's effective-view answer");
+        let (yes, no) = constructors
+            .split_once("} else { impl ShadowDemo {")
+            .expect("both constructor shapes are present");
+        assert!(
+            yes.contains("-> std :: rc :: Rc < Self >") && yes.contains("__new_unmounted"),
+            "the effective-view branch has the Control constructors: {yes}"
+        );
+        assert!(
+            no.split("}) ;").next().unwrap().contains("-> Self")
+                && !no.split("}) ;").next().unwrap().contains("__new_unmounted"),
+            "the view-less branch keeps the data-struct constructor: {no}"
+        );
+        parses_as_items(&shadow.parse().expect("shadow string should tokenize"));
+    }
+
+    /// An authored view of either kind answers `yes`: a typed template parent's view-less
+    /// descendant is generated as a composed Control (Issue #310 addendum D1).
+    #[test]
+    fn template_view_shadow_answers_yes_to_the_effective_view_query() {
+        let component = demo_component(Some("Control"));
+        let item_struct: syn::ItemStruct = syn::parse_quote! {
+            pub struct ShadowDemo {
+                #[prop(default = 0)]
+                depth: i32,
+            }
+        };
+        let view = ast::ViewDef {
+            target: "ShadowDemo".to_string(),
+            is_template: true,
+            on_mount: None,
+            on_unmount: None,
+            template_header: None,
+            on_update: None,
+            lets: Vec::new(),
+            root: ast::ViewBody {
+                attributes: Vec::new(),
+                attached: Vec::new(),
+                attribute_shortcuts: Vec::new(),
+                children: Vec::new(),
+            },
+            implicit_owner: None,
+        };
+        let shadow =
+            build_component_struct_shadow(Some("Control"), &item_struct, &component, Some(&view))
+                .expect("struct shadow should build")
+                .to_string();
+        assert!(
+            shadow.contains(
+                "(@ if_effective_view { $ ($ yes : tt) * } else { $ ($ no : tt) * }) => { $ ($ yes) * }"
+            ),
+            "a template view answers yes: {shadow}"
         );
         parses_as_items(&shadow.parse().expect("shadow string should tokenize"));
     }

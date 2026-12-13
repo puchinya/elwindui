@@ -150,9 +150,19 @@ a parent, or a capability) also emits `__elwindui_template_capabilities_{Name}!`
 - `@impl $target` — `cfg(rust_analyzer)` only: `unreachable!()` `TemplateProperty`/
   `WritableTemplateProperty` shapes for the class's own properties, forwarding to the parent. It
   never exists in a normal build.
-- `@if_ordinary_view { tokens }` — `cfg(rust_analyzer)` only: a hand-written class drops `tokens`
-  (it owns no component view). Generated component shadows answer it from their own effective
-  view (see `codegen_design.md`).
+- `@if_effective_view { yes } else { no }` — `cfg(rust_analyzer)` only: a hand-written class
+  expands `no` (it owns no component view). Generated component shadows answer it from their own
+  effective view (see `codegen_design.md`).
+- `@default_template $target, $via` — normal rustc evaluates it to
+  `Option<ControlTemplate<$target>>` (Issue #310 addendum D2). `$via` is this class's type as
+  spelled by the caller. A generated component records its own default template with the hidden
+  argument `__default_template = inheritable`. When the argument is `true`, the arm returns
+  `Some(<$via>::__elwindui_inherited_default_template::<$target>())`. When it is `false`, the arm
+  is a `compile_error!` that asks the derived component to declare its own template. When the
+  argument is absent, the arm forwards to the parent, reaching the parent's type through
+  `<$via as __InheritedTemplateBase>::Base`. The class macro implements that hidden core trait for
+  every generated component in its own crate, where the `inherits` path is valid. A hand-written
+  class answers `None`. The `cfg(rust_analyzer)` macro answers `None`.
 - `@delegate $target, $via, [skip..]` / `@delegate_key` / `@unless_bridged name { tokens }` —
   normal rustc only (option C of Issue #310). A generated component records its own bridged keys
   with the hidden argument `__template_bridge(name = writable, ..)`. Its `@delegate` arm emits real

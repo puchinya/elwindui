@@ -3568,12 +3568,16 @@ pub(crate) fn resolve_effective_methods<'m>(
     result
 }
 
-/// Resolves `c`'s effective ordinary component view: its own literal `view` if it wrote one,
-/// otherwise its base's effective `view` (recursively), retargeted to `c.name`. A base component's
-/// typed `template: template_view!` declaration is deliberately not copied into a derived target:
-/// doing so would synthesize an unsound `ControlTemplate<Derived>` and violate exact-type lookup.
-/// Returns `None` when there's no ordinary view anywhere in the chain — a plain data component, or
-/// one inheriting a primitive shape family with no `view` of its own (`Control`/`Rectangle`; those
+/// Resolves `c`'s effective component view: its own literal `view` if it wrote one, otherwise its
+/// base's effective ordinary `view` (recursively), retargeted to `c.name`. A base component's typed
+/// `template: template_view!` declaration is not copied into a derived target (its body is typed by
+/// the base); instead the derived component gets the same empty implicit composition over its base
+/// that Issue #166 synthesizes across crates (Issue #310 addendum D1), so it is still generated as a
+/// composed Control. Its presentation is then the nearest ancestor's default template,
+/// instantiated for the derived type through `@default_template` (addendum D2); Environment
+/// template lookup stays exact-type.
+/// Returns `None` when there's no view anywhere in the chain — a plain data component, or one
+/// inheriting a primitive shape family with no `view` of its own (`Control`/`Rectangle`; those
 /// still require an explicit hand-written `view` — see `validate::validate_inherits`).
 pub(crate) fn resolve_view_for<'m>(
     from: &'m Module,
@@ -3590,7 +3594,24 @@ pub(crate) fn resolve_view_for<'m>(
     let (base_module, base_c) = find_component_and_module(from, base, modules)?;
     let base_view = resolve_view_for(base_module, base_c, modules)?;
     if base_view.is_template {
-        return None;
+        // Issue #310 addendum D1: the same synthesized `view! {}` the component frontend gives a
+        // view-less component over an external generated base (Issue #166).
+        return Some(ViewDef {
+            target: c.name.clone(),
+            is_template: false,
+            on_mount: None,
+            on_unmount: None,
+            template_header: None,
+            on_update: None,
+            lets: Vec::new(),
+            root: ViewBody {
+                attributes: Vec::new(),
+                attached: Vec::new(),
+                attribute_shortcuts: Vec::new(),
+                children: Vec::new(),
+            },
+            implicit_owner: None,
+        });
     }
     Some(ViewDef {
         target: c.name.clone(),
@@ -6186,6 +6207,70 @@ fn generate_view(
                 view.target
             )
         })
+    });
+
+    // Issue #310 addendum D2: a bridge-only default template is compiled once more against a
+    // generic target, so a derived Control without its own template can instantiate it for itself
+    // (`@default_template`). Every parent access is a bridge, and each bridged key is pinned to the
+    // declaring component's own value type, so the generic body type-checks exactly as the
+    // concrete one does.
+    let inheritable_default_template = view.is_template
+        && view
+            .template_header
+            .as_ref()
+            .is_some_and(|header| header.bridge_only);
+    let inherited_default_template_fn = inheritable_default_template.then(|| {
+        let header = view
+            .template_header
+            .as_ref()
+            .expect("template views must have a parsed lambda-style header");
+        let generic = format_ident!("__ElwinduiInheritedTemplateTarget");
+        let compiled = crate::compile_template_body_for(
+            &view.root,
+            &view.lets,
+            None,
+            view.on_unmount.as_ref(),
+            view.on_update.as_ref(),
+            from.clone(),
+            table.clone(),
+            quote! { #generic },
+            quote! { #target },
+            header.parent_alias.clone(),
+            component
+                .fields
+                .iter()
+                .map(|field| field.name.clone())
+                .collect(),
+            false,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}: inherited ControlTemplate body compilation failed: {error}",
+                view.target
+            )
+        });
+        let factory = crate::emit_compiled_template_factory(&compiled, quote! { #generic }, false);
+        let (read_keys, write_keys) = template_bridge_keys_in(&factory);
+        quote! {
+            impl #target {
+                #[doc(hidden)]
+                #[allow(dead_code, clippy::type_complexity)]
+                pub fn __elwindui_inherited_default_template<#generic>(
+                ) -> elwindui::core::ui::ControlTemplate<#generic>
+                where
+                    #generic: #target_ext + 'static,
+                    #(
+                        #generic: elwindui::core::ui::TemplateProperty<
+                            #read_keys,
+                            Value = <#target as elwindui::core::ui::TemplateProperty<#read_keys>>::Value,
+                        >,
+                    )*
+                    #(#generic: elwindui::core::ui::WritableTemplateProperty<#write_keys>,)*
+                {
+                    #factory
+                }
+            }
+        }
     });
 
     // PR #169 review remediation, round 2 (AD-R2-6), input corrected round 3 (A2/AD-R3-2/AD-R3-3):
@@ -9093,12 +9178,40 @@ fn generate_view(
     };
     // The generated class records its own bridged keys so a further-derived component can
     // delegate to them (`elwindui_macros::class`'s `__template_bridge` argument).
+    // Issue #310 addendum D2: a generated Control without its own template installs the nearest
+    // generated ancestor's default template, instantiated for itself, as its typed provider. The
+    // embedded base never installs its own (its `__self_weak` is the most-derived value), so each
+    // instance has exactly one provider. `@if_capability` keeps this out of non-Control chains.
+    let inherited_template_install = match (&template_capability_gate, &template_bridge_base_macro)
+    {
+        (Some(gate), Some(base_macro)) if !view.is_template && !inherits_path.is_empty() => {
+            quote! {
+                #gate!(@if_capability template_properties {
+                    if let ::core::option::Option::Some(__elwindui_inherited_template) =
+                        #base_macro!(@default_template #target, #inherits_path)
+                    {
+                        use elwindui::core::ui::ControlExt as _;
+                        self.__set_control_template_provider(
+                            elwindui::core::ui::__make_control_template_provider(
+                                std::rc::Rc::downgrade(&this),
+                                __elwindui_inherited_template,
+                            ),
+                        );
+                    }
+                });
+            }
+        }
+        _ => TokenStream::new(),
+    };
     let template_bridge_class_arg = has_template_bridge.then(|| {
         let entries = own_template_bridge_keys.iter().map(|(name, writable)| {
             let ident = format_ident!("{name}");
             quote! { #ident = #writable }
         });
-        quote! { , __template_bridge(#(#entries),*) }
+        let default_template = view.is_template.then(|| {
+            quote! { , __default_template = #inheritable_default_template }
+        });
+        quote! { , __template_bridge(#(#entries),*) #default_template }
     });
     let class_methods = emit_class_methods(&component.methods, &source_component.methods);
     // A composed Rust `#[component]` is also a class declaration. Preserve its own public
@@ -10156,6 +10269,7 @@ fn generate_view(
                     .downcast::<#target>()
                     .ok();
                 if let Some(this) = __most_derived.clone() {
+                    #inherited_template_install
                     #wiring_stmts
                     #unmount_hook_attach
                     #most_derived_wire_forward
@@ -10414,6 +10528,7 @@ fn generate_view(
             #explicit_base_hook_error
             #embedded_view_sync_impl
             #template_property_impls
+            #inherited_default_template_fn
             #generated_dynamic_host_impl
             #inherited_method_shadow_probe
         }
@@ -10576,6 +10691,7 @@ fn generate_view(
             #component_observable_impl
             #embedded_view_sync_impl
             #template_property_impls
+            #inherited_default_template_fn
             #generated_dynamic_host_impl
         }
     };
@@ -23277,6 +23393,50 @@ fn owner_graph_rebind_methods(
     out
 }
 
+/// The `TemplateProperty<KEY>` / `WritableTemplateProperty<KEY>` keys a generated template factory
+/// names (Issue #310 addendum D2): the bounds its generic instantiation needs. Read from the
+/// emitted tokens so every lowering path (attributes, dynamic regions, event closures, lifecycle
+/// hooks) is covered by construction.
+fn template_bridge_keys_in(
+    tokens: &TokenStream,
+) -> (Vec<proc_macro2::Literal>, Vec<proc_macro2::Literal>) {
+    fn walk(
+        tokens: &TokenStream,
+        read: &mut BTreeMap<String, proc_macro2::Literal>,
+        write: &mut BTreeMap<String, proc_macro2::Literal>,
+    ) {
+        let tokens: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+        for (index, token) in tokens.iter().enumerate() {
+            match token {
+                proc_macro2::TokenTree::Group(group) => walk(&group.stream(), read, write),
+                proc_macro2::TokenTree::Ident(ident)
+                    if ident == "TemplateProperty" || ident == "WritableTemplateProperty" =>
+                {
+                    let opens = matches!(
+                        tokens.get(index + 1),
+                        Some(proc_macro2::TokenTree::Punct(punct)) if punct.as_char() == '<'
+                    );
+                    if let (true, Some(proc_macro2::TokenTree::Literal(key))) =
+                        (opens, tokens.get(index + 2))
+                    {
+                        let normalized = key.to_string().trim_end_matches("u64").to_string();
+                        read.entry(normalized.clone())
+                            .or_insert_with(|| key.clone());
+                        if ident == "WritableTemplateProperty" {
+                            write.entry(normalized).or_insert_with(|| key.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut read = BTreeMap::new();
+    let mut write = BTreeMap::new();
+    walk(tokens, &mut read, &mut write);
+    (read.into_values().collect(), write.into_values().collect())
+}
+
 fn emit_path_get(path: &[String], ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
     if let Some(resolved) = dotted_owner_path(path, ctx) {
         return emit_owner_path_get(&resolved, ctx, mode);
@@ -27434,6 +27594,77 @@ struct NotepadWindow {
         let module = crate::test_module(&[(None, src, None)]).expect("should parse");
         let table = build_symbol_table_with_builtins(&[module.clone()]);
         generate_module(&module, &table);
+    }
+
+    /// Issue #310 addendum D1/D2: a bridge-only default template also emits the generic
+    /// `__elwindui_inherited_default_template::<C>()` factory (bounded by exactly the bridged keys,
+    /// pinned to the declaring component's value types) and records `__default_template = true`;
+    /// a view-less same-crate descendant is a composed Control that installs that template, found
+    /// through the base's `@default_template` walk. A template that uses the alias beyond
+    /// properties records `false` and emits no generic factory.
+    #[test]
+    fn inheritable_default_template_emits_a_generic_factory_and_a_derived_install() {
+        let src = r#"
+            struct TplBase {
+                #[prop(default = String::new())]
+                title: String,
+                template: template_view!(|parent: Self| { TextBlock { text: parent.title } }),
+            }
+        "#;
+        let leaf = r#"
+            struct TplLeaf {
+                #[prop(default = 0)]
+                depth: i32,
+            }
+        "#;
+        let module = crate::test_module(&[
+            (Some("ContentControl"), src, None),
+            (Some("TplBase"), leaf, None),
+        ])
+        .expect("should parse");
+        let table = build_symbol_table_with_builtins(&[module.clone()]);
+        let generated = generate_module(&module, &table);
+        assert_valid_rust("inheritable_default_template", &generated);
+        let generated = generated.to_string();
+        let title = crate::template_property_key("title");
+        assert!(
+            generated.contains("__default_template = true"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("pub fn __elwindui_inherited_default_template < __ElwinduiInheritedTemplateTarget > ()"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains(&format!(
+                "__ElwinduiInheritedTemplateTarget : elwindui :: core :: ui :: TemplateProperty < {title}u64 , Value = < TplBase as elwindui :: core :: ui :: TemplateProperty < {title}u64 >> :: Value , >"
+            )),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("! (@ default_template TplLeaf ,"),
+            "the view-less descendant installs the inherited template: {generated}"
+        );
+
+        let opaque = r#"
+            struct OpaqueBase {
+                #[prop(default = String::new())]
+                title: String,
+                template: template_view!(|parent: Self| { TextBlock { text: parent.describe() } }),
+            }
+        "#;
+        let module =
+            crate::test_module(&[(Some("ContentControl"), opaque, None)]).expect("should parse");
+        let table = build_symbol_table_with_builtins(&[module.clone()]);
+        let generated = generate_module(&module, &table).to_string();
+        assert!(
+            generated.contains("__default_template = false"),
+            "{generated}"
+        );
+        assert!(
+            !generated.contains("__elwindui_inherited_default_template"),
+            "{generated}"
+        );
     }
 
     /// A component inheriting a logical base (`ContentControl`) with no own ordinary view still

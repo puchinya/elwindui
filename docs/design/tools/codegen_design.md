@@ -82,6 +82,22 @@ target自身のkeyが入るため、`#[overrides]` computedで再宣言したkey
 手書き`#[class]`はbridgeを持たないため`@delegate`を止め、`@unless_bridged`はtokenを通す。
 これにより、自前viewが参照したraw class所有property(`padding`等、変更通知なし)の per-target bridgeは
 生成祖先がbridgeするkeyと重複しない。
+viewを書かないcomponentのeffective viewは`resolve_view_for`が決める(Issue #310 addendum D1)。同一crateの
+baseのeffective viewが通常viewならretargetし、typed templateならcross-crate(#166)と同じ空の合成`view! {}`を
+合成するため、Control派生のviewless componentは常に`generate_view`で合成Controlとして生成される。
+既定templateの継承(addendum D2)では、parserが`TemplateHeader::bridge_only`を求める。これはalias出現が
+`alias.prop`読み取りと`alias.set_prop(..)`書き込みだけであることをtoken単位で判定し、shadowingは保守的に非bridge扱いとする。
+bridge_onlyな既定templateは、同じbodyを`compile_template_body_for`で汎用target `__ElwinduiInheritedTemplateTarget`に対して
+もう一度compileする。collection/content metadataの解決は宣言componentに対して行う。その結果を
+`pub fn __elwindui_inherited_default_template<C>() -> ControlTemplate<C>`として出す。boundは`C: <Target>Ext + 'static`と、
+factory tokenに現れる各keyの`TemplateProperty<KEY, Value = <Target as TemplateProperty<KEY>>::Value>`
+(writable keyには`WritableTemplateProperty<KEY>`も)である。値型を宣言側に固定するため、汎用bodyは具象bodyと
+同じように型検査される。
+classには`__default_template = bridge_only`を記録する。自前templateを持たないgenerated Controlは、mountの
+most-derived分岐で`<Base>!(@if_capability template_properties { if let Some(t) = <Base>!(@default_template Target, BaseType) { .. } })`
+により自分の型のproviderを1つだけinstallする。embedded baseは`__self_weak`がmost-derivedを指すため、自身の
+providerをinstallしない。Environment templateは従来どおりexact-typeで、選択順は
+Self override → Self default → 継承defaultとなる。
 この判定はclass名との文字列比較ではなく、query armは通常rustcと`cfg(rust_analyzer)`の両方に存在する。
 したがってcapability不在はcompile-time boundaryであり、runtime reflection、string lookup、fake no-op
 subscription/setter、または`#[class]`全体のreactive redesignで補完しない。
@@ -201,7 +217,7 @@ rust-analyzer
 - **通常rustc側のstrict semanticsは変更しない。** source上で本当にmissingなComponent struct/same-crate Environment Keyは、通常の`cargo build`/`cargo check`では引き続きcompile errorになる。「rust-analyzerで誤診断になるからstrict validationを削除する」は採らない。
 - **validationをitem-localとregistry依存の2種類に分ける。** attribute構文、対応不能なtarget item、`view!`構文異常などitem単体で判定できるerrorは、RA/rustc問わず常時diagnosticのままにする。Component structの登録有無やTheme参照先Environment Keyの存在などcross-item registry依存のerrorだけを、`#[cfg(not(rust_analyzer))]`側のreal expansionへ限定する。
 - **rust-analyzer shadowはIDEのname/type resolutionに必要な最小限の形状のみを提供する。** 型名、constructor/property/methodのsurfaceだけを生成し、runtime実装やcross-item semantic validationをshadow内で再現しない——それらの一部のcross-item errorはIDEではなくcargo checkでのみ確定するという意図的なtrade-offである。
-- **template capability shadowもsource-localな型形状だけを提供する。** `cfg(rust_analyzer)`側のComponent/class shadowは、通常のeffective property metadataから得た同じfield name/key/value typeを`TemplateProperty<KEY>`として公開し、通常のwritable fieldに限って`WritableTemplateProperty<KEY>`を追加する。shadowのassociated `Value`は実装側と一致させるが、getter/subscription/setter本体は`unreachable!()`の解析用形状であり、runtime construction・mount・subscription・lifecycleを実行しない。read-only fieldへwritable capabilityを与えず、name/key/typeを文字列反射や手書きのcomponent一覧で補わない。通常生成と同じくcapabilityは`template_properties` class capabilityを宣言または継承するbaseに限る(Issue #310)。source-localなshadowはsymbol tableを参照できないため、class階層のcapability macroが持つ`@if_capability template_properties { .. }` arm（`#[class(capabilities(template_properties))]`を宣言したclassで展開し、他のclassは親へ転送し、宣言のないrootで破棄する）で判定し、layoutなどのprivateな`#[state]`型が公開associated `Value`へ漏れないようにする。class名の比較や手書きbuiltin一覧は使わない。bridgeを持つかはreal側の*effective* view(`resolve_view_for`)で決まる。own view(通常viewまたはtyped template)を書いたcomponentは常に対象。viewを書かず同一crateのbaseを継承するcomponentは、baseのeffective通常viewをretargetして`generate_view`で生成されるため、shadowはbaseのcapability macroの`@if_ordinary_view { .. }`(通常viewを書いたcomponentは展開、typed templateを書いたcomponentとraw classは破棄、viewを書いていないcomponentは同一crateのbaseへ転送)と`@if_capability`の両方でgateする。effective viewが無いcomponentはreal側で`generate_component`がbase/classを持たない単純structとして生成するためbridgeを持たず、shadowもown/inheritedのcapability implを出さない。shadowの`@impl` chainはraw class所有propertyも含むため、それらについてはreal(参照されたものだけbridge)に対するsupersetとなる(変更通知が無いため)。
+- **template capability shadowもsource-localな型形状だけを提供する。** `cfg(rust_analyzer)`側のComponent/class shadowは、通常のeffective property metadataから得た同じfield name/key/value typeを`TemplateProperty<KEY>`として公開し、通常のwritable fieldに限って`WritableTemplateProperty<KEY>`を追加する。shadowのassociated `Value`は実装側と一致させるが、getter/subscription/setter本体は`unreachable!()`の解析用形状であり、runtime construction・mount・subscription・lifecycleを実行しない。read-only fieldへwritable capabilityを与えず、name/key/typeを文字列反射や手書きのcomponent一覧で補わない。通常生成と同じくcapabilityは`template_properties` class capabilityを宣言または継承するbaseに限る(Issue #310)。source-localなshadowはsymbol tableを参照できないため、class階層のcapability macroが持つ`@if_capability template_properties { .. }` arm（`#[class(capabilities(template_properties))]`を宣言したclassで展開し、他のclassは親へ転送し、宣言のないrootで破棄する）で判定し、layoutなどのprivateな`#[state]`型が公開associated `Value`へ漏れないようにする。class名の比較や手書きbuiltin一覧は使わない。bridgeを持つかはreal側の*effective* view(`resolve_view_for`)で決まる。own view(通常viewまたはtyped template)を書いたcomponentは常に対象である。viewを書かず同一crateのbaseを継承するcomponentは、baseにeffective viewがあれば`generate_view`で合成Controlとして生成される(通常viewはretarget、typed templateは合成`view! {}`、Issue #310 addendum D1)。shadowはbaseのcapability macroの`@if_effective_view { yes } else { no }`を使う。own viewを書いたcomponentは`yes`、viewを書いていないcomponentは同一crateのbaseへ転送、raw classは`no`である。bridgeはこの`yes`と`@if_capability`の両方でgateする。constructor形状(`new() -> Rc<Self>`/`__new_unmounted`/`__mount`か、`new() -> Self`か)も同じ答えで選び、real側と一致させる(addendum D4)。effective viewが無いcomponentはreal側で`generate_component`がbase/classを持たない単純structとして生成するためbridgeを持たず、shadowもown/inheritedのcapability implを出さない。shadowの`@impl` chainはraw class所有propertyも含むため、それらについてはreal(参照されたものだけbridge)に対するsupersetとなる(変更通知が無いため)。
 - **rust-analyzer検出はconsumer側生成Rust itemsの`cfg(rust_analyzer)`だけで行う。** proc-macroプロセス内でenvironment変数・process名等からRA/rustcを推測しない。同様にproc-macroからsource filesystemを走査してregistryの穴を埋めることもしない——両方ともincremental analysis・unsaved buffer・macro hygiene・workspace isolationを壊すため採用しない。
 - **同じsource item -> 同じshadow shape。** rust-analyzerのproc-macro-srvが同じitemを複数回展開しても、shadowの正しさはprocess-local registryの過去の状態に依存してはならない。
 

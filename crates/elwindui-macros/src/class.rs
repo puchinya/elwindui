@@ -147,6 +147,12 @@ struct ClassArgs {
     /// whether each is writable, so its capability macro can answer `@delegate`/`@unless_bridged`
     /// for descendants. `None` for every hand-written class (which bridges nothing).
     template_bridge: Option<Vec<(String, bool)>>,
+    /// `__default_template = inheritable` (Issue #310 addendum D2, hidden): emitted only by a
+    /// generated component that declares its own default template. `true` means the component also
+    /// emits the generic `__elwindui_inherited_default_template::<C>()` factory, so descendants
+    /// without a template of their own inherit it; `false` means its template uses the parent
+    /// alias beyond template properties and cannot be instantiated for another target.
+    default_template: Option<bool>,
 }
 
 /// The capability names `capabilities(..)` accepts. Unknown or repeated names are a compile error.
@@ -170,6 +176,15 @@ impl Parse for ClassArgs {
                         ));
                     }
                     args.template_bridge = Some(keys);
+                }
+                ClassArg::DefaultTemplate(span, inheritable) => {
+                    if args.default_template.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "#[class]: duplicate `__default_template` argument",
+                        ));
+                    }
+                    args.default_template = Some(inheritable);
                 }
                 ClassArg::Capabilities(span, names) => {
                     if seen_capabilities {
@@ -217,6 +232,9 @@ enum ClassArg {
     /// `__template_bridge(name = true|false, ..)`: generated-component-only (see
     /// `ClassArgs::template_bridge`).
     TemplateBridge(proc_macro2::Span, Vec<(String, bool)>),
+    /// `__default_template = true|false`: generated-component-only (see
+    /// `ClassArgs::default_template`).
+    DefaultTemplate(proc_macro2::Span, bool),
 }
 
 /// The error for a class mode that Issue #313 removed. Shared by `#[class]` and `#[component]`;
@@ -267,6 +285,11 @@ impl Parse for ClassArg {
                 }
                 Ok(ClassArg::TemplateBridge(ident.span(), keys))
             }
+            "__default_template" => {
+                input.parse::<Token![=]>()?;
+                let inheritable: syn::LitBool = input.parse()?;
+                Ok(ClassArg::DefaultTemplate(ident.span(), inheritable.value))
+            }
             "capabilities" => {
                 let content;
                 syn::parenthesized!(content in input);
@@ -302,6 +325,7 @@ struct StoredClassArgs {
     sealed: bool,
     template_properties: bool,
     template_bridge: Option<Vec<(String, bool)>>,
+    default_template: Option<bool>,
     /// See `register_same_crate_class`'s own doc comment — `true` unless this class's bare name
     /// collided with an earlier same-crate declaration.
     owns_inherit_macros: bool,
@@ -347,6 +371,7 @@ fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: boo
         sealed: args.sealed,
         template_properties: args.template_properties,
         template_bridge: args.template_bridge.clone(),
+        default_template: args.default_template,
         owns_inherit_macros,
     };
     class_arg_store()
@@ -376,6 +401,7 @@ fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool)> {
             sealed: stored.sealed,
             template_properties: stored.template_properties,
             template_bridge: stored.template_bridge,
+            default_template: stored.default_template,
         },
         stored.owns_inherit_macros,
     ))
@@ -2936,9 +2962,10 @@ fn emits_template_capability_macro(
 /// bridge on this query, so the query arm exists under both cfgs; the `@impl` arm (analysis-only
 /// `unreachable!()` impls) exists only under `cfg(rust_analyzer)` and can never reach a normal build.
 ///
-/// `@if_ordinary_view { .. }` (analysis-only, like `@impl`) answers whether a view-less component
-/// deriving from this type would inherit an ordinary view (`codegen::resolve_view_for`). A raw
-/// class owns no component view, so it always drops the tokens; generated components answer from
+/// `@if_effective_view { yes } else { no }` (analysis-only, like `@impl`) answers whether a
+/// view-less component deriving from this type has an effective view (`codegen::resolve_view_for`,
+/// Issue #310 addendum D1) and is therefore generated as a Control with `Rc<Self>` constructors. A
+/// raw class owns no component view, so it always expands `no`; generated components answer from
 /// their own rust-analyzer shadow.
 fn build_template_capability_macro(
     bare_name: &str,
@@ -2946,6 +2973,7 @@ fn build_template_capability_macro(
     parent: Option<(&str, &Type)>,
     declares_template_properties: bool,
     template_bridge: Option<&[(String, bool)]>,
+    default_template: Option<bool>,
 ) -> TokenStream2 {
     let macro_ident = template_capability_macro_ident(bare_name);
     let framework_path = exported_framework_path();
@@ -3011,6 +3039,25 @@ fn build_template_capability_macro(
         parent_macro.as_ref(),
         template_bridge,
     );
+    let default_template_arm = build_default_template_arm(
+        &framework_path,
+        parent_macro.as_ref(),
+        template_bridge.is_some(),
+        default_template,
+    );
+    // A generated component names its immediate base for the `@default_template` walk. The
+    // `inherits` path is spelled for this crate, which is exactly where this impl is emitted.
+    let self_type_ident = format_ident!("{bare_name}");
+    let inherited_template_base = match (template_bridge, parent) {
+        (Some(_), Some((_, parent_ty))) => quote! {
+            #[cfg(not(rust_analyzer))]
+            #[allow(unexpected_cfgs)]
+            impl #framework_path::ui::__InheritedTemplateBase for #self_type_ident {
+                type Base = #parent_ty;
+            }
+        },
+        _ => TokenStream2::new(),
+    };
     let if_capability_body = if declares_template_properties {
         quote! { $($tokens)* }
     } else {
@@ -3040,8 +3087,11 @@ fn build_template_capability_macro(
             (@if_capability template_properties { $($tokens:tt)* }) => {
                 #if_capability_body
             };
-            (@if_ordinary_view { $($tokens:tt)* }) => {};
+            (@if_effective_view { $($yes:tt)* } else { $($no:tt)* }) => { $($no)* };
+            (@default_template $target:ty, $via:ty) => { ::core::option::Option::None };
         }
+
+        #inherited_template_base
 
         #[doc(hidden)]
         #[cfg(not(rust_analyzer))]
@@ -3053,7 +3103,51 @@ fn build_template_capability_macro(
                 #if_capability_body
             };
             #bridge_arms
+            #default_template_arm
         }
+    }
+}
+
+/// The normal-cfg `@default_template $target, $via` arm (Issue #310 addendum D2). `$via` is this
+/// class's own type, spelled from the invoking crate. The arm evaluates to
+/// `Option<ControlTemplate<$target>>`: the nearest generated ancestor's default template
+/// instantiated for `$target`, or `None` when no generated ancestor declares one.
+///
+/// - an inheritable own template: its generic `__elwindui_inherited_default_template::<$target>()`;
+/// - an own template that uses the parent alias beyond template properties: a compile error that
+///   asks the derived component to declare its own template;
+/// - no own template on a generated component: forwarded to the parent with the parent's type
+///   reached through `__InheritedTemplateBase::Base`;
+/// - a hand-written class: `None` (it owns no component default template).
+fn build_default_template_arm(
+    framework_path: &TokenStream2,
+    parent_macro: Option<&TokenStream2>,
+    is_generated: bool,
+    default_template: Option<bool>,
+) -> TokenStream2 {
+    let body = match (default_template, is_generated, parent_macro) {
+        (Some(true), _, _) => quote! {
+            ::core::option::Option::Some(
+                <$via>::__elwindui_inherited_default_template::<$target>()
+            )
+        },
+        (Some(false), _, _) => quote! {
+            ::core::compile_error!(::core::concat!(
+                "the default template of `",
+                ::core::stringify!($via),
+                "` uses its template parent beyond template properties (for example a method call or the alias as a value), so it cannot be inherited by a derived control; declare `template: template_view!(|alias: Self| { .. })` on the derived component"
+            ))
+        },
+        (None, true, Some(parent)) => quote! {
+            #parent!(
+                @default_template $target,
+                <$via as #framework_path::ui::__InheritedTemplateBase>::Base
+            )
+        },
+        _ => quote! { ::core::option::Option::None },
+    };
+    quote! {
+        (@default_template $target:ty, $via:ty) => { #body };
     }
 }
 
@@ -3965,6 +4059,7 @@ fn expand_struct(
                     parent.as_ref().map(|(name, ty)| (name.as_str(), *ty)),
                     args.template_properties,
                     args.template_bridge.as_deref(),
+                    args.default_template,
                 )
             },
         );
@@ -5802,6 +5897,77 @@ mod class_expansion_tests {
                 "(@ unless_bridged $ name : ident { $ ($ tokens : tt) * }) => { $ ($ tokens) * } ;"
             ),
             "a hand-written class lets a per-target bridge through: {raw}"
+        );
+    }
+
+    /// Issue #310 addendum D2: the `@default_template` walk answers from the declaration alone —
+    /// an inheritable own template instantiates its generic factory for `$target`, an opaque one is
+    /// a compile error, a template-less generated component forwards through
+    /// `__InheritedTemplateBase::Base`, and a hand-written class answers `None`.
+    #[test]
+    fn the_default_template_arm_follows_the_declaration() {
+        let own = expand(
+            quote! { inherits = crate::TemplateArmBase, __template_bridge(), __default_template = true },
+            quote! { pub struct TemplateArmOwn {} },
+        )
+        .to_string();
+        assert!(
+            own.contains("(@ default_template $ target : ty , $ via : ty) => { :: core :: option :: Option :: Some (< $ via > :: __elwindui_inherited_default_template :: < $ target > ()) } ;"),
+            "an inheritable template instantiates its generic factory: {own}"
+        );
+        assert!(
+            own.contains("__InheritedTemplateBase for TemplateArmOwn { type Base = crate :: TemplateArmBase ; }"),
+            "a generated component names its immediate base: {own}"
+        );
+
+        let opaque = expand(
+            quote! { inherits = crate::TemplateArmBase, __template_bridge(), __default_template = false },
+            quote! { pub struct TemplateArmOpaque {} },
+        )
+        .to_string();
+        assert!(
+            opaque.contains(
+                "(@ default_template $ target : ty , $ via : ty) => { :: core :: compile_error !"
+            ),
+            "a non-bridge template cannot be inherited: {opaque}"
+        );
+
+        let forwarding = expand(
+            quote! { inherits = crate::TemplateArmBase, __template_bridge() },
+            quote! { pub struct TemplateArmForward {} },
+        )
+        .to_string();
+        assert!(
+            forwarding.contains("(@ default_template $ target , < $ via as"),
+            "a template-less generated component asks its parent: {forwarding}"
+        );
+        assert!(
+            forwarding.contains(":: ui :: __InheritedTemplateBase > :: Base)"),
+            "the parent's type is reached through the declared base: {forwarding}"
+        );
+
+        let raw = expand(
+            quote! { inherits = crate::TemplateArmBase },
+            quote! { pub struct TemplateArmRaw {} },
+        )
+        .to_string();
+        assert!(
+            raw.contains("(@ default_template $ target : ty , $ via : ty) => { :: core :: option :: Option :: None } ;"),
+            "a hand-written class owns no component default template: {raw}"
+        );
+        assert!(
+            !raw.contains("__InheritedTemplateBase for TemplateArmRaw"),
+            "a hand-written class does not join the generated base walk: {raw}"
+        );
+
+        let duplicate = expand(
+            quote! { __default_template = true, __default_template = false },
+            quote! { pub struct TemplateArmDuplicate {} },
+        )
+        .to_string();
+        assert!(
+            duplicate.contains("duplicate `__default_template`"),
+            "{duplicate}"
         );
     }
 

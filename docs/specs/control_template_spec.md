@@ -81,7 +81,11 @@ their effective property metadata. That metadata covers the target's own fields
 and every property a generated component ancestor declares, whether the target
 authors its own view, a typed template, or inherits an ordinary view. As in
 WinUI, a derived control exposes its inherited properties to templates without
-re-declaring or referencing them. An inherited property's read, write, and
+re-declaring or referencing them. A generated component that authors no
+presentation of its own but derives from a generated Control is itself a
+Control (a composition over its base), whether its base authors an ordinary
+view or a typed template, and it bridges the same own and inherited properties.
+An inherited property's read, write, and
 change subscription delegate to the declaring ancestor's bridge, with no
 duplicated storage. A subscription fires only for its own property. Properties
 declared by raw framework/class-managed classes (for example `Control` or
@@ -192,7 +196,22 @@ impl EnvironmentContext {
 `Some` overrides the component default at that exact context. `None` is an
 explicit entry that shadows an ancestor value and selects the component
 default; it does not remove the local entry. Lookup is exact target type:
-`ControlTemplate<Base>` does not satisfy `ControlTemplate<Derived>`.
+`ControlTemplate<Base>` does not satisfy `ControlTemplate<Derived>`. This
+matches WinUI implicit styles, which are keyed by the exact type.
+
+A generated Control that declares no default template of its own inherits the
+nearest generated ancestor's component-declared default template, as WinUI
+derived controls inherit their base's default style. The inherited template is
+the ancestor's template body instantiated for the derived target type: every
+parent access goes through the derived target's own (delegated)
+`TemplateProperty`/`WritableTemplateProperty` bridges, so reads, writes,
+bindings, and resynchronization act on the derived instance. Only a default
+template whose body reaches the parent alias solely as `<alias>.<property>`
+reads and `<alias>.set_<property>(...)` writes can be inherited. If the nearest
+ancestor's template uses the alias in any other way (a method call, or the
+alias as a value), deriving a template-less control from it is a compile-time
+error that asks the derived component to declare its own template. A raw
+framework/class-managed class has no component default template to inherit.
 
 Selection is evaluated when the control first successfully applies its
 template, either through explicit `UIElement::apply_template()` or through a
@@ -202,7 +221,9 @@ or has already started or completed application does not apply a template.
 Selection order at that first application is:
 
 1. effective Environment `ControlTemplateEnvironment<Self>` containing `Some`;
-2. otherwise the component-declared default template.
+2. otherwise the component-declared default template;
+3. otherwise the nearest generated ancestor's default template, instantiated
+   for `Self`.
 
 The selected factory receives the effective Environment. If an Environment
 override wins, the default factory is not executed.

@@ -335,6 +335,43 @@ pub(crate) fn compile_template_body(
     bare_parent_fields: HashSet<String>,
     context_free_target: bool,
 ) -> Result<CompiledTemplateBody, String> {
+    let resolution_target = target_type.clone();
+    compile_template_body_for(
+        body,
+        lets,
+        on_mount,
+        on_unmount,
+        on_update,
+        from,
+        table,
+        target_type,
+        resolution_target,
+        parent_alias,
+        bare_parent_fields,
+        context_free_target,
+    )
+}
+
+/// [`compile_template_body`] with the emitted target type decoupled from the type used to resolve
+/// the parent's collection/content metadata. Issue #310 addendum D2 compiles a component default
+/// template once more against a generic target parameter (`target_type`) while still resolving
+/// metadata against the declaring component (`resolution_target`); every parent access of such a
+/// bridge-only body goes through `TemplateProperty` bridges, so the generic body is equivalent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_template_body_for(
+    body: &ast::ViewBody,
+    lets: &[ast::LetBinding],
+    on_mount: Option<&syn::Block>,
+    on_unmount: Option<&syn::Block>,
+    on_update: Option<&ast::OnUpdateHook>,
+    from: ast::Module,
+    table: codegen::SymbolTable,
+    target_type: TokenStream,
+    resolution_target: TokenStream,
+    parent_alias: String,
+    bare_parent_fields: HashSet<String>,
+    context_free_target: bool,
+) -> Result<CompiledTemplateBody, String> {
     validate_template_parent_alias_shadowing(
         body,
         lets,
@@ -344,9 +381,9 @@ pub(crate) fn compile_template_body(
         &parent_alias,
     )?;
     let template_parent_type = if context_free_target {
-        ResolvedTypeRef::from_unqualified(target_type.to_string(), &table)
+        ResolvedTypeRef::from_unqualified(resolution_target.to_string(), &table)
     } else {
-        ResolvedTypeRef::from_module(target_type.to_string(), &from, &table)
+        ResolvedTypeRef::from_module(resolution_target.to_string(), &from, &table)
     };
     let lowered = codegen::lower_template_body(
         body,

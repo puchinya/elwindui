@@ -456,7 +456,7 @@ fn rust_analyzer_shape_stub(
             };
             // A class over a generated Component owns no component view of its own, so a
             // view-less component deriving from it inherits none (`codegen::resolve_view_for`).
-            (@if_ordinary_view { $($tokens:tt)* }) => {};
+            (@if_effective_view { $($yes:tt)* } else { $($no:tt)* }) => { $($no)* };
         }
     }
 }

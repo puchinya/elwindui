@@ -118,8 +118,10 @@ pub struct CapabilityControlChild {
 #[elwindui::component]
 impl CapabilityControlChild {}
 
-/// A view-less leaf below the intermediate: `generate_component` emits no bridge, and the
-/// rust-analyzer shadow must not invent one.
+/// A view-less leaf below a typed-template intermediate: it is generated as a composed Control
+/// (a synthesized `view! {}`, Issue #310 addendum D1), bridges its own and every inherited key, and
+/// inherits the intermediate's default template (D2). The rust-analyzer shadow reaches the same
+/// answer through the intermediate's `@if_effective_view` query (D4).
 #[elwindui::component(inherits crate::CapabilityControlChild)]
 pub struct CapabilityControlLeaf {
     #[prop(default = 0)]
@@ -165,8 +167,23 @@ const _: () = assert!(has_writable_template_property!(
     KEY_TITLE
 ));
 
-const _: () = assert!(!has_template_property!(CapabilityControlLeaf, KEY_DEPTH));
-const _: () = assert!(!has_template_property!(CapabilityControlLeaf, KEY_FLAGGED));
+const _: () = assert!(has_writable_template_property!(
+    CapabilityControlLeaf,
+    KEY_DEPTH
+));
+const _: () = assert!(has_writable_template_property!(
+    CapabilityControlLeaf,
+    KEY_FLAGGED
+));
+const _: () = assert!(has_writable_template_property!(
+    CapabilityControlLeaf,
+    KEY_TITLE
+));
+const _: () = assert!(has_template_property!(CapabilityControlLeaf, KEY_CLICKS));
+const _: () = assert!(!has_writable_template_property!(
+    CapabilityControlLeaf,
+    KEY_CLICKS
+));
 
 const _: () = assert!(!has_writable_template_property!(
     CapabilityControl,
@@ -212,7 +229,7 @@ impl OrdinaryCard {}
 
 /// A same-crate user-defined intermediate that authors no view: real generation inherits
 /// `OrdinaryCard`'s ordinary view, retargeted; the shadow asks `OrdinaryCard`'s
-/// `@if_ordinary_view` query for the same answer.
+/// `@if_effective_view` query for the same answer.
 #[elwindui::component(inherits crate::OrdinaryCard)]
 pub struct OrdinaryCardChild {
     #[prop(default = false)]

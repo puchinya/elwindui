@@ -692,8 +692,13 @@ impl<'a> Parser<'a> {
             self.expect_char('=')?;
             self.expect_char('>')?;
             self.skip_trivia();
+            // A brace-less arm holds one child: rustfmt rewrites `0 => { Card {} }` into
+            // `0 => Card {},` and `1 => { pinned }` into `1 => pinned,` (Issue #360), so a bare
+            // `let` reference is accepted there like an element.
             let body = if self.peek_char() == Some('{') {
                 self.parse_child_block()?
+            } else if let Some(name) = self.try_parse_let_reference() {
+                vec![ChildEntry::Ref(name)]
             } else {
                 vec![ChildEntry::Literal(self.parse_element_node()?)]
             };

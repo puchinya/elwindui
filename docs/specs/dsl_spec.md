@@ -942,6 +942,8 @@ impl ItemList {}
 
 `match` は列挙体の全メンバーを網羅していれば `_ =>` を省略できる。網羅されていない場合はコンパイルエラーとなる(Rustの`match`と同じ挙動)。
 
+`match`の腕は`パターン => { 子要素… }`のブロック形のほか、子が1つなら`パターン => 要素 { … },`・`パターン => let要素の名前,`のブロックなし形でも書ける(rustfmtはマクロ本体の`{ X {} }`/`{ pinned }`の腕をこの形に書き換えるため、どちらも同じ意味として受け付ける)。
+
 `if`/`match`の条件式はプロパティ参照またはowner path(§9)のみを受け付ける——`if is_admin`のような真偽値フィールドの参照や`match status`のような列挙体フィールドの参照はできるが、`if orientation == Orientation::Horizontal`のような比較式は書けない(§3参照)。enumによる分岐は常に`match`を使う。
 
 `if`/`match`の各分岐(`else if`チェーンを含む)には、さらに`if`/`match`/`for`を入れ子で書ける——`else if`は`else`ブロックの中にネストした`if`が1つある形として扱われる。
@@ -1535,7 +1537,7 @@ codegen はこの metadata を保持し、fake ordinary property に変換しな
  37. `view! { .. }`(deferred view、本章「`view! { .. }`を属性値とする糖衣構文」参照)が代入されるフィールドが`ViewFactory`/`Option<ViewFactory>`型でない、または`TwoWay`/`once!(..)`で代入されている → エラー(deferred viewはOneWayの一方向構築のみ許可する。書き戻し先が存在せず、`once!`のような構築時一回評価とも意味的に異なる——実際の評価は宣言時ではなく用途が定める時点まで遅延される)
 38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(`docs/design/runtime/component_lifecycle_design.md`§4i参照。この2つはWindowのバックエンド実装がフレームワーク内部のライフサイクルフックへ接続するために予約された名前であり、DSL作者向けのライフサイクルフックではない——同じ目的には`on_mount`/`on_unmount`を使う)
 39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱うが、診断対象のfield shapeを先に検証するため、重複fieldの検出はその式を評価する前に行う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
-40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよいので、生成コードの型境界でrustcが検出する
+40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよいので、生成コードの型境界でrustcが検出する。エラーは該当するフィールド名(`set_field`ならその`field`)または`#[id("…")]`の文字列を指す
 
 ---
 

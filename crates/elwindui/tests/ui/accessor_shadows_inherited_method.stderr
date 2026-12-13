@@ -1,8 +1,11 @@
 error[E0277]: `ShadowingWindow::show` is generated for one of `ShadowingWindow`'s own fields or `#[id]` elements, but `show` is already a method `ShadowingWindow` inherits from `Window`; the generated accessor would shadow it
-  --> tests/ui/accessor_shadows_inherited_method.rs:16:1
+  --> tests/ui/accessor_shadows_inherited_method.rs:8:5
    |
+ 8 |     show: bool,
+   |     ^^^^ `show` shadows a method inherited from `Window`
+...
 16 | #[elwindui::component]
-   | ^^^^^^^^^^^^^^^^^^^^^^ `show` shadows a method inherited from `Window`
+   | ---------------------- in this attribute macro expansion
    |
    = help: the trait `__ElwinduiNotInherited_show` is not implemented for `()`
    = note: rename the field or the `#[id]`
@@ -16,13 +19,16 @@ note: required by a bound in `__elwindui_check_show::assert_not_inherited`
    |
 16 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `assert_not_inherited`
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `__elwindui_accessor_span_ShadowingWindow` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `ShadowingPanel::width` is generated for one of `ShadowingPanel`'s own fields or `#[id]` elements, but `width` is already a method `ShadowingPanel` inherits from `VerticalLayout`; the generated accessor would shadow it
-  --> tests/ui/accessor_shadows_inherited_method.rs:29:1
+  --> tests/ui/accessor_shadows_inherited_method.rs:22:5
    |
+22 |     width: f32,
+   |     ^^^^^ `width` shadows a method inherited from `VerticalLayout`
+...
 29 | #[elwindui::component]
-   | ^^^^^^^^^^^^^^^^^^^^^^ `width` shadows a method inherited from `VerticalLayout`
+   | ---------------------- in this attribute macro expansion
    |
    = help: the trait `__ElwinduiNotInherited_width` is not implemented for `Option<f32>`
    = note: rename the field or the `#[id]`
@@ -36,13 +42,16 @@ note: required by a bound in `__elwindui_check_width::assert_not_inherited`
    |
 29 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `assert_not_inherited`
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `__elwindui_accessor_span_ShadowingPanel` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `ShadowingPanel::set_width` is generated for one of `ShadowingPanel`'s own fields or `#[id]` elements, but `set_width` is already a method `ShadowingPanel` inherits from `VerticalLayout`; the generated accessor would shadow it
-  --> tests/ui/accessor_shadows_inherited_method.rs:29:1
+  --> tests/ui/accessor_shadows_inherited_method.rs:22:5
    |
+22 |     width: f32,
+   |     ^^^^^ `set_width` shadows a method inherited from `VerticalLayout`
+...
 29 | #[elwindui::component]
-   | ^^^^^^^^^^^^^^^^^^^^^^ `set_width` shadows a method inherited from `VerticalLayout`
+   | ---------------------- in this attribute macro expansion
    |
    = help: the trait `__ElwinduiNotInherited_set_width` is not implemented for `()`
    = note: rename the field or the `#[id]`
@@ -56,4 +65,27 @@ note: required by a bound in `__elwindui_check_set_width::assert_not_inherited`
    |
 29 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `assert_not_inherited`
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `__elwindui_accessor_span_ShadowingPanel` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `ShadowingIdPanel::height` is generated for one of `ShadowingIdPanel`'s own fields or `#[id]` elements, but `height` is already a method `ShadowingIdPanel` inherits from `VerticalLayout`; the generated accessor would shadow it
+  --> tests/ui/accessor_shadows_inherited_method.rs:35:14
+   |
+35 |         #[id("height")]
+   |              ^^^^^^^^ `height` shadows a method inherited from `VerticalLayout`
+...
+41 | #[elwindui::component]
+   | ---------------------- in this attribute macro expansion
+   |
+   = help: the trait `__ElwinduiNotInherited_height` is not implemented for `Option<f32>`
+   = note: rename the field or the `#[id]`
+help: the trait `__ElwinduiNotInherited_height` is implemented for `_::__ElwinduiProbeResult`
+  --> tests/ui/accessor_shadows_inherited_method.rs:41:1
+   |
+41 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `__elwindui_check_height::assert_not_inherited`
+  --> tests/ui/accessor_shadows_inherited_method.rs:41:1
+   |
+41 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `assert_not_inherited`
+   = note: this error originates in the macro `__elwindui_accessor_span_ShadowingIdPanel` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

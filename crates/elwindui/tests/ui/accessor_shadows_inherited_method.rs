@@ -29,4 +29,16 @@ struct ShadowingPanel {
 #[elwindui::component]
 impl ShadowingPanel {}
 
+#[elwindui::component(inherits VerticalLayout)]
+struct ShadowingIdPanel {
+    body: view! {
+        #[id("height")]
+        let label = TextBlock { text: "x" };
+        label
+    },
+}
+
+#[elwindui::component]
+impl ShadowingIdPanel {}
+
 fn main() {}

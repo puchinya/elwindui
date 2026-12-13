@@ -906,21 +906,17 @@ fn labelled(element: &Rc<dyn UIElementExt>, label: &str) -> Option<Rc<dyn UIElem
 /// template's `let` card in another.
 #[elwindui::component(inherits ContentControl)]
 struct TemplateRootRegionView {
-    #[prop(default = true)]
-    inline_root: bool,
-    #[prop(default = false)]
-    let_root: bool,
+    #[prop(default = 0)]
+    pick: u8,
 
-    // An `if` chain rather than `match`: rustfmt rewrites `0 => { X {} }` arms of this macro body
-    // into the brace-less `0 => X {},`, which the DSL does not accept.
+    // Written in the brace-less arm form rustfmt leaves in this macro body (`0 => Card {},`,
+    // `1 => pinned,`): the DSL accepts both.
     template: template_view!(|templated_parent: Self| {
         let pinned = ReentryCard {};
-        if inline_root {
-            ReentryCard {}
-        } else if let_root {
-            pinned
-        } else {
-            TextBlock { text: "off" }
+        match pick {
+            0 => ReentryCard {},
+            1 => pinned,
+            _ => TextBlock { text: "off" },
         }
     }),
 }
@@ -932,10 +928,7 @@ impl TemplateRootRegionView {}
 fn a_replaced_template_root_is_unmounted_unless_it_is_a_template_let() {
     reset();
     let view = TemplateRootRegionView::new();
-    let pick = |n: u8| {
-        view.set_inline_root(n == 0);
-        view.set_let_root(n == 1);
-    };
+    let pick = |n: u8| view.set_pick(n);
     assert!(view.apply_template());
     let root = as_element(&view);
     assert_eq!(texts(&root), ["card"]);

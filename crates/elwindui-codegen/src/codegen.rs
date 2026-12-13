@@ -10115,6 +10115,12 @@ fn generate_view(
         });
         let root_embed_method = mark_inherent(root_embed_method);
         let window_lifecycle_overrides = window_lifecycle_overrides.map(mark_inherent);
+        let inherited_method_shadow_probe = emit_inherited_method_shadow_probe(
+            &inherits_path,
+            immediate_base_name.as_deref().unwrap_or_default(),
+            &struct_ident,
+            &[&named_accessors, &own_class_methods],
+        );
         let named_accessors = mark_inherent(named_accessors);
         let shadow_hooks = mark_inherent(shadow_hooks);
         let on_unmount_method = on_unmount_method.map(mark_inherent);
@@ -10315,6 +10321,7 @@ fn generate_view(
             #embedded_view_sync_impl
             #template_property_impls
             #generated_dynamic_host_impl
+            #inherited_method_shadow_probe
         }
     } else {
         let mount_helper = quote! {
@@ -11823,6 +11830,108 @@ fn lazy_branch_plan(
         return (roots, None);
     }
     (roots, Some(leaves))
+}
+
+/// Rejects a generated accessor that would shadow a method inherited from the component's base
+/// class (Issue #360). A component's own accessors (`#[prop]`/`#[state]`/`#[param]` getters and
+/// setters, `#[id]` element accessors) are methods of the component itself, so a name the base
+/// already declares — `Window::show` for a `#[state] show: bool` — silently wins over the
+/// inherited method: `window.show()` reads the field instead of showing the window.
+///
+/// The base's methods are only known where the component is compiled (the base may live in
+/// another crate), so the check is a type-level probe there: each accessor name is called on
+/// `dyn <Base>Ext`, whose own and supertrait methods resolve first; only when none is named so
+/// does the call fall back to a local probe trait, whose result satisfies the assertion. A
+/// generated `__`-prefixed helper is never user-named and is not checked.
+fn emit_inherited_method_shadow_probe(
+    base_struct_path: &TokenStream,
+    base_name: &str,
+    target: &syn::Ident,
+    accessor_streams: &[&TokenStream],
+) -> TokenStream {
+    struct Methods(Vec<syn::ImplItemFn>);
+    impl syn::parse::Parse for Methods {
+        fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+            let mut methods = Vec::new();
+            while !input.is_empty() {
+                methods.push(input.parse()?);
+            }
+            Ok(Methods(methods))
+        }
+    }
+    let Ok(mut base_ext) = syn::parse2::<syn::Path>(base_struct_path.clone()) else {
+        return TokenStream::new();
+    };
+    let Some(last) = base_ext.segments.last_mut() else {
+        return TokenStream::new();
+    };
+    if !last.arguments.is_empty() {
+        return TokenStream::new();
+    }
+    last.ident = format_ident!("{}Ext", last.ident);
+
+    let mut checks = Vec::new();
+    for stream in accessor_streams {
+        let Ok(Methods(methods)) = syn::parse2::<Methods>((*stream).clone()) else {
+            continue;
+        };
+        for method in methods {
+            let name = &method.sig.ident;
+            if name.to_string().starts_with("__") {
+                continue;
+            }
+            let arg_types: Vec<&syn::Type> = method
+                .sig
+                .inputs
+                .iter()
+                .filter_map(|input| match input {
+                    syn::FnArg::Typed(typed) => Some(typed.ty.as_ref()),
+                    syn::FnArg::Receiver(_) => None,
+                })
+                .collect();
+            let arg_params: Vec<syn::Ident> = (0..arg_types.len())
+                .map(|index| format_ident!("A{}", index))
+                .collect();
+            let message = format!(
+                "`{target}::{name}` is generated for one of `{target}`'s own fields or `#[id]` \
+                 elements, but `{name}` is already a method `{target}` inherits from \
+                 `{base_name}`; the generated accessor would shadow it"
+            );
+            let label = format!("`{name}` shadows a method inherited from `{base_name}`");
+            let note = "rename the field or the `#[id]`";
+            let marker = format_ident!("__ElwinduiNotInherited_{}", name);
+            let probe = format_ident!("__ElwinduiProbe_{}", name);
+            let check = format_ident!("__elwindui_check_{}", name);
+            checks.push(quote::quote_spanned! {name.span()=>
+                #[diagnostic::on_unimplemented(message = #message, label = #label, note = #note)]
+                trait #marker {}
+                impl #marker for __ElwinduiProbeResult {}
+                trait #probe {
+                    fn #name<#(#arg_params),*>(&self, #(_: #arg_params),*) -> __ElwinduiProbeResult {
+                        __ElwinduiProbeResult
+                    }
+                }
+                impl<T: ?Sized> #probe for T {}
+                fn #check(base: &dyn #base_ext) {
+                    fn assert_not_inherited<T: #marker>(_: T) {}
+                    assert_not_inherited(base.#name(#(__elwindui_any::<#arg_types>()),*));
+                }
+            });
+        }
+    }
+    if checks.is_empty() {
+        return TokenStream::new();
+    }
+    quote! {
+        #[allow(dead_code, non_camel_case_types, non_snake_case, unreachable_code)]
+        const _: () = {
+            struct __ElwinduiProbeResult;
+            fn __elwindui_any<T>() -> T {
+                unreachable!()
+            }
+            #(#checks)*
+        };
+    }
 }
 
 /// Renames a branch's lazy unit (`lazy_branch_plan`'s result) under `unique_prefix`: every node

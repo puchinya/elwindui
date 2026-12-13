@@ -211,10 +211,20 @@ impl Control {
         ))
     }
     /// Replaces the Visual template root without adding it to the logical tree.
+    ///
+    /// A replaced root is torn down like the content a dynamic region removed (Issue #360): it is
+    /// unmounted, except a template `let` element, which is only detached and stays owned by the
+    /// templated control.
     #[doc(hidden)]
     fn __set_template_root(&self, root: Rc<dyn UIElementExt>) {
-        if let Some(old) = self.template_root.borrow_mut().take() {
+        let old = self.template_root.borrow_mut().take();
+        if let Some(old) = old {
+            if Rc::ptr_eq(&old, &root) {
+                *self.template_root.borrow_mut() = Some(old);
+                return;
+            }
             self.as_ui_element().visual_collection.remove(&old);
+            crate::ui::unmount_region_subtree(&old);
         }
         self.as_ui_element().visual_collection.add(root.clone());
         *self.template_root.borrow_mut() = Some(root);

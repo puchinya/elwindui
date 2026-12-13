@@ -901,3 +901,69 @@ fn labelled(element: &Rc<dyn UIElementExt>, label: &str) -> Option<Rc<dyn UIElem
         .iter()
         .find_map(|child| labelled(child, label))
 }
+
+/// A ControlTemplate whose root itself is a region: an inline card in one branch, the
+/// template's `let` card in another.
+#[elwindui::component(inherits ContentControl)]
+struct TemplateRootRegionView {
+    #[prop(default = true)]
+    inline_root: bool,
+    #[prop(default = false)]
+    let_root: bool,
+
+    // An `if` chain rather than `match`: rustfmt rewrites `0 => { X {} }` arms of this macro body
+    // into the brace-less `0 => X {},`, which the DSL does not accept.
+    template: template_view!(|templated_parent: Self| {
+        let pinned = ReentryCard {};
+        if inline_root {
+            ReentryCard {}
+        } else if let_root {
+            pinned
+        } else {
+            TextBlock { text: "off" }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplateRootRegionView {}
+
+#[test]
+fn a_replaced_template_root_is_unmounted_unless_it_is_a_template_let() {
+    reset();
+    let view = TemplateRootRegionView::new();
+    let pick = |n: u8| {
+        view.set_inline_root(n == 0);
+        view.set_let_root(n == 1);
+    };
+    assert!(view.apply_template());
+    let root = as_element(&view);
+    assert_eq!(texts(&root), ["card"]);
+
+    pick(2);
+    assert_eq!(texts(&root), ["off"]);
+    assert_eq!(
+        CARD_UNMOUNTS.with(Cell::get),
+        1,
+        "the replaced inline root is unmounted"
+    );
+
+    pick(1);
+    let pinned = holder(&root, "card").expect("the let card is the root");
+    pick(2);
+    pick(1);
+    assert!(same(&holder(&root, "card").expect("shown again"), &pinned));
+    assert_eq!(
+        CARD_UNMOUNTS.with(Cell::get),
+        1,
+        "a template `let` root is only detached when it is replaced"
+    );
+
+    pick(2);
+    view.unmount();
+    assert_eq!(
+        CARD_UNMOUNTS.with(Cell::get),
+        2,
+        "the template's `let` root is unmounted once with the templated control"
+    );
+}

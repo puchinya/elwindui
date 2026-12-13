@@ -505,6 +505,8 @@ component の各フィールドには、実体化時に固定されるか実行�
 | 主な用途 | 構造分岐(`if`/`for`の条件)、レイアウト決定 | 表示内容・状態の動的更新 | componentが内部だけで使う非公開の状態(外部の構築引数・公開APIには現れない、§9参照) | 他フィールドから導出される算出値(例:合計金額、書式化した文字列) |
 | 実行時アクセス | `instance.field()`(getterのみ。代入相当の操作はコンパイルエラー) | `instance.field()`/`instance.set_field(value)`(後述) | component内部の`self.field()`/`self.set_field(value)` | `instance.field()`(getterのみ) |
 
+フィールドのgetter/setterは`inherits`した基底classのメソッドと同じ名前にできない(§13の検証項目40)。
+
 ### `#[param]`:実体化時に固定
 
 `#[param]`フィールドの初期化式には**静的評価式**のみを書ける。初期化式を持たない
@@ -1533,6 +1535,7 @@ codegen はこの metadata を保持し、fake ordinary property に変換しな
  37. `view! { .. }`(deferred view、本章「`view! { .. }`を属性値とする糖衣構文」参照)が代入されるフィールドが`ViewFactory`/`Option<ViewFactory>`型でない、または`TwoWay`/`once!(..)`で代入されている → エラー(deferred viewはOneWayの一方向構築のみ許可する。書き戻し先が存在せず、`once!`のような構築時一回評価とも意味的に異なる——実際の評価は宣言時ではなく用途が定める時点まで遅延される)
 38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(`docs/design/runtime/component_lifecycle_design.md`§4i参照。この2つはWindowのバックエンド実装がフレームワーク内部のライフサイクルフックへ接続するために予約された名前であり、DSL作者向けのライフサイクルフックではない——同じ目的には`on_mount`/`on_unmount`を使う)
 39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱うが、診断対象のfield shapeを先に検証するため、重複fieldの検出はその式を評価する前に行う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
+40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよいので、生成コードの型境界でrustcが検出する
 
 ---
 

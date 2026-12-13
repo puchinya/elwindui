@@ -352,6 +352,12 @@ pub struct UIElement {
     pub mount_hooks: RefCell<Vec<Box<dyn Fn()>>>,
     /// Unmount hooks registered on this element (e.g. Component teardown closures).
     pub unmount_hooks: RefCell<Vec<Box<dyn Fn()>>>,
+    /// The component that owns this element as a view `let` element (Issue #360). Such an element
+    /// lives as long as its owner, not as long as the dynamic region it is currently placed in:
+    /// tearing down that region detaches it instead of unmounting it, unless the owner itself is
+    /// being unmounted in the same teardown.
+    #[doc(hidden)]
+    pub region_owner: RefCell<Option<Weak<dyn UIElementExt>>>,
 }
 
 impl std::fmt::Debug for UIElement {
@@ -565,6 +571,7 @@ impl UIElement {
             begin_unmount_hooks: RefCell::new(Vec::new()),
             mount_hooks: RefCell::new(Vec::new()),
             unmount_hooks: RefCell::new(Vec::new()),
+            region_owner: RefCell::new(None),
         }
     }
 
@@ -2443,16 +2450,100 @@ pub fn finish_exit(node: &Rc<dyn UIElementExt>) -> bool {
         .visual_participation
         .set(VisualParticipation::Active);
     node.request_accessibility_update();
-    unmount_subtree(node);
+    unmount_region_subtree(node);
     true
+}
+
+thread_local! {
+    /// Depth of active dynamic-region teardowns (`unmount_region_subtree`) on this UI thread.
+    static REGION_TEARDOWN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// The elements whose unmount is in progress, outermost first (Issue #360).
+    static UNMOUNT_PATH: RefCell<Vec<*const ()>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Tears down the content a dynamic region (`if`/`match`/`for`) removed. Unlike
+/// [`unmount_subtree`], an element owned by a component as a view `let` element whose owner is
+/// not being unmounted here is detached from the removed content and left mounted, so the owner
+/// can place the same instance again when the region selects it (Issue #360).
+#[doc(hidden)]
+pub fn unmount_region_subtree(node: &Rc<dyn UIElementExt>) {
+    REGION_TEARDOWN_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            REGION_TEARDOWN_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    let _leave = Leave;
+    // The region removed the element itself: the slot has already taken it out of its host.
+    if survives_region_teardown(node) {
+        return;
+    }
+    unmount_subtree(node);
+}
+
+/// Records `owner` as the owner of the view `let` element `element` (Issue #360). A dynamic region
+/// teardown then detaches `element` instead of unmounting it ([`unmount_region_subtree`]), and
+/// `owner`'s own unmount also unmounts `element` when it is detached at that moment — outside the
+/// subtree an ordinary teardown walks.
+#[doc(hidden)]
+pub fn set_view_let_owner(owner: &Rc<dyn UIElementExt>, element: &Rc<dyn UIElementExt>) {
+    *element.as_ui_element().region_owner.borrow_mut() = Some(Rc::downgrade(owner));
+    let element = Rc::downgrade(element);
+    owner.add_unmount_hook(Box::new(move || {
+        if let Some(element) = element.upgrade()
+            && element.visual_parent().is_none()
+        {
+            unmount_subtree(&element);
+        }
+    }));
+}
+
+fn element_ptr(node: &Rc<dyn UIElementExt>) -> *const () {
+    Rc::as_ptr(node) as *const ()
+}
+
+/// Whether `child` is a view `let` element that survives this region teardown: its owner is
+/// alive and is not one of the elements being unmounted.
+fn survives_region_teardown(child: &Rc<dyn UIElementExt>) -> bool {
+    if REGION_TEARDOWN_DEPTH.with(Cell::get) == 0 {
+        return false;
+    }
+    let owner = child.as_ui_element().region_owner.borrow().clone();
+    let Some(owner) = owner.and_then(|owner| owner.upgrade()) else {
+        return false;
+    };
+    let owner = element_ptr(&owner);
+    !UNMOUNT_PATH.with(|path| path.borrow().contains(&owner))
 }
 
 fn unmount_subtree_inner(node: &Rc<dyn UIElementExt>) {
     if !node.begin_unmount() {
         return;
     }
+    UNMOUNT_PATH.with(|path| path.borrow_mut().push(element_ptr(node)));
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            UNMOUNT_PATH.with(|path| {
+                path.borrow_mut().pop();
+            });
+        }
+    }
+    let _pop = Pop;
     let children = node.visual_children();
     for child in &children {
+        if survives_region_teardown(child) {
+            // Detach only: the owner keeps the instance (and its subscriptions) for reuse.
+            node.as_ui_element().visual_collection.remove(child);
+            let logical_parent_is_node = child
+                .parent()
+                .is_some_and(|parent| element_ptr(&parent) == element_ptr(node));
+            if logical_parent_is_node {
+                *child.as_ui_element().parent.borrow_mut() = None;
+            }
+            continue;
+        }
         unmount_subtree_inner(child);
     }
     node.unmount();

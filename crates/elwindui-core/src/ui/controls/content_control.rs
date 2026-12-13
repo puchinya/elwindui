@@ -43,7 +43,9 @@ impl ContentControl {
 
         let old = self.content.borrow_mut().replace(content.clone());
         if let Some(old) = old {
-            unmount_subtree(&old);
+            // Issue #360: a view `let` element replaced here (a scalar branch that was left) is
+            // only detached; its owner unmounts it.
+            crate::ui::unmount_region_subtree(&old);
             *old.as_ui_element().parent.borrow_mut() = None;
             if !self.template_presentation.get() {
                 self.as_ui_element().visual_collection.remove(&old);

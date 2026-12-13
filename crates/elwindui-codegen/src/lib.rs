@@ -1928,6 +1928,10 @@ pub fn generate_component_from_item_struct(
         view_def.as_ref(),
     )?;
 
+    // Issue #360: carries the fields' spans to the `impl` expansion's shadowing probe.
+    let accessor_spans = codegen::accessor_span_macro(item_struct);
+    let shadow = quote::quote! { #accessor_spans #shadow };
+
     match register_component_struct_real(base, item_struct, component_def, view_def) {
         Ok(()) => Ok(shadow),
         Err(ComponentGenerationFailure::ItemLocal(error)) => Err(error),

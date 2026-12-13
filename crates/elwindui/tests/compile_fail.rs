@@ -72,3 +72,9 @@ fn appearance_theme_field_rejects_a_wrong_value_type() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/appearance_wrong_value_type.rs");
 }
+
+#[test]
+fn a_generated_accessor_shadowing_an_inherited_method_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/accessor_shadows_inherited_method.rs");
+}

@@ -692,8 +692,13 @@ impl<'a> Parser<'a> {
             self.expect_char('=')?;
             self.expect_char('>')?;
             self.skip_trivia();
+            // A brace-less arm holds one child: rustfmt rewrites `0 => { Card {} }` into
+            // `0 => Card {},` and `1 => { pinned }` into `1 => pinned,` (Issue #360), so a bare
+            // `let` reference is accepted there like an element.
             let body = if self.peek_char() == Some('{') {
                 self.parse_child_block()?
+            } else if let Some(name) = self.try_parse_let_reference() {
+                vec![ChildEntry::Ref(name)]
             } else {
                 vec![ChildEntry::Literal(self.parse_element_node()?)]
             };
@@ -714,6 +719,11 @@ impl<'a> Parser<'a> {
             }
             if self.peek_keyword("if") || self.peek_keyword("match") || self.peek_keyword("for") {
                 entries.push(self.parse_control_child()?);
+            } else if let Some(name) = self.try_parse_let_reference() {
+                // A bare identifier followed by neither `{` nor `::`: a reference to an earlier
+                // `let` element placed directly in the branch, as among an element's children
+                // (Issue #360, `docs/specs/dsl_spec.md` §3/§5).
+                entries.push(ChildEntry::Ref(name));
             } else {
                 let mut modifiers = Vec::new();
                 while self.peek_char() == Some('#') {
@@ -728,6 +738,28 @@ impl<'a> Parser<'a> {
             self.eat_char(',');
         }
         Ok(entries)
+    }
+
+    /// Consumes a bare `let` reference (`name` not followed by `{`, `::` or `:`), restoring the
+    /// position and returning `None` for anything else.
+    fn try_parse_let_reference(&mut self) -> Option<String> {
+        let start = self.pos;
+        let Ok(name) = self.parse_ident() else {
+            self.pos = start;
+            return None;
+        };
+        self.skip_trivia();
+        let is_reference = !matches!(self.peek_char(), Some('{' | ':'))
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_');
+        if is_reference {
+            Some(name)
+        } else {
+            self.pos = start;
+            None
+        }
     }
 
     fn parse_view_modifier(&mut self) -> Result<ViewModifier, String> {

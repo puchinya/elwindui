@@ -6131,6 +6131,8 @@ fn generate_view(
         environment_scope_bindings_are_lexical: false,
         dynamic_slots_are_lexical: false,
         receiver_unit: None,
+        plans_lazy_unit: false,
+        lazy_scopes: Default::default(),
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),
         bindings: Rc::new(HashMap::new()),
@@ -7702,7 +7704,12 @@ fn generate_view(
     let semantic_brush_queries: Vec<TokenStream> = plan
         .iter()
         .filter(|node| node.type_path != ENVIRONMENT_SCOPE_MARKER)
-        .chain(semantic_brush_lazy_leaves.iter().map(|(_, node)| *node))
+        .chain(
+            semantic_brush_lazy_leaves
+                .iter()
+                .map(|(_, node)| *node)
+                .filter(|node| node.type_path != ENVIRONMENT_SCOPE_MARKER),
+        )
         .flat_map(|node| {
             node.attributes
                 .iter()
@@ -7836,9 +7843,9 @@ fn generate_view(
         field_inits.extend(quote! { #field: <#ty as ::std::default::Default>::default(), });
     }
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
-        let type_ident = concrete_type_ident(&leaf.type_path, table.resolve(from, &leaf.type_path));
+        let value_type = lazy_cache_value_type(leaf, table.resolve(from, &leaf.type_path));
         struct_fields.extend(quote! {
-            #cache_field: std::cell::RefCell<Option<std::rc::Rc<#type_ident>>>,
+            #cache_field: std::cell::RefCell<Option<#value_type>>,
         });
         field_inits.extend(quote! {
             #cache_field: std::cell::RefCell::new(None),
@@ -10679,6 +10686,14 @@ struct ViewCtx {
     /// unit (`lazy_branch_plan`), the unit's nodes — every one of them is cache-backed, so a branch
     /// child found here is materialized from its cache rather than read from a `self` field.
     receiver_unit: Option<Rc<Vec<PlannedNode>>>,
+    /// Issue #360: set while planning the elements of a lazily materialized branch unit
+    /// (`lazy_branch_plan`). An `EnvironmentScope` planned there belongs to the unit, not to the
+    /// view: `plan_environment_scope` records it in `lazy_scopes`.
+    plans_lazy_unit: bool,
+    /// Issue #360: every `EnvironmentScope` marker planned inside a lazily materialized branch
+    /// unit, by binding name, shared by every clone of this context. Such a scope has no retained
+    /// view field: its derived context is cached per live branch instance (`lazy_scope_value`).
+    lazy_scopes: Rc<RefCell<HashMap<String, PlannedNode>>>,
     /// The concrete target type represented by a typed template parent alias, when one is known.
     /// This is used only by the shared static collection resolver.
     template_parent_type: Option<ResolvedTypeRef>,
@@ -10714,6 +10729,12 @@ impl ViewCtx {
     fn with_receiver_unit(&self, unit: &[PlannedNode]) -> ViewCtx {
         let mut ctx = self.clone();
         ctx.receiver_unit = Some(Rc::new(unit.to_vec()));
+        ctx
+    }
+
+    fn with_lazy_unit_planning(&self, plans_lazy_unit: bool) -> ViewCtx {
+        let mut ctx = self.clone();
+        ctx.plans_lazy_unit = plans_lazy_unit;
         ctx
     }
 
@@ -10774,10 +10795,15 @@ impl ViewCtx {
 
     /// Returns the live EnvironmentContext represented by an enclosing EnvironmentScope binding.
     /// Component views retain the binding in the generated per-scope OnceCell; template views keep
-    /// the same semantic value in their lexical factory scope.  A renderer must read this on each
-    /// invocation so it observes in-place scope resync rather than a construction-time snapshot.
+    /// the same semantic value in their lexical factory scope; a scope inside a lazily
+    /// materialized branch unit is derived on first use and cached with the unit
+    /// (`lazy_scope_value`).  A renderer must read this on each invocation so it observes in-place
+    /// scope resync rather than a construction-time snapshot.
     fn environment_scope_value(&self, binding: &syn::Ident) -> TokenStream {
-        if self.is_template_storage() || self.environment_scope_bindings_are_lexical {
+        let lazy_scope = self.lazy_scopes.borrow().get(&binding.to_string()).cloned();
+        if let Some(scope) = lazy_scope {
+            lazy_scope_value(&scope, self)
+        } else if self.is_template_storage() || self.environment_scope_bindings_are_lexical {
             quote! { #binding.clone() }
         } else {
             quote! {
@@ -11007,6 +11033,8 @@ pub(crate) fn lower_template_body(
         environment_scope_bindings_are_lexical: true,
         dynamic_slots_are_lexical: true,
         receiver_unit: None,
+        plans_lazy_unit: false,
+        lazy_scopes: Default::default(),
         template_parent_type: Some(template_parent_type),
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),
@@ -11165,12 +11193,10 @@ pub(crate) fn lower_template_body(
         });
     }
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
-        let type_ident = concrete_type_ident(
-            &leaf.type_path,
-            resolve_template_info(from, table, &leaf.type_path),
-        );
+        let value_type =
+            lazy_cache_value_type(leaf, resolve_template_info(from, table, &leaf.type_path));
         statements.extend(quote! {
-            let #cache_field: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<#type_ident>>>> =
+            let #cache_field: std::rc::Rc<std::cell::RefCell<Option<#value_type>>> =
                 std::rc::Rc::new(std::cell::RefCell::new(None));
         });
     }
@@ -11796,36 +11822,81 @@ fn lazy_branch_plan(
     // Ordinary generated views store lazy branch caches as component fields; template factories
     // store the same caches as lexical `Rc<RefCell<Option<Rc<_>>>>` bindings.  The branch planner
     // is therefore shared by both storage adapters instead of making template bodies eager.
-    let mut leaves = Vec::new();
-    let mut roots = Vec::new();
-    for entry in branch {
-        let root = match entry {
-            ChildEntry::Literal(_) => {
-                let desugared = desugar_receiver_refs(std::slice::from_ref(entry), from, table);
-                plan_child_entry(
-                    &desugared[0],
+    #[allow(clippy::too_many_arguments)]
+    fn plan_entries(
+        entries: &[ChildEntry],
+        parent_type_path: &str,
+        ctx: &ViewCtx,
+        from: &Module,
+        table: &SymbolTable,
+        lets: &HashMap<String, (syn::Ident, String)>,
+        environment_scope: Option<&syn::Ident>,
+        out: &mut Vec<PlannedNode>,
+        leaves: &mut Vec<PlannedNode>,
+        roots: &mut Vec<(syn::Ident, String)>,
+    ) {
+        let unit_ctx = ctx.with_lazy_unit_planning(true);
+        for entry in entries {
+            match entry {
+                // Transparent, as among an element's children (`plan_children_in_scope`): the
+                // scope's children are the branch's own entries, mounted against a scope that is
+                // derived once per live branch instance and cached with the unit.
+                ChildEntry::Literal(element) if element.type_path == "EnvironmentScope" => {
+                    let scope =
+                        plan_environment_scope(element, &unit_ctx, leaves, environment_scope);
+                    plan_entries(
+                        &element.children,
+                        parent_type_path,
+                        ctx,
+                        from,
+                        table,
+                        lets,
+                        Some(&scope),
+                        out,
+                        leaves,
+                        roots,
+                    );
+                }
+                ChildEntry::Literal(_) => {
+                    let desugared = desugar_receiver_refs(std::slice::from_ref(entry), from, table);
+                    roots.push(plan_child_entry(
+                        &desugared[0],
+                        parent_type_path,
+                        &unit_ctx,
+                        from,
+                        table,
+                        leaves,
+                        lets,
+                        environment_scope,
+                    ));
+                }
+                _ => roots.push(plan_child_entry(
+                    entry,
                     parent_type_path,
                     ctx,
                     from,
                     table,
-                    &mut leaves,
+                    out,
                     lets,
                     environment_scope,
-                )
+                )),
             }
-            _ => plan_child_entry(
-                entry,
-                parent_type_path,
-                ctx,
-                from,
-                table,
-                out,
-                lets,
-                environment_scope,
-            ),
-        };
-        roots.push(root);
+        }
     }
+    let mut leaves = Vec::new();
+    let mut roots = Vec::new();
+    plan_entries(
+        branch,
+        parent_type_path,
+        ctx,
+        from,
+        table,
+        lets,
+        environment_scope,
+        out,
+        &mut leaves,
+        &mut roots,
+    );
     if leaves.is_empty() {
         return (roots, None);
     }
@@ -12128,7 +12199,12 @@ fn dynamic_lazy_lists(dynamic: &DynamicPlan) -> Vec<&Vec<PlannedNode>> {
 
 fn unit_defined_bindings(nodes: &[PlannedNode], out: &mut HashSet<String>) {
     for node in nodes {
-        out.insert(node.binding.to_string());
+        // A unit's `EnvironmentScope` keeps its (already view-unique) name: readers planned
+        // before the rename — a `for` renderer's item scope — look it up by that name
+        // (`ViewCtx::lazy_scopes`).
+        if node.type_path != ENVIRONMENT_SCOPE_MARKER {
+            out.insert(node.binding.to_string());
+        }
         if let Some(dynamic) = &node.dynamic {
             for list in dynamic_lazy_lists(dynamic) {
                 unit_defined_bindings(list, out);
@@ -12652,6 +12728,62 @@ fn emit_drop_dynamic_node_caches(
     }
 }
 
+/// The cache of one lazily materialized unit node (`lazy_branch_cache_ident`) in the current
+/// storage: a component field, or a template factory's lexical binding.
+fn lazy_cache_expr(binding: &syn::Ident, ctx: &ViewCtx) -> TokenStream {
+    let cache_field = lazy_branch_cache_ident(binding);
+    if ctx.is_template_storage() {
+        quote! { #cache_field }
+    } else {
+        quote! { self.#cache_field }
+    }
+}
+
+/// The cache type of one lazily materialized unit node: its element, or — for an
+/// `EnvironmentScope` of the unit (Issue #360) — the scope's derived context.
+fn lazy_cache_value_type(node: &PlannedNode, info: Option<&TypeInfo>) -> TokenStream {
+    if node.type_path == ENVIRONMENT_SCOPE_MARKER {
+        quote! { elwindui::core::environment::EnvironmentContext }
+    } else {
+        let type_ident = concrete_type_ident(&node.type_path, info);
+        quote! { std::rc::Rc<#type_ident> }
+    }
+}
+
+/// Issue #360: the derived context of an `EnvironmentScope` inside a lazily materialized branch
+/// unit. The scope is derived (from its outer scope, resolved first) the first time one of its
+/// elements is built, cached with the unit, re-synchronized in place while the branch is live
+/// (`emit_lazy_branch_resync`), and dropped with the unit's other caches when the branch is left
+/// (`emit_drop_lazy_caches`) — so each live branch instance derives it once.
+fn lazy_scope_value(scope: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
+    let binding = &scope.binding;
+    let cache = lazy_cache_expr(binding, ctx);
+    let mut construct = TokenStream::new();
+    if let Some(outer) = &scope.environment_scope {
+        let outer_value = ctx.environment_scope_value(outer);
+        construct.extend(quote! { let #outer = #outer_value; });
+    }
+    emit_environment_scope_derivation(
+        scope,
+        ctx,
+        &EmitMode::WithSelf(ctx.semantic_receiver()),
+        &mut construct,
+    );
+    quote! {
+        {
+            let __elwindui_cached_scope = #cache.borrow().clone();
+            match __elwindui_cached_scope {
+                Some(__elwindui_scope) => __elwindui_scope,
+                None => {
+                    #construct
+                    *#cache.borrow_mut() = Some(#binding.clone());
+                    #binding
+                }
+            }
+        }
+    }
+}
+
 /// The "construct once, then reuse" value expression for one lazily-materialized `if`/`match`
 /// branch leaf. `lazy_branch_plan`'s own eligibility rule guarantees `leaf` has no children of its
 /// own, so `emit_construction` needs nothing from a wider `plan` beyond `leaf` itself — passed a
@@ -12676,22 +12808,24 @@ fn emit_lazy_leaf_value(
     // Issue #360: this construction runs from `__refresh_dynamic_regions`, outside `__build_view`'s
     // own-field preamble, so the leaf's own-field references need the same locals here.
     let mut construct = ctx.own_field_locals.clone();
-    // Issue #138: a leaf inside an `EnvironmentScope` mounts against the scope's context, retained
-    // on the component (template bodies keep it as a lexical binding already).
-    if let Some(scope) = &leaf.environment_scope {
-        if !ctx.is_template_storage() {
-            construct.extend(quote! {
-                let #scope = self
-                    .#scope
-                    .get()
-                    .expect("EnvironmentScope: scope is not yet mounted")
-                    .clone();
-            });
-        }
-    }
     // Issue #138: a receiver subtree builds its descendants first, each kept in its own cache so
     // `emit_lazy_branch_resync` re-synchronizes it like any lazily materialized leaf.
     let descendants = lazy_subtree_descendants(leaf, leaves);
+    // Issue #138/#360: an element inside an `EnvironmentScope` mounts against the scope's context
+    // — the view's retained one, or one of this unit's own (derived first, outer scope before
+    // inner, `lazy_scope_value`). Each scope is bound once, before any element using it.
+    let mut bound_scopes = HashSet::new();
+    for scope in descendants
+        .iter()
+        .copied()
+        .chain(std::iter::once(leaf))
+        .filter_map(|node| node.environment_scope.as_ref())
+    {
+        if bound_scopes.insert(scope.to_string()) {
+            let value = ctx.environment_scope_value(scope);
+            construct.extend(quote! { let #scope = #value; });
+        }
+    }
     for descendant in &descendants {
         emit_construction(descendant, ctx, from, table, &mut construct, leaves);
         let descendant_binding = &descendant.binding;
@@ -12785,19 +12919,21 @@ fn emit_lazy_branch_resync(
     } else {
         quote! { self.#cache_field }
     };
+    // `Clone::clone`: the cache holds an element's `Rc` or, for a unit's `EnvironmentScope`, its
+    // (shared-handle) `EnvironmentContext`.
     out.extend(quote! {
         if let Some(__elwindui_lazy_receiver) = #cache.borrow().as_ref() {
-            let __elwindui_lazy_receiver = std::rc::Rc::clone(__elwindui_lazy_receiver);
+            let __elwindui_lazy_receiver = ::core::clone::Clone::clone(__elwindui_lazy_receiver);
             #inner
         }
     });
 }
 
-/// Every lazily-materialized branch leaf reachable anywhere in `plan` (walking every `If`/`Match`
-/// dynamic node's own `then_lazy`/`else_lazy`/per-arm lazy leaves — a nested dynamic region, Phase
-/// 1, is always still eager per `lazy_branch_plan`'s own eligibility rule, so it never contributes
-/// here, and `For` has no lazy leaves of its own kind at all), paired with the cache field backing
-/// each one. Struct-field emission and resync-method generation both need "every lazy leaf in this
+/// Every lazily-materialized branch unit node reachable anywhere in `plan` (walking every
+/// `If`/`Match` dynamic node's own `then_lazy`/`else_lazy`/per-arm lazy units, nested units
+/// included; `For` has no lazy units at all), paired with the cache field backing each one. A
+/// unit's `EnvironmentScope` marker is one of them (Issue #360): its cache holds the derived
+/// context (`lazy_cache_value_type`), not an element. Struct-field emission and resync-method generation both need "every lazy leaf in this
 /// component, regardless of which region/branch/arm it belongs to" — walking `plan` once here
 /// keeps that one flat list the single source of truth for all storage adapters.
 fn collect_lazy_leaves(plan: &[PlannedNode]) -> Vec<(syn::Ident, &PlannedNode)> {
@@ -12923,7 +13059,7 @@ fn plan_environment_scope(
     outer_scope: Option<&syn::Ident>,
 ) -> syn::Ident {
     let binding = format_ident!("__elwindui_scope_environment_{}", ctx.next_binding_index());
-    out.push(PlannedNode {
+    let node = PlannedNode {
         binding: binding.clone(),
         type_path: ENVIRONMENT_SCOPE_MARKER.to_string(),
         modifiers: Vec::new(),
@@ -12936,7 +13072,15 @@ fn plan_environment_scope(
         id: None,
         dynamic: None,
         environment_scope: outer_scope.cloned(),
-    });
+    };
+    // Issue #360: a scope inside a lazily materialized branch unit is derived per live branch
+    // instance, so it has no view-owned storage; readers find it here (`environment_scope_value`).
+    if ctx.plans_lazy_unit {
+        ctx.lazy_scopes
+            .borrow_mut()
+            .insert(binding.to_string(), node.clone());
+    }
+    out.push(node);
     binding
 }
 
@@ -13017,12 +13161,9 @@ fn plan_children_in_scope(
                 // `if`/`match` directly inside an `EnvironmentScope` (CI-7 follow-up,
                 // docs/design/runtime/component_lifecycle_design.md §4f): threaded through so each
                 // branch's own literal elements mount against the active scope, same as a bare
-                // literal child would. A branch that would otherwise qualify for lazy-once
-                // materialization (`lazy_branch_plan`) is instead forced eager while inside a scope
-                // — see that function's own eligibility-rule doc comment for why (the scope's
-                // derived `EnvironmentContext` lives in a `__build_view()`-local variable that a
-                // *lazily* materialized leaf, constructed later from `__refresh_dynamic_regions`,
-                // cannot reach).
+                // literal child would. The branch is lazily materialized like any other; its
+                // elements, built later from `__refresh_dynamic_regions`, read the scope's
+                // retained context (`ViewCtx::environment_scope_value`).
                 child_bindings.push(plan_dynamic_entry(
                     child,
                     parent_type_path,
@@ -13170,7 +13311,8 @@ fn emit_for_renderer(
     let closure_ctx = ctx
         .with_closure_param(binding)
         .with_closure_param_type(item_type.cloned())
-        .with_lexical_environment_scope_bindings();
+        .with_lexical_environment_scope_bindings()
+        .with_lazy_unit_planning(false);
     let mut plan = Vec::new();
     let mut roots = Vec::new();
     for entry in body {
@@ -16679,6 +16821,18 @@ fn environment_scope_write(
 }
 
 fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &mut TokenStream) {
+    emit_environment_scope_derivation(node, ctx, &EmitMode::Construction, out);
+}
+
+/// `emit_environment_scope_construction` with the override values read in `mode`: construction
+/// locals while the view is built, the receiver when a lazily materialized unit derives its scope
+/// later (`lazy_scope_value`), wherever that first read happens.
+fn emit_environment_scope_derivation(
+    node: &PlannedNode,
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+    out: &mut TokenStream,
+) {
     let binding = &node.binding;
     let outer = match &node.environment_scope {
         Some(outer_var) => quote! { #outer_var },
@@ -16706,7 +16860,7 @@ fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &
             Some((key_type_name, _value_type)) => {
                 let key_type: syn::Type = syn::parse_str(&key_type_name)
                     .expect("registered environment key type name must parse");
-                let value = emit_expr(&attribute.value, ctx, &EmitMode::Construction);
+                let value = emit_expr(&attribute.value, ctx, mode);
                 // `.into()`, not the bare value: a DSL author writes a bare literal (`"ja-JP"`,
                 // parsed as `&str`) the same way any other DSL attribute value does
                 // (`build_component_setters`'s own `wrap_prop_value` applies the identical
@@ -16743,7 +16897,7 @@ fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &
         let alias_seed = format!("{owner}_{field}");
         let (key_type_preamble, key_type) =
             environment_key_type_by_name(field, Some(owner), &alias_seed);
-        let value = emit_expr(value_expr, ctx, &EmitMode::Construction);
+        let value = emit_expr(value_expr, ctx, mode);
         let write = environment_scope_write(quote! { #binding }, &key_type, value, optional);
         sets.extend(quote! {
             #key_type_preamble
@@ -16756,9 +16910,17 @@ fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &
     });
 }
 
-fn emit_environment_scope_resync(node: &PlannedNode, ctx: &ViewCtx, out: &mut TokenStream) {
+fn emit_environment_scope_resync(
+    node: &PlannedNode,
+    ctx: &ViewCtx,
+    receiver_override: Option<TokenStream>,
+    out: &mut TokenStream,
+) {
     let binding = &node.binding;
-    let environment = if ctx.is_template_storage() {
+    // Issue #360: a lazily materialized unit's scope is re-synchronized through its cache.
+    let environment = if let Some(environment) = receiver_override {
+        environment
+    } else if ctx.is_template_storage() {
         quote! { #binding }
     } else {
         quote! {
@@ -20782,7 +20944,7 @@ fn emit_resync_with_receiver(
     receiver_override: Option<TokenStream>,
 ) {
     if node.type_path == ENVIRONMENT_SCOPE_MARKER {
-        emit_environment_scope_resync(node, ctx, out);
+        emit_environment_scope_resync(node, ctx, receiver_override, out);
         return;
     }
     if !node.stored {
@@ -22393,7 +22555,10 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                     // A receiver unit with nested regions is rebuilt as a whole: every cache of
                     // the unit, its nested regions' branches and inner units included.
                     let whole_unit = leaves.iter().any(|leaf| leaf.dynamic.is_some());
-                    for leaf in leaves.iter().filter(|leaf| leaf.dynamic.is_none()) {
+                    // A unit's `EnvironmentScope` is re-synchronized in place, not rebuilt.
+                    for leaf in leaves.iter().filter(|leaf| {
+                        leaf.dynamic.is_none() && leaf.type_path != ENVIRONMENT_SCOPE_MARKER
+                    }) {
                         if leaf.attributes.iter().any(|attribute| {
                             view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
                         }) {
@@ -23157,6 +23322,8 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         environment_scope_bindings_are_lexical: true,
         dynamic_slots_are_lexical: true,
         receiver_unit: None,
+        plans_lazy_unit: false,
+        lazy_scopes: Default::default(),
         template_parent_type: Some(template_parent_type),
         environment_fields: HashSet::new(),
         owner_graph: Rc::new(OwnerGraph::default()),

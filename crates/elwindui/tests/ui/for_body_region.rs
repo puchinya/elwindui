@@ -1,5 +1,6 @@
 // `docs/specs/dsl_spec.md` §5: a `for` item template is literal elements only, so an `if`, a
-// `match` or an `if let` anywhere inside it is rejected with a diagnostic (not an internal error).
+// `match` or an `if let` anywhere inside it — also inside an element given as an attribute value —
+// is rejected with a diagnostic (not an internal error).
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
@@ -79,5 +80,29 @@ struct IfInTemplateForItem {
 
 #[elwindui::component]
 impl IfInTemplateForItem {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct IfInForItemAttributeElement {
+    #[bindable]
+    vm: std::rc::Rc<Rows>,
+
+    body: view! {
+        VerticalLayout {
+            for row in vm.items {
+                TextBlock {
+                    text: "row",
+                    context_menu: Menu {
+                        if vm.flag {
+                            MenuItem { text: "flag" }
+                        }
+                    },
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl IfInForItemAttributeElement {}
 
 fn main() {}

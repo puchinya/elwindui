@@ -931,7 +931,7 @@ impl ItemList {}
 
 ### `for`:繰り返し
 
-`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)は**リテラル要素のみ**で、その中にさらに`if`/`match`/`for`を入れ子にすることはできない(各item は使い捨てのローカル構造体であり、入れ子の動的領域を持つ永続状態を持たないため)。itemのテンプレート内(子要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
+`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)は**リテラル要素のみ**で、その中にさらに`if`/`match`/`for`を入れ子にすることはできない(各item は使い捨てのローカル構造体であり、入れ子の動的領域を持つ永続状態を持たないため)。itemのテンプレート内(子要素の中、および`context_menu: Menu { .. }`のように属性値として書いた要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
 
 `collection`が変わった際にどの要素を作り直し、どの要素を使い回すかは、対象コレクションの型によって決まる:
 
@@ -1017,6 +1017,7 @@ body: view! {
 - 上書きされなかったKeyは親のEnvironment値をそのまま参照する(`docs/specs/theme_environment_spec.md`の継承規則を参照)
 - `EnvironmentScope`は入れ子にできる——内側の`EnvironmentScope`は自身を囲む(外側の)`EnvironmentScope`の派生Environmentからさらにderiveする(コンポーネント自身の`__mount_environment`から直接deriveするわけではない)
 - `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`EnvironmentScope`の内側の`if`/`match`分岐も、ほかの分岐と同じく選ばれたときに構築され(§5「`if`/`match`:条件分岐」)、scopeが保持するEnvironmentContextでmountされる。
+- 逆に`if`/`match`分岐の中(分岐の直下、または分岐内の要素の子)に書いた`EnvironmentScope`は分岐のものであり、分岐が選ばれるたびにその時点の上書き値で改めてderiveされ、分岐が選ばれている間は上書き値の変化がその場で反映される(内側の要素は作り直されない)。分岐の直下に書いた場合も`EnvironmentScope`自身は要素を生成せず、その子要素が分岐の要素として親に置かれる。
 - `EnvironmentScope`の直下に`for`を直接書いた場合もscope付きmountの対象になる。初回構築時の各itemと、collectionの後続refreshで追加される各itemは、scopeがderiveした同じEnvironmentContextにmountされる。rendererはscopeの保持済みcontextを後から取得するため、scope overrideの値が変化した後に追加されたitemも現在の値を観測する
 
 ---

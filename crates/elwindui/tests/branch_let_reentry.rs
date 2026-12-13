@@ -960,3 +960,245 @@ fn a_replaced_template_root_is_unmounted_unless_it_is_a_template_let() {
         "the template's `let` root is unmounted once with the templated control"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Re-review of PR #374: an `EnvironmentScope` inside a lazily built branch — nested below an
+// inline element or placed directly in the branch — is derived once per live branch instance,
+// before the elements inside it, follows a dynamic override in place while the branch is live, and
+// is derived afresh when the branch is selected again. Ordinary views and ControlTemplates alike.
+// ---------------------------------------------------------------------------
+
+#[elwindui::viewmodel]
+mod scope_rows {
+    pub struct ScopeRow {
+        #[observable(default = String::new())]
+        name: String,
+    }
+}
+
+fn scoped_mounts() -> Vec<String> {
+    SCOPED_MOUNTS.with(|mounts| mounts.borrow().clone())
+}
+
+fn clear_scoped_mounts() {
+    SCOPED_MOUNTS.with(|mounts| mounts.borrow_mut().clear());
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct LazyScopeView {
+    #[prop(default = false)]
+    show: bool,
+    #[prop(default = false)]
+    deep: bool,
+    #[prop(default = String::from("outer"))]
+    outer: String,
+    #[prop(default = String::from("inner"))]
+    inner: String,
+    #[prop(default = Vec::new())]
+    rows: Vec<Rc<ScopeRow>>,
+
+    body: view! {
+        if show {
+            VerticalLayout {
+                EnvironmentScope {
+                    reentry_scope_locale: outer,
+                    ScopedLeaf { }
+                    EnvironmentScope {
+                        reentry_scope_locale: inner,
+                        ScopedLeaf { }
+                        if deep {
+                            ScopedLeaf { }
+                        }
+                    }
+                    for row in rows {
+                        ScopedLeaf { }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl LazyScopeView {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct DirectScopeView {
+    #[prop(default = false)]
+    show: bool,
+    #[prop(default = String::from("direct"))]
+    locale: String,
+
+    body: view! {
+        if show {
+            EnvironmentScope {
+                reentry_scope_locale: locale,
+                ScopedLeaf { }
+                ScopedLeaf { }
+            }
+        } else {
+            TextBlock { text: "none" }
+        }
+    },
+}
+
+#[elwindui::component]
+impl DirectScopeView {}
+
+#[elwindui::component(inherits ContentControl)]
+struct TemplateScopeView {
+    #[prop(default = false)]
+    show: bool,
+    #[prop(default = String::from("templated"))]
+    locale: String,
+
+    template: template_view!(|templated_parent: Self| {
+        VerticalLayout {
+            if show {
+                VerticalLayout {
+                    EnvironmentScope {
+                        reentry_scope_locale: locale,
+                        ScopedLeaf { }
+                    }
+                }
+                EnvironmentScope {
+                    reentry_scope_locale: "template direct",
+                    ScopedLeaf { }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplateScopeView {}
+
+#[test]
+fn a_scope_nested_in_a_lazy_branch_is_derived_per_branch_instance() {
+    clear_scoped_mounts();
+    let view = LazyScopeView::new();
+    assert!(
+        scoped_mounts().is_empty(),
+        "an unselected branch builds nothing"
+    );
+    assert!(texts(&as_element(&view)).is_empty());
+
+    view.set_show(true);
+    assert_eq!(scoped_mounts(), ["outer", "inner"]);
+    assert_eq!(texts(&as_element(&view)), ["outer", "inner"]);
+
+    // A region inside the inner scope, and a `for` inside the outer one, mount against the live
+    // branch instance's scopes.
+    view.set_deep(true);
+    let row = ScopeRow::new();
+    view.set_rows(vec![row.clone(), ScopeRow::new()]);
+    assert_eq!(
+        scoped_mounts(),
+        ["outer", "inner", "inner", "outer", "outer"]
+    );
+    assert_eq!(
+        texts(&as_element(&view)),
+        ["outer", "inner", "inner", "outer", "outer"]
+    );
+
+    // A dynamic override follows in place: nothing is rebuilt, the nested scope sees the new
+    // outer value only where it does not override it.
+    clear_scoped_mounts();
+    view.set_outer("outer 2".to_string());
+    view.set_inner("inner 2".to_string());
+    assert!(
+        scoped_mounts().is_empty(),
+        "an override change rebuilds nothing"
+    );
+    assert_eq!(
+        texts(&as_element(&view)),
+        ["outer 2", "inner 2", "inner 2", "outer 2", "outer 2"]
+    );
+
+    // Leaving drops the scopes with the branch; re-entering derives them afresh from the current
+    // values.
+    view.set_show(false);
+    assert!(texts(&as_element(&view)).is_empty());
+    view.set_outer("outer 3".to_string());
+    view.set_show(true);
+    assert_eq!(
+        scoped_mounts(),
+        ["outer 3", "inner 2", "inner 2", "outer 3", "outer 3"]
+    );
+    assert_eq!(
+        texts(&as_element(&view)),
+        ["outer 3", "inner 2", "inner 2", "outer 3", "outer 3"]
+    );
+}
+
+#[test]
+fn a_scope_placed_directly_in_a_branch_is_transparent() {
+    clear_scoped_mounts();
+    let view = DirectScopeView::new();
+    assert_eq!(texts(&as_element(&view)), ["none"]);
+    assert!(scoped_mounts().is_empty());
+
+    view.set_show(true);
+    assert_eq!(scoped_mounts(), ["direct", "direct"]);
+    // No element stands for the scope: its children are the view's own children.
+    assert_eq!(view.visual_children().len(), 2);
+    assert_eq!(texts(&as_element(&view)), ["direct", "direct"]);
+
+    view.set_locale("changed".to_string());
+    assert_eq!(texts(&as_element(&view)), ["changed", "changed"]);
+    assert_eq!(
+        scoped_mounts().len(),
+        2,
+        "an override change rebuilds nothing"
+    );
+
+    view.set_show(false);
+    assert_eq!(texts(&as_element(&view)), ["none"]);
+    view.set_show(true);
+    assert_eq!(
+        scoped_mounts(),
+        ["direct", "direct", "changed", "changed"],
+        "a re-selected branch derives its scope afresh"
+    );
+    assert_eq!(texts(&as_element(&view)), ["changed", "changed"]);
+}
+
+#[test]
+fn a_scope_in_a_lazy_control_template_branch_is_derived_per_branch_instance() {
+    clear_scoped_mounts();
+    let view = TemplateScopeView::new();
+    assert!(view.apply_template());
+    assert!(scoped_mounts().is_empty());
+
+    view.set_show(true);
+    assert_eq!(scoped_mounts(), ["templated", "template direct"]);
+    assert_eq!(texts(&as_element(&view)), ["templated", "template direct"]);
+
+    view.set_locale("retemplated".to_string());
+    assert_eq!(
+        texts(&as_element(&view)),
+        ["retemplated", "template direct"]
+    );
+    assert_eq!(
+        scoped_mounts().len(),
+        2,
+        "an override change rebuilds nothing"
+    );
+
+    view.set_show(false);
+    assert!(texts(&as_element(&view)).is_empty());
+    view.set_show(true);
+    assert_eq!(
+        scoped_mounts(),
+        [
+            "templated",
+            "template direct",
+            "retemplated",
+            "template direct"
+        ]
+    );
+    assert_eq!(
+        texts(&as_element(&view)),
+        ["retemplated", "template direct"]
+    );
+}

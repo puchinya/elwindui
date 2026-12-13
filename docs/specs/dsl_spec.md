@@ -505,6 +505,8 @@ component の各フィールドには、実体化時に固定されるか実行�
 | 主な用途 | 構造分岐(`if`/`for`の条件)、レイアウト決定 | 表示内容・状態の動的更新 | componentが内部だけで使う非公開の状態(外部の構築引数・公開APIには現れない、§9参照) | 他フィールドから導出される算出値(例:合計金額、書式化した文字列) |
 | 実行時アクセス | `instance.field()`(getterのみ。代入相当の操作はコンパイルエラー) | `instance.field()`/`instance.set_field(value)`(後述) | component内部の`self.field()`/`self.set_field(value)` | `instance.field()`(getterのみ) |
 
+フィールドのgetter/setterは`inherits`した基底classのメソッドと同じ名前にできない(§13の検証項目40)。
+
 ### `#[param]`:実体化時に固定
 
 `#[param]`フィールドの初期化式には**静的評価式**のみを書ける。初期化式を持たない
@@ -929,7 +931,7 @@ impl ItemList {}
 
 ### `for`:繰り返し
 
-`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)は**リテラル要素のみ**で、その中にさらに`if`/`match`/`for`を入れ子にすることはできない(各item は使い捨てのローカル構造体であり、入れ子の動的領域を持つ永続状態を持たないため)。itemのテンプレート内(子要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
+`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)は**リテラル要素のみ**で、その中にさらに`if`/`match`/`for`を入れ子にすることはできない(各item は使い捨てのローカル構造体であり、入れ子の動的領域を持つ永続状態を持たないため)。itemのテンプレート内(子要素の中、および`context_menu: Menu { .. }`のように属性値として書いた要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
 
 `collection`が変わった際にどの要素を作り直し、どの要素を使い回すかは、対象コレクションの型によって決まる:
 
@@ -940,11 +942,15 @@ impl ItemList {}
 
 `match` は列挙体の全メンバーを網羅していれば `_ =>` を省略できる。網羅されていない場合はコンパイルエラーとなる(Rustの`match`と同じ挙動)。
 
+`match`の腕は`パターン => { 子要素… }`のブロック形のほか、子が1つなら`パターン => 要素 { … },`・`パターン => let要素の名前,`のブロックなし形でも書ける(rustfmtはマクロ本体の`{ X {} }`/`{ pinned }`の腕をこの形に書き換えるため、どちらも同じ意味として受け付ける)。
+
 `if`/`match`の条件式はプロパティ参照またはowner path(§9)のみを受け付ける——`if is_admin`のような真偽値フィールドの参照や`match status`のような列挙体フィールドの参照はできるが、`if orientation == Orientation::Horizontal`のような比較式は書けない(§3参照)。enumによる分岐は常に`match`を使う。
 
 `if`/`match`の各分岐(`else if`チェーンを含む)には、さらに`if`/`match`/`for`を入れ子で書ける——`else if`は`else`ブロックの中にネストした`if`が1つある形として扱われる。
 
 実際にUI要素として構築されるのは、選択された1つの分岐だけである——選択されなかった分岐は構築されない。条件/`match`対象の値が変わって選択される分岐が切り替わると、それまで構築されていた要素は破棄され、新しく選択された分岐が構築される(分岐間で要素が使い回されることはない)。
+
+ただし、分岐の中に子要素として置いた`let`要素(§3。分岐の直下に裸の識別子で置いてもよい)は分岐ではなくviewが持つ要素なので、分岐が切り替わっても破棄されない。その分岐から外れるだけで(状態・購読はそのまま保たれる)、その分岐が再び選ばれると同じインスタンスが分岐内の元の位置に付き直す。`let`要素がunmountされるのは、それを持つcomponentがunmountされるときである(ControlTemplateの`let`要素は、テンプレートを適用したcontrolがunmountされるとき)。`let`要素以外の分岐の要素は、隣に`let`要素や入れ子の`if`/`match`/`for`があっても、分岐が選ばれるたびに新しく構築される。
 
 ### `if let` / `match`の束縛(Issue #138)
 
@@ -1010,7 +1016,8 @@ body: view! {
 - `EnvironmentScope`自身はUI要素・Render nodeを生成しない——親のEnvironmentをderiveし、指定したKeyだけを上書きした派生Environmentをchildrenの`mount`に渡すだけである(構築時ではない——`docs/design/runtime/component_lifecycle_design.md`参照)
 - 上書きされなかったKeyは親のEnvironment値をそのまま参照する(`docs/specs/theme_environment_spec.md`の継承規則を参照)
 - `EnvironmentScope`は入れ子にできる——内側の`EnvironmentScope`は自身を囲む(外側の)`EnvironmentScope`の派生Environmentからさらにderiveする(コンポーネント自身の`__mount_environment`から直接deriveするわけではない)
-- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`if`/`match`分岐が(分岐内が子要素を持たない単一の裸要素のみで構成されるなど)本来ならlazy-once化(初回到達時まで構築を遅延)の対象になる形であっても、`EnvironmentScope`の内側にある場合は常に即時(eager)構築される(例外: `if let`/`match`の束縛を固定入力として受け取る要素の作り直し用の領域は、scopeが保持するEnvironmentContextでmountされるlazy要素になる、§5「`if let` / `match`の束縛」)——lazy化された枝は`__build_view()`とは別の生成メソッド(`__refresh_dynamic_regions`)から後で構築されるため、scopeが導出した`EnvironmentContext`を保持するローカル変数を参照できないための制約であり、mount先のEnvironmentが誤る(scopeが適用されない)ことはない
+- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`EnvironmentScope`の内側の`if`/`match`分岐も、ほかの分岐と同じく選ばれたときに構築され(§5「`if`/`match`:条件分岐」)、scopeが保持するEnvironmentContextでmountされる。
+- 逆に`if`/`match`分岐の中(分岐の直下、または分岐内の要素の子)に書いた`EnvironmentScope`は分岐のものであり、分岐が選ばれるたびにその時点の上書き値で改めてderiveされ、分岐が選ばれている間は上書き値の変化がその場で反映される(内側の要素は作り直されない)。分岐の直下に書いた場合も`EnvironmentScope`自身は要素を生成せず、その子要素が分岐の要素として親に置かれる。
 - `EnvironmentScope`の直下に`for`を直接書いた場合もscope付きmountの対象になる。初回構築時の各itemと、collectionの後続refreshで追加される各itemは、scopeがderiveした同じEnvironmentContextにmountされる。rendererはscopeの保持済みcontextを後から取得するため、scope overrideの値が変化した後に追加されたitemも現在の値を観測する
 
 ---
@@ -1531,6 +1538,7 @@ codegen はこの metadata を保持し、fake ordinary property に変換しな
  37. `view! { .. }`(deferred view、本章「`view! { .. }`を属性値とする糖衣構文」参照)が代入されるフィールドが`ViewFactory`/`Option<ViewFactory>`型でない、または`TwoWay`/`once!(..)`で代入されている → エラー(deferred viewはOneWayの一方向構築のみ許可する。書き戻し先が存在せず、`once!`のような構築時一回評価とも意味的に異なる——実際の評価は宣言時ではなく用途が定める時点まで遅延される)
 38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(`docs/design/runtime/component_lifecycle_design.md`§4i参照。この2つはWindowのバックエンド実装がフレームワーク内部のライフサイクルフックへ接続するために予約された名前であり、DSL作者向けのライフサイクルフックではない——同じ目的には`on_mount`/`on_unmount`を使う)
 39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱うが、診断対象のfield shapeを先に検証するため、重複fieldの検出はその式を評価する前に行う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
+40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよいので、生成コードの型境界でrustcが検出する。エラーは該当するフィールド名(`set_field`ならその`field`)または`#[id("…")]`の文字列を指す
 
 ---
 

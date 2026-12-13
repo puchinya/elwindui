@@ -1,9 +1,9 @@
 //! End-to-end runtime proof for Issue #52's lazy-once `if` branch materialization
 //! (`elwindui-codegen/src/codegen.rs`'s `lazy_branch_plan`/`emit_lazy_leaf_value`): an `if`/`else`
-//! branch made only of childless literal elements must construct its widget subtree at most once,
-//! only once it actually becomes the active branch — never both branches unconditionally at
-//! startup (the old eager-construction behavior), and never a second time on switching back to an
-//! already-materialized branch.
+//! branch made only of childless literal elements must construct its widget subtree only once it
+//! actually becomes the active branch — never both branches unconditionally at startup (the old
+//! eager-construction behavior). Issue #360 (`docs/specs/dsl_spec.md` §5): a branch that is left is
+//! discarded, so switching back to it builds it afresh rather than reusing the old instance.
 //!
 //! `ThenLeaf`/`ElseLeaf` each record their own construction in a thread-local counter from
 //! `on_mount` (fires exactly once, from `on_constructed`, the same call that reaches
@@ -91,7 +91,7 @@ impl ToggleHost {
 }
 
 #[test]
-fn unreached_branch_is_never_constructed_and_switching_materializes_once() {
+fn unreached_branch_is_never_constructed_and_reentry_rebuilds() {
     let host = ToggleHost::new();
     assert!(host.apply_template());
 
@@ -115,23 +115,25 @@ fn unreached_branch_is_never_constructed_and_switching_materializes_once() {
     assert_eq!(
         THEN_MOUNTS.with(|c| c.get()),
         1,
-        "switching away from `then` must not reconstruct or drop the already-cached instance"
+        "switching away from `then` must not reconstruct it"
     );
 
+    // Issue #360 / dsl_spec §5: a branch that is left is discarded, and re-selecting it builds it
+    // afresh — never a reused instance.
     host.flip();
     assert_eq!(
         THEN_MOUNTS.with(|c| c.get()),
-        1,
-        "switching back to `then` must reuse its cached instance, not rebuild it"
+        2,
+        "switching back to `then` must build it afresh"
     );
     assert_eq!(
         ELSE_MOUNTS.with(|c| c.get()),
         1,
-        "switching away from `else` must not reconstruct or drop its cached instance either"
+        "switching away from `else` must not reconstruct it"
     );
 
     host.flip();
     host.flip();
-    assert_eq!(THEN_MOUNTS.with(|c| c.get()), 1);
-    assert_eq!(ELSE_MOUNTS.with(|c| c.get()), 1);
+    assert_eq!(THEN_MOUNTS.with(|c| c.get()), 3);
+    assert_eq!(ELSE_MOUNTS.with(|c| c.get()), 2);
 }

@@ -73,6 +73,15 @@ metadataからこのbridgeをexportするが、raw framework/class-managed `Cont
 explicit `template_view!` targetは常にbridgeを生成する。構造的にcomposeされたtarget(`composed_shape`)は、
 既存のbridge tokenを直接baseの`__elwindui_template_capabilities_<Base>!(@if_capability template_properties { .. })`
 で包み、baseのclass chainが`template_properties` capabilityを宣言している場合だけ展開させる(Issue #310)。
+bridgeの対象はown fieldと、生成component祖先がbridgeする全key(option C)。継承keyは
+`<Base>!(@delegate Target, BaseType, [own keys])`がcompile-timeに列挙し、`<BaseType as TemplateProperty<KEY>>`
+へ`&self.base`経由で委譲する(get/set/subscribeとも、storage複製なし、購読はproperty単位)。生成componentは
+自身のown keyとwritabilityを隠し引数`#[class(.., __template_bridge(name = bool, ..))]`で自classへ記録し、
+classのcapability macroが`@delegate`/`@delegate_key`/`@unless_bridged` armを生成する。skip listには
+target自身のkeyが入るため、`#[overrides]` computedで再宣言したkeyは祖先から二重に委譲されない。
+手書き`#[class]`はbridgeを持たないため`@delegate`を止め、`@unless_bridged`はtokenを通す。
+これにより、自前viewが参照したraw class所有property(`padding`等、変更通知なし)の per-target bridgeは
+生成祖先がbridgeするkeyと重複しない。
 この判定はclass名との文字列比較ではなく、query armは通常rustcと`cfg(rust_analyzer)`の両方に存在する。
 したがってcapability不在はcompile-time boundaryであり、runtime reflection、string lookup、fake no-op
 subscription/setter、または`#[class]`全体のreactive redesignで補完しない。
@@ -192,7 +201,7 @@ rust-analyzer
 - **通常rustc側のstrict semanticsは変更しない。** source上で本当にmissingなComponent struct/same-crate Environment Keyは、通常の`cargo build`/`cargo check`では引き続きcompile errorになる。「rust-analyzerで誤診断になるからstrict validationを削除する」は採らない。
 - **validationをitem-localとregistry依存の2種類に分ける。** attribute構文、対応不能なtarget item、`view!`構文異常などitem単体で判定できるerrorは、RA/rustc問わず常時diagnosticのままにする。Component structの登録有無やTheme参照先Environment Keyの存在などcross-item registry依存のerrorだけを、`#[cfg(not(rust_analyzer))]`側のreal expansionへ限定する。
 - **rust-analyzer shadowはIDEのname/type resolutionに必要な最小限の形状のみを提供する。** 型名、constructor/property/methodのsurfaceだけを生成し、runtime実装やcross-item semantic validationをshadow内で再現しない——それらの一部のcross-item errorはIDEではなくcargo checkでのみ確定するという意図的なtrade-offである。
-- **template capability shadowもsource-localな型形状だけを提供する。** `cfg(rust_analyzer)`側のComponent/class shadowは、通常のeffective property metadataから得た同じfield name/key/value typeを`TemplateProperty<KEY>`として公開し、通常のwritable fieldに限って`WritableTemplateProperty<KEY>`を追加する。shadowのassociated `Value`は実装側と一致させるが、getter/subscription/setter本体は`unreachable!()`の解析用形状であり、runtime construction・mount・subscription・lifecycleを実行しない。read-only fieldへwritable capabilityを与えず、name/key/typeを文字列反射や手書きのcomponent一覧で補わない。通常生成と同じくcapabilityは`template_properties` class capabilityを宣言または継承するbaseに限る(Issue #310)。source-localなshadowはsymbol tableを参照できないため、class階層のcapability macroが持つ`@if_capability template_properties { .. }` arm（`#[class(capabilities(template_properties))]`を宣言したclassで展開し、他のclassは親へ転送し、宣言のないrootで破棄する）で判定し、layoutなどのprivateな`#[state]`型が公開associated `Value`へ漏れないようにする。class名の比較や手書きbuiltin一覧は使わない。view-less componentはreal側で`generate_component`が生成しbridgeを持たないため、shadowもown/inheritedのcapability implを出さず、自身のcapability macroで`@impl`/`@if_capability`をbaseへ転送するだけにする。
+- **template capability shadowもsource-localな型形状だけを提供する。** `cfg(rust_analyzer)`側のComponent/class shadowは、通常のeffective property metadataから得た同じfield name/key/value typeを`TemplateProperty<KEY>`として公開し、通常のwritable fieldに限って`WritableTemplateProperty<KEY>`を追加する。shadowのassociated `Value`は実装側と一致させるが、getter/subscription/setter本体は`unreachable!()`の解析用形状であり、runtime construction・mount・subscription・lifecycleを実行しない。read-only fieldへwritable capabilityを与えず、name/key/typeを文字列反射や手書きのcomponent一覧で補わない。通常生成と同じくcapabilityは`template_properties` class capabilityを宣言または継承するbaseに限る(Issue #310)。source-localなshadowはsymbol tableを参照できないため、class階層のcapability macroが持つ`@if_capability template_properties { .. }` arm（`#[class(capabilities(template_properties))]`を宣言したclassで展開し、他のclassは親へ転送し、宣言のないrootで破棄する）で判定し、layoutなどのprivateな`#[state]`型が公開associated `Value`へ漏れないようにする。class名の比較や手書きbuiltin一覧は使わない。bridgeを持つかはreal側の*effective* view(`resolve_view_for`)で決まる。own view(通常viewまたはtyped template)を書いたcomponentは常に対象。viewを書かず同一crateのbaseを継承するcomponentは、baseのeffective通常viewをretargetして`generate_view`で生成されるため、shadowはbaseのcapability macroの`@if_ordinary_view { .. }`(通常viewを書いたcomponentは展開、typed templateを書いたcomponentとraw classは破棄、viewを書いていないcomponentは同一crateのbaseへ転送)と`@if_capability`の両方でgateする。effective viewが無いcomponentはreal側で`generate_component`がbase/classを持たない単純structとして生成するためbridgeを持たず、shadowもown/inheritedのcapability implを出さない。shadowの`@impl` chainはraw class所有propertyも含むため、それらについてはreal(参照されたものだけbridge)に対するsupersetとなる(変更通知が無いため)。
 - **rust-analyzer検出はconsumer側生成Rust itemsの`cfg(rust_analyzer)`だけで行う。** proc-macroプロセス内でenvironment変数・process名等からRA/rustcを推測しない。同様にproc-macroからsource filesystemを走査してregistryの穴を埋めることもしない——両方ともincremental analysis・unsaved buffer・macro hygiene・workspace isolationを壊すため採用しない。
 - **同じsource item -> 同じshadow shape。** rust-analyzerのproc-macro-srvが同じitemを複数回展開しても、shadowの正しさはprocess-local registryの過去の状態に依存してはならない。
 

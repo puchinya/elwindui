@@ -142,6 +142,11 @@ struct ClassArgs {
     /// generated `__elwindui_template_capabilities_*!(@if_capability template_properties { .. })`
     /// query; no class name is compared anywhere.
     template_properties: bool,
+    /// `__template_bridge(name = writable, ..)` (Issue #310, hidden): emitted only by generated
+    /// components that carry a `TemplateProperty` bridge. Lists the component's *own* bridged keys and
+    /// whether each is writable, so its capability macro can answer `@delegate`/`@unless_bridged`
+    /// for descendants. `None` for every hand-written class (which bridges nothing).
+    template_bridge: Option<Vec<(String, bool)>>,
 }
 
 /// The capability names `capabilities(..)` accepts. Unknown or repeated names are a compile error.
@@ -157,6 +162,15 @@ impl Parse for ClassArgs {
                 ClassArg::Inherits(ty) => args.inherits = Some(ty),
                 ClassArg::AbstractClass => args.abstract_class = true,
                 ClassArg::Sealed => args.sealed = true,
+                ClassArg::TemplateBridge(span, keys) => {
+                    if args.template_bridge.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "#[class]: duplicate `__template_bridge(..)` argument",
+                        ));
+                    }
+                    args.template_bridge = Some(keys);
+                }
                 ClassArg::Capabilities(span, names) => {
                     if seen_capabilities {
                         return Err(syn::Error::new(
@@ -200,6 +214,9 @@ enum ClassArg {
     Sealed,
     /// `capabilities(name, ..)`: the argument's span and the raw names, validated by `ClassArgs`.
     Capabilities(proc_macro2::Span, Vec<Ident>),
+    /// `__template_bridge(name = true|false, ..)`: generated-component-only (see
+    /// `ClassArgs::template_bridge`).
+    TemplateBridge(proc_macro2::Span, Vec<(String, bool)>),
 }
 
 /// The error for a class mode that Issue #313 removed. Shared by `#[class]` and `#[component]`;
@@ -234,6 +251,22 @@ impl Parse for ClassArg {
             }
             "abstract_class" => Ok(ClassArg::AbstractClass),
             "sealed" => Ok(ClassArg::Sealed),
+            "__template_bridge" => {
+                let content;
+                syn::parenthesized!(content in input);
+                let mut keys = Vec::new();
+                while !content.is_empty() {
+                    let name: Ident = content.parse()?;
+                    content.parse::<Token![=]>()?;
+                    let writable: syn::LitBool = content.parse()?;
+                    keys.push((name.to_string(), writable.value));
+                    if content.is_empty() {
+                        break;
+                    }
+                    content.parse::<Token![,]>()?;
+                }
+                Ok(ClassArg::TemplateBridge(ident.span(), keys))
+            }
             "capabilities" => {
                 let content;
                 syn::parenthesized!(content in input);
@@ -268,6 +301,7 @@ struct StoredClassArgs {
     abstract_class: bool,
     sealed: bool,
     template_properties: bool,
+    template_bridge: Option<Vec<(String, bool)>>,
     /// See `register_same_crate_class`'s own doc comment — `true` unless this class's bare name
     /// collided with an earlier same-crate declaration.
     owns_inherit_macros: bool,
@@ -312,6 +346,7 @@ fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: boo
         abstract_class: args.abstract_class,
         sealed: args.sealed,
         template_properties: args.template_properties,
+        template_bridge: args.template_bridge.clone(),
         owns_inherit_macros,
     };
     class_arg_store()
@@ -340,6 +375,7 @@ fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool)> {
             abstract_class: stored.abstract_class,
             sealed: stored.sealed,
             template_properties: stored.template_properties,
+            template_bridge: stored.template_bridge,
         },
         stored.owns_inherit_macros,
     ))
@@ -2899,11 +2935,17 @@ fn emits_template_capability_macro(
 /// Real `generate_view` and the rust-analyzer component shadow both gate their `TemplateProperty`
 /// bridge on this query, so the query arm exists under both cfgs; the `@impl` arm (analysis-only
 /// `unreachable!()` impls) exists only under `cfg(rust_analyzer)` and can never reach a normal build.
+///
+/// `@if_ordinary_view { .. }` (analysis-only, like `@impl`) answers whether a view-less component
+/// deriving from this type would inherit an ordinary view (`codegen::resolve_view_for`). A raw
+/// class owns no component view, so it always drops the tokens; generated components answer from
+/// their own rust-analyzer shadow.
 fn build_template_capability_macro(
     bare_name: &str,
     shape: &PropDecls,
     parent: Option<(&str, &Type)>,
     declares_template_properties: bool,
+    template_bridge: Option<&[(String, bool)]>,
 ) -> TokenStream2 {
     let macro_ident = template_capability_macro_ident(bare_name);
     let framework_path = exported_framework_path();
@@ -2955,6 +2997,20 @@ fn build_template_capability_macro(
             #parent_macro!(@impl $target);
         }
     });
+    let parent_macro = parent.map(|(parent_bare, parent_ty)| {
+        inherit_macro_self_ref_path(
+            parent_bare,
+            parent_ty,
+            template_capability_macro_ident(parent_bare),
+        )
+    });
+    let self_macro = quote! { $crate::#macro_ident };
+    let bridge_arms = build_template_bridge_arms(
+        &framework_path,
+        &self_macro,
+        parent_macro.as_ref(),
+        template_bridge,
+    );
     let if_capability_body = if declares_template_properties {
         quote! { $($tokens)* }
     } else {
@@ -2984,6 +3040,7 @@ fn build_template_capability_macro(
             (@if_capability template_properties { $($tokens:tt)* }) => {
                 #if_capability_body
             };
+            (@if_ordinary_view { $($tokens:tt)* }) => {};
         }
 
         #[doc(hidden)]
@@ -2995,7 +3052,108 @@ fn build_template_capability_macro(
             (@if_capability template_properties { $($tokens:tt)* }) => {
                 #if_capability_body
             };
+            #bridge_arms
         }
+    }
+}
+
+/// The normal-cfg inherited-bridge arms of a class's template-capability macro (Issue #310,
+/// option C). A generated Control-derived component bridges every property its generated
+/// ancestors bridge by delegating to its immediate base, without any registry:
+///
+/// - `@delegate $target, $via, [skip..]`: a generated component (`template_bridge` is `Some`)
+///   emits, for each of its own bridged keys not named in `skip`, `TemplateProperty<KEY>` (and
+///   `WritableTemplateProperty<KEY>` when writable) on `$target`, delegating to `$via`'s
+///   implementation on `$target`'s `base` field. It then forwards the question to its parent with
+///   its own keys added to `skip`: an ancestor key of the same name can only be one this
+///   component overrides (`#[overrides]` computed), and `$via` already answers for it. `$via`
+///   implements every ancestor key through its own delegation. A hand-written class bridges
+///   nothing, so it stops the chain.
+/// - `@delegate_key name [skip..] $target, $via`: the per-key membership test. `macro_rules!`
+///   matches the literal key against each `skip` entry; the compiler compares no names.
+/// - `@unless_bridged name { .. }`: expands the tokens only when no generated ancestor bridges
+///   `name`, so a target's own per-field bridge for a raw-class-owned property never duplicates a
+///   delegated key.
+fn build_template_bridge_arms(
+    framework_path: &TokenStream2,
+    self_macro: &TokenStream2,
+    parent_macro: Option<&TokenStream2>,
+    template_bridge: Option<&[(String, bool)]>,
+) -> TokenStream2 {
+    let Some(keys) = template_bridge else {
+        return quote! {
+            (@delegate $target:ty, $via:ty, [$($skip:ident)*]) => {};
+            (@unless_bridged $name:ident { $($tokens:tt)* }) => { $($tokens)* };
+        };
+    };
+    let mut key_arms = TokenStream2::new();
+    let mut key_calls = TokenStream2::new();
+    let mut own_idents = Vec::new();
+    for (name, writable) in keys {
+        let ident = format_ident!("{name}");
+        let key = elwindui_codegen::template_property_key(name);
+        let writable_impl = writable.then(|| {
+            quote! {
+                impl #framework_path::ui::WritableTemplateProperty<#key> for $target {
+                    fn __template_set(&self, value: Self::Value) {
+                        <$via as #framework_path::ui::WritableTemplateProperty<#key>>::__template_set(
+                            &self.base,
+                            value,
+                        )
+                    }
+                }
+            }
+        });
+        key_arms.extend(quote! {
+            (@delegate_key #ident [#ident $($rest:ident)*] $target:ty, $via:ty) => {};
+            (@delegate_key #ident [$other:ident $($rest:ident)*] $target:ty, $via:ty) => {
+                #self_macro!(@delegate_key #ident [$($rest)*] $target, $via);
+            };
+            (@delegate_key #ident [] $target:ty, $via:ty) => {
+                impl #framework_path::ui::TemplateProperty<#key> for $target {
+                    type Value = <$via as #framework_path::ui::TemplateProperty<#key>>::Value;
+
+                    fn __template_get(&self) -> Self::Value {
+                        <$via as #framework_path::ui::TemplateProperty<#key>>::__template_get(
+                            &self.base,
+                        )
+                    }
+
+                    fn __template_subscribe(
+                        &self,
+                        listener: impl Fn() + 'static,
+                    ) -> #framework_path::reactive::Subscription {
+                        <$via as #framework_path::ui::TemplateProperty<#key>>::__template_subscribe(
+                            &self.base,
+                            listener,
+                        )
+                    }
+                }
+                #writable_impl
+            };
+            (@unless_bridged #ident { $($tokens:tt)* }) => {};
+        });
+        key_calls.extend(quote! {
+            #self_macro!(@delegate_key #ident [$($skip)*] $target, $via);
+        });
+        own_idents.push(ident);
+    }
+    let forward_delegate = parent_macro.map(|path| {
+        quote! { #path!(@delegate $target, $via, [$($skip)* #(#own_idents)*]); }
+    });
+    let unless_bridged_fallback = match parent_macro {
+        Some(path) => quote! { #path!(@unless_bridged $name { $($tokens)* }); },
+        None => quote! { $($tokens)* },
+    };
+    quote! {
+        (@delegate $target:ty, $via:ty, [$($skip:ident)*]) => {
+            #key_calls
+            #forward_delegate
+        };
+        #key_arms
+        (@unless_bridged $name:ident { $($tokens:tt)* }) => {
+            #unless_bridged_fallback
+        };
     }
 }
 
@@ -3806,6 +3964,7 @@ fn expand_struct(
                     &prop_decls,
                     parent.as_ref().map(|(name, ty)| (name.as_str(), *ty)),
                     args.template_properties,
+                    args.template_bridge.as_deref(),
                 )
             },
         );
@@ -5597,6 +5756,52 @@ mod class_expansion_tests {
         assert!(
             !normal.contains("@ impl"),
             "the @impl arm must stay analysis-only: {out}"
+        );
+    }
+
+    /// Issue #310 option C: a generated component's `__template_bridge(..)` keys become normal-cfg
+    /// `@delegate`/`@delegate_key`/`@unless_bridged` arms; a hand-written class stops the chain.
+    #[test]
+    fn the_bridge_arms_delegate_declared_keys_and_raw_classes_stop() {
+        let generated = expand(
+            quote! { __template_bridge(note = true, taps = false) },
+            quote! { pub struct BridgeProbe {} },
+        )
+        .to_string();
+        let note = elwindui_codegen::template_property_key("note");
+        let taps = elwindui_codegen::template_property_key("taps");
+        assert!(
+            generated.contains("(@ delegate_key note [note $ ($ rest : ident) *] $ target : ty , $ via : ty) => { } ;"),
+            "an overridden key must be skipped: {generated}"
+        );
+        assert!(
+            generated.contains(&format!(
+                "WritableTemplateProperty < {note}u64 > for $ target"
+            )),
+            "a writable key delegates its setter: {generated}"
+        );
+        assert!(
+            generated.contains(&format!("TemplateProperty < {taps}u64 > for $ target"))
+                && !generated.contains(&format!("WritableTemplateProperty < {taps}u64 >")),
+            "a read-only key delegates no setter: {generated}"
+        );
+        assert!(
+            generated.contains("(@ unless_bridged taps { $ ($ tokens : tt) * }) => { } ;"),
+            "a bridged key suppresses a per-target bridge: {generated}"
+        );
+
+        let raw = expand(quote! {}, quote! { pub struct RawBridgeProbe {} }).to_string();
+        assert!(
+            raw.contains(
+                "(@ delegate $ target : ty , $ via : ty , [$ ($ skip : ident) *]) => { } ;"
+            ),
+            "a hand-written class bridges nothing: {raw}"
+        );
+        assert!(
+            raw.contains(
+                "(@ unless_bridged $ name : ident { $ ($ tokens : tt) * }) => { $ ($ tokens) * } ;"
+            ),
+            "a hand-written class lets a per-target bridge through: {raw}"
         );
     }
 

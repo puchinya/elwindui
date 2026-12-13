@@ -177,3 +177,104 @@ const _: () = assert!(has_writable_template_property!(
     CapabilityTemplated,
     KEY_LABEL
 ));
+
+// ---------------------------------------------------------------------------------------------
+// Ordinary composed views: the bridge produced by real `generate_view`'s capability gate (not the
+// explicit-template path), and the rust-analyzer shadow's effective-view query that mirrors it.
+//
+// A Control-derived component cannot author `body: view!` (it must use `template_view!`), so the
+// supported ordinary Control-composed view is the one a view-less component gets when it inherits
+// a generated Control component from another crate (a synthesized `view! {}`, Issue #166). Further
+// view-less same-crate components inherit that ordinary view (`codegen::resolve_view_for`).
+// ---------------------------------------------------------------------------------------------
+
+const KEY_CLOSABLE: u64 = template_property_key("closable");
+const KEY_NOTE: u64 = template_property_key("note");
+const KEY_TAPS: u64 = template_property_key("taps");
+const KEY_SEED: u64 = template_property_key("seed");
+const KEY_MARKED: u64 = template_property_key("marked");
+const KEY_LEVEL: u64 = template_property_key("level");
+
+/// Authors no view and inherits a Control-derived component from another crate: its effective
+/// view is the synthesized ordinary composition, so its bridge comes from the capability gate.
+#[elwindui::component(inherits elwindui_external_component_fixture::ExternalProbeItem)]
+pub struct OrdinaryCard {
+    #[prop(default = String::from("ordinary"))]
+    note: String,
+    #[state(default = 0)]
+    taps: i32,
+    #[param(default = 3)]
+    seed: i32,
+}
+
+#[elwindui::component]
+impl OrdinaryCard {}
+
+/// A same-crate user-defined intermediate that authors no view: real generation inherits
+/// `OrdinaryCard`'s ordinary view, retargeted; the shadow asks `OrdinaryCard`'s
+/// `@if_ordinary_view` query for the same answer.
+#[elwindui::component(inherits crate::OrdinaryCard)]
+pub struct OrdinaryCardChild {
+    #[prop(default = false)]
+    marked: bool,
+}
+
+#[elwindui::component]
+impl OrdinaryCardChild {}
+
+/// Two view-less same-crate hops below the ordinary view.
+#[elwindui::component(inherits crate::OrdinaryCardChild)]
+pub struct OrdinaryCardGrandChild {
+    #[prop(default = 0)]
+    level: i32,
+}
+
+#[elwindui::component]
+impl OrdinaryCardGrandChild {}
+
+const _: () = assert!(has_writable_template_property!(OrdinaryCard, KEY_NOTE));
+const _: () = assert!(has_template_property!(OrdinaryCard, KEY_TAPS));
+const _: () = assert!(!has_writable_template_property!(OrdinaryCard, KEY_TAPS));
+const _: () = assert!(!has_writable_template_property!(OrdinaryCard, KEY_SEED));
+const _: () = assert!(has_writable_template_property!(OrdinaryCard, KEY_CLOSABLE));
+
+const _: () = assert!(has_writable_template_property!(
+    OrdinaryCardChild,
+    KEY_MARKED
+));
+const _: () = assert!(has_writable_template_property!(OrdinaryCardChild, KEY_NOTE));
+const _: () = assert!(has_template_property!(OrdinaryCardChild, KEY_TAPS));
+const _: () = assert!(!has_writable_template_property!(
+    OrdinaryCardChild,
+    KEY_TAPS
+));
+const _: () = assert!(!has_writable_template_property!(
+    OrdinaryCardChild,
+    KEY_SEED
+));
+const _: () = assert!(has_writable_template_property!(
+    OrdinaryCardChild,
+    KEY_CLOSABLE
+));
+
+const _: () = assert!(has_writable_template_property!(
+    OrdinaryCardGrandChild,
+    KEY_LEVEL
+));
+const _: () = assert!(has_writable_template_property!(
+    OrdinaryCardGrandChild,
+    KEY_MARKED
+));
+const _: () = assert!(has_writable_template_property!(
+    OrdinaryCardGrandChild,
+    KEY_NOTE
+));
+const _: () = assert!(has_template_property!(OrdinaryCardGrandChild, KEY_TAPS));
+const _: () = assert!(!has_writable_template_property!(
+    OrdinaryCardGrandChild,
+    KEY_SEED
+));
+const _: () = assert!(has_writable_template_property!(
+    OrdinaryCardGrandChild,
+    KEY_CLOSABLE
+));

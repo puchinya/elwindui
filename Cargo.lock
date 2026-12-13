@@ -418,6 +418,7 @@ name = "elwindui-template-capability-fixture"
 version = "0.1.0"
 dependencies = [
  "elwindui",
+ "elwindui-external-component-fixture",
  "elwindui-template-capability-class-fixture",
 ]
 

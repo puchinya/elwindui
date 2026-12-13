@@ -13,7 +13,9 @@ use elwindui_template_capability_class_fixture::{
     TemplatableExt as _, has_template_capability, has_template_property,
     has_writable_template_property, template_property_key,
 };
-use elwindui_template_capability_fixture::{CapabilityControlChild, CapabilityTemplated};
+use elwindui_template_capability_fixture::{
+    CapabilityControlChild, CapabilityTemplated, OrdinaryCardChild, OrdinaryCardGrandChild,
+};
 
 /// A third class hop, two crates away from the marker.
 #[elwindui::class(inherits = elwindui_template_capability_fixture::CrossCrateTemplatable)]
@@ -51,6 +53,22 @@ const FLAGGED: u64 = template_property_key("flagged");
 const CAPTION: u64 = template_property_key("caption");
 const LABEL: u64 = template_property_key("label");
 const LEVEL: u64 = template_property_key("level");
+const NOTE: u64 = template_property_key("note");
+const MARKED: u64 = template_property_key("marked");
+const DEPTH: u64 = template_property_key("depth");
+const CLOSABLE: u64 = template_property_key("closable");
+
+/// Authors no view and inherits a crate-B component that itself inherits an ordinary view: its
+/// effective view is synthesized (Issue #166), so its bridge comes from real `generate_view`'s
+/// capability gate, and every key crate B's generated chain bridges is delegated to it.
+#[elwindui::component(inherits elwindui_template_capability_fixture::OrdinaryCardGrandChild)]
+pub struct ThirdCrateOrdinary {
+    #[prop(default = 1)]
+    depth: i32,
+}
+
+#[elwindui::component]
+impl ThirdCrateOrdinary {}
 
 #[test]
 fn the_capability_query_crosses_crate_boundaries() {
@@ -118,4 +136,56 @@ fn the_gated_bridge_keeps_its_runtime_behavior() {
         <CapabilityTemplated as TemplateProperty<LABEL>>::__template_get(&*templated),
         "label"
     );
+}
+
+#[test]
+fn an_ordinary_view_target_bridges_its_inherited_properties() {
+    assert!(has_writable_template_property!(ThirdCrateOrdinary, DEPTH));
+    assert!(has_writable_template_property!(ThirdCrateOrdinary, LEVEL));
+    assert!(has_writable_template_property!(ThirdCrateOrdinary, MARKED));
+    assert!(has_writable_template_property!(ThirdCrateOrdinary, NOTE));
+    assert!(has_writable_template_property!(
+        ThirdCrateOrdinary,
+        CLOSABLE
+    ));
+    assert!(has_writable_template_property!(ThirdCrateOrdinary, TITLE));
+}
+
+#[test]
+fn a_delegated_bridge_reads_writes_and_notifies_through_the_declaring_ancestor() {
+    // `note` is declared two generated hops above `OrdinaryCardGrandChild`; `marked` one hop.
+    let grand_child = OrdinaryCardGrandChild::__new_unmounted();
+    assert_eq!(
+        <OrdinaryCardGrandChild as TemplateProperty<NOTE>>::__template_get(&*grand_child),
+        "ordinary"
+    );
+
+    let note_notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = note_notified.clone();
+    let _note = <OrdinaryCardGrandChild as TemplateProperty<NOTE>>::__template_subscribe(
+        &*grand_child,
+        move || counter.set(counter.get() + 1),
+    );
+    <OrdinaryCardGrandChild as WritableTemplateProperty<NOTE>>::__template_set(
+        &*grand_child,
+        "delegated".to_string(),
+    );
+    assert_eq!(note_notified.get(), 1);
+    assert_eq!(
+        <OrdinaryCardGrandChild as TemplateProperty<NOTE>>::__template_get(&*grand_child),
+        "delegated"
+    );
+    // The write lands in the declaring ancestor's own storage, seen through every hop.
+    assert_eq!(
+        <OrdinaryCardChild as TemplateProperty<NOTE>>::__template_get(&grand_child.base),
+        "delegated"
+    );
+
+    // A change to an unrelated inherited property does not notify the `note` subscription.
+    <OrdinaryCardGrandChild as WritableTemplateProperty<MARKED>>::__template_set(
+        &*grand_child,
+        true,
+    );
+    assert!(<OrdinaryCardGrandChild as TemplateProperty<MARKED>>::__template_get(&*grand_child));
+    assert_eq!(note_notified.get(), 1);
 }

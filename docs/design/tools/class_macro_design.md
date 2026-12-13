@@ -150,6 +150,16 @@ a parent, or a capability) also emits `__elwindui_template_capabilities_{Name}!`
 - `@impl $target` — `cfg(rust_analyzer)` only: `unreachable!()` `TemplateProperty`/
   `WritableTemplateProperty` shapes for the class's own properties, forwarding to the parent. It
   never exists in a normal build.
+- `@if_ordinary_view { tokens }` — `cfg(rust_analyzer)` only: a hand-written class drops `tokens`
+  (it owns no component view). Generated component shadows answer it from their own effective
+  view (see `codegen_design.md`).
+- `@delegate $target, $via, [skip..]` / `@delegate_key` / `@unless_bridged name { tokens }` —
+  normal rustc only (option C of Issue #310). A generated component records its own bridged keys
+  with the hidden argument `__template_bridge(name = writable, ..)`. Its `@delegate` arm emits real
+  `TemplateProperty`/`WritableTemplateProperty` impls on `$target` that delegate to `$via` through
+  `&self.base`, for each own key not listed in `skip`. It then forwards to the parent with its own
+  keys appended to `skip`. `@unless_bridged` drops `tokens` for a key the generated chain bridges.
+  A hand-written class ends `@delegate` and passes `@unless_bridged` tokens through.
 
 Parent forwarding uses `$crate::` for a same-crate parent and the parent's
 `__elwindui_macros_of_{Name}` module (which re-exports this macro) for an external one, the same

@@ -77,7 +77,16 @@ Typed template-parent property paths are capability-gated:
   `WritableTemplateProperty<KEY>`.
 
 Generated Control-derived `#[component]` types export these capabilities from
-their effective property metadata. "Control-derived" means that the target's
+their effective property metadata. That metadata covers the target's own fields
+and every property a generated component ancestor declares, whether the target
+authors its own view, a typed template, or inherits an ordinary view. As in
+WinUI, a derived control exposes its inherited properties to templates without
+re-declaring or referencing them. An inherited property's read, write, and
+change subscription delegate to the declaring ancestor's bridge, with no
+duplicated storage. A subscription fires only for its own property. Properties
+declared by raw framework/class-managed classes (for example `Control` or
+`UIElement` properties) have no per-property change notification, so they are
+bridged only for a target whose own view references them. "Control-derived" means that the target's
 class chain carries the explicit `#[class(capabilities(template_properties))]`
 declaration ([`macro_class_spec.md`](macro_class_spec.md) §3); the framework's
 `Control` declares it, so every class inheriting `Control` has it. A class

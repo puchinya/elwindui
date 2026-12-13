@@ -454,6 +454,9 @@ fn rust_analyzer_shape_stub(
             (@if_capability template_properties { $($tokens:tt)* }) => {
                 #base_capability_exported!(@if_capability template_properties { $($tokens)* });
             };
+            // A class over a generated Component owns no component view of its own, so a
+            // view-less component deriving from it inherits none (`codegen::resolve_view_for`).
+            (@if_ordinary_view { $($tokens:tt)* }) => {};
         }
     }
 }

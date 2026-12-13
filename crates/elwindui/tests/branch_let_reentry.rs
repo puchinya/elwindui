@@ -845,3 +845,59 @@ fn a_slot_below_the_view_root_is_refreshed_and_rebuilt() {
     assert_eq!(fresh_mounts(), 2);
     assert!(!same(&holder(&root, "fresh").expect("shown again"), &first));
 }
+
+/// A branch placing a `let` element next to an inline element of the same type.
+#[elwindui::component(inherits VerticalLayout)]
+struct SameTypeBranchView {
+    #[prop(default = true)]
+    show: bool,
+
+    body: view! {
+        let pinned = TextBlock { text: "pinned" };
+        VerticalLayout {
+            if show {
+                pinned
+                TextBlock { text: "inline" }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl SameTypeBranchView {}
+
+#[test]
+fn a_let_element_next_to_an_inline_element_of_the_same_type_keeps_both() {
+    let view = elwindui::new!(SameTypeBranchView());
+    let root = as_element(&view);
+    assert_eq!(texts(&root), ["pinned", "inline"]);
+    let pinned = labelled(&root, "pinned").expect("shown");
+    let inline = labelled(&root, "inline").expect("shown");
+    view.set_show(false);
+    assert!(texts(&root).is_empty());
+    view.set_show(true);
+    assert_eq!(texts(&root), ["pinned", "inline"]);
+    assert!(same(
+        &labelled(&root, "pinned").expect("shown again"),
+        &pinned
+    ));
+    assert!(!same(
+        &labelled(&root, "inline").expect("shown again"),
+        &inline
+    ));
+}
+
+/// The element itself that shows `label`.
+fn labelled(element: &Rc<dyn UIElementExt>, label: &str) -> Option<Rc<dyn UIElementExt>> {
+    let shows_label = element
+        .accessibility_semantics()
+        .and_then(|semantics| semantics.label)
+        .is_some_and(|text| text == label);
+    if shows_label {
+        return Some(Rc::clone(element));
+    }
+    element
+        .visual_children()
+        .iter()
+        .find_map(|child| labelled(child, label))
+}

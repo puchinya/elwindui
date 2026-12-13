@@ -6093,6 +6093,7 @@ fn generate_view(
         HashSet::new()
     };
     let mut ctx = ViewCtx {
+        binding_serial: Default::default(),
         own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
@@ -10532,6 +10533,13 @@ enum ViewStorage {
 
 #[derive(Clone)]
 struct ViewCtx {
+    /// The view's binding-name serial, shared by every clone of this context: each planned node
+    /// takes the next number for its binding name. A plan is built across several vectors (a
+    /// lazily built branch plans its elements into a branch-local vector, the rest into the shared
+    /// plan), so a vector's length cannot name a node without colliding with a node of another
+    /// vector — e.g. a branch's inline `TextBox` with a view `let` `TextBox` the same branch
+    /// places (Issue #360).
+    binding_serial: std::rc::Rc<std::cell::Cell<usize>>,
     /// `__build_view`'s own-field preamble (`let <field> = self.<field>();` per readable own
     /// field), re-emitted ahead of a lazily materialized branch's construction (Issue #360): that
     /// construction runs from `__refresh_dynamic_regions`, where the preamble's locals are out of
@@ -10677,6 +10685,13 @@ struct ViewCtx {
 }
 
 impl ViewCtx {
+    /// The next binding-name number of this view (see `binding_serial`).
+    fn next_binding_index(&self) -> usize {
+        let index = self.binding_serial.get();
+        self.binding_serial.set(index + 1);
+        index
+    }
+
     fn with_closure_param(&self, param: &str) -> ViewCtx {
         let mut ctx = self.clone();
         ctx.closure_param = Some(param.to_string());
@@ -10955,6 +10970,7 @@ pub(crate) fn lower_template_body(
     let environment_ident = format_ident!("__environment");
     let refresh_cell_ident = format_ident!("__elwindui_template_refresh_cell");
     let mut ctx = ViewCtx {
+        binding_serial: Default::default(),
         own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
@@ -11051,7 +11067,7 @@ pub(crate) fn lower_template_body(
     let root_start = plan.len();
     let root = match body.children.as_slice() {
         [ChildEntry::Literal(element)] if element.type_path == "EnvironmentScope" => {
-            let scope = plan_environment_scope(element, &mut plan, None);
+            let scope = plan_environment_scope(element, &ctx, &mut plan, None);
             let roots = plan_children_in_scope(
                 &element.children,
                 &element.type_path,
@@ -11813,9 +11829,9 @@ fn lazy_branch_plan(
 /// defined in the unit — including those of its nested regions' own branch plans — gets the
 /// prefix; `let` references and markers planned into the shared plan stay untouched.
 ///
-/// The caller derives the prefix from its marker's final position in the shared plan, which no
-/// other marker shares: a nested region planned into the shared plan while this branch was
-/// planned takes an earlier position, so its own branches never collide with this one's.
+/// The caller derives the prefix from its marker's binding number, which no other node of the
+/// view shares (`ViewCtx::binding_serial`); every binding is numbered from the same serial, so a
+/// unit's own bindings never share a name with a `let` element or shared-plan node it references.
 fn prefix_lazy_branch(
     (roots, leaves): (Vec<(syn::Ident, String)>, Option<Vec<PlannedNode>>),
     unique_prefix: &str,
@@ -12722,10 +12738,11 @@ fn lazy_leaf_or_field_value(
 /// since it's parsed by `syn`, not this hand-written grammar.
 fn plan_environment_scope(
     elem: &ElementNode,
+    ctx: &ViewCtx,
     out: &mut Vec<PlannedNode>,
     outer_scope: Option<&syn::Ident>,
 ) -> syn::Ident {
-    let binding = format_ident!("__elwindui_scope_environment_{}", out.len());
+    let binding = format_ident!("__elwindui_scope_environment_{}", ctx.next_binding_index());
     out.push(PlannedNode {
         binding: binding.clone(),
         type_path: ENVIRONMENT_SCOPE_MARKER.to_string(),
@@ -12788,7 +12805,7 @@ fn plan_children_in_scope(
                 // scope, for a nested `EnvironmentScope`), not unconditionally from
                 // `self.__mount_environment` — that's what makes derive-chaining correct for
                 // nesting.
-                let scope_var = plan_environment_scope(elem, out, environment_scope);
+                let scope_var = plan_environment_scope(elem, ctx, out, environment_scope);
                 child_bindings.extend(plan_children_in_scope(
                     &elem.children,
                     parent_type_path,
@@ -12903,7 +12920,7 @@ fn plan_element_in_scope(
     let binding = format_ident!(
         "__{}_{}",
         dsl_type_ident(&node.type_path).to_string().to_lowercase(),
-        out.len()
+        ctx.next_binding_index()
     );
     // A virtual builtin (`VerticalLayout`/`HorizontalLayout`/`TextBlock`/`Control`/`Grid`/`Shape`)
     // has a real `elwindui_core::ui` struct with real `set_*` setters (`TextBlockImpl::set_text`
@@ -15185,14 +15202,13 @@ fn plan_dynamic_entry(
                 environment_scope,
                 out,
             );
-            // This marker's own position in `out`, unique among all markers (see
-            // `prefix_lazy_branch`).
-            let marker_index = out.len();
+            // This marker's own binding number, unique in the view (see `prefix_lazy_branch`).
+            let marker_index = ctx.next_binding_index();
             let (then_bindings, then_lazy) =
                 prefix_lazy_branch(then_plan, &format!("__lazyif{marker_index}_then"));
             let (else_bindings, else_lazy) =
                 prefix_lazy_branch(else_plan, &format!("__lazyif{marker_index}_else"));
-            let binding = format_ident!("__node_{}", out.len());
+            let binding = format_ident!("__node_{}", marker_index);
             out.push(PlannedNode {
                 binding: binding.clone(),
                 type_path: DYNAMIC_CHILD_SLOT_MARKER.to_string(),
@@ -15237,9 +15253,8 @@ fn plan_dynamic_entry(
                     (pattern, plan)
                 })
                 .collect();
-            // This marker's own position in `out`, unique among all markers (see
-            // `prefix_lazy_branch`).
-            let marker_index = out.len();
+            // This marker's own binding number, unique in the view (see `prefix_lazy_branch`).
+            let marker_index = ctx.next_binding_index();
             let arms = planned_arms
                 .into_iter()
                 .enumerate()
@@ -15251,7 +15266,7 @@ fn plan_dynamic_entry(
                     (pattern, children, lazy)
                 })
                 .collect();
-            let binding = format_ident!("__node_{}", out.len());
+            let binding = format_ident!("__node_{}", marker_index);
             out.push(PlannedNode {
                 binding: binding.clone(),
                 type_path: DYNAMIC_CHILD_SLOT_MARKER.to_string(),
@@ -15319,7 +15334,7 @@ fn plan_dynamic_entry(
                 rc_identity,
                 environment_scope,
             );
-            let node_binding = format_ident!("__node_{}", out.len());
+            let node_binding = format_ident!("__node_{}", ctx.next_binding_index());
             out.push(PlannedNode {
                 binding: node_binding.clone(),
                 type_path: DYNAMIC_CHILD_SLOT_MARKER.to_string(),
@@ -19437,6 +19452,10 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                 }
             }
         }
+        // Every lowered assignment evaluates its right-hand side into a local before the setter
+        // runs: a right-hand side that reads the assigned field (`pick = 1 - pick`) produces a
+        // `Ref` temporary that would otherwise live until the end of the setter statement and
+        // collide with the setter's own `borrow_mut`.
         if let syn::Expr::Assign(assign) = node {
             if let syn::Expr::Path(p) = assign.left.as_ref() {
                 if let Some(ident) = p.path.get_ident() {
@@ -19451,7 +19470,10 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                             self.visit_expr_mut(&mut assign.right);
                             let setter = format_ident!("set_{}", name);
                             let rhs = &assign.right;
-                            *node = syn::parse_quote! { #self_tok.#setter(#rhs) };
+                            *node = syn::parse_quote! {{
+                                let __elwindui_assigned_value = #rhs;
+                                #self_tok.#setter(__elwindui_assigned_value)
+                            }};
                             return;
                         }
                     }
@@ -19472,26 +19494,36 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                             &[parent_alias.clone(), name],
                             self.ctx,
                             self.mode,
-                            quote! { #rhs },
+                            quote! { __elwindui_assigned_value },
                         )
                         .expect("bare template parent assignment must lower to a setter call");
-                        *node = syn::parse2(setter)
-                            .expect("generated bare template parent setter parses");
+                        *node = syn::parse_quote! {{
+                            let __elwindui_assigned_value = #rhs;
+                            #setter
+                        }};
                         return;
                     }
                     if !is_mutable_own_field {
                         if let Some(setter) = self.resolved_implicit_owner_setter(&name) {
                             self.visit_expr_mut(&mut assign.right);
                             let rhs = &assign.right;
-                            *node = syn::parse_quote! { #setter(#rhs) };
+                            *node = syn::parse_quote! {{
+                                let __elwindui_assigned_value = #rhs;
+                                #setter(__elwindui_assigned_value)
+                            }};
                             return;
                         }
                     }
                     if !is_mutable_own_field && !is_template_parent_field {
                         let mut rhs = (*assign.right).clone();
                         self.visit_expr_mut(&mut rhs);
-                        if let Some(write) = self.resolved_inherited_write(&name, quote! { #rhs }) {
-                            *node = syn::parse_quote! { #write };
+                        if let Some(write) = self
+                            .resolved_inherited_write(&name, quote! { __elwindui_assigned_value })
+                        {
+                            *node = syn::parse_quote! {{
+                                let __elwindui_assigned_value = #rhs;
+                                #write
+                            }};
                             return;
                         }
                     }
@@ -22915,6 +22947,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
     bare_parent_fields: HashSet<String>,
 ) -> TokenStream {
     let ctx = ViewCtx {
+        binding_serial: Default::default(),
         own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,

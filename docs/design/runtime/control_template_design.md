@@ -46,9 +46,13 @@ itself at construction (initial values in `construct`, `<-` resync, `on_*` and
 compiler receives only the visual tree (`template_visual_body`). Because a
 template component's `__build_view` returns after installing its template
 provider, it wires the composed root's own node (and only that node) there,
-after forwarding to its generated base levels; an embedded template level wires
-the same node from `__elwindui_wire_embedded`. Base settings therefore apply
-before derived ones, and use-site settings after both.
+after forwarding to its generated base levels, and subscribes to its own and its
+base's property changes; an embedded template level wires the same node from
+`__elwindui_wire_embedded`. Its resync methods touch only that node: the
+template instance owns the template body's nodes. A setting that reads a field
+gets its initial value at the end of `construct`, through those resync methods,
+since the value it reads exists only then. Base settings therefore apply before
+derived ones, and use-site settings after both.
 
 A template body cannot carry top-level settings. Before #362 they were folded
 into the template root and also applied to the Control, so a self-drawn Control

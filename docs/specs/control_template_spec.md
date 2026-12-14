@@ -156,7 +156,9 @@ application: it holds before the template is applied and after an Environment
 override replaces the template. The Control is therefore its single focus
 target, and programmatic focus and Tab traversal deliver the same
 got-focus/lost-focus. Settings apply base `control:` first, then the derived
-component's `control:`, then the use site, the later value winning. `control:`
+component's `control:`, then the use site, the later value winning. A setting
+that reads a field follows that field: a later change of the field re-applies
+it, replacing a use-site value set at construction. `control:`
 requires the component's own `template:`; a `body:` component writes these
 settings at the top level of `body`, and a component without its own template
 sets them where it is used. Only a field named `control` whose type is a

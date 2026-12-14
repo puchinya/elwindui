@@ -9480,15 +9480,49 @@ fn generate_view(
         #owner_graph_resync_methods
         #owner_graph_rebind_methods
     };
-    let lazy_leaves_for_own_resync = collect_lazy_leaves(&plan);
+    // Issue #362: a component default template's only construction-time node is the Control
+    // itself (its `control:` settings); the template instance owns and re-syncs the template
+    // body's nodes, which this component never constructs.
+    let resync_nodes: Vec<&PlannedNode> = if view.is_template {
+        vec![&plan[root_index]]
+    } else {
+        plan.iter().collect()
+    };
+    let lazy_leaves_for_own_resync = if view.is_template {
+        Vec::new()
+    } else {
+        collect_lazy_leaves(&plan)
+    };
     let invalidate_component_resync = component_root_invalidation.clone();
+    // Issue #362: a template component's `control:` settings that read a field get their initial
+    // value at the end of `construct` (where the value first exists), before any use-site value.
+    let mut template_control_initial_statements = TokenStream::new();
+    if view.is_template {
+        emit_resync(
+            &plan[root_index],
+            &ctx,
+            from,
+            table,
+            ResyncFilter::All,
+            &mut template_control_initial_statements,
+            is_shape_composition || is_host_composition,
+        );
+    }
+    let template_control_initial_method = view.is_template.then(|| {
+        quote! {
+            #[doc(hidden)]
+            fn __elwindui_apply_control_settings(&self) {
+                #template_control_initial_statements
+            }
+        }
+    });
     let component_property_resync_methods: TokenStream = component_property_variants
         .iter()
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
             let property_name = property.to_string();
             let mut statements = TokenStream::new();
-            for node in &plan {
+            for node in &resync_nodes {
                 let self_is_node = (is_shape_composition || is_host_composition)
                     && node.binding == plan[root_index].binding;
                 emit_resync(
@@ -9519,19 +9553,42 @@ fn generate_view(
                 }
             }
         })
+        .chain(template_control_initial_method)
         .collect();
-    let component_property_dispatch: TokenStream = component_property_variants
+    // Issue #362: a template component observes only the fields its `control:` settings read;
+    // the template instance observes the rest.
+    let template_dependent_variants: Vec<&syn::Ident> = component_property_variants
+        .iter()
+        .filter(|property| {
+            if !view.is_template {
+                return true;
+            }
+            let property = property.to_string();
+            plan[root_index].attributes.iter().any(|attribute| {
+                attribute.kind != AssignmentKind::Once
+                    && !attribute.name.starts_with("on_")
+                    && view_expr_depends_on(&attribute.value, &ctx, "", &property)
+            })
+        })
+        .collect();
+    // A template component has no dynamic regions of its own (its template instance owns them).
+    let refresh_own_dynamic_regions =
+        (!view.is_template).then(|| quote! { #target_ext::__refresh_dynamic_regions(&*this); });
+    let component_property_dispatch: TokenStream = template_dependent_variants
         .iter()
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
             quote! {
                 #component_property_enum::#property => {
                     this.#method();
-                    #target_ext::__refresh_dynamic_regions(&*this);
+                    #refresh_own_dynamic_regions
                 },
             }
         })
         .collect();
+    let all_variants_dispatched =
+        template_dependent_variants.len() == component_property_variants.len();
+    let component_property_dispatch_rest = (!all_variants_dispatched).then(|| quote! { _ => {} });
     // Issue #166 (D4): Model A keeps an inherited property's storage and notifications on the
     // declaring ancestor, so this Component observes its own `base` value by property name (the
     // ancestor chain is folded into each generated Component's `ObservableExt`, see
@@ -9577,7 +9634,7 @@ fn generate_view(
     let mut inherited_dispatch_arms = TokenStream::new();
     for property_name in &inherited_dependency_names {
         let mut statements = TokenStream::new();
-        for node in &plan {
+        for node in &resync_nodes {
             let self_is_node = (is_shape_composition || is_host_composition)
                 && node.binding == plan[root_index].binding;
             emit_resync(
@@ -9601,9 +9658,14 @@ fn generate_view(
                 &mut statements,
             );
         }
-        let unit_markers = receiver_unit_all_markers(&plan);
-        let drives_dynamic_region = plan
+        let unit_markers = if view.is_template {
+            Vec::new()
+        } else {
+            receiver_unit_all_markers(&plan)
+        };
+        let drives_dynamic_region = resync_nodes
             .iter()
+            .copied()
             .chain(unit_markers.iter().map(|(_, marker)| *marker))
             .any(|node| match node.dynamic.as_ref() {
                 Some(DynamicPlan::If { condition, .. }) => {
@@ -9657,15 +9719,17 @@ fn generate_view(
             }
         }
     });
-    let embedded_own_arms: TokenStream = component_property_variants
+    let embedded_own_arms: TokenStream = template_dependent_variants
         .iter()
         .map(|property| {
             let literal = syn::LitStr::new(&property.to_string(), proc_macro2::Span::call_site());
             let method = format_ident!("__resync_{}", property);
+            let refresh = (!view.is_template)
+                .then(|| quote! { <#target as #target_ext>::__refresh_dynamic_regions(this); });
             quote! {
                 #literal => {
                     this.#method();
-                    <#target as #target_ext>::__refresh_dynamic_regions(this);
+                    #refresh
                 }
             }
         })
@@ -9695,7 +9759,7 @@ fn generate_view(
             }
         }
     };
-    let component_self_subscription = if component_property_variants.is_empty() {
+    let component_self_subscription = if template_dependent_variants.is_empty() {
         TokenStream::new()
     } else {
         quote! {
@@ -9703,7 +9767,7 @@ fn generate_view(
                 let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                 let subscription = this.subscribe_property_changed(move |property| {
                     if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                        match property { #component_property_dispatch }
+                        match property { #component_property_dispatch #component_property_dispatch_rest }
                     }
                 });
                 this.__property_changed_subscriptions.borrow_mut().push(subscription);
@@ -9943,17 +10007,14 @@ fn generate_view(
             let _ = this;
         }
     };
-    let embedded_property_changed = if view.is_template {
-        quote! { let _ = property; }
-    } else {
-        quote! {
-            let this = self;
-            #embedded_forward
-            match property {
-                #embedded_own_arms
-                #inherited_dispatch_arms
-                _ => {}
-            }
+    // A template level's resync methods touch only its own `control:` settings (Issue #362).
+    let embedded_property_changed = quote! {
+        let this = self;
+        #embedded_forward
+        match property {
+            #embedded_own_arms
+            #inherited_dispatch_arms
+            _ => {}
         }
     };
     let embedded_view_sync_impl = quote! {
@@ -10084,9 +10145,12 @@ fn generate_view(
                             #default_template,
                         );
                     self.__set_control_template_provider(__template_provider);
-                    // Issue #362: the base levels' `control:` settings first, then this one's.
+                    // Issue #362: the base levels' `control:` settings first, then this one's,
+                    // kept in step with the fields they read.
                     #most_derived_wire_forward
                     #template_control_wiring
+                    #component_self_subscription
+                    #inherited_base_subscription
                     #template_unmount_hook_attach
                     #own_environment_subscribe_stmts
                     #on_mount_stmt
@@ -10213,6 +10277,13 @@ fn generate_view(
     // one in the `#[class]` impl; the generated storage initializer becomes the private
     // `__elwindui_generated_construct(__self_weak, <inputs>)` it can call. Its inputs must be the
     // generated constructor inputs, in order (base-first, then this Component's own).
+    // Issue #362: a template component's `control:` setting that reads a field gets its initial
+    // value as soon as the value exists, through its (root-only) resync methods. Constant settings
+    // are already applied by `construct_stmts`; both precede any use-site value, which therefore
+    // wins at construction.
+    let template_control_initial = view
+        .is_template
+        .then(|| quote! { __elwindui_constructed.__elwindui_apply_control_settings(); });
     let generated_construct_body = quote! {
         let __self_weak_erased: std::rc::Weak<dyn std::any::Any> = __self_weak.clone();
         #construct_stmts
@@ -10223,7 +10294,9 @@ fn generate_view(
             std::rc::Rc<std::cell::Cell<bool>>,
             std::rc::Rc<dyn Fn(#component_property_enum)>,
         )>::new()));
-        Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None) }
+        let __elwindui_constructed = Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None) };
+        #template_control_initial
+        __elwindui_constructed
     };
     let (class_construct, generated_construct_helper) = match custom_construct(&target_name) {
         None => (

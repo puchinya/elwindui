@@ -321,3 +321,58 @@ fn an_inherited_event_on_a_generated_base_root_is_wired() {
     assert!(focus.set_focus(&target, FocusState::Programmatic));
     assert_eq!(take_order(), vec!["plain"]);
 }
+
+#[elwindui::component(inherits ContentControl)]
+struct SlotReactive {
+    #[prop(default = true)]
+    focusable: bool,
+
+    control: view! {
+        tab_stop: focusable
+    },
+
+    template: template_view!(|templated_parent: Self| { TextBlock { text: "reactive" } }),
+}
+
+#[elwindui::component]
+impl SlotReactive {}
+
+#[test]
+fn a_control_setting_bound_to_an_own_field_follows_it() {
+    let control = SlotReactive::new();
+    assert!(control.is_tab_stop());
+    control.set_focusable(false);
+    assert!(
+        !control.is_tab_stop(),
+        "a `control:` setting reading a field updates like a `body:` top-level setting"
+    );
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct SlotReactiveUseSite {
+    body: view! {
+        #[id("reactive")]
+        let reactive = SlotReactive { tab_stop: false };
+
+        reactive
+    },
+}
+
+#[elwindui::component]
+impl SlotReactiveUseSite {}
+
+#[test]
+fn a_use_site_value_overrides_a_field_bound_control_setting_until_the_field_changes() {
+    let page = SlotReactiveUseSite::new();
+    let reactive = page.reactive();
+    assert!(
+        !reactive.is_tab_stop(),
+        "the use-site value wins at construction"
+    );
+    reactive.set_focusable(false);
+    reactive.set_focusable(true);
+    assert!(
+        reactive.is_tab_stop(),
+        "a later change of the bound field re-applies the `control:` setting"
+    );
+}

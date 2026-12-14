@@ -137,6 +137,45 @@ struct、`construct`だけで判定されるstruct)を、引数を`#[class]`の�
 宣言として扱う。`inherits`のないrootでも同じで、constructor ABIと派生componentはこのmacroに問い合わせる
 (Issue #313 review A1、回帰テストは`crates/elwindui/tests/constructor_inputs_only_root.rs`)。
 
+## Template capability protocol (`__elwindui_template_capabilities_*!`)
+
+Every class that owns its bare name (and any later same-crate declaration that declares properties,
+a parent, or a capability) also emits `__elwindui_template_capabilities_{Name}!` (Issue #310):
+
+- `@if_capability template_properties { tokens }` — the class declaring
+  `#[class(capabilities(template_properties))]` expands `tokens`; any other class forwards the query
+  to its parent's macro; a root without the declaration discards `tokens`. It exists under both
+  normal rustc and `cfg(rust_analyzer)`, so real `generate_view` gates its `TemplateProperty` bridge
+  on it. No class name is compared and no registry is consulted.
+- `@impl $target` — `cfg(rust_analyzer)` only: `unreachable!()` `TemplateProperty`/
+  `WritableTemplateProperty` shapes for the class's own properties, forwarding to the parent. It
+  never exists in a normal build.
+- `@if_effective_view { yes } else { no }` — `cfg(rust_analyzer)` only: a hand-written class
+  expands `no` (it owns no component view). Generated component shadows answer it from their own
+  effective view (see `codegen_design.md`).
+- `@default_template $target, $via` — normal rustc evaluates it to
+  `Option<ControlTemplate<$target>>` (Issue #310 addendum D2). `$via` is this class's type as
+  spelled by the caller. A generated component records its own default template with the hidden
+  argument `__default_template = inheritable`. When the argument is `true`, the arm returns
+  `Some(<$via>::__elwindui_default_template::<$target>())`. When it is `false` (addendum D6), the arm
+  is a `compile_error!` that asks the derived component to declare its own template. When the
+  argument is absent, the arm forwards to the parent, reaching the parent's type through
+  `<$via as __InheritedTemplateBase>::Base`. The class macro implements that hidden core trait for
+  every generated component in its own crate, where the `inherits` path is valid. A hand-written
+  class answers `None`. The `cfg(rust_analyzer)` macro answers `None`.
+- `@delegate $target, $via, [skip..]` / `@delegate_key` / `@unless_bridged name { tokens }` —
+  normal rustc only (option C of Issue #310). A generated component records its own bridged keys
+  with the hidden argument `__template_bridge(name = writable, ..)`. Its `@delegate` arm emits real
+  `TemplateProperty`/`WritableTemplateProperty` impls on `$target` that delegate to `$via` through
+  `&self.base`, for each own key not listed in `skip`. It then forwards to the parent with its own
+  keys appended to `skip`. `@unless_bridged` drops `tokens` for a key the generated chain bridges.
+  A hand-written class ends `@delegate` and passes `@unless_bridged` tokens through.
+
+Parent forwarding uses `$crate::` for a same-crate parent and the parent's
+`__elwindui_macros_of_{Name}` module (which re-exports this macro) for an external one, the same
+route as `__elwindui_inherit_*!`. Generated components forward both arms to their immediate base
+through their own `#[class]` expansion (normal rustc) or the component shadow (rust-analyzer).
+
 ## Validation boundary
 
 Publicly observable accepted/rejected forms remain in the specification. Parser representation, token generation, registry layout, shadow expansion, and debugging strategy belong only here.

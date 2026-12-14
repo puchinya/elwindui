@@ -130,24 +130,93 @@ fn append_tokens<T: quote::ToTokens>(out: &mut TokenStream2, value: &T) {
     quote::ToTokens::to_tokens(value, out);
 }
 
-/// Parsed `#[class(inherits = .., abstract_class, sealed)]` arguments — every key is optional and
-/// any subset/order is accepted.
+/// Parsed `#[class(inherits = .., abstract_class, sealed, capabilities(..))]` arguments — every key
+/// is optional and any subset/order is accepted.
 #[derive(Default)]
 struct ClassArgs {
     inherits: Option<Type>,
     abstract_class: bool,
     sealed: bool,
+    /// `capabilities(template_properties)` (Issue #310): this class declares the compile-time
+    /// template-property capability. Descendants inherit it through their `inherits` chain via the
+    /// generated `__elwindui_template_capabilities_*!(@if_capability template_properties { .. })`
+    /// query; no class name is compared anywhere.
+    template_properties: bool,
+    /// `__template_bridge(name = writable, ..)` (Issue #310, hidden): emitted only by generated
+    /// components that carry a `TemplateProperty` bridge. Lists the component's *own* bridged keys and
+    /// whether each is writable, so its capability macro can answer `@delegate`/`@unless_bridged`
+    /// for descendants. `None` for every hand-written class (which bridges nothing).
+    template_bridge: Option<Vec<(String, bool)>>,
+    /// `__default_template = inheritable` (Issue #310 addendum D2, hidden): emitted only by a
+    /// generated component that declares its own default template. `true` means the component also
+    /// emits the generic `__elwindui_default_template::<C>()` factory, so descendants
+    /// without a template of their own inherit it; `false` means its template uses the parent
+    /// alias beyond template properties and cannot be instantiated for another target.
+    default_template: Option<bool>,
 }
+
+/// The capability names `capabilities(..)` accepts. Unknown or repeated names are a compile error.
+const TEMPLATE_PROPERTIES_CAPABILITY: &str = "template_properties";
 
 impl Parse for ClassArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut args = ClassArgs::default();
+        let mut seen_capabilities = false;
         let items = Punctuated::<ClassArg, Token![,]>::parse_terminated(input)?;
         for item in items {
             match item {
                 ClassArg::Inherits(ty) => args.inherits = Some(ty),
                 ClassArg::AbstractClass => args.abstract_class = true,
                 ClassArg::Sealed => args.sealed = true,
+                ClassArg::TemplateBridge(span, keys) => {
+                    if args.template_bridge.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "#[class]: duplicate `__template_bridge(..)` argument",
+                        ));
+                    }
+                    args.template_bridge = Some(keys);
+                }
+                ClassArg::DefaultTemplate(span, inheritable) => {
+                    if args.default_template.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "#[class]: duplicate `__default_template` argument",
+                        ));
+                    }
+                    args.default_template = Some(inheritable);
+                }
+                ClassArg::Capabilities(span, names) => {
+                    if seen_capabilities {
+                        return Err(syn::Error::new(
+                            span,
+                            "#[class]: duplicate `capabilities(..)` argument",
+                        ));
+                    }
+                    seen_capabilities = true;
+                    for name in names {
+                        match name.to_string().as_str() {
+                            TEMPLATE_PROPERTIES_CAPABILITY => {
+                                if args.template_properties {
+                                    return Err(syn::Error::new(
+                                        name.span(),
+                                        "#[class]: duplicate capability `template_properties`",
+                                    ));
+                                }
+                                args.template_properties = true;
+                            }
+                            other => {
+                                return Err(syn::Error::new(
+                                    name.span(),
+                                    format!(
+                                        "#[class]: unknown capability `{other}` (expected \
+                                         `template_properties`)"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(args)
@@ -158,6 +227,14 @@ enum ClassArg {
     Inherits(Type),
     AbstractClass,
     Sealed,
+    /// `capabilities(name, ..)`: the argument's span and the raw names, validated by `ClassArgs`.
+    Capabilities(proc_macro2::Span, Vec<Ident>),
+    /// `__template_bridge(name = true|false, ..)`: generated-component-only (see
+    /// `ClassArgs::template_bridge`).
+    TemplateBridge(proc_macro2::Span, Vec<(String, bool)>),
+    /// `__default_template = true|false`: generated-component-only (see
+    /// `ClassArgs::default_template`).
+    DefaultTemplate(proc_macro2::Span, bool),
 }
 
 /// The error for a class mode that Issue #313 removed. Shared by `#[class]` and `#[component]`;
@@ -192,6 +269,42 @@ impl Parse for ClassArg {
             }
             "abstract_class" => Ok(ClassArg::AbstractClass),
             "sealed" => Ok(ClassArg::Sealed),
+            "__template_bridge" => {
+                let content;
+                syn::parenthesized!(content in input);
+                let mut keys = Vec::new();
+                while !content.is_empty() {
+                    let name: Ident = content.parse()?;
+                    content.parse::<Token![=]>()?;
+                    let writable: syn::LitBool = content.parse()?;
+                    keys.push((name.to_string(), writable.value));
+                    if content.is_empty() {
+                        break;
+                    }
+                    content.parse::<Token![,]>()?;
+                }
+                Ok(ClassArg::TemplateBridge(ident.span(), keys))
+            }
+            "__default_template" => {
+                input.parse::<Token![=]>()?;
+                let inheritable: syn::LitBool = input.parse()?;
+                Ok(ClassArg::DefaultTemplate(ident.span(), inheritable.value))
+            }
+            "capabilities" => {
+                let content;
+                syn::parenthesized!(content in input);
+                let names = Punctuated::<Ident, Token![,]>::parse_terminated(&content)?;
+                if names.is_empty() {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "#[class]: `capabilities(..)` must name at least one capability",
+                    ));
+                }
+                Ok(ClassArg::Capabilities(
+                    ident.span(),
+                    names.into_iter().collect(),
+                ))
+            }
             removed if REMOVED_CLASS_MODES.contains(&removed) => {
                 Err(removed_mode_error(ident.span(), removed, "#[class]: "))
             }
@@ -210,6 +323,9 @@ struct StoredClassArgs {
     inherits: Option<String>,
     abstract_class: bool,
     sealed: bool,
+    template_properties: bool,
+    template_bridge: Option<Vec<(String, bool)>>,
+    default_template: Option<bool>,
     /// See `register_same_crate_class`'s own doc comment — `true` unless this class's bare name
     /// collided with an earlier same-crate declaration.
     owns_inherit_macros: bool,
@@ -253,6 +369,9 @@ fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: boo
         inherits: args.inherits.as_ref().map(|t| quote! { #t }.to_string()),
         abstract_class: args.abstract_class,
         sealed: args.sealed,
+        template_properties: args.template_properties,
+        template_bridge: args.template_bridge.clone(),
+        default_template: args.default_template,
         owns_inherit_macros,
     };
     class_arg_store()
@@ -280,6 +399,9 @@ fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool)> {
             inherits: stored.inherits.as_ref().map(parse_type),
             abstract_class: stored.abstract_class,
             sealed: stored.sealed,
+            template_properties: stored.template_properties,
+            template_bridge: stored.template_bridge,
+            default_template: stored.default_template,
         },
         stored.owns_inherit_macros,
     ))
@@ -2811,6 +2933,20 @@ fn template_capability_macro_ident(bare_name: &str) -> Ident {
     format_ident!("__elwindui_template_capabilities_{bare_name}")
 }
 
+/// Whether a class declaration emits its `__elwindui_template_capabilities_*!` macro (Issue #310).
+/// Every class that owns its bare name does, so a descendant can always forward the capability
+/// query to it, even a root without properties or a marker; the impl expansion re-exports it from
+/// `__elwindui_macros_of_*` (the cross-crate route) under the same ownership condition. A later
+/// same-crate declaration sharing the bare name (Issue #196's boundary) emits it only when it
+/// already did before Issue #310: when it declares properties or a parent.
+fn emits_template_capability_macro(
+    has_prop_decls: bool,
+    args: &ClassArgs,
+    owns_inherit_macros: bool,
+) -> bool {
+    owns_inherit_macros || has_prop_decls || args.inherits.is_some() || args.template_properties
+}
+
 /// Builds the source-local, `cfg(rust_analyzer)` capability macro for one class declaration.
 ///
 /// The class declaration is the authoritative source for builtin property names, keys, value
@@ -2818,13 +2954,26 @@ fn template_capability_macro_ident(bare_name: &str) -> Ident {
 /// capabilities without a compiler-side builtin registry or a runtime implementation. Parent
 /// forwarding uses the same `$crate`/external-path rules as the existing exported property macros.
 ///
-/// `@if_control { .. }` answers "is this class in the Control family?" from the declared hierarchy
-/// alone: `Control` expands the tokens, any other class asks its parent, and a root class drops
-/// them. A component shadow uses it to mirror `generate_view`'s Control-only template bridge.
+/// `@if_capability template_properties { .. }` (Issue #310) answers "does this class declare or
+/// inherit the template-property capability?" from the declared hierarchy alone: a class whose own
+/// `#[class(..)]` carries `capabilities(template_properties)` expands the tokens, any other class
+/// asks its parent, and a root class without the declaration drops them. No class name is compared.
+/// Real `generate_view` and the rust-analyzer component shadow both gate their `TemplateProperty`
+/// bridge on this query, so the query arm exists under both cfgs; the `@impl` arm (analysis-only
+/// `unreachable!()` impls) exists only under `cfg(rust_analyzer)` and can never reach a normal build.
+///
+/// `@if_effective_view { yes } else { no }` (analysis-only, like `@impl`) answers whether a
+/// view-less component deriving from this type has an effective view (`codegen::resolve_view_for`,
+/// Issue #310 addendum D1) and is therefore generated as a Control with `Rc<Self>` constructors. A
+/// raw class owns no component view, so it always expands `no`; generated components answer from
+/// their own rust-analyzer shadow.
 fn build_template_capability_macro(
     bare_name: &str,
     shape: &PropDecls,
     parent: Option<(&str, &Type)>,
+    declares_template_properties: bool,
+    template_bridge: Option<&[(String, bool)]>,
+    default_template: Option<bool>,
 ) -> TokenStream2 {
     let macro_ident = template_capability_macro_ident(bare_name);
     let framework_path = exported_framework_path();
@@ -2876,7 +3025,40 @@ fn build_template_capability_macro(
             #parent_macro!(@impl $target);
         }
     });
-    let if_control_body = if bare_name == "Control" {
+    let parent_macro = parent.map(|(parent_bare, parent_ty)| {
+        inherit_macro_self_ref_path(
+            parent_bare,
+            parent_ty,
+            template_capability_macro_ident(parent_bare),
+        )
+    });
+    let self_macro = quote! { $crate::#macro_ident };
+    let bridge_arms = build_template_bridge_arms(
+        &framework_path,
+        &self_macro,
+        parent_macro.as_ref(),
+        template_bridge,
+    );
+    let default_template_arm = build_default_template_arm(
+        &framework_path,
+        parent_macro.as_ref(),
+        template_bridge.is_some(),
+        default_template,
+    );
+    // A generated component names its immediate base for the `@default_template` walk. The
+    // `inherits` path is spelled for this crate, which is exactly where this impl is emitted.
+    let self_type_ident = format_ident!("{bare_name}");
+    let inherited_template_base = match (template_bridge, parent) {
+        (Some(_), Some((_, parent_ty))) => quote! {
+            #[cfg(not(rust_analyzer))]
+            #[allow(unexpected_cfgs)]
+            impl #framework_path::ui::__InheritedTemplateBase for #self_type_ident {
+                type Base = #parent_ty;
+            }
+        },
+        _ => TokenStream2::new(),
+    };
+    let if_capability_body = if declares_template_properties {
         quote! { $($tokens)* }
     } else {
         parent
@@ -2886,7 +3068,7 @@ fn build_template_capability_macro(
                     parent_ty,
                     template_capability_macro_ident(parent_bare),
                 );
-                quote! { #parent_macro!(@if_control { $($tokens)* }); }
+                quote! { #parent_macro!(@if_capability template_properties { $($tokens)* }); }
             })
             .unwrap_or_default()
     };
@@ -2902,10 +3084,170 @@ fn build_template_capability_macro(
                 #own_impls
                 #parent_impls
             };
-            (@if_control { $($tokens:tt)* }) => {
-                #if_control_body
+            (@if_capability template_properties { $($tokens:tt)* }) => {
+                #if_capability_body
             };
+            (@if_effective_view { $($yes:tt)* } else { $($no:tt)* }) => { $($no)* };
+            (@default_template $target:ty, $via:ty) => { ::core::option::Option::None };
         }
+
+        #inherited_template_base
+
+        #[doc(hidden)]
+        #[cfg(not(rust_analyzer))]
+        #[allow(unexpected_cfgs)]
+        #[macro_export]
+        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+        macro_rules! #macro_ident {
+            (@if_capability template_properties { $($tokens:tt)* }) => {
+                #if_capability_body
+            };
+            #bridge_arms
+            #default_template_arm
+        }
+    }
+}
+
+/// The normal-cfg `@default_template $target, $via` arm (Issue #310 addendum D2). `$via` is this
+/// class's own type, spelled from the invoking crate. The arm evaluates to
+/// `Option<ControlTemplate<$target>>`: the nearest generated ancestor's default template
+/// instantiated for `$target`, or `None` when no generated ancestor declares one.
+///
+/// - an inheritable own template: its generic `__elwindui_default_template::<$target>()`;
+/// - an own template that uses the parent alias beyond template properties: a compile error that
+///   asks the derived component to declare its own template;
+/// - no own template on a generated component: forwarded to the parent with the parent's type
+///   reached through `__InheritedTemplateBase::Base`;
+/// - a hand-written class: `None` (it owns no component default template).
+fn build_default_template_arm(
+    framework_path: &TokenStream2,
+    parent_macro: Option<&TokenStream2>,
+    is_generated: bool,
+    default_template: Option<bool>,
+) -> TokenStream2 {
+    let body = match (default_template, is_generated, parent_macro) {
+        (Some(true), _, _) => quote! {
+            ::core::option::Option::Some(
+                <$via>::__elwindui_default_template::<$target>()
+            )
+        },
+        (Some(false), _, _) => quote! {
+            ::core::compile_error!(::core::concat!(
+                "the default template of `",
+                ::core::stringify!($via),
+                "` uses its template parent beyond template properties (for example a method call or the alias as a value), so it cannot be inherited by a derived control; declare `template: template_view!(|alias: Self| { .. })` on the derived component"
+            ))
+        },
+        (None, true, Some(parent)) => quote! {
+            #parent!(
+                @default_template $target,
+                <$via as #framework_path::ui::__InheritedTemplateBase>::Base
+            )
+        },
+        _ => quote! { ::core::option::Option::None },
+    };
+    quote! {
+        (@default_template $target:ty, $via:ty) => { #body };
+    }
+}
+
+/// The normal-cfg inherited-bridge arms of a class's template-capability macro (Issue #310,
+/// option C). A generated Control-derived component bridges every property its generated
+/// ancestors bridge by delegating to its immediate base, without any registry:
+///
+/// - `@delegate $target, $via, [skip..]`: a generated component (`template_bridge` is `Some`)
+///   emits, for each of its own bridged keys not named in `skip`, `TemplateProperty<KEY>` (and
+///   `WritableTemplateProperty<KEY>` when writable) on `$target`, delegating to `$via`'s
+///   implementation on `$target`'s `base` field. It then forwards the question to its parent with
+///   its own keys added to `skip`: an ancestor key of the same name can only be one this
+///   component overrides (`#[overrides]` computed), and `$via` already answers for it. `$via`
+///   implements every ancestor key through its own delegation. A hand-written class bridges
+///   nothing, so it stops the chain.
+/// - `@delegate_key name [skip..] $target, $via`: the per-key membership test. `macro_rules!`
+///   matches the literal key against each `skip` entry; the compiler compares no names.
+/// - `@unless_bridged name { .. }`: expands the tokens only when no generated ancestor bridges
+///   `name`, so a target's own per-field bridge for a raw-class-owned property never duplicates a
+///   delegated key.
+fn build_template_bridge_arms(
+    framework_path: &TokenStream2,
+    self_macro: &TokenStream2,
+    parent_macro: Option<&TokenStream2>,
+    template_bridge: Option<&[(String, bool)]>,
+) -> TokenStream2 {
+    let Some(keys) = template_bridge else {
+        return quote! {
+            (@delegate $target:ty, $via:ty, [$($skip:ident)*]) => {};
+            (@unless_bridged $name:ident { $($tokens:tt)* }) => { $($tokens)* };
+        };
+    };
+    let mut key_arms = TokenStream2::new();
+    let mut key_calls = TokenStream2::new();
+    let mut own_idents = Vec::new();
+    for (name, writable) in keys {
+        let ident = format_ident!("{name}");
+        let key = elwindui_codegen::template_property_key(name);
+        let writable_impl = writable.then(|| {
+            quote! {
+                impl #framework_path::ui::WritableTemplateProperty<#key> for $target {
+                    fn __template_set(&self, value: Self::Value) {
+                        <$via as #framework_path::ui::WritableTemplateProperty<#key>>::__template_set(
+                            &self.base,
+                            value,
+                        )
+                    }
+                }
+            }
+        });
+        key_arms.extend(quote! {
+            (@delegate_key #ident [#ident $($rest:ident)*] $target:ty, $via:ty) => {};
+            (@delegate_key #ident [$other:ident $($rest:ident)*] $target:ty, $via:ty) => {
+                #self_macro!(@delegate_key #ident [$($rest)*] $target, $via);
+            };
+            (@delegate_key #ident [] $target:ty, $via:ty) => {
+                impl #framework_path::ui::TemplateProperty<#key> for $target {
+                    type Value = <$via as #framework_path::ui::TemplateProperty<#key>>::Value;
+
+                    fn __template_get(&self) -> Self::Value {
+                        <$via as #framework_path::ui::TemplateProperty<#key>>::__template_get(
+                            &self.base,
+                        )
+                    }
+
+                    fn __template_subscribe(
+                        &self,
+                        listener: impl Fn() + 'static,
+                    ) -> #framework_path::reactive::Subscription {
+                        <$via as #framework_path::ui::TemplateProperty<#key>>::__template_subscribe(
+                            &self.base,
+                            listener,
+                        )
+                    }
+                }
+                #writable_impl
+            };
+            (@unless_bridged #ident { $($tokens:tt)* }) => {};
+        });
+        key_calls.extend(quote! {
+            #self_macro!(@delegate_key #ident [$($skip)*] $target, $via);
+        });
+        own_idents.push(ident);
+    }
+    let forward_delegate = parent_macro.map(|path| {
+        quote! { #path!(@delegate $target, $via, [$($skip)* #(#own_idents)*]); }
+    });
+    let unless_bridged_fallback = match parent_macro {
+        Some(path) => quote! { #path!(@unless_bridged $name { $($tokens)* }); },
+        None => quote! { $($tokens)* },
+    };
+    quote! {
+        (@delegate $target:ty, $via:ty, [$($skip:ident)*]) => {
+            #key_calls
+            #forward_delegate
+        };
+        #key_arms
+        (@unless_bridged $name:ident { $($tokens:tt)* }) => {
+            #unless_bridged_fallback
+        };
     }
 }
 
@@ -3599,7 +3941,7 @@ pub fn expand(attr: TokenStream2, item: TokenStream2) -> TokenStream2 {
             }
             let owns_inherit_macros = register_same_crate_class(&item_struct.ident.to_string());
             store_class_args(&item_struct.ident.to_string(), &args, owns_inherit_macros);
-            expand_struct(&args, item_struct)
+            expand_struct(&args, item_struct, owns_inherit_macros)
         }
         Item::Impl(item_impl) => expand_impl(args, item_impl, attr_is_empty),
         Item::Trait(item_trait) => {
@@ -3638,7 +3980,11 @@ pub(crate) fn core_path() -> TokenStream2 {
     }
 }
 
-fn expand_struct(args: &ClassArgs, item: syn::ItemStruct) -> TokenStream2 {
+fn expand_struct(
+    args: &ClassArgs,
+    item: syn::ItemStruct,
+    owns_inherit_macros: bool,
+) -> TokenStream2 {
     let class_name = &item.ident;
     let vis = &item.vis;
     // Struct-level `#[prop(..)]` declarations are inert markers split off here: a builtin
@@ -3701,17 +4047,22 @@ fn expand_struct(args: &ClassArgs, item: syn::ItemStruct) -> TokenStream2 {
         )
     });
     let template_capability_macro =
-        (prop_decls.is_declared() || args.inherits.is_some()).then(|| {
-            let parent = args
-                .inherits
-                .as_ref()
-                .and_then(|ty| last_segment_name(ty).map(|name| (name, ty)));
-            build_template_capability_macro(
-                &class_name.to_string(),
-                &prop_decls,
-                parent.as_ref().map(|(name, ty)| (name.as_str(), *ty)),
-            )
-        });
+        emits_template_capability_macro(prop_decls.is_declared(), args, owns_inherit_macros).then(
+            || {
+                let parent = args
+                    .inherits
+                    .as_ref()
+                    .and_then(|ty| last_segment_name(ty).map(|name| (name, ty)));
+                build_template_capability_macro(
+                    &class_name.to_string(),
+                    &prop_decls,
+                    parent.as_ref().map(|(name, ty)| (name.as_str(), *ty)),
+                    args.template_properties,
+                    args.template_bridge.as_deref(),
+                    args.default_template,
+                )
+            },
+        );
 
     let deref_shadow = args.inherits.as_ref().map(|ty| {
         quote! {
@@ -4652,6 +5003,11 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             .inherits
             .is_some()
             .then(|| quote! { pub use crate::#props_ident; });
+        // The template-capability query must be reachable cross-crate by a descendant's own
+        // forwarding arm (`inherit_macro_self_ref_path`) and by generated components (Issue #310).
+        // A class that owns its bare name always emits that macro (`emits_template_capability_macro`).
+        let capability_ident = template_capability_macro_ident(&bare_name);
+        let capability_reexport = quote! { pub use crate::#capability_ident; };
         let own_ext_alias = quote! { pub use super::#ext_ident as #own_ext_alias_ident_val; };
         let own_ext_target_trait = quote! { #ext_ident #ty_generics };
         let own_ext_blanket_impl = own_ext_bound_blanket_impl(
@@ -4689,6 +5045,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
                 pub use crate::#classify_ident;
                 pub use crate::#sealed_ident;
                 #props_reexport
+                #capability_reexport
                 #own_ext_alias
                 pub use crate::#policy_ident;
                 pub use super::#bound_trait_ident;
@@ -5399,6 +5756,219 @@ mod class_expansion_tests {
                 "the error must name `{mode}`: {out}"
             );
         }
+    }
+
+    /// Issue #310: `capabilities(..)` rejects unknown, repeated, empty, and doubled declarations
+    /// with a compile diagnostic, never a silent fallback.
+    #[test]
+    fn invalid_capability_declarations_are_rejected() {
+        let cases = [
+            (
+                quote! { capabilities(templates) },
+                "unknown capability `templates`",
+            ),
+            (
+                quote! { capabilities(template_properties, template_properties) },
+                "duplicate capability `template_properties`",
+            ),
+            (
+                quote! { capabilities(template_properties), capabilities(template_properties) },
+                "duplicate `capabilities(..)` argument",
+            ),
+            (
+                quote! { capabilities() },
+                "`capabilities(..)` must name at least one capability",
+            ),
+        ];
+        for (attr, message) in cases {
+            let out = expand(attr.clone(), quote! { pub struct CapabilityArgProbe {} }).to_string();
+            assert!(
+                out.contains("compile_error") && out.contains(message),
+                "`{attr}` must be rejected with `{message}`: {out}"
+            );
+        }
+    }
+
+    /// Issue #310: the capability query expands its tokens for a class declaring the marker,
+    /// forwards to the parent otherwise, and drops them at a root without the marker. The decision
+    /// never depends on the class name: an unmarked class named `Control` drops them too.
+    #[test]
+    fn the_capability_query_follows_the_declaration_not_the_name() {
+        let marked = expand(
+            quote! { capabilities(template_properties) },
+            quote! { pub struct AnyName {} },
+        )
+        .to_string();
+        assert!(
+            marked.contains(
+                "(@ if_capability template_properties { $ ($ tokens : tt) * }) => { $ ($ tokens) * }"
+            ),
+            "a marked class must expand the query tokens: {marked}"
+        );
+
+        let unmarked_control = expand(quote! {}, quote! { pub struct Control {} }).to_string();
+        assert!(
+            unmarked_control
+                .contains("(@ if_capability template_properties { $ ($ tokens : tt) * }) => { }"),
+            "an unmarked root named `Control` must drop the query tokens: {unmarked_control}"
+        );
+
+        let child = expand(
+            quote! { inherits = some_crate::SomeBase },
+            quote! { pub struct CapabilityChild {} },
+        )
+        .to_string();
+        assert!(
+            child.contains(
+                "some_crate :: __elwindui_macros_of_SomeBase :: __elwindui_template_capabilities_SomeBase ! (@ if_capability template_properties { $ ($ tokens) * })"
+            ),
+            "an unmarked child must forward the query to its parent: {child}"
+        );
+    }
+
+    /// Issue #310: the query arm exists under both cfgs; the analysis-only `@impl` arm only under
+    /// `cfg(rust_analyzer)`.
+    #[test]
+    fn the_capability_query_is_available_outside_rust_analyzer() {
+        let out = expand(
+            quote! { capabilities(template_properties) },
+            quote! { pub struct CfgProbe {} },
+        )
+        .to_string();
+        let normal_start = out
+            .find("# [cfg (not (rust_analyzer))]")
+            .expect("a normal-cfg capability macro must exist");
+        let normal = &out[normal_start..];
+        let normal = &normal[..normal.find("} }").map_or(normal.len(), |end| end + 3)];
+        assert!(
+            normal.contains("macro_rules ! __elwindui_template_capabilities_CfgProbe"),
+            "{out}"
+        );
+        assert!(
+            normal.contains("@ if_capability template_properties"),
+            "{out}"
+        );
+        assert!(
+            !normal.contains("@ impl"),
+            "the @impl arm must stay analysis-only: {out}"
+        );
+    }
+
+    /// Issue #310 option C: a generated component's `__template_bridge(..)` keys become normal-cfg
+    /// `@delegate`/`@delegate_key`/`@unless_bridged` arms; a hand-written class stops the chain.
+    #[test]
+    fn the_bridge_arms_delegate_declared_keys_and_raw_classes_stop() {
+        let generated = expand(
+            quote! { __template_bridge(note = true, taps = false) },
+            quote! { pub struct BridgeProbe {} },
+        )
+        .to_string();
+        let note = elwindui_codegen::template_property_key("note");
+        let taps = elwindui_codegen::template_property_key("taps");
+        assert!(
+            generated.contains("(@ delegate_key note [note $ ($ rest : ident) *] $ target : ty , $ via : ty) => { } ;"),
+            "an overridden key must be skipped: {generated}"
+        );
+        assert!(
+            generated.contains(&format!(
+                "WritableTemplateProperty < {note}u64 > for $ target"
+            )),
+            "a writable key delegates its setter: {generated}"
+        );
+        assert!(
+            generated.contains(&format!("TemplateProperty < {taps}u64 > for $ target"))
+                && !generated.contains(&format!("WritableTemplateProperty < {taps}u64 >")),
+            "a read-only key delegates no setter: {generated}"
+        );
+        assert!(
+            generated.contains("(@ unless_bridged taps { $ ($ tokens : tt) * }) => { } ;"),
+            "a bridged key suppresses a per-target bridge: {generated}"
+        );
+
+        let raw = expand(quote! {}, quote! { pub struct RawBridgeProbe {} }).to_string();
+        assert!(
+            raw.contains(
+                "(@ delegate $ target : ty , $ via : ty , [$ ($ skip : ident) *]) => { } ;"
+            ),
+            "a hand-written class bridges nothing: {raw}"
+        );
+        assert!(
+            raw.contains(
+                "(@ unless_bridged $ name : ident { $ ($ tokens : tt) * }) => { $ ($ tokens) * } ;"
+            ),
+            "a hand-written class lets a per-target bridge through: {raw}"
+        );
+    }
+
+    /// Issue #310 addendum D2: the `@default_template` walk answers from the declaration alone —
+    /// an inheritable own template instantiates its generic factory for `$target`, an opaque one is
+    /// a compile error, a template-less generated component forwards through
+    /// `__InheritedTemplateBase::Base`, and a hand-written class answers `None`.
+    #[test]
+    fn the_default_template_arm_follows_the_declaration() {
+        let own = expand(
+            quote! { inherits = crate::TemplateArmBase, __template_bridge(), __default_template = true },
+            quote! { pub struct TemplateArmOwn {} },
+        )
+        .to_string();
+        assert!(
+            own.contains("(@ default_template $ target : ty , $ via : ty) => { :: core :: option :: Option :: Some (< $ via > :: __elwindui_default_template :: < $ target > ()) } ;"),
+            "an inheritable template instantiates its generic factory: {own}"
+        );
+        assert!(
+            own.contains("__InheritedTemplateBase for TemplateArmOwn { type Base = crate :: TemplateArmBase ; }"),
+            "a generated component names its immediate base: {own}"
+        );
+
+        let opaque = expand(
+            quote! { inherits = crate::TemplateArmBase, __template_bridge(), __default_template = false },
+            quote! { pub struct TemplateArmOpaque {} },
+        )
+        .to_string();
+        assert!(
+            opaque.contains(
+                "(@ default_template $ target : ty , $ via : ty) => { :: core :: compile_error !"
+            ),
+            "a non-bridge template cannot be inherited: {opaque}"
+        );
+
+        let forwarding = expand(
+            quote! { inherits = crate::TemplateArmBase, __template_bridge() },
+            quote! { pub struct TemplateArmForward {} },
+        )
+        .to_string();
+        assert!(
+            forwarding.contains("(@ default_template $ target , < $ via as"),
+            "a template-less generated component asks its parent: {forwarding}"
+        );
+        assert!(
+            forwarding.contains(":: ui :: __InheritedTemplateBase > :: Base)"),
+            "the parent's type is reached through the declared base: {forwarding}"
+        );
+
+        let raw = expand(
+            quote! { inherits = crate::TemplateArmBase },
+            quote! { pub struct TemplateArmRaw {} },
+        )
+        .to_string();
+        assert!(
+            raw.contains("(@ default_template $ target : ty , $ via : ty) => { :: core :: option :: Option :: None } ;"),
+            "a hand-written class owns no component default template: {raw}"
+        );
+        assert!(
+            !raw.contains("__InheritedTemplateBase for TemplateArmRaw"),
+            "a hand-written class does not join the generated base walk: {raw}"
+        );
+
+        let duplicate = expand(
+            quote! { __default_template = true, __default_template = false },
+            quote! { pub struct TemplateArmDuplicate {} },
+        )
+        .to_string();
+        assert!(
+            duplicate.contains("duplicate `__default_template`"),
+            "{duplicate}"
+        );
     }
 
     /// Issue #313: a bare `trait` item is no longer a class shape.

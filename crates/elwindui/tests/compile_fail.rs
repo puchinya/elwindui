@@ -37,6 +37,12 @@ fn new_of_an_unknown_local_type_is_rejected() {
 }
 
 #[test]
+fn invalid_class_capability_declarations_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/class_capability_args.rs");
+}
+
+#[test]
 fn removed_class_modes_are_rejected_by_name() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/removed_class_modes.rs");
@@ -71,4 +77,10 @@ fn appearance_theme_field_rejects_a_wrong_value_type() {
 fn a_generated_accessor_shadowing_an_inherited_method_is_rejected() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/accessor_shadows_inherited_method.rs");
+}
+
+#[test]
+fn a_template_less_control_over_a_non_inheritable_default_template_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/template_less_over_opaque_base.rs");
 }

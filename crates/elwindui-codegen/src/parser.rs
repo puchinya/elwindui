@@ -69,10 +69,58 @@ impl Parse for TemplateViewInvocation {
             header: TemplateHeader {
                 parent_alias: alias.to_string(),
                 target,
+                bridge_only: template_body_is_bridge_only(&body, &alias.to_string()),
             },
             body,
         })
     }
+}
+
+/// Whether every occurrence of `alias` in `body` is a property read (`alias.name`, not followed by a
+/// call) or a bridged write (`alias.set_name(..)`). Anything else — a method call, the alias as a
+/// value, a path segment — needs the concrete parent type. See `TemplateHeader::bridge_only`.
+fn template_body_is_bridge_only(body: &TokenStream, alias: &str) -> bool {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    let tokens: Vec<TokenTree> = body.clone().into_iter().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => {
+                if !template_body_is_bridge_only(&group.stream(), alias) {
+                    return false;
+                }
+            }
+            TokenTree::Ident(ident) if ident == alias => {
+                // `x.alias` / `x::alias` is a member or path segment of something else.
+                let previous_is = |offset: usize, ch: char| {
+                    index >= offset
+                        && matches!(&tokens[index - offset], TokenTree::Punct(punct) if punct.as_char() == ch)
+                };
+                if previous_is(1, '.') || (previous_is(1, ':') && previous_is(2, ':')) {
+                    continue;
+                }
+                let dot = matches!(
+                    tokens.get(index + 1),
+                    Some(TokenTree::Punct(punct))
+                        if punct.as_char() == '.' && punct.spacing() == Spacing::Alone
+                );
+                let Some(TokenTree::Ident(member)) = tokens.get(index + 2).filter(|_| dot) else {
+                    return false;
+                };
+                let is_call = matches!(
+                    tokens.get(index + 3),
+                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
+                ) || matches!(
+                    tokens.get(index + 3),
+                    Some(TokenTree::Punct(punct)) if punct.as_char() == ':'
+                );
+                if is_call && !member.to_string().starts_with("set_") {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Parses the complete lambda-style invocation used by all template frontends.
@@ -1601,6 +1649,32 @@ fn split_top_level(source: &str, separator: char) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Issue #310 addendum D2: only property reads and `set_*` writes through the parent alias are
+    /// bridge shapes; anything else keeps the template bound to its concrete target.
+    #[test]
+    fn template_bridge_only_detection_accepts_only_bridge_shapes() {
+        let header = |body: &str| {
+            parse_template_view_invocation(format!("|parent: Self| {{ {body} }}").parse().unwrap())
+                .expect("template invocation parses")
+                .header
+                .bridge_only
+        };
+        assert!(header("TextBlock { text: parent.title }"));
+        assert!(header("TextBlock { text: title }"));
+        assert!(header(
+            "Button { on_click: move || parent.set_count(parent.count + 1) }"
+        ));
+        assert!(header(
+            "TextBlock { text: format!(\"{}\", parent.title.len()) }"
+        ));
+        assert!(header("TextBlock { text: other.parent }"));
+        assert!(header("TextBlock { text: module::parent::VALUE }"));
+        assert!(!header("Button { on_click: move || parent.refresh() }"));
+        assert!(!header("Probe { owner: parent }"));
+        assert!(!header("Probe { owner: parent.clone() }"));
+        assert!(!header("TextBlock { text: helper(parent) }"));
+    }
     use super::*;
 
     #[test]

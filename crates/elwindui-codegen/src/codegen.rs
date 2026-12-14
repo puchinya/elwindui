@@ -6179,7 +6179,16 @@ fn generate_view(
     // storage/class wiring; only the template's visual factory is supplied by this shared layer.
     // A component's authored `on_mount` is the target lifecycle hook, so it is emitted by the
     // generated component mount path below rather than duplicated as a template-root mount hook.
-    let shared_template_body = view.is_template.then(|| {
+    // Issue #310 addendum D2/D6: a bridge-only (inheritable) default template is compiled exactly
+    // once, against a generic target (`__elwindui_default_template::<C>()`), and the component's own
+    // default is that factory instantiated with `Self`. Only a non-inheritable template keeps the
+    // concrete-only factory compiled here.
+    let inheritable_default_template = view.is_template
+        && view
+            .template_header
+            .as_ref()
+            .is_some_and(|header| header.bridge_only);
+    let shared_template_body = (view.is_template && !inheritable_default_template).then(|| {
         crate::compile_template_body(
             &view.root,
             &view.lets,
@@ -6209,16 +6218,11 @@ fn generate_view(
         })
     });
 
-    // Issue #310 addendum D2: a bridge-only default template is compiled once more against a
-    // generic target, so a derived Control without its own template can instantiate it for itself
-    // (`@default_template`). Every parent access is a bridge, and each bridged key is pinned to the
-    // declaring component's own value type, so the generic body type-checks exactly as the
-    // concrete one does.
-    let inheritable_default_template = view.is_template
-        && view
-            .template_header
-            .as_ref()
-            .is_some_and(|header| header.bridge_only);
+    // Issue #310 addendum D2/D6: the single generic factory of an inheritable default template. A
+    // derived Control without its own template instantiates it for itself (`@default_template`),
+    // and the declaring component's own default is `::<Self>`. Every parent access is a bridge, and
+    // each bridged key is pinned to the declaring component's own value type, so the generic body
+    // type-checks exactly as a concrete one would.
     let inherited_default_template_fn = inheritable_default_template.then(|| {
         let header = view
             .template_header
@@ -6255,7 +6259,7 @@ fn generate_view(
             impl #target {
                 #[doc(hidden)]
                 #[allow(dead_code, clippy::type_complexity)]
-                pub fn __elwindui_inherited_default_template<#generic>(
+                pub fn __elwindui_default_template<#generic>(
                 ) -> elwindui::core::ui::ControlTemplate<#generic>
                 where
                     #generic: #target_ext + 'static,
@@ -9972,9 +9976,13 @@ fn generate_view(
             }
         });
 
-    let shared_template_factory = shared_template_body
-        .as_ref()
-        .map(|body| crate::emit_compiled_template_factory(body, quote! { #target }, false));
+    let shared_template_factory = if inheritable_default_template {
+        Some(quote! { <#target>::__elwindui_default_template::<#target>() })
+    } else {
+        shared_template_body
+            .as_ref()
+            .map(|body| crate::emit_compiled_template_factory(body, quote! { #target }, false))
+    };
     // Template-enabled components return from the specialized template branch before the
     // ordinary authored-view path can install its lifecycle hooks.  Keep the component lifecycle
     // state guard on the component itself so subtree traversal marks it Unmounting before visiting
@@ -27596,8 +27604,8 @@ struct NotepadWindow {
         generate_module(&module, &table);
     }
 
-    /// Issue #310 addendum D1/D2: a bridge-only default template also emits the generic
-    /// `__elwindui_inherited_default_template::<C>()` factory (bounded by exactly the bridged keys,
+    /// Issue #310 addendum D1/D2/D6: a bridge-only default template emits only the generic
+    /// `__elwindui_default_template::<C>()` factory, used for its own default as `::<Self>` (bounded by exactly the bridged keys,
     /// pinned to the declaring component's value types) and records `__default_template = true`;
     /// a view-less same-crate descendant is a composed Control that installs that template, found
     /// through the base's `@default_template` walk. A template that uses the alias beyond
@@ -27632,7 +27640,9 @@ struct NotepadWindow {
             "{generated}"
         );
         assert!(
-            generated.contains("pub fn __elwindui_inherited_default_template < __ElwinduiInheritedTemplateTarget > ()"),
+            generated.contains(
+                "pub fn __elwindui_default_template < __ElwinduiInheritedTemplateTarget > ()"
+            ),
             "{generated}"
         );
         assert!(
@@ -27644,6 +27654,17 @@ struct NotepadWindow {
         assert!(
             generated.contains("! (@ default_template TplLeaf ,"),
             "the view-less descendant installs the inherited template: {generated}"
+        );
+        // D2/D6: one factory. The declaring component's own default is the generic factory
+        // instantiated for itself, and no second concrete factory body is emitted.
+        assert!(
+            generated.contains("< TplBase > :: __elwindui_default_template :: < TplBase > ()"),
+            "{generated}"
+        );
+        assert_eq!(
+            generated.matches("ControlTemplate :: < ").count(),
+            1,
+            "an inheritable template body is compiled exactly once: {generated}"
         );
 
         let opaque = r#"
@@ -27662,7 +27683,7 @@ struct NotepadWindow {
             "{generated}"
         );
         assert!(
-            !generated.contains("__elwindui_inherited_default_template"),
+            !generated.contains("__elwindui_default_template"),
             "{generated}"
         );
     }

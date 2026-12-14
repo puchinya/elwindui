@@ -87,12 +87,15 @@ baseのeffective viewが通常viewならretargetし、typed templateならcross-
 合成するため、Control派生のviewless componentは常に`generate_view`で合成Controlとして生成される。
 既定templateの継承(addendum D2)では、parserが`TemplateHeader::bridge_only`を求める。これはalias出現が
 `alias.prop`読み取りと`alias.set_prop(..)`書き込みだけであることをtoken単位で判定し、shadowingは保守的に非bridge扱いとする。
-bridge_onlyな既定templateは、同じbodyを`compile_template_body_for`で汎用target `__ElwinduiInheritedTemplateTarget`に対して
-もう一度compileする。collection/content metadataの解決は宣言componentに対して行う。その結果を
-`pub fn __elwindui_inherited_default_template<C>() -> ControlTemplate<C>`として出す。boundは`C: <Target>Ext + 'static`と、
+判定は保守的で、`Ext` traitのmethod呼び出し(汎用targetでもcompileできる)も非bridge扱いになる(addendum D6、拡張は#378)。
+bridge_onlyな既定templateは、bodyを`compile_template_body_for`で汎用target `__ElwinduiInheritedTemplateTarget`に対して
+一度だけcompileする(具象factoryは出さない)。collection/content metadataの解決は宣言componentに対して行う。その結果を
+`pub fn __elwindui_default_template<C>() -> ControlTemplate<C>`として出す。boundは`C: <Target>Ext + 'static`と、
 factory tokenに現れる各keyの`TemplateProperty<KEY, Value = <Target as TemplateProperty<KEY>>::Value>`
 (writable keyには`WritableTemplateProperty<KEY>`も)である。値型を宣言側に固定するため、汎用bodyは具象bodyと
-同じように型検査される。
+同じように型検査される。宣言component自身の既定templateは`<Target>::__elwindui_default_template::<Target>()`である。
+bridge_onlyでない既定templateは従来どおり具象factoryだけをcompileし、それを継承する自前templateなしの派生Controlは
+`@default_template`のcompile_errorになる(D6)。
 classには`__default_template = bridge_only`を記録する。自前templateを持たないgenerated Controlは、mountの
 most-derived分岐で`<Base>!(@if_capability template_properties { if let Some(t) = <Base>!(@default_template Target, BaseType) { .. } })`
 により自分の型のproviderを1つだけinstallする。embedded baseは`__self_weak`がmost-derivedを指すため、自身の

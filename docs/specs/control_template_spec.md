@@ -210,7 +210,16 @@ template whose body reaches the parent alias solely as `<alias>.<property>`
 reads and `<alias>.set_<property>(...)` writes can be inherited. If the nearest
 ancestor's template uses the alias in any other way (a method call, or the
 alias as a value), deriving a template-less control from it is a compile-time
-error that asks the derived component to declare its own template. A raw
+error that asks the derived component to declare its own template. The
+classification is deliberately conservative: a call to an `Ext`-trait method,
+which would compile for the derived type, also makes a template
+non-inheritable (widening is tracked by
+[#378](https://github.com/puchinya/elwindui/issues/378)). Unlike WinUI, where
+template logic lives in the control class and is inherited with it, logic that
+needs the concrete parent type belongs in the class (for example
+`on_apply_template`) for the template to stay inheritable
+([#379](https://github.com/puchinya/elwindui/issues/379)). A derived component
+that declares its own template is unaffected by the base's classification. A raw
 framework/class-managed class has no component default template to inherit.
 
 Selection is evaluated when the control first successfully applies its

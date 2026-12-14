@@ -97,7 +97,11 @@ pub struct CapabilityControl {
     clicks: i32,
     #[param(default = 1)]
     fixed: i32,
-    template: template_view!(|templated_parent: Self| { TextBlock { text: title } }),
+    template: template_view!(|templated_parent: Self| {
+        TextBlock {
+            text: format!("control:{}", title),
+        }
+    }),
 }
 
 #[elwindui::component]
@@ -110,7 +114,7 @@ pub struct CapabilityControlChild {
     flagged: bool,
     template: template_view!(|templated_parent: Self| {
         TextBlock {
-            text: templated_parent.title,
+            text: format!("child:{}", templated_parent.title),
         }
     }),
 }
@@ -130,6 +134,42 @@ pub struct CapabilityControlLeaf {
 
 #[elwindui::component]
 impl CapabilityControlLeaf {}
+
+/// A second template-less hop: it still renders the nearest template-declaring ancestor's default
+/// (`CapabilityControlChild`), never the more distant `CapabilityControl` one.
+#[elwindui::component(inherits crate::CapabilityControlLeaf)]
+pub struct CapabilityControlGrandLeaf {
+    #[prop(default = false)]
+    marked: bool,
+}
+
+#[elwindui::component]
+impl CapabilityControlGrandLeaf {}
+
+/// Issue #310 addendum D6: the template's `on_update` passes the alias as the concrete
+/// `Rc<OpaqueTemplateBase>`, so the default template cannot be instantiated for a derived target.
+/// It keeps its concrete-only factory; a template-less descendant is a compile error
+/// (`tests/ui/template_less_over_opaque_base.rs`), and a descendant with its own template is fine.
+pub fn opaque_parent_strong_count(parent: &std::rc::Rc<OpaqueTemplateBase>) -> usize {
+    std::rc::Rc::strong_count(parent)
+}
+
+#[elwindui::component(inherits Control)]
+pub struct OpaqueTemplateBase {
+    #[prop(default = String::from("opaque"))]
+    label: String,
+    template: template_view!(|this: Self| {
+        on_update(label) {
+            let _ = crate::opaque_parent_strong_count(&this);
+        }
+        TextBlock {
+            text: format!("opaque:{}", this.label),
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OpaqueTemplateBase {}
 
 /// An explicit `template_view!` keeps its bridge regardless of the structural query.
 #[elwindui::component(inherits Control)]

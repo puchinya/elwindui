@@ -245,16 +245,111 @@ fn a_view_less_derived_control_renders_its_ancestor_default_template() {
         leaf.apply_template(),
         "the inherited default template applies"
     );
-    assert_eq!(template_text(&*leaf), "leaf");
+    assert_eq!(
+        template_text(&*leaf),
+        "child:leaf",
+        "the nearest ancestor's (CapabilityControlChild) template, not CapabilityControl's"
+    );
     <elwindui_template_capability_fixture::CapabilityControlLeaf as WritableTemplateProperty<
         { template_property_key("title") },
     >>::__template_set(&leaf, "again".to_string());
     assert_eq!(
         template_text(&*leaf),
-        "again",
+        "child:again",
         "the inherited template resyncs"
     );
     assert!(!leaf.apply_template(), "a template applies once");
+}
+
+/// Two template-less hops in one crate still resolve to the nearest template-declaring ancestor.
+#[test]
+fn a_two_hop_template_less_chain_renders_the_nearest_ancestor_template() {
+    use elwindui::core::ui::UIElementExt as _;
+    use elwindui_template_capability_fixture::CapabilityControlGrandLeaf;
+    let grand = CapabilityControlGrandLeaf::new();
+    <CapabilityControlGrandLeaf as WritableTemplateProperty<{ template_property_key("title") }>>::__template_set(
+        &grand,
+        "grand".to_string(),
+    );
+    assert!(grand.apply_template());
+    assert_eq!(template_text(&*grand), "child:grand");
+    <CapabilityControlGrandLeaf as WritableTemplateProperty<{ template_property_key("title") }>>::__template_set(
+        &grand,
+        "resynced".to_string(),
+    );
+    assert_eq!(template_text(&*grand), "child:resynced");
+}
+
+/// A component's own default template wins over the one it would inherit, at each level.
+#[test]
+fn an_own_default_template_overrides_the_inherited_one() {
+    use elwindui::core::ui::UIElementExt as _;
+    use elwindui_template_capability_fixture::CapabilityControl;
+    let control = CapabilityControl::new();
+    <CapabilityControl as WritableTemplateProperty<TITLE>>::__template_set(
+        &control,
+        "a".to_string(),
+    );
+    assert!(control.apply_template());
+    assert_eq!(template_text(&*control), "control:a");
+
+    let child = CapabilityControlChild::new();
+    <CapabilityControlChild as WritableTemplateProperty<TITLE>>::__template_set(
+        &child,
+        "b".to_string(),
+    );
+    assert!(child.apply_template());
+    assert_eq!(template_text(&*child), "child:b");
+}
+
+/// Issue #310 addendum D6: a descendant that declares its own template over a base whose default
+/// template is not inheritable compiles and renders its own template. (Without a template it is a
+/// compile error: `tests/ui/template_less_over_opaque_base.rs`.)
+#[elwindui::component(inherits elwindui_template_capability_fixture::OpaqueTemplateBase)]
+pub struct OwnTemplateOverOpaque {
+    template: template_view!(|templated_parent: Self| {
+        TextBlock {
+            text: format!("own:{}", templated_parent.label),
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnTemplateOverOpaque {}
+
+#[test]
+fn an_own_template_over_a_non_inheritable_base_renders_itself() {
+    use elwindui::core::ui::UIElementExt as _;
+    use elwindui_template_capability_fixture::OpaqueTemplateBase;
+    let base = OpaqueTemplateBase::new();
+    assert!(base.apply_template());
+    assert_eq!(template_text(&*base), "opaque:opaque");
+
+    let derived = OwnTemplateOverOpaque::new();
+    assert!(derived.apply_template());
+    assert_eq!(template_text(&*derived), "own:opaque");
+    <OwnTemplateOverOpaque as WritableTemplateProperty<LABEL>>::__template_set(
+        &derived,
+        "set".to_string(),
+    );
+    assert_eq!(template_text(&*derived), "own:set");
+}
+
+/// A generated component with neither a Control base nor a view stays a plain value-returning data
+/// struct (D1 only applies below a generated Control).
+#[elwindui::component]
+pub struct PlainRecord {
+    #[prop(default = 3)]
+    count: i32,
+}
+
+#[elwindui::component]
+impl PlainRecord {}
+
+#[test]
+fn a_view_less_non_control_component_stays_a_value_data_struct() {
+    let record: PlainRecord = PlainRecord::new();
+    let _: &PlainRecord = &record;
 }
 
 /// The #166 cross-crate composition inherits the external base's default template too, at every
@@ -300,8 +395,8 @@ fn environment_templates_stay_exact_type_for_derived_controls() {
     assert!(leaf.apply_template());
     assert_eq!(
         template_text(&*leaf),
-        "",
-        "the base override does not reach the derived control"
+        "child:",
+        "the base override does not reach the derived control, which keeps its inherited default"
     );
 
     environment.set_control_template::<CapabilityControlLeaf>(Some(elwindui::template_view!(

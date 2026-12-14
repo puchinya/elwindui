@@ -149,7 +149,7 @@ struct ClassArgs {
     template_bridge: Option<Vec<(String, bool)>>,
     /// `__default_template = inheritable` (Issue #310 addendum D2, hidden): emitted only by a
     /// generated component that declares its own default template. `true` means the component also
-    /// emits the generic `__elwindui_inherited_default_template::<C>()` factory, so descendants
+    /// emits the generic `__elwindui_default_template::<C>()` factory, so descendants
     /// without a template of their own inherit it; `false` means its template uses the parent
     /// alias beyond template properties and cannot be instantiated for another target.
     default_template: Option<bool>,
@@ -3113,7 +3113,7 @@ fn build_template_capability_macro(
 /// `Option<ControlTemplate<$target>>`: the nearest generated ancestor's default template
 /// instantiated for `$target`, or `None` when no generated ancestor declares one.
 ///
-/// - an inheritable own template: its generic `__elwindui_inherited_default_template::<$target>()`;
+/// - an inheritable own template: its generic `__elwindui_default_template::<$target>()`;
 /// - an own template that uses the parent alias beyond template properties: a compile error that
 ///   asks the derived component to declare its own template;
 /// - no own template on a generated component: forwarded to the parent with the parent's type
@@ -3128,7 +3128,7 @@ fn build_default_template_arm(
     let body = match (default_template, is_generated, parent_macro) {
         (Some(true), _, _) => quote! {
             ::core::option::Option::Some(
-                <$via>::__elwindui_inherited_default_template::<$target>()
+                <$via>::__elwindui_default_template::<$target>()
             )
         },
         (Some(false), _, _) => quote! {
@@ -5912,7 +5912,7 @@ mod class_expansion_tests {
         )
         .to_string();
         assert!(
-            own.contains("(@ default_template $ target : ty , $ via : ty) => { :: core :: option :: Option :: Some (< $ via > :: __elwindui_inherited_default_template :: < $ target > ()) } ;"),
+            own.contains("(@ default_template $ target : ty , $ via : ty) => { :: core :: option :: Option :: Some (< $ via > :: __elwindui_default_template :: < $ target > ()) } ;"),
             "an inheritable template instantiates its generic factory: {own}"
         );
         assert!(

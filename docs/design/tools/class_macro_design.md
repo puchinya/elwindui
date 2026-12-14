@@ -157,7 +157,7 @@ a parent, or a capability) also emits `__elwindui_template_capabilities_{Name}!`
   `Option<ControlTemplate<$target>>` (Issue #310 addendum D2). `$via` is this class's type as
   spelled by the caller. A generated component records its own default template with the hidden
   argument `__default_template = inheritable`. When the argument is `true`, the arm returns
-  `Some(<$via>::__elwindui_inherited_default_template::<$target>())`. When it is `false`, the arm
+  `Some(<$via>::__elwindui_default_template::<$target>())`. When it is `false` (addendum D6), the arm
   is a `compile_error!` that asks the derived component to declare its own template. When the
   argument is absent, the arm forwards to the parent, reaching the parent's type through
   `<$via as __InheritedTemplateBase>::Base`. The class macro implements that hidden core trait for

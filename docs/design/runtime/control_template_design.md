@@ -23,7 +23,8 @@ owns the target strongly.
 
 ## 2. Authoring pipeline
 
-The component frontend recognizes two mutually exclusive pseudo-fields:
+The component frontend recognizes two mutually exclusive pseudo-fields, plus
+the Control's own settings next to a template:
 
 ```text
 body: view! { ... }
@@ -31,7 +32,37 @@ body: view! { ... }
 
 template: template_view!(|alias: Self| { ... })
     -> typed ControlTemplate<Self> default factory
+
+control: view! { ... }            (only with `template:`)
+    -> the Control's own top-level settings, applied to the Control itself
 ```
+
+`control:` adds no runtime. The frontend parses it with the ordinary view-body
+parser and stores its settings as the template `ViewDef`'s root-level
+attributes, the same position a `body: view!`'s top-level settings take. The
+composed-root wiring that applies root-level settings to a composed component
+itself at construction (initial values in `construct`, `<-` resync, `on_*` and
+`#[shortcut]` wiring) is therefore the single application path. The template
+compiler receives only the visual tree (`template_visual_body`). Because a
+template component's `__build_view` returns after installing its template
+provider, it wires the composed root's own node (and only that node) there,
+after forwarding to its generated base levels; an embedded template level wires
+the same node from `__elwindui_wire_embedded`. Base settings therefore apply
+before derived ones, and use-site settings after both.
+
+A template body cannot carry top-level settings. Before #362 they were folded
+into the template root and also applied to the Control, so a self-drawn Control
+had two tab stops and its handlers ran only on the template root: Tab reached
+the root while `focus()` reached the Control without a got-focus. Mirroring
+WinUI, where a `ControlTemplate` is visual tree only and `IsTabStop`/input
+handlers belong to the Control, the lowerer rejects them for component defaults
+and standalone templates alike, with a diagnostic naming both destinations.
+
+A generated component's `TypeInfo` knows only the ancestors the current
+expansion resolves. An attribute it does not declare, such as `tab_stop` or
+`on_got_focus` inherited from `UIElement`, is applied through the component's
+props macro, which reaches the declaring ancestor, exactly as for an external
+element; it is never dropped.
 
 `template_view!` reuses the existing View AST/parser and enters the same
 semantic planner/emitter used by ordinary `view!`. The shared lowerer owns
@@ -160,7 +191,9 @@ single concrete-to-trait conversion.
 
 Frontend validation rejects body/template coexistence, template on a non-
 Control or NativeControl target, `Self` in a standalone template, legacy
-`#[component(template = key)]`, and invalid ContentPresenter placement.
+`#[component(template = key)]`, invalid ContentPresenter placement, top-level
+settings in a template body, and a `control:` slot that contains more than
+top-level settings or has no `template:`.
 Control-derived `body` declarations get a migration diagnostic. Cross-crate
 trait and getter resolution remains a normal generated-Rust/rustc constraint;
 no type-name dispatch is introduced.

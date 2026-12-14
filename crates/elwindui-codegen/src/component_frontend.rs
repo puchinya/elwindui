@@ -67,10 +67,13 @@ pub fn component_and_view_from_item_struct(
         ));
     }
 
+    // Issue #362: `control: view! { .. }` is not an authored presentation of its own; it carries
+    // the Control's own top-level settings next to a `template:` (see `parse_control_slot`).
+    let control_field = named.named.iter().find(|f| is_control_slot_field(f));
     let view_fields: Vec<&syn::Field> = named
         .named
         .iter()
-        .filter(|f| is_presentation_macro_field(f))
+        .filter(|f| is_presentation_macro_field(f) && !is_control_slot_field(f))
         .collect();
     let view_field = match view_fields.as_slice() {
         [only] => Some(*only),
@@ -121,8 +124,23 @@ pub fn component_and_view_from_item_struct(
             } else {
                 (None, view_macro.mac.tokens.to_string())
             };
-            let (on_mount, on_unmount, on_update, lets, root) = parser::parse_view_body(&view_src)
-                .map_err(|e| format!("`{name}`: invalid authored presentation body: {e}"))?;
+            let (on_mount, on_unmount, on_update, lets, mut root) =
+                parser::parse_view_body(&view_src)
+                    .map_err(|e| format!("`{name}`: invalid authored presentation body: {e}"))?;
+            if is_template {
+                if view_body_has_top_level_settings(&root) {
+                    return Err(format!("`{name}`: {TEMPLATE_TOP_LEVEL_SETTINGS_ERROR}"));
+                }
+                // The composed-root wiring applies `root`'s top-level settings to the Control
+                // itself at construction; for a template component they come only from
+                // `control:`, and the template compiler never sees them (`template_visual_body`).
+                if let Some(control) = control_field {
+                    let settings = parse_control_slot(&name, control)?;
+                    root.attributes = settings.attributes;
+                    root.attached = settings.attached;
+                    root.attribute_shortcuts = settings.attribute_shortcuts;
+                }
+            }
             Ok::<_, String>(ViewDef {
                 target: name.clone(),
                 is_template,
@@ -136,6 +154,11 @@ pub fn component_and_view_from_item_struct(
             })
         })
         .transpose()?;
+    if control_field.is_some() && !view_def.as_ref().is_some_and(|view| view.is_template) {
+        return Err(format!(
+            "`{name}`: `control: view! {{ .. }}` declares the Control's own settings for its default template, so it requires `template: template_view!(|alias: Self| {{ .. }})` on a Control-derived component; a `body: view!` component writes these settings at the top level of `body`, and a component without its own template sets them where it is used"
+        ));
+    }
     // Issue #166: a view-less Component that inherits a qualified *external* generated Component
     // (`inherits other_crate::Base`) has no local `ComponentDef` for its base, so it can neither
     // inherit the base's view the same-crate way (`codegen::resolve_view_for`) nor be recognized
@@ -272,6 +295,41 @@ fn component_item_attrs(
         }
     }
     Ok((sealed, is_abstract, text_style, content_field))
+}
+
+/// Issue #362 R1: the compile error for top-level settings written in a `template_view!` body.
+pub(crate) const TEMPLATE_TOP_LEVEL_SETTINGS_ERROR: &str = "a `template_view!` body cannot have top-level settings (`key: value`, `on_*`, attached properties, or `#[shortcut]`) before its root element; a ControlTemplate holds only the visual tree. Write a setting meant for the root element inside that element, or declare a setting meant for the Control itself in the component's `control: view! { .. }` slot";
+
+pub(crate) fn view_body_has_top_level_settings(body: &ast::ViewBody) -> bool {
+    !body.attributes.is_empty() || !body.attached.is_empty() || !body.attribute_shortcuts.is_empty()
+}
+
+/// `control: view! { .. }` — the reserved name together with the `view!` macro type, so an ordinary
+/// field named `control` is unaffected (Issue #362 R2).
+fn is_control_slot_field(field: &syn::Field) -> bool {
+    field.ident.as_ref().is_some_and(|ident| ident == "control")
+        && matches!(&field.ty, syn::Type::Macro(tm) if tm.mac.path.is_ident("view"))
+}
+
+/// Parses `control: view! { .. }`, which may contain only top-level settings (Issue #362 R2).
+fn parse_control_slot(name: &str, field: &syn::Field) -> Result<ast::ViewBody, String> {
+    let syn::Type::Macro(view_macro) = &field.ty else {
+        unreachable!("is_control_slot_field only accepts macro-typed fields");
+    };
+    let (on_mount, on_unmount, on_update, lets, body) =
+        parser::parse_view_body(&view_macro.mac.tokens.to_string())
+            .map_err(|e| format!("`{name}`: invalid `control: view! {{ .. }}` slot: {e}"))?;
+    if on_mount.is_some()
+        || on_unmount.is_some()
+        || on_update.is_some()
+        || !lets.is_empty()
+        || !body.children.is_empty()
+    {
+        return Err(format!(
+            "`{name}`: `control: view! {{ .. }}` may contain only the Control's own top-level settings (`key: value`, `<-`/`<=>` bindings, `on_*` handlers, attached properties, `#[shortcut]`); elements, `let`, `if`/`match`/`for`, and lifecycle blocks belong in `template:`"
+        ));
+    }
+    Ok(body)
 }
 
 fn is_presentation_macro_field(field: &syn::Field) -> bool {
@@ -1594,6 +1652,147 @@ mod tests {
         let error = component_and_view_from_item_struct(None, &ordinary_template_field)
             .expect_err("template is a reserved component pseudo-field");
         assert!(error.contains("reserved"), "{error}");
+    }
+
+    fn frontend_error(base: &str, src: &str) -> String {
+        let item: syn::ItemStruct = syn::parse_str(src).expect("probe should parse");
+        component_and_view_from_item_struct(Some(base.to_string()), &item)
+            .expect_err("probe must be rejected")
+    }
+
+    /// Issue #362 R1: a default template carries only the visual tree.
+    #[test]
+    fn template_top_level_settings_are_rejected_with_both_migration_targets() {
+        for setting in [
+            "tab_stop: true",
+            "on_tapped: |e| { }",
+            "Grid::row: 1",
+            "#[shortcut(\"Ctrl+D\")] on_tapped: |e| { }",
+        ] {
+            let error = frontend_error(
+                "ContentControl",
+                &format!(
+                    r#"
+                    struct TopLevel {{
+                        template: template_view!(|p: Self| {{
+                            {setting}
+                            TextBlock {{ text: "x" }}
+                        }}),
+                    }}
+                    "#
+                ),
+            );
+            assert!(
+                error.contains(TEMPLATE_TOP_LEVEL_SETTINGS_ERROR),
+                "{setting}: {error}"
+            );
+            assert!(
+                error.contains("inside that element") && error.contains("`control: view!"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Issue #362 R2: `control:` holds top-level settings only.
+    #[test]
+    fn control_slot_accepts_only_top_level_settings() {
+        for body in [
+            "TextBlock { text: \"child\" }",
+            "let label = TextBlock { text: \"x\" }; label",
+            "on_mount { }",
+            "if true { TextBlock { text: \"x\" } }",
+        ] {
+            let error = frontend_error(
+                "ContentControl",
+                &format!(
+                    r#"
+                    struct ControlSlot {{
+                        control: view! {{ {body} }},
+                        template: template_view!(|p: Self| {{ TextBlock {{ text: "x" }} }}),
+                    }}
+                    "#
+                ),
+            );
+            assert!(
+                error.contains("may contain only the Control's own"),
+                "{body}: {error}"
+            );
+        }
+
+        let item: syn::ItemStruct = syn::parse_str(
+            r#"
+            struct ControlSlot {
+                #[prop(default = false)]
+                is_checked: bool,
+                control: view! {
+                    tab_stop: true
+                    #[shortcut("Ctrl+D")]
+                    on_tapped: |e| { is_checked = !is_checked }
+                },
+                template: template_view!(|p: Self| { TextBlock { text: "x" } }),
+            }
+            "#,
+        )
+        .expect("probe should parse");
+        let (component, view) =
+            component_and_view_from_item_struct(Some("ContentControl".to_string()), &item)
+                .expect("control slot with a template is accepted");
+        let view = view.expect("template view");
+        assert!(
+            component.fields.iter().all(|field| field.name != "control"),
+            "`control:` is a pseudo-field, not a property"
+        );
+        let names: Vec<_> = view
+            .root
+            .attributes
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["tab_stop", "on_tapped"]);
+        assert_eq!(view.root.attribute_shortcuts.len(), 1);
+    }
+
+    /// Issue #362 R3: `control:` requires the component's own default template.
+    #[test]
+    fn control_slot_requires_a_default_template() {
+        let error = frontend_error(
+            "VerticalLayout",
+            r#"
+            struct BodyComponent {
+                control: view! { tab_stop: true },
+                body: view! { TextBlock { text: "x" } },
+            }
+            "#,
+        );
+        assert!(error.contains("requires `template:"), "{error}");
+        let error = frontend_error(
+            "ContentControl",
+            r#"
+            struct ViewLess {
+                control: view! { tab_stop: true },
+            }
+            "#,
+        );
+        assert!(error.contains("requires `template:"), "{error}");
+    }
+
+    /// Issue #362: only the `view!`-typed `control` field is reserved.
+    #[test]
+    fn an_ordinary_field_named_control_is_a_property() {
+        let item: syn::ItemStruct = syn::parse_str(
+            r#"
+            struct OrdinaryControl {
+                #[prop(default = String::new())]
+                control: String,
+                body: view! { TextBlock { text: control } },
+            }
+            "#,
+        )
+        .expect("probe should parse");
+        let (component, _) =
+            component_and_view_from_item_struct(Some("VerticalLayout".to_string()), &item)
+                .expect("an ordinary `control` field is accepted");
+        assert!(component.fields.iter().any(|field| field.name == "control"));
     }
 
     #[test]

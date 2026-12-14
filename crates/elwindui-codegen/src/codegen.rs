@@ -3620,6 +3620,18 @@ pub(crate) fn resolve_view_for<'m>(
     })
 }
 
+/// Issue #362: a component default template's `view.root` carries the Control's own settings
+/// (from `control: view! { .. }`) as its top-level attributes, which the composed-root wiring
+/// applies to the Control itself. The template compiler receives only the visual tree.
+pub(crate) fn template_visual_body(body: &ViewBody) -> ViewBody {
+    ViewBody {
+        attributes: Vec::new(),
+        attached: Vec::new(),
+        attribute_shortcuts: Vec::new(),
+        children: body.children.clone(),
+    }
+}
+
 /// Resolves the concrete `ElementNode` a `view`'s body (`ast::ViewBody`) actually constructs.
 /// `is_composed` is whatever the caller already knows from `TypeInfo` (`composed_shape.is_some() ||
 /// host_composition_base.is_some()` — see `generate_view`'s own `is_composed` and its call site,
@@ -6190,7 +6202,7 @@ fn generate_view(
             .is_some_and(|header| header.bridge_only);
     let shared_template_body = (view.is_template && !inheritable_default_template).then(|| {
         crate::compile_template_body(
-            &view.root,
+            &template_visual_body(&view.root),
             &view.lets,
             None,
             view.on_unmount.as_ref(),
@@ -6230,7 +6242,7 @@ fn generate_view(
             .expect("template views must have a parsed lambda-style header");
         let generic = format_ident!("__ElwinduiInheritedTemplateTarget");
         let compiled = crate::compile_template_body_for(
-            &view.root,
+            &template_visual_body(&view.root),
             &view.lets,
             None,
             view.on_unmount.as_ref(),
@@ -8211,6 +8223,24 @@ fn generate_view(
             emit_content_presenter_wiring(&plan, &ctx, &mut wiring_stmts);
         }
     }
+    // Issue #362: a component default template's `__build_view` installs the template provider
+    // and returns before the ordinary wiring above. Its only construction-time element is the
+    // Control itself (the composed root), whose handlers/`#[shortcut]`s come from
+    // `control: view! { .. }`; wire that node alone, never the template body's nodes (the
+    // template instance owns those).
+    let mut template_control_wiring = TokenStream::new();
+    if view.is_template {
+        let root = &plan[root_index];
+        let self_is_node = is_shape_composition || is_host_composition;
+        emit_wiring(
+            root,
+            &ctx,
+            from,
+            table,
+            &mut template_control_wiring,
+            self_is_node,
+        );
+    }
 
     // `plan_element` pushes children before their parent (post-order), so the root is always last.
     // Irrelevant (the base's own root, not this component's) when `is_inherited_view_composition`.
@@ -9885,11 +9915,18 @@ fn generate_view(
         #embedded_mount_forward
         #embedded_own_mount
     };
-    // The same two entry points with empty bodies for a template component (its own template
-    // path owns its wiring and hooks). Built without a closure so rust-analyzer's `quote!`
-    // expansion sees the interpolated bodies as used.
+    // A template component's own template path owns its hooks, so an embedded template level
+    // wires only its `control:` settings (Issue #362), after its own base levels'. Built without
+    // a closure so rust-analyzer's `quote!` expansion sees the interpolated bodies as used.
     let (embedded_wire_body, embedded_mount_body) = if view.is_template {
-        (TokenStream::new(), TokenStream::new())
+        (
+            quote! {
+                #embedded_trait_uses
+                #embedded_wire_forward
+                #template_control_wiring
+            },
+            TokenStream::new(),
+        )
     } else {
         (embedded_wire_body, embedded_mount_body)
     };
@@ -10047,6 +10084,9 @@ fn generate_view(
                             #default_template,
                         );
                     self.__set_control_template_provider(__template_provider);
+                    // Issue #362: the base levels' `control:` settings first, then this one's.
+                    #most_derived_wire_forward
+                    #template_control_wiring
                     #template_unmount_hook_attach
                     #own_environment_subscribe_stmts
                     #on_mount_stmt
@@ -11199,6 +11239,12 @@ pub(crate) fn lower_template_body(
     bare_parent_fields: HashSet<String>,
     template_parent_type: ResolvedTypeRef,
 ) -> Result<LoweredTemplateBody, String> {
+    // Issue #362 R1: a ControlTemplate holds only the visual tree. Top-level settings would
+    // otherwise need a target, and the Control's own settings belong to `control: view! { .. }`
+    // (component callers pass `template_visual_body`, whose settings are the Control's).
+    if crate::component_frontend::view_body_has_top_level_settings(body) {
+        return Err(crate::component_frontend::TEMPLATE_TOP_LEVEL_SETTINGS_ERROR.to_string());
+    }
     // Issue #138: rebuildable regions for binding receivers, as in an ordinary view.
     let mut isolated_body = body.clone();
     isolate_binding_receivers(&mut isolated_body.children, "", &[], from, table);
@@ -11333,25 +11379,9 @@ pub(crate) fn lower_template_body(
             roots[0].clone()
         }
         [ChildEntry::Literal(element)] => {
-            // Body-level attributes are the same shorthand accepted by ordinary `view!`; fold
-            // them into the sole root before invoking the shared planner.
-            let mut root = element.clone();
-            root.attributes.extend(body.attributes.iter().cloned());
-            root.attached.extend(body.attached.iter().cloned());
-            root.attribute_shortcuts
-                .extend(body.attribute_shortcuts.iter().cloned());
-            plan_element(&root, &ctx, from, table, &mut plan, true, &lets_map)
+            plan_element(element, &ctx, from, table, &mut plan, true, &lets_map)
         }
         [ChildEntry::If { .. } | ChildEntry::Match { .. }] => {
-            if !body.attributes.is_empty()
-                || !body.attached.is_empty()
-                || !body.attribute_shortcuts.is_empty()
-            {
-                return Err(
-                    "root properties require a static element; dynamic roots cannot receive body attributes"
-                        .into(),
-                );
-            }
             validate_template_dynamic_root_shape(&body.children[0])?;
             plan_dynamic_entry(
                 &body.children[0],
@@ -11365,32 +11395,12 @@ pub(crate) fn lower_template_body(
             )
         }
         [ChildEntry::For { .. }] => {
-            if !body.attributes.is_empty()
-                || !body.attached.is_empty()
-                || !body.attribute_shortcuts.is_empty()
-            {
-                return Err(
-                    "root properties require a static element; a `for` region cannot be the sole ControlTemplate root"
-                        .into(),
-                );
-            }
             return Err("a `for` region cannot be the sole ControlTemplate root".into());
         }
-        [ChildEntry::Ref(name)] => {
-            if !body.attributes.is_empty()
-                || !body.attached.is_empty()
-                || !body.attribute_shortcuts.is_empty()
-            {
-                return Err(
-                    "root properties require a static element; a reference cannot be the sole ControlTemplate root"
-                        .into(),
-                );
-            }
-            lets_map
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("template root reference `{name}` is not defined"))?
-        }
+        [ChildEntry::Ref(name)] => lets_map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("template root reference `{name}` is not defined"))?,
         _ => return Err("`template_view!` requires exactly one effective root".into()),
     };
 
@@ -13957,10 +13967,30 @@ fn emit_for_item_wiring(
             if name.strip_prefix("on_").is_none() {
                 continue;
             }
-            if info.is_none() {
+            // Issue #362: an event the resolved `TypeInfo` does not declare is deferred to the
+            // props macro too. A generated component's `TypeInfo` knows only the ancestors this
+            // expansion can resolve, so an event inherited from an unresolved (builtin/external)
+            // ancestor, e.g. `on_got_focus` on a derived component's composed root over a sibling
+            // generated base, must reach its declaring ancestor through the macro chain.
+            if info.is_none_or(|info| !info.field_types.contains_key(name.as_str())) {
                 let name_ident = format_ident!("{name}");
-                let props_macro = dsl_props_macro_path(&node.type_path, None);
-                let ext_path = dsl_ext_path(&node.type_path, None);
+                let props_macro = dsl_props_macro_path(&node.type_path, info);
+                let ext_path = dsl_ext_path(&node.type_path, info);
+                // `#[shortcut(..)]` on this attribute is declared on the element itself, whichever
+                // protocol registers the handler (see the `is_routed` branch below).
+                let shortcut_registration = node
+                    .attribute_shortcuts
+                    .get(name)
+                    .map(|(chords, scope)| {
+                        let registration =
+                            emit_shortcut_registration(name, chords, *scope, &quote! { widget });
+                        quote! {
+                            #[allow(unused_imports)]
+                            use elwindui::core::ui::UIElementExt as _;
+                            #registration
+                        }
+                    })
+                    .unwrap_or_default();
                 let call = match expr {
                     ViewExpr::Closure { params, body } => {
                         emit_on_event_closure_body(body, params, ctx, &self_mode)
@@ -13999,6 +14029,7 @@ fn emit_for_item_wiring(
                         #props_macro!(@set widget, #name_ident, move |#(#annotated_params),*| {
                             #guarded
                         });
+                        #shortcut_registration
                     }
                 });
                 continue;
@@ -17995,6 +18026,35 @@ fn build_component_optional_setters(
         };
         setters.push(quote! { #binding.#setter_ident(#value); });
     }
+    // Issue #362: a generated component's `TypeInfo` knows only the ancestors this expansion can
+    // resolve, so a property it inherits from an unresolved (builtin/external) ancestor, e.g.
+    // `tab_stop`/`width` declared by `UIElement`, is absent from `effective_fields`. Such an
+    // authored value is applied through the component's own props macro, which forwards it to the
+    // declaring ancestor, exactly like an attribute on an external element; it is never dropped.
+    // `content` is the composed content slot (`composed_named_content_attach`) and `on_*` is
+    // `emit_wiring`'s.
+    let known: HashSet<&str> = info
+        .effective_fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .chain(info.param_fields.iter().map(|(name, _)| name.as_str()))
+        .collect();
+    let unresolved: Vec<ExternalAttributeValue> = external_attribute_values(node, ctx, from, table)
+        .into_iter()
+        .filter(|value| {
+            let name = value.name.to_string();
+            !known.contains(name.as_str()) && name != "content"
+        })
+        .collect();
+    if !unresolved.is_empty() {
+        let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
+        setters.push(emit_external_attribute_sets_from_values(
+            node,
+            ctx,
+            &props_macro,
+            &unresolved,
+        ));
+    }
     setters
 }
 
@@ -19159,10 +19219,30 @@ fn emit_wiring_with_widget(
             // unconditionally doing it here too (rather than only for whichever shape the property
             // happens to have, which this function no longer knows) costs nothing when it turns out
             // to be a no-op and is never wrong to call after a user action.
-            if info.is_none() {
+            // Issue #362: an event the resolved `TypeInfo` does not declare is deferred to the
+            // props macro too. A generated component's `TypeInfo` knows only the ancestors this
+            // expansion can resolve, so an event inherited from an unresolved (builtin/external)
+            // ancestor, e.g. `on_got_focus` on a derived component's composed root over a sibling
+            // generated base, must reach its declaring ancestor through the macro chain.
+            if info.is_none_or(|info| !info.field_types.contains_key(name.as_str())) {
                 let name_ident = format_ident!("{name}");
-                let props_macro = dsl_props_macro_path(&node.type_path, None);
-                let ext_path = dsl_ext_path(&node.type_path, None);
+                let props_macro = dsl_props_macro_path(&node.type_path, info);
+                let ext_path = dsl_ext_path(&node.type_path, info);
+                // `#[shortcut(..)]` on this attribute is declared on the element itself, whichever
+                // protocol registers the handler (see the `is_routed` branch below).
+                let shortcut_registration = node
+                    .attribute_shortcuts
+                    .get(name)
+                    .map(|(chords, scope)| {
+                        let registration =
+                            emit_shortcut_registration(name, chords, *scope, &quote! { widget });
+                        quote! {
+                            #[allow(unused_imports)]
+                            use elwindui::core::ui::UIElementExt as _;
+                            #registration
+                        }
+                    })
+                    .unwrap_or_default();
                 let call = match expr {
                     ViewExpr::Closure { params, body } => {
                         emit_on_event_closure_body(body, params, ctx, &self_mode)
@@ -19214,6 +19294,7 @@ fn emit_wiring_with_widget(
                         #props_macro!(@set widget, #name_ident, move |#(#annotated_params),*| {
                             #guarded
                         });
+                        #shortcut_registration
                     }
                 });
                 continue;
@@ -24349,7 +24430,6 @@ mod tests {
                 r#"
                 struct TemplateDerived {
                     template: template_view!(|button: Self| {
-                        value: button.value
                         TextBlock { text: button.value }
                     }),
                 }

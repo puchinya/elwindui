@@ -332,9 +332,14 @@ impl<'a> Parser<'a> {
             let mut id = None;
             if self.eat_char('#') {
                 self.expect_char('[')?;
+                self.skip_trivia();
                 let attr_name = self.parse_ident()?;
                 if attr_name != "id" {
-                    return Err(self.err(&format!("unknown view-level attribute #[{attr_name}] (only #[id(\"...\")] is supported here)")));
+                    // Not a `let` binding: a body-level attribute annotation such as
+                    // `#[shortcut(..)]` on the first setting, which the element-body parser below
+                    // owns (and diagnoses if unknown).
+                    self.pos = checkpoint;
+                    break;
                 }
                 self.expect_char('(')?;
                 self.skip_trivia();

@@ -3621,7 +3621,7 @@ pub(crate) fn resolve_view_for<'m>(
 }
 
 /// Issue #362: a component default template's `view.root` carries the Control's own settings
-/// (from `control: view! { .. }`) as its top-level attributes, which the composed-root wiring
+/// (from its settings-only `body: view! { .. }`) as its top-level attributes, which the composed-root wiring
 /// applies to the Control itself. The template compiler receives only the visual tree.
 pub(crate) fn template_visual_body(body: &ViewBody) -> ViewBody {
     ViewBody {
@@ -8226,7 +8226,7 @@ fn generate_view(
     // Issue #362: a component default template's `__build_view` installs the template provider
     // and returns before the ordinary wiring above. Its only construction-time element is the
     // Control itself (the composed root), whose handlers/`#[shortcut]`s come from
-    // `control: view! { .. }`; wire that node alone, never the template body's nodes (the
+    // its settings-only `body:`; wire that node alone, never the template body's nodes (the
     // template instance owns those).
     let mut template_control_wiring = TokenStream::new();
     if view.is_template {
@@ -9481,7 +9481,7 @@ fn generate_view(
         #owner_graph_rebind_methods
     };
     // Issue #362: a component default template's only construction-time node is the Control
-    // itself (its `control:` settings); the template instance owns and re-syncs the template
+    // itself (its `body:` settings); the template instance owns and re-syncs the template
     // body's nodes, which this component never constructs.
     let resync_nodes: Vec<&PlannedNode> = if view.is_template {
         vec![&plan[root_index]]
@@ -9494,7 +9494,7 @@ fn generate_view(
         collect_lazy_leaves(&plan)
     };
     let invalidate_component_resync = component_root_invalidation.clone();
-    // Issue #362: a template component's `control:` settings that read a field get their initial
+    // Issue #362: a template component's `body:` settings that read a field get their initial
     // value at the end of `construct` (where the value first exists), before any use-site value.
     let mut template_control_initial_statements = TokenStream::new();
     if view.is_template {
@@ -9555,7 +9555,7 @@ fn generate_view(
         })
         .chain(template_control_initial_method)
         .collect();
-    // Issue #362: a template component observes only the fields its `control:` settings read;
+    // Issue #362: a template component observes only the fields its `body:` settings read;
     // the template instance observes the rest.
     let template_dependent_variants: Vec<&syn::Ident> = component_property_variants
         .iter()
@@ -9980,7 +9980,7 @@ fn generate_view(
         #embedded_own_mount
     };
     // A template component's own template path owns its hooks, so an embedded template level
-    // wires only its `control:` settings (Issue #362), after its own base levels'. Built without
+    // wires only its `body:` settings (Issue #362), after its own base levels'. Built without
     // a closure so rust-analyzer's `quote!` expansion sees the interpolated bodies as used.
     let (embedded_wire_body, embedded_mount_body) = if view.is_template {
         (
@@ -10007,7 +10007,7 @@ fn generate_view(
             let _ = this;
         }
     };
-    // A template level's resync methods touch only its own `control:` settings (Issue #362).
+    // A template level's resync methods touch only its own `body:` settings (Issue #362).
     let embedded_property_changed = quote! {
         let this = self;
         #embedded_forward
@@ -10145,7 +10145,7 @@ fn generate_view(
                             #default_template,
                         );
                     self.__set_control_template_provider(__template_provider);
-                    // Issue #362: the base levels' `control:` settings first, then this one's,
+                    // Issue #362: the base levels' `body:` settings first, then this one's,
                     // kept in step with the fields they read.
                     #most_derived_wire_forward
                     #template_control_wiring
@@ -10277,7 +10277,7 @@ fn generate_view(
     // one in the `#[class]` impl; the generated storage initializer becomes the private
     // `__elwindui_generated_construct(__self_weak, <inputs>)` it can call. Its inputs must be the
     // generated constructor inputs, in order (base-first, then this Component's own).
-    // Issue #362: a template component's `control:` setting that reads a field gets its initial
+    // Issue #362: a template component's `body:` setting that reads a field gets its initial
     // value as soon as the value exists, through its (root-only) resync methods. Constant settings
     // are already applied by `construct_stmts`; both precede any use-site value, which therefore
     // wins at construction.
@@ -11313,7 +11313,7 @@ pub(crate) fn lower_template_body(
     template_parent_type: ResolvedTypeRef,
 ) -> Result<LoweredTemplateBody, String> {
     // Issue #362 R1: a ControlTemplate holds only the visual tree. Top-level settings would
-    // otherwise need a target, and the Control's own settings belong to `control: view! { .. }`
+    // otherwise need a target, and the Control's own settings belong to the component's `body: view! { .. }`
     // (component callers pass `template_visual_body`, whose settings are the Control's).
     if crate::component_frontend::view_body_has_top_level_settings(body) {
         return Err(crate::component_frontend::TEMPLATE_TOP_LEVEL_SETTINGS_ERROR.to_string());

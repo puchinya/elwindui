@@ -1,5 +1,5 @@
 //! Issue #362: a Control-derived component declares its own settings (`tab_stop`, handlers,
-//! `#[shortcut]`) in `control: view! { .. }`; its ControlTemplate holds only the visual tree. The
+//! `#[shortcut]`) in `body: view! { .. }`; its ControlTemplate holds only the visual tree. The
 //! Control is then its own single focus target, so `focus()`-style programmatic focus and Tab
 //! traversal deliver got-focus to the same element.
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
@@ -40,7 +40,7 @@ struct SlotTabStop {
     is_checked: bool,
 
     // `#[shortcut]` first: a leading attribute annotation is a body setting, not a `let`.
-    control: view! {
+    body: view! {
         #[shortcut("Ctrl+D")]
         on_tapped: |e| { is_checked = !is_checked }
         tab_stop: true
@@ -78,7 +78,7 @@ impl SlotUseSite {}
 
 #[elwindui::component(inherits ContentControl)]
 struct SlotBase {
-    control: view! {
+    body: view! {
         tab_stop: true
         on_got_focus: || { ORDER.with(|order| order.borrow_mut().push("base")) }
     },
@@ -91,7 +91,7 @@ impl SlotBase {}
 
 #[elwindui::component(inherits crate::SlotBase)]
 struct SlotDerived {
-    control: view! {
+    body: view! {
         tab_stop: false
         on_got_focus: || { ORDER.with(|order| order.borrow_mut().push("derived")) }
     },
@@ -238,22 +238,22 @@ fn tapping_the_control_runs_its_own_handler() {
 }
 
 #[test]
-fn a_use_site_setting_overrides_the_control_slot() {
+fn a_use_site_setting_overrides_the_body_setting() {
     let page = SlotUseSite::new();
     assert!(page.default_stop().is_tab_stop());
     assert!(
         !page.opted_out().is_tab_stop(),
-        "a use-site `tab_stop: false` wins over `control:`"
+        "a use-site `tab_stop: false` wins over the `body:` setting"
     );
 }
 
 #[test]
-fn derived_control_slot_applies_after_the_base_one() {
+fn the_derived_body_setting_applies_after_the_base_one() {
     reset();
     let derived = SlotDerived::new();
     assert!(
         !derived.is_tab_stop(),
-        "the derived `control:` setting wins over the base one"
+        "the derived `body:` setting wins over the base one"
     );
     let page = SlotDerivedUseSite::new();
     let used = page.derived();
@@ -265,7 +265,7 @@ fn derived_control_slot_applies_after_the_base_one() {
     assert_eq!(take_order(), vec!["base", "derived"]);
 }
 
-// The generic paths `control:` relies on, exercised on ordinary `body:` components: an inherited
+// The generic paths the settings-only `body:` relies on, exercised on ordinary `body:` components: an inherited
 // `UIElement` property/event is never dropped just because this expansion's `TypeInfo` cannot
 // resolve the builtin ancestor that declares it.
 
@@ -327,7 +327,7 @@ struct SlotReactive {
     #[prop(default = true)]
     focusable: bool,
 
-    control: view! {
+    body: view! {
         tab_stop: focusable
     },
 
@@ -344,7 +344,7 @@ fn a_control_setting_bound_to_an_own_field_follows_it() {
     control.set_focusable(false);
     assert!(
         !control.is_tab_stop(),
-        "a `control:` setting reading a field updates like a `body:` top-level setting"
+        "a `body:` setting reading a field updates like a `body:` top-level setting"
     );
 }
 
@@ -373,6 +373,6 @@ fn a_use_site_value_overrides_a_field_bound_control_setting_until_the_field_chan
     reactive.set_focusable(true);
     assert!(
         reactive.is_tab_stop(),
-        "a later change of the bound field re-applies the `control:` setting"
+        "a later change of the bound field re-applies the `body:` setting"
     );
 }

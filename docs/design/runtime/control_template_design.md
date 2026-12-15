@@ -23,8 +23,9 @@ owns the target strongly.
 
 ## 2. Authoring pipeline
 
-The component frontend recognizes two mutually exclusive pseudo-fields, plus
-the Control's own settings next to a template:
+The component frontend recognizes two presentation pseudo-fields. They are
+mutually exclusive, except that a `body:` holding only top-level settings may
+sit next to a `template:`:
 
 ```text
 body: view! { ... }
@@ -33,15 +34,17 @@ body: view! { ... }
 template: template_view!(|alias: Self| { ... })
     -> typed ControlTemplate<Self> default factory
 
-control: view! { ... }            (only with `template:`)
-    -> the Control's own top-level settings, applied to the Control itself
+body: view! { settings only } + template: template_view!(..)
+    -> the Control's own top-level settings, applied to the Control itself,
+       and its typed ControlTemplate<Self> default factory
 ```
 
-`control:` adds no runtime. The frontend parses it with the ordinary view-body
-parser and stores its settings as the template `ViewDef`'s root-level
-attributes, the same position a `body: view!`'s top-level settings take. The
+The settings-only `body:` adds no runtime and no reserved name. The frontend
+parses it with the ordinary view-body parser and stores its settings as the
+template `ViewDef`'s root-level attributes, the same position they take in a
+composed `body: view!`. The
 composed-root wiring that applies root-level settings to a composed component
-itself at construction (initial values in `construct`, `<-` resync, `on_*` and
+itself at construction (initial values in `construct`, field resync, `on_*` and
 `#[shortcut]` wiring) is therefore the single application path. The template
 compiler receives only the visual tree (`template_visual_body`). Because a
 template component's `__build_view` returns after installing its template
@@ -193,11 +196,11 @@ single concrete-to-trait conversion.
 
 ## 5. Validation boundaries
 
-Frontend validation rejects body/template coexistence, template on a non-
+Frontend validation rejects a composed body next to a template, template on a non-
 Control or NativeControl target, `Self` in a standalone template, legacy
 `#[component(template = key)]`, invalid ContentPresenter placement, top-level
-settings in a template body, and a `control:` slot that contains more than
-top-level settings or has no `template:`.
+settings in a template body, and a `body:` next to a `template:` that
+contains more than top-level settings.
 Control-derived `body` declarations get a migration diagnostic. Cross-crate
 trait and getter resolution remains a normal generated-Rust/rustc constraint;
 no type-name dispatch is introduced.

@@ -653,6 +653,19 @@ fn check_binding_assignments(
         {
             match target_info {
                 Some(info) if info.two_way_fields.contains(&attribute.name) => {}
+                // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
+                // from an ancestor this expansion cannot resolve; the declaring ancestor's props
+                // macro decides (and reports) its two-way support.
+                Some(info)
+                    if !info.field_types.contains_key(&attribute.name)
+                        && !info
+                            .effective_fields
+                            .iter()
+                            .any(|f| f.name == attribute.name)
+                        && !info
+                            .param_fields
+                            .iter()
+                            .any(|(param, _)| param == &attribute.name) => {}
                 Some(_) => errors.registry_dependent(format!(
                     "{}: {owner_location}: `{}.{}` does not support #[two_way]",
                     component.name, node.type_path, attribute.name
@@ -664,6 +677,19 @@ fn check_binding_assignments(
             let location = format!("{}:{}", attribute.span.line, attribute.span.column);
             match target_info {
                 Some(info) if info.two_way_fields.contains(&attribute.name) => {}
+                // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
+                // from an ancestor this expansion cannot resolve; the declaring ancestor's props
+                // macro decides (and reports) its two-way support.
+                Some(info)
+                    if !info.field_types.contains_key(&attribute.name)
+                        && !info
+                            .effective_fields
+                            .iter()
+                            .any(|f| f.name == attribute.name)
+                        && !info
+                            .param_fields
+                            .iter()
+                            .any(|(param, _)| param == &attribute.name) => {}
                 Some(_) => errors.registry_dependent(format!(
                     "{}: {location}: `{}.{}` does not support #[two_way]",
                     component.name, node.type_path, attribute.name

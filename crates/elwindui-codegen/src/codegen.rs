@@ -1249,7 +1249,7 @@ pub fn class_constructor_abi(
         writable_after_construct: HashSet::new(),
         non_writable_fields: Vec::new(),
     };
-    build_constructor_macro(type_name, &shape, None, true, Some(props_macro))
+    build_constructor_macro(type_name, &shape, None, true, Some(props_macro), None)
 }
 
 /// PR #312 Implementation Contract v3 (D3): the constructor ABI of a class that cannot be built
@@ -1275,8 +1275,16 @@ fn build_constructor_macro(
     props_macro: Option<TokenStream>,
     inheritable_base: bool,
     delegate_props: Option<TokenStream>,
+    inherited_props: Option<TokenStream>,
 ) -> TokenStream {
     let macro_ident = format_ident!("__elwindui_ctor_{type_name}");
+    // Issue #362: a name this shape does not list is a property some ancestor declares. A
+    // class-backed Component asks its class chain (`delegate_props`); a generated Component over a
+    // composed base asks its own props macro, which forwards an inherited name up the class chain
+    // to its declaring ancestor and reports one no ancestor declares. Only the per-name protocol
+    // (validation, initial value, resync, semantic brush query) uses this; construction and mount
+    // stay keyed on `delegate_props`.
+    let chain_props = delegate_props.clone().or(inherited_props);
     let return_name = match shape.constructor_return {
         crate::component_frontend::ComponentConstructorReturn::SelfValue => "Self",
         crate::component_frontend::ComponentConstructorReturn::RcSelf => "Rc<Self>",
@@ -1405,7 +1413,7 @@ fn build_constructor_macro(
             };
         });
     }
-    let new_validation_fallback = match &delegate_props {
+    let new_validation_fallback = match &chain_props {
         // A class-backed Component (PR #312 contract v3, D3) enumerates only its own constructor
         // inputs: any other name is checked against the class chain's property shape.
         Some(props_macro) => quote! {
@@ -1690,7 +1698,7 @@ fn build_constructor_macro(
             ));
         };
     };
-    let initial_named_unknown = match &delegate_props {
+    let initial_named_unknown = match &chain_props {
         // A class-backed Component: any other name is a property some class in its chain declares.
         // `@set_chain_with_environment` sets the name on the class in the chain that declares it,
         // on that class's own value, through its own trait — no trait import is needed here.
@@ -1781,7 +1789,7 @@ fn build_constructor_macro(
             };
         });
     }
-    let resync_fallback = match (&delegate_props, &props_macro) {
+    let resync_fallback = match (&chain_props, &props_macro) {
         (Some(delegate), _) => quote! {
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
                 #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
@@ -1855,7 +1863,7 @@ fn build_constructor_macro(
             (@is_semantic_brush_named #name) => { #value };
         });
     }
-    let semantic_brush_named_fallback = match &delegate_props {
+    let semantic_brush_named_fallback = match &chain_props {
         Some(props_macro) => quote! {
             (@is_semantic_brush_named $name:ident) => { #props_macro!(@is_semantic_brush $name) };
         },
@@ -5603,6 +5611,7 @@ fn generate_component(
         None,
         false,
         None,
+        None,
     );
     quote! {
         #[allow(non_camel_case_types)]
@@ -6501,9 +6510,10 @@ fn generate_view(
         .collect();
     ctx.bindings = Rc::new(collect_view_bindings(view));
     // A component-default ControlTemplate's body is observed by its template instances
-    // (`template_owner_observers`, `lower_template_body`); the component itself owns none of it.
+    // (`template_owner_observers`, `lower_template_body`); the component itself owns only the
+    // owner paths its Control settings (the view root's own attributes) read (Issue #362).
     ctx.owner_graph = Rc::new(if view.is_template {
-        OwnerGraph::default()
+        build_settings_owner_graph(view, &ctx)
     } else {
         build_owner_graph(view, &ctx)
     });
@@ -9427,23 +9437,32 @@ fn generate_view(
     // `implicit_bind_owners` (`["vm"]`) already produces a correct `__resync_vm` method whose
     // per-property read expressions go through `emit_expr`/`path_owner_value_tokens` (already
     // fixed to bridge `vm.field` through `__view_owner`, A8) unmodified.
+    // Issue #362: a component default template constructs only the Control itself; its `body:`
+    // settings are the only nodes an owner notification re-syncs here, and there are no dynamic
+    // regions of its own to refresh (the template instance owns the visual tree).
+    let own_resync_plan: &[PlannedNode] = if view.is_template {
+        &plan[root_index..]
+    } else {
+        &plan
+    };
+    let own_resync_refresh = !view.is_template;
     let property_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
         &bind_owners,
-        &plan,
+        own_resync_plan,
         &ctx,
         from,
         table,
-        true,
+        own_resync_refresh,
         is_shape_composition || is_host_composition,
         !is_host_composition,
     ));
     let implicit_property_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
         &implicit_bind_owners,
-        &plan,
+        own_resync_plan,
         &ctx,
         from,
         table,
-        true,
+        own_resync_refresh,
         is_shape_composition || is_host_composition,
         !is_host_composition,
     ));
@@ -9457,11 +9476,11 @@ fn generate_view(
     };
     let owner_graph_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
         &owner_graph_idents,
-        &plan,
+        own_resync_plan,
         &ctx,
         from,
         table,
-        true,
+        own_resync_refresh,
         is_shape_composition || is_host_composition,
         !is_host_composition,
     ));
@@ -9471,7 +9490,7 @@ fn generate_view(
         mark_inherent(owner_graph_rebind_methods(
             &ctx.owner_graph,
             &ctx,
-            &binding_lazy_rebuilds(&plan, &ctx),
+            &binding_lazy_rebuilds(own_resync_plan, &ctx),
         ))
     };
     let property_resync_methods: TokenStream = quote! {
@@ -9980,16 +9999,21 @@ fn generate_view(
         #embedded_own_mount
     };
     // A template component's own template path owns its hooks, so an embedded template level
-    // wires only its `body:` settings (Issue #362), after its own base levels'. Built without
-    // a closure so rust-analyzer's `quote!` expansion sees the interpolated bodies as used.
+    // wires only its `body:` settings (Issue #362), after its own base levels', and subscribes
+    // to the owners those settings read until it unmounts. Built without a closure so rust-analyzer's `quote!`
+    // expansion sees the interpolated bodies as used.
     let (embedded_wire_body, embedded_mount_body) = if view.is_template {
         (
             quote! {
                 #embedded_trait_uses
                 #embedded_wire_forward
                 #template_control_wiring
+                #unmount_hook_attach
             },
-            TokenStream::new(),
+            quote! {
+                #embedded_mount_forward
+                #subscribe_stmts
+            },
         )
     } else {
         (embedded_wire_body, embedded_mount_body)
@@ -10151,6 +10175,8 @@ fn generate_view(
                     #template_control_wiring
                     #component_self_subscription
                     #inherited_base_subscription
+                    #most_derived_mount_forward
+                    #subscribe_stmts
                     #template_unmount_hook_attach
                     #own_environment_subscribe_stmts
                     #on_mount_stmt
@@ -10358,9 +10384,10 @@ fn generate_view(
     let constructor_macro = build_constructor_macro(
         &target_name,
         &constructor_shape,
-        generated_props_macro,
+        generated_props_macro.clone(),
         is_shape_composition || is_inherited_view_composition,
         None,
+        generated_props_macro,
     );
 
     let generated = if is_composed {
@@ -14055,8 +14082,14 @@ fn emit_for_item_wiring(
                     .attribute_shortcuts
                     .get(name)
                     .map(|(chords, scope)| {
-                        let registration =
-                            emit_shortcut_registration(name, chords, *scope, &quote! { widget });
+                        let registration = emit_shortcut_registration(
+                            name,
+                            expr,
+                            &[],
+                            chords,
+                            *scope,
+                            &quote! { widget },
+                        );
                         quote! {
                             #[allow(unused_imports)]
                             use elwindui::core::ui::UIElementExt as _;
@@ -14132,6 +14165,8 @@ fn emit_for_item_wiring(
                     .map(|(chords, scope)| {
                         emit_shortcut_registration(
                             name,
+                            expr,
+                            &param_types,
                             chords,
                             *scope,
                             &quote! { widget.as_ui_element() },
@@ -18003,6 +18038,15 @@ fn build_component_setters(
 /// Builds pre-mount initial setter calls for a `has_view`/plain component's defaulted Params and
 /// ordinary Props. Only emits a call when this use site supplies a value; an absent one leaves the
 /// declaration's own default in place.
+/// Issue #362: whether `name` is a property `info` itself knows (its own or a resolved ancestor's,
+/// a Param included). Any other attribute name on a generated component is inherited from an
+/// ancestor this expansion cannot resolve, and goes through the component's props macro chain.
+fn type_info_declares(info: &TypeInfo, name: &str) -> bool {
+    info.field_types.contains_key(name)
+        || info.effective_fields.iter().any(|field| field.name == name)
+        || info.param_fields.iter().any(|(param, _)| param == name)
+}
+
 fn build_component_optional_setters(
     node: &PlannedNode,
     ctx: &ViewCtx,
@@ -18699,12 +18743,34 @@ fn emit_shortcut_chord_expr(resolved: &ResolvedShortcutChord, backend_name: &str
 /// backend enum. A backend with no applicable chord at all (`resolve_shortcut_chord` returning
 /// `None`) is silently skipped — `validate::validate_shortcut_fields` warns about that case ahead of
 /// time so it's never a silent surprise.
+/// Issue #362: a keyboard shortcut raises its event with no payload (`ShortcutRegistry::
+/// try_dispatch`, like WinUI's `KeyboardAccelerator` invoking a Click rather than a Tapped), so
+/// `#[shortcut(..)]` is only meaningful on a routed event whose handler takes none (`on_click`).
+/// An event that carries a payload — a handler closure with a parameter, a declared `fn(T)` type
+/// (`param_types`), or one of `UIElement`'s own common typed events (`on_tapped`, `on_key_down`,
+/// ...) — is rejected at compile time instead of panicking on the first key press.
+fn shortcut_event_has_payload(name: &str, expr: &ViewExpr, param_types: &[syn::Type]) -> bool {
+    matches!(expr, ViewExpr::Closure { params, .. } if !params.is_empty())
+        || !param_types.is_empty()
+        || common_routed_payload_type(name).is_some()
+}
+
 pub(crate) fn emit_shortcut_registration(
     name: &str,
+    expr: &ViewExpr,
+    param_types: &[syn::Type],
     chords: &[(Option<String>, String)],
     scope: ShortcutScope,
     binding: &TokenStream,
 ) -> TokenStream {
+    if shortcut_event_has_payload(name, expr, param_types) {
+        let message = format!(
+            "#[shortcut(..)] on `{name}`: a shortcut raises its event without event arguments, so it \
+             only applies to an event whose handler takes none (such as `on_click`); `{name}` \
+             carries event arguments"
+        );
+        return quote! { compile_error!(#message); };
+    }
     let scope_expr = match scope {
         ShortcutScope::Global => quote! { elwindui::core::input::ShortcutScope::Global },
         ShortcutScope::Local => quote! { elwindui::core::input::ShortcutScope::Local },
@@ -19258,8 +19324,10 @@ fn emit_wiring_with_widget(
     let needs_wiring = node.attributes.iter().any(|attribute| {
         attribute.name.starts_with("on_")
             || (attribute.kind == AssignmentKind::TwoWay
-                && (info.is_some_and(|i| i.two_way_fields.contains(&attribute.name))
-                    || info.is_none()))
+                && info.is_none_or(|i| {
+                    i.two_way_fields.contains(&attribute.name)
+                        || !type_info_declares(i, &attribute.name)
+                }))
     });
     if !needs_wiring {
         return;
@@ -19307,8 +19375,14 @@ fn emit_wiring_with_widget(
                     .attribute_shortcuts
                     .get(name)
                     .map(|(chords, scope)| {
-                        let registration =
-                            emit_shortcut_registration(name, chords, *scope, &quote! { widget });
+                        let registration = emit_shortcut_registration(
+                            name,
+                            expr,
+                            &[],
+                            chords,
+                            *scope,
+                            &quote! { widget },
+                        );
                         quote! {
                             #[allow(unused_imports)]
                             use elwindui::core::ui::UIElementExt as _;
@@ -19414,6 +19488,8 @@ fn emit_wiring_with_widget(
                     .map(|(chords, scope)| {
                         emit_shortcut_registration(
                             name,
+                            expr,
+                            &param_types,
                             chords,
                             *scope,
                             &quote! { widget.as_ui_element() },
@@ -19577,6 +19653,25 @@ fn emit_wiring_with_widget(
                     }
                 });
             }
+            // Issue #362: a property inherited from an ancestor this expansion cannot resolve is
+            // absent from the `TypeInfo` (see `emit_resync_with_receiver`); its two-way-ness is
+            // decided by the declaring ancestor through the component's own props macro chain,
+            // exactly like the external case below.
+            Some(info) if !type_info_declares(info, name) => {
+                let name_ident = format_ident!("{name}");
+                let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
+                out.extend(quote! {
+                    {
+                        #[allow(unused, clippy::redundant_clone, unused_imports)]
+                        {
+                            use elwindui::ui::*;
+                            let widget = #widget_binding;
+                            #this_capture
+                            #props_macro!(@set_on_change #name_ident, widget, #on_change);
+                        }
+                    }
+                });
+            }
             Some(_) => {}
             // External (`info.is_none()`) target: no local `TypeInfo` to check `two_way_fields`
             // against, so every bare-path attribute is a candidate — hand the decision to
@@ -19626,9 +19721,12 @@ fn common_routed_payload_type(attr_name: &str) -> Option<TokenStream> {
         | "on_pointer_released"
         | "on_pointer_moved"
         | "on_pointer_entered"
-        | "on_pointer_exited" => quote! { elwindui::core::input::PointerEventArgs },
+        | "on_pointer_exited"
+        | "on_pointer_canceled" => quote! { elwindui::core::input::PointerEventArgs },
         "on_pointer_wheel_changed" => quote! { elwindui::core::input::PointerWheelEventArgs },
-        "on_tapped" | "on_double_tapped" => quote! { elwindui::core::input::TappedEventArgs },
+        "on_tapped" | "on_double_tapped" | "on_right_tapped" => {
+            quote! { elwindui::core::input::TappedEventArgs }
+        }
         _ => return None,
     })
 }
@@ -21385,7 +21483,18 @@ fn emit_resync_with_receiver(
         {
             continue;
         }
-        if info.is_some_and(|i| !i.field_types.contains_key(name)) {
+        // Issue #362: a property a generated component inherits from an ancestor this expansion
+        // cannot resolve (`tab_stop`/`width` from `UIElement`) is absent from its `TypeInfo`. Its
+        // initial value goes through the component's own props macro
+        // (`build_component_optional_setters`), which forwards it to the declaring ancestor; its
+        // later values take the same path below. `content` is the composed content slot.
+        let undeclared = info.is_some_and(|i| !i.field_types.contains_key(name));
+        // A value with no reactive dependency never changes after its initial set, so it is
+        // not re-pushed (a fixed inherited Param has no runtime setter at all).
+        let unresolved_inherited = name != "content"
+            && info.is_some_and(|i| !type_info_declares(i, name))
+            && view_expr_has_reactive_dependency(expr, ctx);
+        if undeclared && !unresolved_inherited {
             continue;
         }
         if name.starts_with("on_") {
@@ -21405,6 +21514,16 @@ fn emit_resync_with_receiver(
                 continue;
             }
             ResyncFilter::Property(_, _) => {}
+        }
+        if unresolved_inherited {
+            let props_macro = dsl_props_macro_path(&node.type_path, info);
+            let name_ident = format_ident!("{name}");
+            let value = emit_expr(expr, ctx, &self_mode);
+            let environment = semantic_brush_resync_environment(node, ctx);
+            out.extend(quote! {
+                #props_macro!(@set_with_environment #receiver, #name_ident, #value, #environment);
+            });
+            continue;
         }
         // `#[onetime]` fields (`Window`'s own `left`/`top`/`width`/`height`,
         // docs/specs/ui_spec.md#window) are one-time initial-placement/size setters,
@@ -23183,6 +23302,19 @@ fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
     graph
 }
 
+/// Issue #362: the owner paths a component default template's Control settings read — the view
+/// root's own attributes only. Template-owned nodes (`lets`, children) are observed per template
+/// instance (`template_owner_observers`), never by the component.
+fn build_settings_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
+    let mut graph = OwnerGraph::default();
+    for attribute in &view.root.attributes {
+        if attribute.kind != AssignmentKind::Once {
+            owner_graph_visit_expr(&attribute.value, ctx, &mut graph);
+        }
+    }
+    graph
+}
+
 fn owner_graph_visit_node(node: &ElementNode, ctx: &ViewCtx, graph: &mut OwnerGraph) {
     for attribute in &node.attributes {
         if attribute.kind == AssignmentKind::Once {
@@ -24367,7 +24499,8 @@ mod tests {
             crate::component_frontend::ComponentConstructorReturn::RcSelf,
             Vec::new(),
         );
-        let generated = build_constructor_macro("Thing", &shape, None, false, None).to_string();
+        let generated =
+            build_constructor_macro("Thing", &shape, None, false, None, None).to_string();
         assert!(!generated.contains("children"), "{generated}");
     }
 

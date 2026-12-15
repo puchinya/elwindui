@@ -1,0 +1,7 @@
+error: #[shortcut(..)] on `on_tapped`: a shortcut raises its event without event arguments, so it only applies to an event whose handler takes none (such as `on_click`); `on_tapped` carries event arguments
+  --> tests/ui/shortcut_on_event_with_arguments.rs:16:1
+   |
+16 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

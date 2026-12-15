@@ -225,6 +225,9 @@ dependencies = [
  "elwindui-svg",
  "elwindui-template-capability-class-fixture",
  "elwindui-template-capability-fixture",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "tokio",
  "trybuild",
 ]

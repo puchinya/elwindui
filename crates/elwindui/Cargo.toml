@@ -56,6 +56,13 @@ trybuild = "1"
 elwindui-template-capability-class-fixture = { path = "../elwindui-template-capability-class-fixture" }
 elwindui-template-capability-fixture = { path = "../elwindui-template-capability-fixture" }
 
+# Issue #362: `tests/template_control_focus_appkit.rs` delivers real key events to the AppKit
+# window (Tab, Ctrl+D) for its host-backed focus/shortcut regression.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSWindow", "NSEvent"] }
+
 [features]
 default = []
 svg = ["dep:elwindui-svg"]
@@ -70,6 +77,12 @@ workspace = true
 [[test]]
 name = "control_template_window_rt4"
 path = "tests/control_template_window_rt4.rs"
+harness = false
+required-features = ["backend-appkit"]
+
+[[test]]
+name = "template_control_focus_appkit"
+path = "tests/template_control_focus_appkit.rs"
 harness = false
 required-features = ["backend-appkit"]
 

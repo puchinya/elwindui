@@ -18,7 +18,6 @@ struct CustomCheckBox {
     // The Control's own settings (WinUI-style: behavior on the Control, visuals in the template).
     body: view! {
         tab_stop: true
-        #[shortcut("Ctrl+D")]
         on_tapped: |e| { is_checked = !is_checked }
     },
 

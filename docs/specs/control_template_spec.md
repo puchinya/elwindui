@@ -139,7 +139,6 @@ struct CustomCheckBox {
 
     body: view! {
         tab_stop: true
-        #[shortcut("Ctrl+D")]
         on_tapped: |e| { is_checked = !is_checked }
     },
 

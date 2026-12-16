@@ -2750,6 +2750,22 @@ mod template_view_header_tests {
         );
     }
 
+    /// Issue #362 R1: a standalone template goes through the same top-level settings check.
+    #[test]
+    fn standalone_top_level_settings_are_rejected_with_migration_guidance() {
+        let error = generate_template_view_expression(quote! {
+            |button: Button| {
+                tab_stop: true
+                TextBlock { text: "x" }
+            }
+        })
+        .expect_err("standalone top-level settings must be rejected");
+        assert!(
+            error.contains(component_frontend::TEMPLATE_TOP_LEVEL_SETTINGS_ERROR),
+            "{error}"
+        );
+    }
+
     #[test]
     fn declared_parent_alias_shadowing_uses_the_public_diagnostic() {
         let (_, _, _, lets, body) = parser::parse_view_body("for button in items { TextBlock {} }")

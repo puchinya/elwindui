@@ -122,11 +122,49 @@ struct CustomButton {
 }
 ```
 
-`body: view!` remains ordinary component composition. A component may declare
-only one authored presentation slot: `body` or `template`, never both.
-Control-derived authored chrome must use `template`; using `body` on a
-Control-derived component is rejected with migration guidance. Layout-derived
-ordinary components continue to use `body`.
+A `template_view!` body (component default or standalone) holds only the
+visual tree. Top-level settings before its root element — `key: value`,
+`<=>` bindings, `on_*` handlers, attached properties, and `#[shortcut]` —
+are a compile error. A setting meant for the root element is written inside
+that element. A setting meant for the Control itself is written at the top
+level of the component's `body: view! { .. }`, next to its `template:`, where
+a top-level setting already means the component itself (WinUI: the Control's
+own behavior is declared on the Control, never inside its template):
+
+```rust
+#[elwindui::component(inherits ContentControl)]
+struct CustomCheckBox {
+    #[prop(default = false)]
+    is_checked: bool,
+
+    body: view! {
+        tab_stop: true
+        on_tapped: |e| { is_checked = !is_checked }
+    },
+
+    template: template_view!(|check_box: Self| {
+        HorizontalLayout { TextBlock { text: "check" } }
+    }),
+}
+```
+
+Next to a `template:`, `body:` contains top-level settings only, with their
+ordinary syntax and semantics; elements, `let`, `if`/`match`/`for`, and
+lifecycle blocks are compile errors there (they belong in `template:`). The
+settings are applied to the Control itself at construction, independently of
+template selection and application: they hold before the template is applied
+and after an Environment override replaces the template. The Control is
+therefore its single focus target, and programmatic focus and Tab traversal
+deliver the same got-focus/lost-focus. Settings apply the base component's
+`body:` first, then the derived component's, then the use site, the later
+value winning. A setting that reads a field follows that field: a later change
+of the field re-applies it, replacing a use-site value set at construction.
+
+`body: view!` with a root element remains ordinary component composition, and
+a component may declare `body:` with a root element or `template:`, never
+both. Control-derived authored chrome must use `template`; using a `body` with
+elements on a Control-derived component is rejected with migration guidance.
+Layout-derived ordinary components continue to use `body`.
 
 ## 3. Content independence
 

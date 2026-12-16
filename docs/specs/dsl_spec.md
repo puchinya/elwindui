@@ -202,7 +202,7 @@ module path、Cargo alias、およびeffective inheritanceの既存の保証は�
 | 書く内容 | 型・制約・初期値のみ | `if`/`for`/`match`による要素ツリーの組み立て |
 | 変更頻度 | 低い(型は安定) | 高い(レイアウト調整で頻繁に変わる) |
 
-**`body: view! { .. }` フィールドを持つcomponentは、必ず`inherits`(次項)で何らかのbaseを指定する。** これは単なる制限ではなく、`view!`の中身の書き込み先そのものがbaseに依存するためである——`view!`のトップレベルの属性設定(`padding: padding`のような`key: value`行)はbaseが持つ同名フィールドへの設定・バインディングであり、属性名を書かない裸のネスト子要素は、baseの**実効**`#[content(field_name)]` metadataが指定するフィールドへ lower される。destination の型が scalar なら `set_<field>(child)` に、collection なら collection surface への順序付き挿入になる。`Control`を継承するcomponentのvisual chromeは`body`ではなく`template: template_view!(|alias: Self| { ... })`で宣言する。テンプレートの既定rootはtyped `ControlTemplate<Self>`としてprivateなtemplate-root経路へ接続され、これは公開`children` collectionではない。一方、`template`のuse-siteで書かれた裸の子要素は、baseの**実効**`#[content(field_name)]` metadataが指定する通常のcontent destinationへlowerされる。`inherits`で指定するbaseが無ければ、このどちらにも書き込み先が存在しない。したがってbase無しで自分自身の視覚ツリーを一から組み立てるcomponentは現状サポートされない——`view`を持つcomponentは常に何らかの合成可能なbase(`VerticalLayout`/`HorizontalLayout`等、または他のユーザー定義component)の上に構築する。子要素を並べたいだけの単純なcomponentは、`inherits VerticalLayout`/`inherits HorizontalLayout`(次項の2番目のケース、シェイプ合成)を使うのが最も基本的な書き方になる——この場合`view`の中身がそのままそのレイアウトの子要素になるため、ラッパー要素を書く必要もない。`view!`/`template_view!`を持たないcomponent(データ定義のみ、§4参照)にはこの制約はない。
+**`body: view! { .. }` フィールドを持つcomponentは、必ず`inherits`(次項)で何らかのbaseを指定する。** これは単なる制限ではなく、`view!`の中身の書き込み先そのものがbaseに依存するためである——`view!`のトップレベルの属性設定(`padding: padding`のような`key: value`行)はbaseが持つ同名フィールドへの設定・バインディングであり、属性名を書かない裸のネスト子要素は、baseの**実効**`#[content(field_name)]` metadataが指定するフィールドへ lower される。destination の型が scalar なら `set_<field>(child)` に、collection なら collection surface への順序付き挿入になる。`Control`を継承するcomponentのvisual chromeは`body`ではなく`template: template_view!(|alias: Self| { ... })`で宣言する。`template_view!`本体にはこのトップレベル属性設定を書けず(視覚ツリーのみ)、Control自身の設定(`tab_stop`・`on_*`・`#[shortcut]`等)は`template:`と並べた、トップレベル設定だけの`body: view! { .. }`に書く([`control_template_spec.md`](control_template_spec.md) §2)。テンプレートの既定rootはtyped `ControlTemplate<Self>`としてprivateなtemplate-root経路へ接続され、これは公開`children` collectionではない。一方、`template`のuse-siteで書かれた裸の子要素は、baseの**実効**`#[content(field_name)]` metadataが指定する通常のcontent destinationへlowerされる。`inherits`で指定するbaseが無ければ、このどちらにも書き込み先が存在しない。したがってbase無しで自分自身の視覚ツリーを一から組み立てるcomponentは現状サポートされない——`view`を持つcomponentは常に何らかの合成可能なbase(`VerticalLayout`/`HorizontalLayout`等、または他のユーザー定義component)の上に構築する。子要素を並べたいだけの単純なcomponentは、`inherits VerticalLayout`/`inherits HorizontalLayout`(次項の2番目のケース、シェイプ合成)を使うのが最も基本的な書き方になる——この場合`view`の中身がそのままそのレイアウトの子要素になるため、ラッパー要素を書く必要もない。`view!`/`template_view!`を持たないcomponent(データ定義のみ、§4参照)にはこの制約はない。
 
 ```rust
 #[elwindui::component(inherits VerticalLayout)]
@@ -1474,7 +1474,11 @@ struct SaveButton {
 impl SaveButton {}
 ```
 
-`#[shortcut(...)]`が付けられるのは`#[routed]`なフィールド(`on_click`/`on_key_down`等)のみ。
+`#[shortcut(...)]`が付けられるのは、イベント引数を持たない`#[routed]`なフィールド(`on_click`等)のみ。
+ショートカットはイベント引数なしでイベントを発生させる(WinUI3の`KeyboardAccelerator`が`Tapped`ではなく
+Click相当を起こすのと同じ)。`on_tapped`/`on_key_down`のようにイベント引数を持つイベント(宣言型が`fn(T)`、
+またはハンドラーが引数を取るクロージャ)に付けるとコンパイルエラーになる。ショートカットで操作させたい
+Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣言し、使用箇所でそれに付ける。
 `winui3: "..."`と`appkit: "..."`でbackend別の表記を指定でき、`scope: local`は登録範囲を
 対象subtreeへ限定する。共通表記の`Ctrl`はmacOSでは`Cmd`へ変換する。登録と配送の内部構造は
 [`input_focus_design.md`](../design/runtime/input_focus_design.md)を参照する。
@@ -1529,6 +1533,7 @@ codegen はこの metadata を保持し、fake ordinary property に変換しな
 30. standalone `template_view!(|alias: Self| { ... })`を使用する、またはtemplate body内で宣言済みparent aliasをlocal bindingとしてshadowする → エラー
 31. templateが複数の`ContentPresenter`を含む、またはdynamic region内に`ContentPresenter`を含む → エラー
 32. `#[shortcut(...)]` が `#[routed]` でない属性に付与されている → エラー(12章「`#[shortcut(...)]`」参照。`on_click`等のコールバック属性以外に付けても意味を持たない)
+32. `#[shortcut(...)]` がイベント引数を持つイベント(`on_tapped`/`on_key_down`等、宣言型が`fn(T)`、またはハンドラーが引数を取るクロージャ)に付与されている → エラー(ショートカットはイベント引数なしでイベントを発生させるため)
 32. `#[shortcut(...)]` に指定されたキー表記(修飾キー名/キー名)が不正 → エラー(`docs/design/runtime/input_focus_design.md`参照。`codegen::parse_shortcut_spec`と同じパーサーで検査するため、ここを通れば必ずコード生成もパースに成功する)
 33. `elwindui::core::graphics::Brush`/`Color`(または`Option<..>`)型のフィールドへ文字列リテラルを代入する場合(例: `Rectangle { fill: "#3a3a3c" }`)、その文字列が`"#rrggbb"`/`"#rrggbbaa"`(`#`省略可)のいずれの形式にも一致しない → コード生成時エラー(`codegen::coerce_color_literal`。動的な`String`式には適用されない——`Brush`/`Color`型の値を直接渡す必要がある)。`foreground`/`background`/`fill`/`stroke`は`BrushStyle`も受け付け、effective Environmentから解決した後に同じsetter/clear contractへ接続する。
 34. `#[environment(...)]` が同一フィールドの `#[param]`/`#[prop]`/`#[state]`/`#[bindable]` と併用されている → エラー(4章「`#[environment(name)]`」参照)

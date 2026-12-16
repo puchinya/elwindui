@@ -84,3 +84,15 @@ fn a_template_less_control_over_a_non_inheritable_default_template_is_rejected()
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/template_less_over_opaque_base.rs");
 }
+
+#[test]
+fn unsupported_inherited_unresolved_properties_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/inherited_unresolved_property_errors.rs");
+}
+
+#[test]
+fn shortcut_on_an_event_with_arguments_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/shortcut_on_event_with_arguments.rs");
+}

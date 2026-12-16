@@ -2094,12 +2094,26 @@ fn build_props_macro(
             }
         })
         .collect();
-    let two_way_fallback = quote! {
-        (@set_on_change $name:ident, $widget:expr, $on_change:expr) => {
-            compile_error!(concat!(
-                "property `", stringify!($name), "` does not support two-way binding"
-            ));
-        };
+    // A name this class does not declare two-way is asked of its ancestor, which owns the
+    // declaration of an inherited property, on the ancestor's own value (`base`: the change setter
+    // may be an inherent method of the declaring class); the root class reports it.
+    let two_way_fallback = match parent {
+        Some((parent_bare, parent_ty)) => {
+            let parent_macro =
+                inherit_macro_self_ref_path(parent_bare, parent_ty, props_macro_ident(parent_bare));
+            quote! {
+                (@set_on_change $name:ident, $widget:expr, $on_change:expr) => {
+                    #parent_macro!(@set_on_change $name, &$widget.base, $on_change);
+                };
+            }
+        }
+        None => quote! {
+            (@set_on_change $name:ident, $widget:expr, $on_change:expr) => {
+                compile_error!(concat!(
+                    "property `", stringify!($name), "` does not support two-way binding"
+                ));
+            };
+        },
     };
 
     // One arm per declared property — *every* property, not just the `@set`-able ones: a name

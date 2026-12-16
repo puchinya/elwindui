@@ -15,10 +15,13 @@ struct CustomCheckBox {
     #[prop(default = String::new())]
     label: String,
 
-    template: template_view!(|templated_parent: Self| {
+    // The Control's own settings (WinUI-style: behavior on the Control, visuals in the template).
+    body: view! {
         tab_stop: true
-        #[shortcut("Ctrl+D")]
         on_tapped: |e| { is_checked = !is_checked }
+    },
+
+    template: template_view!(|templated_parent: Self| {
         HorizontalLayout {
             if is_checked {
                 Rectangle {

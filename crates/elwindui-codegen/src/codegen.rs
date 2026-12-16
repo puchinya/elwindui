@@ -1249,7 +1249,7 @@ pub fn class_constructor_abi(
         writable_after_construct: HashSet::new(),
         non_writable_fields: Vec::new(),
     };
-    build_constructor_macro(type_name, &shape, None, true, Some(props_macro))
+    build_constructor_macro(type_name, &shape, None, true, Some(props_macro), None)
 }
 
 /// PR #312 Implementation Contract v3 (D3): the constructor ABI of a class that cannot be built
@@ -1275,8 +1275,16 @@ fn build_constructor_macro(
     props_macro: Option<TokenStream>,
     inheritable_base: bool,
     delegate_props: Option<TokenStream>,
+    inherited_props: Option<TokenStream>,
 ) -> TokenStream {
     let macro_ident = format_ident!("__elwindui_ctor_{type_name}");
+    // Issue #362: a name this shape does not list is a property some ancestor declares. A
+    // class-backed Component asks its class chain (`delegate_props`); a generated Component over a
+    // composed base asks its own props macro, which forwards an inherited name up the class chain
+    // to its declaring ancestor and reports one no ancestor declares. Only the per-name protocol
+    // (validation, initial value, resync, semantic brush query) uses this; construction and mount
+    // stay keyed on `delegate_props`.
+    let chain_props = delegate_props.clone().or(inherited_props);
     let return_name = match shape.constructor_return {
         crate::component_frontend::ComponentConstructorReturn::SelfValue => "Self",
         crate::component_frontend::ComponentConstructorReturn::RcSelf => "Rc<Self>",
@@ -1405,7 +1413,7 @@ fn build_constructor_macro(
             };
         });
     }
-    let new_validation_fallback = match &delegate_props {
+    let new_validation_fallback = match &chain_props {
         // A class-backed Component (PR #312 contract v3, D3) enumerates only its own constructor
         // inputs: any other name is checked against the class chain's property shape.
         Some(props_macro) => quote! {
@@ -1690,7 +1698,7 @@ fn build_constructor_macro(
             ));
         };
     };
-    let initial_named_unknown = match &delegate_props {
+    let initial_named_unknown = match &chain_props {
         // A class-backed Component: any other name is a property some class in its chain declares.
         // `@set_chain_with_environment` sets the name on the class in the chain that declares it,
         // on that class's own value, through its own trait — no trait import is needed here.
@@ -1781,7 +1789,7 @@ fn build_constructor_macro(
             };
         });
     }
-    let resync_fallback = match (&delegate_props, &props_macro) {
+    let resync_fallback = match (&chain_props, &props_macro) {
         (Some(delegate), _) => quote! {
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
                 #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
@@ -1855,7 +1863,7 @@ fn build_constructor_macro(
             (@is_semantic_brush_named #name) => { #value };
         });
     }
-    let semantic_brush_named_fallback = match &delegate_props {
+    let semantic_brush_named_fallback = match &chain_props {
         Some(props_macro) => quote! {
             (@is_semantic_brush_named $name:ident) => { #props_macro!(@is_semantic_brush $name) };
         },
@@ -3618,6 +3626,18 @@ pub(crate) fn resolve_view_for<'m>(
         is_template: false,
         ..base_view
     })
+}
+
+/// Issue #362: a component default template's `view.root` carries the Control's own settings
+/// (from its settings-only `body: view! { .. }`) as its top-level attributes, which the composed-root wiring
+/// applies to the Control itself. The template compiler receives only the visual tree.
+pub(crate) fn template_visual_body(body: &ViewBody) -> ViewBody {
+    ViewBody {
+        attributes: Vec::new(),
+        attached: Vec::new(),
+        attribute_shortcuts: Vec::new(),
+        children: body.children.clone(),
+    }
 }
 
 /// Resolves the concrete `ElementNode` a `view`'s body (`ast::ViewBody`) actually constructs.
@@ -5591,6 +5611,7 @@ fn generate_component(
         None,
         false,
         None,
+        None,
     );
     quote! {
         #[allow(non_camel_case_types)]
@@ -6190,7 +6211,7 @@ fn generate_view(
             .is_some_and(|header| header.bridge_only);
     let shared_template_body = (view.is_template && !inheritable_default_template).then(|| {
         crate::compile_template_body(
-            &view.root,
+            &template_visual_body(&view.root),
             &view.lets,
             None,
             view.on_unmount.as_ref(),
@@ -6230,7 +6251,7 @@ fn generate_view(
             .expect("template views must have a parsed lambda-style header");
         let generic = format_ident!("__ElwinduiInheritedTemplateTarget");
         let compiled = crate::compile_template_body_for(
-            &view.root,
+            &template_visual_body(&view.root),
             &view.lets,
             None,
             view.on_unmount.as_ref(),
@@ -6489,9 +6510,10 @@ fn generate_view(
         .collect();
     ctx.bindings = Rc::new(collect_view_bindings(view));
     // A component-default ControlTemplate's body is observed by its template instances
-    // (`template_owner_observers`, `lower_template_body`); the component itself owns none of it.
+    // (`template_owner_observers`, `lower_template_body`); the component itself owns only the
+    // owner paths its Control settings (the view root's own attributes) read (Issue #362).
     ctx.owner_graph = Rc::new(if view.is_template {
-        OwnerGraph::default()
+        build_settings_owner_graph(view, &ctx)
     } else {
         build_owner_graph(view, &ctx)
     });
@@ -6664,7 +6686,13 @@ fn generate_view(
 
     let template_environment_ident = format_ident!("__control_template_environment");
     if is_template_or_deferred_scope {
-        for node in &mut plan {
+        // Issue #362: a component default template's composed root is the Control itself, mounted
+        // with this component's own Environment, not a node of a template body.
+        let root_position = plan.len().saturating_sub(1);
+        for (position, node) in plan.iter_mut().enumerate() {
+            if view.is_template && position == root_position {
+                continue;
+            }
             if node.environment_scope.is_none()
                 && table
                     .resolve(from, &node.type_path)
@@ -7833,19 +7861,8 @@ fn generate_view(
             }
         })
         .collect();
-    let semantic_brush_query = |node: &PlannedNode, name: &str| {
-        if let Some(info) = resolve_context_info(&ctx, from, table, &node.type_path) {
-            let value = is_semantic_brush_property(info, name);
-            quote! { #value }
-        } else if let Some(ctor_macro) = element_ctor_macro_path(&node.type_path, None) {
-            let name = format_ident!("{name}");
-            quote! { #ctor_macro!(@is_semantic_brush_named #name) }
-        } else {
-            let props_macro = dsl_props_macro_path(&node.type_path, None);
-            let name = format_ident!("{name}");
-            quote! { #props_macro!(@is_semantic_brush #name) }
-        }
-    };
+    let semantic_brush_query =
+        |node: &PlannedNode, name: &str| semantic_brush_query_for(node, name, &ctx, from, table);
     let semantic_brush_lazy_leaves = collect_lazy_leaves(&plan);
     let semantic_brush_queries: Vec<TokenStream> = plan
         .iter()
@@ -7862,14 +7879,28 @@ fn generate_view(
                 .map(|attribute| semantic_brush_query(node, &attribute.name))
         })
         .collect();
-    let semantic_brush_subscribe_stmts = quote! {
-        if false #(|| #semantic_brush_queries)* {
+    // Issue #362: a template component's resync touches only its own `body:` settings, so it
+    // subscribes to theme changes only when one of those is a semantic brush.
+    let template_semantic_brush_queries: Vec<TokenStream> = if view.is_template {
+        plan.last()
+            .map(|root| {
+                root.attributes
+                    .iter()
+                    .map(|attribute| semantic_brush_query(root, &attribute.name))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let semantic_brush_subscribe_for = |queries: &[TokenStream], reapply: TokenStream| {
+        quote! {
+        if false #(|| #queries)* {
             {
                 let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                 let listener: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
                     if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                        this.resync();
-                        #target_ext::__refresh_dynamic_regions(&*this);
+                        #reapply
                     }
                 });
                 let subscriptions = elwindui::core::theme::subscribe_semantic_brushes(
@@ -7883,7 +7914,22 @@ fn generate_view(
                     .extend(subscriptions);
             }
         }
+        }
     };
+    let semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
+        &semantic_brush_queries,
+        quote! {
+            this.resync();
+            #target_ext::__refresh_dynamic_regions(&*this);
+        },
+    );
+    // Issue #362: a template component refreshes only its brush-dependent `body:` settings on a
+    // theme change; replaying its other settings would override a use-site value whose source
+    // did not change.
+    let template_semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
+        &template_semantic_brush_queries,
+        quote! { this.__elwindui_apply_control_brushes(); },
+    );
     // Real `#[environment(name)]` resolution (CI-5 of #80,
     // docs/design/runtime/component_lifecycle_design.md §4d) — spliced into `__build_view()`, before
     // `#child_construct_stmts`, so this component's own environment-dependent field values (and
@@ -8196,6 +8242,12 @@ fn generate_view(
             let self_is_node = (is_shape_composition || is_host_composition)
                 && node.binding == plan[root_index].binding;
             emit_wiring(node, &ctx, from, table, &mut wiring_stmts, self_is_node);
+            // Issue #362: a template component's `resync()` (run on a theme change, for
+            // example) touches only its own `body:` settings; the template instance owns the
+            // template body's nodes.
+            if view.is_template && node.binding != plan[root_index].binding {
+                continue;
+            }
             emit_resync(
                 node,
                 &ctx,
@@ -8210,6 +8262,24 @@ fn generate_view(
         if is_template_or_deferred_scope {
             emit_content_presenter_wiring(&plan, &ctx, &mut wiring_stmts);
         }
+    }
+    // Issue #362: a component default template's `__build_view` installs the template provider
+    // and returns before the ordinary wiring above. Its only construction-time element is the
+    // Control itself (the composed root), whose handlers/`#[shortcut]`s come from
+    // its settings-only `body:`; wire that node alone, never the template body's nodes (the
+    // template instance owns those).
+    let mut template_control_wiring = TokenStream::new();
+    if view.is_template {
+        let root = &plan[root_index];
+        let self_is_node = is_shape_composition || is_host_composition;
+        emit_wiring(
+            root,
+            &ctx,
+            from,
+            table,
+            &mut template_control_wiring,
+            self_is_node,
+        );
     }
 
     // `plan_element` pushes children before their parent (post-order), so the root is always last.
@@ -9397,23 +9467,32 @@ fn generate_view(
     // `implicit_bind_owners` (`["vm"]`) already produces a correct `__resync_vm` method whose
     // per-property read expressions go through `emit_expr`/`path_owner_value_tokens` (already
     // fixed to bridge `vm.field` through `__view_owner`, A8) unmodified.
+    // Issue #362: a component default template constructs only the Control itself; its `body:`
+    // settings are the only nodes an owner notification re-syncs here, and there are no dynamic
+    // regions of its own to refresh (the template instance owns the visual tree).
+    let own_resync_plan: &[PlannedNode] = if view.is_template {
+        &plan[root_index..]
+    } else {
+        &plan
+    };
+    let own_resync_refresh = !view.is_template;
     let property_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
         &bind_owners,
-        &plan,
+        own_resync_plan,
         &ctx,
         from,
         table,
-        true,
+        own_resync_refresh,
         is_shape_composition || is_host_composition,
         !is_host_composition,
     ));
     let implicit_property_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
         &implicit_bind_owners,
-        &plan,
+        own_resync_plan,
         &ctx,
         from,
         table,
-        true,
+        own_resync_refresh,
         is_shape_composition || is_host_composition,
         !is_host_composition,
     ));
@@ -9427,11 +9506,11 @@ fn generate_view(
     };
     let owner_graph_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
         &owner_graph_idents,
-        &plan,
+        own_resync_plan,
         &ctx,
         from,
         table,
-        true,
+        own_resync_refresh,
         is_shape_composition || is_host_composition,
         !is_host_composition,
     ));
@@ -9441,7 +9520,7 @@ fn generate_view(
         mark_inherent(owner_graph_rebind_methods(
             &ctx.owner_graph,
             &ctx,
-            &binding_lazy_rebuilds(&plan, &ctx),
+            &binding_lazy_rebuilds(own_resync_plan, &ctx),
         ))
     };
     let property_resync_methods: TokenStream = quote! {
@@ -9450,15 +9529,78 @@ fn generate_view(
         #owner_graph_resync_methods
         #owner_graph_rebind_methods
     };
-    let lazy_leaves_for_own_resync = collect_lazy_leaves(&plan);
+    // Issue #362: a component default template's only construction-time node is the Control
+    // itself (its `body:` settings); the template instance owns and re-syncs the template
+    // body's nodes, which this component never constructs.
+    let resync_nodes: Vec<&PlannedNode> = if view.is_template {
+        vec![&plan[root_index]]
+    } else {
+        plan.iter().collect()
+    };
+    let lazy_leaves_for_own_resync = if view.is_template {
+        Vec::new()
+    } else {
+        collect_lazy_leaves(&plan)
+    };
     let invalidate_component_resync = component_root_invalidation.clone();
+    // Issue #362: a template component's `body:` settings that read a field get their initial
+    // value at the end of `construct` (where the value first exists), before any use-site value.
+    // A semantic brush resolves against the Environment the Control is mounted with, so it is
+    // left out of this construct-time pass and applied by `__elwindui_apply_control_brushes` at
+    // mount (with the static ones from `root_mount_initial_stmts`), the ordinary root timing.
+    let mut template_control_initial_statements = TokenStream::new();
+    let mut template_control_brush_statements = TokenStream::new();
+    if view.is_template {
+        let root = &plan[root_index];
+        for attribute in &root.attributes {
+            let mut single = root.clone();
+            single.attributes = vec![attribute.clone()];
+            let mut statements = TokenStream::new();
+            emit_resync(
+                &single,
+                &ctx,
+                from,
+                table,
+                ResyncFilter::All,
+                &mut statements,
+                is_shape_composition || is_host_composition,
+            );
+            if statements.is_empty() {
+                continue;
+            }
+            let is_brush = semantic_brush_query_for(root, &attribute.name, &ctx, from, table);
+            template_control_initial_statements.extend(quote! {
+                if !(#is_brush) { #statements }
+            });
+            template_control_brush_statements.extend(quote! {
+                if #is_brush { #statements }
+            });
+        }
+    }
+    let template_control_initial_method = view.is_template.then(|| {
+        quote! {
+            #[doc(hidden)]
+            fn __elwindui_apply_control_settings(&self) {
+                #template_control_initial_statements
+            }
+
+            /// Resolves the Control's semantic-brush settings against its mount Environment:
+            /// the static ones through the class chain, the reactive ones through resync. Run at
+            /// mount and on every theme change.
+            #[doc(hidden)]
+            fn __elwindui_apply_control_brushes(&self) {
+                #root_mount_initial_stmts
+                #template_control_brush_statements
+            }
+        }
+    });
     let component_property_resync_methods: TokenStream = component_property_variants
         .iter()
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
             let property_name = property.to_string();
             let mut statements = TokenStream::new();
-            for node in &plan {
+            for node in &resync_nodes {
                 let self_is_node = (is_shape_composition || is_host_composition)
                     && node.binding == plan[root_index].binding;
                 emit_resync(
@@ -9489,19 +9631,42 @@ fn generate_view(
                 }
             }
         })
+        .chain(template_control_initial_method)
         .collect();
-    let component_property_dispatch: TokenStream = component_property_variants
+    // Issue #362: a template component observes only the fields its `body:` settings read;
+    // the template instance observes the rest.
+    let template_dependent_variants: Vec<&syn::Ident> = component_property_variants
+        .iter()
+        .filter(|property| {
+            if !view.is_template {
+                return true;
+            }
+            let property = property.to_string();
+            plan[root_index].attributes.iter().any(|attribute| {
+                attribute.kind != AssignmentKind::Once
+                    && !attribute.name.starts_with("on_")
+                    && view_expr_depends_on(&attribute.value, &ctx, "", &property)
+            })
+        })
+        .collect();
+    // A template component has no dynamic regions of its own (its template instance owns them).
+    let refresh_own_dynamic_regions =
+        (!view.is_template).then(|| quote! { #target_ext::__refresh_dynamic_regions(&*this); });
+    let component_property_dispatch: TokenStream = template_dependent_variants
         .iter()
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
             quote! {
                 #component_property_enum::#property => {
                     this.#method();
-                    #target_ext::__refresh_dynamic_regions(&*this);
+                    #refresh_own_dynamic_regions
                 },
             }
         })
         .collect();
+    let all_variants_dispatched =
+        template_dependent_variants.len() == component_property_variants.len();
+    let component_property_dispatch_rest = (!all_variants_dispatched).then(|| quote! { _ => {} });
     // Issue #166 (D4): Model A keeps an inherited property's storage and notifications on the
     // declaring ancestor, so this Component observes its own `base` value by property name (the
     // ancestor chain is folded into each generated Component's `ObservableExt`, see
@@ -9547,7 +9712,7 @@ fn generate_view(
     let mut inherited_dispatch_arms = TokenStream::new();
     for property_name in &inherited_dependency_names {
         let mut statements = TokenStream::new();
-        for node in &plan {
+        for node in &resync_nodes {
             let self_is_node = (is_shape_composition || is_host_composition)
                 && node.binding == plan[root_index].binding;
             emit_resync(
@@ -9571,9 +9736,14 @@ fn generate_view(
                 &mut statements,
             );
         }
-        let unit_markers = receiver_unit_all_markers(&plan);
-        let drives_dynamic_region = plan
+        let unit_markers = if view.is_template {
+            Vec::new()
+        } else {
+            receiver_unit_all_markers(&plan)
+        };
+        let drives_dynamic_region = resync_nodes
             .iter()
+            .copied()
             .chain(unit_markers.iter().map(|(_, marker)| *marker))
             .any(|node| match node.dynamic.as_ref() {
                 Some(DynamicPlan::If { condition, .. }) => {
@@ -9627,15 +9797,17 @@ fn generate_view(
             }
         }
     });
-    let embedded_own_arms: TokenStream = component_property_variants
+    let embedded_own_arms: TokenStream = template_dependent_variants
         .iter()
         .map(|property| {
             let literal = syn::LitStr::new(&property.to_string(), proc_macro2::Span::call_site());
             let method = format_ident!("__resync_{}", property);
+            let refresh = (!view.is_template)
+                .then(|| quote! { <#target as #target_ext>::__refresh_dynamic_regions(this); });
             quote! {
                 #literal => {
                     this.#method();
-                    <#target as #target_ext>::__refresh_dynamic_regions(this);
+                    #refresh
                 }
             }
         })
@@ -9665,7 +9837,7 @@ fn generate_view(
             }
         }
     };
-    let component_self_subscription = if component_property_variants.is_empty() {
+    let component_self_subscription = if template_dependent_variants.is_empty() {
         TokenStream::new()
     } else {
         quote! {
@@ -9673,7 +9845,7 @@ fn generate_view(
                 let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                 let subscription = this.subscribe_property_changed(move |property| {
                     if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                        match property { #component_property_dispatch }
+                        match property { #component_property_dispatch #component_property_dispatch_rest }
                     }
                 });
                 this.__property_changed_subscriptions.borrow_mut().push(subscription);
@@ -9885,11 +10057,25 @@ fn generate_view(
         #embedded_mount_forward
         #embedded_own_mount
     };
-    // The same two entry points with empty bodies for a template component (its own template
-    // path owns its wiring and hooks). Built without a closure so rust-analyzer's `quote!`
+    // A template component's own template path owns its hooks, so an embedded template level
+    // wires only its `body:` settings (Issue #362), after its own base levels', and subscribes
+    // to the owners those settings read until it unmounts. Built without a closure so rust-analyzer's `quote!`
     // expansion sees the interpolated bodies as used.
     let (embedded_wire_body, embedded_mount_body) = if view.is_template {
-        (TokenStream::new(), TokenStream::new())
+        (
+            quote! {
+                #embedded_trait_uses
+                #embedded_wire_forward
+                #template_control_wiring
+                #unmount_hook_attach
+            },
+            quote! {
+                #embedded_mount_forward
+                #subscribe_stmts
+                #own_environment_subscribe_stmts
+                #template_semantic_brush_subscribe_stmts
+            },
+        )
     } else {
         (embedded_wire_body, embedded_mount_body)
     };
@@ -9906,17 +10092,14 @@ fn generate_view(
             let _ = this;
         }
     };
-    let embedded_property_changed = if view.is_template {
-        quote! { let _ = property; }
-    } else {
-        quote! {
-            let this = self;
-            #embedded_forward
-            match property {
-                #embedded_own_arms
-                #inherited_dispatch_arms
-                _ => {}
-            }
+    // A template level's resync methods touch only its own `body:` settings (Issue #362).
+    let embedded_property_changed = quote! {
+        let this = self;
+        #embedded_forward
+        match property {
+            #embedded_own_arms
+            #inherited_dispatch_arms
+            _ => {}
         }
     };
     let embedded_view_sync_impl = quote! {
@@ -10047,8 +10230,17 @@ fn generate_view(
                             #default_template,
                         );
                     self.__set_control_template_provider(__template_provider);
+                    // Issue #362: the base levels' `body:` settings first, then this one's,
+                    // kept in step with the fields they read.
+                    #most_derived_wire_forward
+                    #template_control_wiring
+                    #component_self_subscription
+                    #inherited_base_subscription
+                    #most_derived_mount_forward
+                    #subscribe_stmts
                     #template_unmount_hook_attach
                     #own_environment_subscribe_stmts
+                    #template_semantic_brush_subscribe_stmts
                     #on_mount_stmt
                 }
                 return;
@@ -10173,6 +10365,13 @@ fn generate_view(
     // one in the `#[class]` impl; the generated storage initializer becomes the private
     // `__elwindui_generated_construct(__self_weak, <inputs>)` it can call. Its inputs must be the
     // generated constructor inputs, in order (base-first, then this Component's own).
+    // Issue #362: a template component's `body:` setting that reads a field gets its initial
+    // value as soon as the value exists, through its (root-only) resync methods. Constant settings
+    // are already applied by `construct_stmts`; both precede any use-site value, which therefore
+    // wins at construction.
+    let template_control_initial = view
+        .is_template
+        .then(|| quote! { __elwindui_constructed.__elwindui_apply_control_settings(); });
     let generated_construct_body = quote! {
         let __self_weak_erased: std::rc::Weak<dyn std::any::Any> = __self_weak.clone();
         #construct_stmts
@@ -10183,7 +10382,9 @@ fn generate_view(
             std::rc::Rc<std::cell::Cell<bool>>,
             std::rc::Rc<dyn Fn(#component_property_enum)>,
         )>::new()));
-        Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None) }
+        let __elwindui_constructed = Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None) };
+        #template_control_initial
+        __elwindui_constructed
     };
     let (class_construct, generated_construct_helper) = match custom_construct(&target_name) {
         None => (
@@ -10245,9 +10446,10 @@ fn generate_view(
     let constructor_macro = build_constructor_macro(
         &target_name,
         &constructor_shape,
-        generated_props_macro,
+        generated_props_macro.clone(),
         is_shape_composition || is_inherited_view_composition,
         None,
+        generated_props_macro,
     );
 
     let generated = if is_composed {
@@ -10257,8 +10459,21 @@ fn generate_view(
         // receives the ordinary sequence after an unconditional return. This preserves the
         // existing template runtime behavior while avoiding an `unreachable_code` diagnostic.
         let build_view_stmts = if view.is_template {
+            // Issue #362: the Control applies the settings that read a mount-resolved
+            // `#[environment(..)]` field itself, through that field's own property resync (the
+            // same path a later Environment change takes), not a blanket resync that would replay
+            // unrelated settings over their use-site values.
+            let environment_dependent_resyncs = template_dependent_variants
+                .iter()
+                .filter(|property| own_environment_names.contains(property))
+                .map(|property| {
+                    let method = format_ident!("__resync_{}", property);
+                    quote! { self.#method(); }
+                });
             quote! {
                 #own_environment_resolve_stmts
+                #(#environment_dependent_resyncs)*
+                self.__elwindui_apply_control_brushes();
                 #custom_template_branch
             }
         } else {
@@ -11199,6 +11414,12 @@ pub(crate) fn lower_template_body(
     bare_parent_fields: HashSet<String>,
     template_parent_type: ResolvedTypeRef,
 ) -> Result<LoweredTemplateBody, String> {
+    // Issue #362 R1: a ControlTemplate holds only the visual tree. Top-level settings would
+    // otherwise need a target, and the Control's own settings belong to the component's `body: view! { .. }`
+    // (component callers pass `template_visual_body`, whose settings are the Control's).
+    if crate::component_frontend::view_body_has_top_level_settings(body) {
+        return Err(crate::component_frontend::TEMPLATE_TOP_LEVEL_SETTINGS_ERROR.to_string());
+    }
     // Issue #138: rebuildable regions for binding receivers, as in an ordinary view.
     let mut isolated_body = body.clone();
     isolate_binding_receivers(&mut isolated_body.children, "", &[], from, table);
@@ -11333,25 +11554,9 @@ pub(crate) fn lower_template_body(
             roots[0].clone()
         }
         [ChildEntry::Literal(element)] => {
-            // Body-level attributes are the same shorthand accepted by ordinary `view!`; fold
-            // them into the sole root before invoking the shared planner.
-            let mut root = element.clone();
-            root.attributes.extend(body.attributes.iter().cloned());
-            root.attached.extend(body.attached.iter().cloned());
-            root.attribute_shortcuts
-                .extend(body.attribute_shortcuts.iter().cloned());
-            plan_element(&root, &ctx, from, table, &mut plan, true, &lets_map)
+            plan_element(element, &ctx, from, table, &mut plan, true, &lets_map)
         }
         [ChildEntry::If { .. } | ChildEntry::Match { .. }] => {
-            if !body.attributes.is_empty()
-                || !body.attached.is_empty()
-                || !body.attribute_shortcuts.is_empty()
-            {
-                return Err(
-                    "root properties require a static element; dynamic roots cannot receive body attributes"
-                        .into(),
-                );
-            }
             validate_template_dynamic_root_shape(&body.children[0])?;
             plan_dynamic_entry(
                 &body.children[0],
@@ -11365,32 +11570,12 @@ pub(crate) fn lower_template_body(
             )
         }
         [ChildEntry::For { .. }] => {
-            if !body.attributes.is_empty()
-                || !body.attached.is_empty()
-                || !body.attribute_shortcuts.is_empty()
-            {
-                return Err(
-                    "root properties require a static element; a `for` region cannot be the sole ControlTemplate root"
-                        .into(),
-                );
-            }
             return Err("a `for` region cannot be the sole ControlTemplate root".into());
         }
-        [ChildEntry::Ref(name)] => {
-            if !body.attributes.is_empty()
-                || !body.attached.is_empty()
-                || !body.attribute_shortcuts.is_empty()
-            {
-                return Err(
-                    "root properties require a static element; a reference cannot be the sole ControlTemplate root"
-                        .into(),
-                );
-            }
-            lets_map
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("template root reference `{name}` is not defined"))?
-        }
+        [ChildEntry::Ref(name)] => lets_map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("template root reference `{name}` is not defined"))?,
         _ => return Err("`template_view!` requires exactly one effective root".into()),
     };
 
@@ -13877,9 +14062,10 @@ fn emit_for_item_wiring(
         node.stored
             && node.attributes.iter().any(|attribute| {
                 attribute.kind == AssignmentKind::TwoWay
-                    && table
-                        .resolve(from, &node.type_path)
-                        .is_some_and(|info| info.two_way_fields.contains(&attribute.name))
+                    && table.resolve(from, &node.type_path).is_some_and(|info| {
+                        info.two_way_fields.contains(&attribute.name)
+                            || !type_info_declares(info, &attribute.name)
+                    })
             })
     });
     if !has_event_wiring && !has_two_way_wiring {
@@ -13936,6 +14122,28 @@ fn emit_for_item_wiring(
                 let Some(target_info) = info else {
                     continue;
                 };
+                // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
+                // from an ancestor this expansion cannot resolve. Its declaring class's props
+                // macro registers the change callback, or rejects a property that does not
+                // support two-way binding (as on an ordinary element).
+                if !type_info_declares(target_info, name) {
+                    let source = format_ident!("{owner}");
+                    let source_setter = format_ident!("set_{field}");
+                    let name_ident = format_ident!("{name}");
+                    let props_macro = dsl_props_macro_path(&node.type_path, Some(target_info));
+                    out.extend(quote! {
+                        {
+                            #[allow(unused_imports)]
+                            use elwindui::ui::*;
+                            let widget = #widget_binding;
+                            let source = std::rc::Rc::clone(#source);
+                            #props_macro!(@set_on_change #name_ident, widget, Box::new(move |new_value| {
+                                source.#source_setter(new_value);
+                            }));
+                        }
+                    });
+                    continue;
+                }
                 if !target_info.two_way_fields.contains(name) {
                     continue;
                 }
@@ -13957,10 +14165,36 @@ fn emit_for_item_wiring(
             if name.strip_prefix("on_").is_none() {
                 continue;
             }
-            if info.is_none() {
+            // Issue #362: an event the resolved `TypeInfo` does not declare is deferred to the
+            // props macro too. A generated component's `TypeInfo` knows only the ancestors this
+            // expansion can resolve, so an event inherited from an unresolved (builtin/external)
+            // ancestor, e.g. `on_got_focus` on a derived component's composed root over a sibling
+            // generated base, must reach its declaring ancestor through the macro chain.
+            if info.is_none_or(|info| !info.field_types.contains_key(name.as_str())) {
                 let name_ident = format_ident!("{name}");
-                let props_macro = dsl_props_macro_path(&node.type_path, None);
-                let ext_path = dsl_ext_path(&node.type_path, None);
+                let props_macro = dsl_props_macro_path(&node.type_path, info);
+                let ext_path = dsl_ext_path(&node.type_path, info);
+                // `#[shortcut(..)]` on this attribute is declared on the element itself, whichever
+                // protocol registers the handler (see the `is_routed` branch below).
+                let shortcut_registration = node
+                    .attribute_shortcuts
+                    .get(name)
+                    .map(|(chords, scope)| {
+                        let registration = emit_shortcut_registration(
+                            name,
+                            expr,
+                            &[],
+                            chords,
+                            *scope,
+                            &quote! { widget },
+                        );
+                        quote! {
+                            #[allow(unused_imports)]
+                            use elwindui::core::ui::UIElementExt as _;
+                            #registration
+                        }
+                    })
+                    .unwrap_or_default();
                 let call = match expr {
                     ViewExpr::Closure { params, body } => {
                         emit_on_event_closure_body(body, params, ctx, &self_mode)
@@ -13999,6 +14233,7 @@ fn emit_for_item_wiring(
                         #props_macro!(@set widget, #name_ident, move |#(#annotated_params),*| {
                             #guarded
                         });
+                        #shortcut_registration
                     }
                 });
                 continue;
@@ -14028,6 +14263,8 @@ fn emit_for_item_wiring(
                     .map(|(chords, scope)| {
                         emit_shortcut_registration(
                             name,
+                            expr,
+                            &param_types,
                             chords,
                             *scope,
                             &quote! { widget.as_ui_element() },
@@ -14140,6 +14377,9 @@ fn emit_for_item_subscriptions(
             continue;
         };
         let binding = &node.binding;
+        out.extend(emit_inherited_for_item_subscriptions(
+            node, info, &parameter, ctx,
+        ));
         let node_uses_owned_setters = info.is_virtual_builtin || info.has_view;
         for attribute in &node.attributes {
             let name = &attribute.name;
@@ -14206,6 +14446,99 @@ fn emit_for_item_subscriptions(
         }
     }
     out
+}
+
+/// Issue #362: item observers for the properties a resolved generated item element inherits
+/// from an ancestor this expansion cannot resolve (absent from its `TypeInfo`). They are
+/// re-applied through the declaring class's props macro (`@set_with_environment`), like an
+/// element with no `TypeInfo` at all (`emit_external_for_item_subscriptions`), and owned by the
+/// item's `DynamicChild` in the same way.
+fn emit_inherited_for_item_subscriptions(
+    node: &PlannedNode,
+    info: &TypeInfo,
+    parameter: &syn::Ident,
+    ctx: &ViewCtx,
+) -> TokenStream {
+    if node.dynamic.is_some() || !node.stored {
+        return TokenStream::new();
+    }
+    let parameter_name = parameter.to_string();
+    let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
+    let environment = semantic_brush_construction_environment(node, ctx);
+    let binding = &node.binding;
+    let mut direct_sets = Vec::new();
+    let mut nested_sets = Vec::new();
+    let mut nested_paths = Vec::new();
+    for attribute in &node.attributes {
+        let name = attribute.name.as_str();
+        if name.starts_with("on_")
+            || name == "content"
+            || attribute.kind == AssignmentKind::Once
+            || type_info_declares(info, name)
+            || matches!(
+                attribute.value,
+                ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+            )
+        {
+            continue;
+        }
+        let name_ident = format_ident!("{name}");
+        let value = emit_expr(&attribute.value, ctx, &EmitMode::Construction);
+        let set = quote! {
+            #props_macro!(
+                @set_with_environment __elwindui_item_widget, #name_ident, #value,
+                &__elwindui_item_environment
+            );
+        };
+        let paths = for_item_nested_paths(&attribute.value, ctx);
+        if !paths.is_empty() {
+            nested_paths.extend(paths);
+            nested_sets.push(set);
+        } else if view_expr_references_closure_parameter(&attribute.value, &parameter_name) {
+            direct_sets.push(set);
+        }
+    }
+    let prelude = quote! {
+        #[allow(unused_imports)]
+        use elwindui::ui::*;
+        let __elwindui_item_environment = (*#environment).clone();
+    };
+    let nested_observer = (!nested_sets.is_empty()).then(|| {
+        for_item_nested_observer(
+            parameter,
+            binding,
+            prelude.clone(),
+            quote! {
+                let _ = &__elwindui_item_environment;
+                #(#nested_sets)*
+            },
+            &nested_paths,
+        )
+    });
+    let direct_observer = (!direct_sets.is_empty()).then(|| {
+        quote! {
+            {
+                #prelude
+                #[allow(unused_imports)]
+                use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                let source = std::rc::Rc::clone(#parameter);
+                let subscription_source = std::rc::Rc::clone(&source);
+                let weak_item: std::rc::Weak<_> = std::rc::Rc::downgrade(&#binding);
+                let subscription = (&elwindui::core::reactive::ItemObservation(&*source))
+                    .observe_item(move |_| {
+                        if let Some(__elwindui_item_widget) = weak_item.upgrade() {
+                            let #parameter = &subscription_source;
+                            let _ = (#parameter, &__elwindui_item_environment);
+                            #(#direct_sets)*
+                        }
+                    });
+                if let Some(subscription) = subscription {
+                    __dynamic_item_subscriptions.push(subscription);
+                }
+            }
+        }
+    });
+    quote! { #direct_observer #nested_observer }
 }
 
 /// `emit_for_item_subscriptions`' counterpart for an item-template element with no local
@@ -16593,6 +16926,41 @@ fn semantic_brush_construction_environment(node: &PlannedNode, ctx: &ViewCtx) ->
     }
 }
 
+/// Whether `name` on `node` is a semantic-brush property: decided here when `node`'s type
+/// resolves, otherwise by the declaring class's constructor or props macro.
+fn semantic_brush_query_for(
+    node: &PlannedNode,
+    name: &str,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> TokenStream {
+    let info = resolve_context_info(ctx, from, table, &node.type_path);
+    if let Some(info) = info {
+        // Issue #362: a property this expansion cannot resolve (one the generated type inherits
+        // from an unresolved declaring ancestor) is set through that ancestor's props macro
+        // (`emit_resync_with_receiver`), so its brush capability is asked of the same macro.
+        if name != "content"
+            && !name.starts_with("on_")
+            && syn::parse_str::<syn::Ident>(name).is_ok()
+            && !type_info_declares(info, name)
+        {
+            let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
+            let name = format_ident!("{name}");
+            return quote! { #props_macro!(@is_semantic_brush #name) };
+        }
+        let value = is_semantic_brush_property(info, name);
+        quote! { #value }
+    } else if let Some(ctor_macro) = element_ctor_macro_path(&node.type_path, None) {
+        let name = format_ident!("{name}");
+        quote! { #ctor_macro!(@is_semantic_brush_named #name) }
+    } else {
+        let props_macro = dsl_props_macro_path(&node.type_path, None);
+        let name = format_ident!("{name}");
+        quote! { #props_macro!(@is_semantic_brush #name) }
+    }
+}
+
 fn semantic_brush_resync_environment(node: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
     match &node.environment_scope {
         Some(scope) if ctx.is_template_storage() => quote! { &#scope },
@@ -17899,6 +18267,15 @@ fn build_component_setters(
 /// Builds pre-mount initial setter calls for a `has_view`/plain component's defaulted Params and
 /// ordinary Props. Only emits a call when this use site supplies a value; an absent one leaves the
 /// declaration's own default in place.
+/// Issue #362: whether `name` is a property `info` itself knows (its own or a resolved ancestor's,
+/// a Param included). Any other attribute name on a generated component is inherited from an
+/// ancestor this expansion cannot resolve, and goes through the component's props macro chain.
+fn type_info_declares(info: &TypeInfo, name: &str) -> bool {
+    info.field_types.contains_key(name)
+        || info.effective_fields.iter().any(|field| field.name == name)
+        || info.param_fields.iter().any(|(param, _)| param == name)
+}
+
 fn build_component_optional_setters(
     node: &PlannedNode,
     ctx: &ViewCtx,
@@ -17994,6 +18371,35 @@ fn build_component_optional_setters(
             value
         };
         setters.push(quote! { #binding.#setter_ident(#value); });
+    }
+    // Issue #362: a generated component's `TypeInfo` knows only the ancestors this expansion can
+    // resolve, so a property it inherits from an unresolved (builtin/external) ancestor, e.g.
+    // `tab_stop`/`width` declared by `UIElement`, is absent from `effective_fields`. Such an
+    // authored value is applied through the component's own props macro, which forwards it to the
+    // declaring ancestor, exactly like an attribute on an external element; it is never dropped.
+    // `content` is the composed content slot (`composed_named_content_attach`) and `on_*` is
+    // `emit_wiring`'s.
+    let known: HashSet<&str> = info
+        .effective_fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .chain(info.param_fields.iter().map(|(name, _)| name.as_str()))
+        .collect();
+    let unresolved: Vec<ExternalAttributeValue> = external_attribute_values(node, ctx, from, table)
+        .into_iter()
+        .filter(|value| {
+            let name = value.name.to_string();
+            !known.contains(name.as_str()) && name != "content"
+        })
+        .collect();
+    if !unresolved.is_empty() {
+        let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
+        setters.push(emit_external_attribute_sets_from_values(
+            node,
+            ctx,
+            &props_macro,
+            &unresolved,
+        ));
     }
     setters
 }
@@ -18566,12 +18972,34 @@ fn emit_shortcut_chord_expr(resolved: &ResolvedShortcutChord, backend_name: &str
 /// backend enum. A backend with no applicable chord at all (`resolve_shortcut_chord` returning
 /// `None`) is silently skipped — `validate::validate_shortcut_fields` warns about that case ahead of
 /// time so it's never a silent surprise.
+/// Issue #362: a keyboard shortcut raises its event with no payload (`ShortcutRegistry::
+/// try_dispatch`, like WinUI's `KeyboardAccelerator` invoking a Click rather than a Tapped), so
+/// `#[shortcut(..)]` is only meaningful on a routed event whose handler takes none (`on_click`).
+/// An event that carries a payload — a handler closure with a parameter, a declared `fn(T)` type
+/// (`param_types`), or one of `UIElement`'s own common typed events (`on_tapped`, `on_key_down`,
+/// ...) — is rejected at compile time instead of panicking on the first key press.
+fn shortcut_event_has_payload(name: &str, expr: &ViewExpr, param_types: &[syn::Type]) -> bool {
+    matches!(expr, ViewExpr::Closure { params, .. } if !params.is_empty())
+        || !param_types.is_empty()
+        || common_routed_payload_type(name).is_some()
+}
+
 pub(crate) fn emit_shortcut_registration(
     name: &str,
+    expr: &ViewExpr,
+    param_types: &[syn::Type],
     chords: &[(Option<String>, String)],
     scope: ShortcutScope,
     binding: &TokenStream,
 ) -> TokenStream {
+    if shortcut_event_has_payload(name, expr, param_types) {
+        let message = format!(
+            "#[shortcut(..)] on `{name}`: a shortcut raises its event without event arguments, so it \
+             only applies to an event whose handler takes none (such as `on_click`); `{name}` \
+             carries event arguments"
+        );
+        return quote! { compile_error!(#message); };
+    }
     let scope_expr = match scope {
         ShortcutScope::Global => quote! { elwindui::core::input::ShortcutScope::Global },
         ShortcutScope::Local => quote! { elwindui::core::input::ShortcutScope::Local },
@@ -19125,8 +19553,10 @@ fn emit_wiring_with_widget(
     let needs_wiring = node.attributes.iter().any(|attribute| {
         attribute.name.starts_with("on_")
             || (attribute.kind == AssignmentKind::TwoWay
-                && (info.is_some_and(|i| i.two_way_fields.contains(&attribute.name))
-                    || info.is_none()))
+                && info.is_none_or(|i| {
+                    i.two_way_fields.contains(&attribute.name)
+                        || !type_info_declares(i, &attribute.name)
+                }))
     });
     if !needs_wiring {
         return;
@@ -19159,10 +19589,36 @@ fn emit_wiring_with_widget(
             // unconditionally doing it here too (rather than only for whichever shape the property
             // happens to have, which this function no longer knows) costs nothing when it turns out
             // to be a no-op and is never wrong to call after a user action.
-            if info.is_none() {
+            // Issue #362: an event the resolved `TypeInfo` does not declare is deferred to the
+            // props macro too. A generated component's `TypeInfo` knows only the ancestors this
+            // expansion can resolve, so an event inherited from an unresolved (builtin/external)
+            // ancestor, e.g. `on_got_focus` on a derived component's composed root over a sibling
+            // generated base, must reach its declaring ancestor through the macro chain.
+            if info.is_none_or(|info| !info.field_types.contains_key(name.as_str())) {
                 let name_ident = format_ident!("{name}");
-                let props_macro = dsl_props_macro_path(&node.type_path, None);
-                let ext_path = dsl_ext_path(&node.type_path, None);
+                let props_macro = dsl_props_macro_path(&node.type_path, info);
+                let ext_path = dsl_ext_path(&node.type_path, info);
+                // `#[shortcut(..)]` on this attribute is declared on the element itself, whichever
+                // protocol registers the handler (see the `is_routed` branch below).
+                let shortcut_registration = node
+                    .attribute_shortcuts
+                    .get(name)
+                    .map(|(chords, scope)| {
+                        let registration = emit_shortcut_registration(
+                            name,
+                            expr,
+                            &[],
+                            chords,
+                            *scope,
+                            &quote! { widget },
+                        );
+                        quote! {
+                            #[allow(unused_imports)]
+                            use elwindui::core::ui::UIElementExt as _;
+                            #registration
+                        }
+                    })
+                    .unwrap_or_default();
                 let call = match expr {
                     ViewExpr::Closure { params, body } => {
                         emit_on_event_closure_body(body, params, ctx, &self_mode)
@@ -19214,6 +19670,7 @@ fn emit_wiring_with_widget(
                         #props_macro!(@set widget, #name_ident, move |#(#annotated_params),*| {
                             #guarded
                         });
+                        #shortcut_registration
                     }
                 });
                 continue;
@@ -19260,6 +19717,8 @@ fn emit_wiring_with_widget(
                     .map(|(chords, scope)| {
                         emit_shortcut_registration(
                             name,
+                            expr,
+                            &param_types,
                             chords,
                             *scope,
                             &quote! { widget.as_ui_element() },
@@ -19423,6 +19882,25 @@ fn emit_wiring_with_widget(
                     }
                 });
             }
+            // Issue #362: a property inherited from an ancestor this expansion cannot resolve is
+            // absent from the `TypeInfo` (see `emit_resync_with_receiver`); its two-way-ness is
+            // decided by the declaring ancestor through the component's own props macro chain,
+            // exactly like the external case below.
+            Some(info) if !type_info_declares(info, name) => {
+                let name_ident = format_ident!("{name}");
+                let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
+                out.extend(quote! {
+                    {
+                        #[allow(unused, clippy::redundant_clone, unused_imports)]
+                        {
+                            use elwindui::ui::*;
+                            let widget = #widget_binding;
+                            #this_capture
+                            #props_macro!(@set_on_change #name_ident, widget, #on_change);
+                        }
+                    }
+                });
+            }
             Some(_) => {}
             // External (`info.is_none()`) target: no local `TypeInfo` to check `two_way_fields`
             // against, so every bare-path attribute is a candidate — hand the decision to
@@ -19472,9 +19950,12 @@ fn common_routed_payload_type(attr_name: &str) -> Option<TokenStream> {
         | "on_pointer_released"
         | "on_pointer_moved"
         | "on_pointer_entered"
-        | "on_pointer_exited" => quote! { elwindui::core::input::PointerEventArgs },
+        | "on_pointer_exited"
+        | "on_pointer_canceled" => quote! { elwindui::core::input::PointerEventArgs },
         "on_pointer_wheel_changed" => quote! { elwindui::core::input::PointerWheelEventArgs },
-        "on_tapped" | "on_double_tapped" => quote! { elwindui::core::input::TappedEventArgs },
+        "on_tapped" | "on_double_tapped" | "on_right_tapped" => {
+            quote! { elwindui::core::input::TappedEventArgs }
+        }
         _ => return None,
     })
 }
@@ -21231,7 +21712,18 @@ fn emit_resync_with_receiver(
         {
             continue;
         }
-        if info.is_some_and(|i| !i.field_types.contains_key(name)) {
+        // Issue #362: a property a generated component inherits from an ancestor this expansion
+        // cannot resolve (`tab_stop`/`width` from `UIElement`) is absent from its `TypeInfo`. Its
+        // initial value goes through the component's own props macro
+        // (`build_component_optional_setters`), which forwards it to the declaring ancestor; its
+        // later values take the same path below. `content` is the composed content slot.
+        let undeclared = info.is_some_and(|i| !i.field_types.contains_key(name));
+        // A value with no reactive dependency never changes after its initial set, so it is
+        // not re-pushed (a fixed inherited Param has no runtime setter at all).
+        let unresolved_inherited = name != "content"
+            && info.is_some_and(|i| !type_info_declares(i, name))
+            && view_expr_has_reactive_dependency(expr, ctx);
+        if undeclared && !unresolved_inherited {
             continue;
         }
         if name.starts_with("on_") {
@@ -21251,6 +21743,16 @@ fn emit_resync_with_receiver(
                 continue;
             }
             ResyncFilter::Property(_, _) => {}
+        }
+        if unresolved_inherited {
+            let props_macro = dsl_props_macro_path(&node.type_path, info);
+            let name_ident = format_ident!("{name}");
+            let value = emit_expr(expr, ctx, &self_mode);
+            let environment = semantic_brush_resync_environment(node, ctx);
+            out.extend(quote! {
+                #props_macro!(@set_with_environment #receiver, #name_ident, #value, #environment);
+            });
+            continue;
         }
         // `#[onetime]` fields (`Window`'s own `left`/`top`/`width`/`height`,
         // docs/specs/ui_spec.md#window) are one-time initial-placement/size setters,
@@ -23029,6 +23531,19 @@ fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
     graph
 }
 
+/// Issue #362: the owner paths a component default template's Control settings read — the view
+/// root's own attributes only. Template-owned nodes (`lets`, children) are observed per template
+/// instance (`template_owner_observers`), never by the component.
+fn build_settings_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
+    let mut graph = OwnerGraph::default();
+    for attribute in &view.root.attributes {
+        if attribute.kind != AssignmentKind::Once {
+            owner_graph_visit_expr(&attribute.value, ctx, &mut graph);
+        }
+    }
+    graph
+}
+
 fn owner_graph_visit_node(node: &ElementNode, ctx: &ViewCtx, graph: &mut OwnerGraph) {
     for attribute in &node.attributes {
         if attribute.kind == AssignmentKind::Once {
@@ -24213,7 +24728,8 @@ mod tests {
             crate::component_frontend::ComponentConstructorReturn::RcSelf,
             Vec::new(),
         );
-        let generated = build_constructor_macro("Thing", &shape, None, false, None).to_string();
+        let generated =
+            build_constructor_macro("Thing", &shape, None, false, None, None).to_string();
         assert!(!generated.contains("children"), "{generated}");
     }
 
@@ -24349,7 +24865,6 @@ mod tests {
                 r#"
                 struct TemplateDerived {
                     template: template_view!(|button: Self| {
-                        value: button.value
                         TextBlock { text: button.value }
                     }),
                 }

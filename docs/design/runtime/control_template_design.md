@@ -62,12 +62,19 @@ composed level:
 
 - `#[bindable]` and store owner paths are subscribed, rebound and released through
   an owner graph built from the `body:` settings alone.
-- An `#[environment(..)]` field is resolved at mount and subscribed. A setting
-  that reads it therefore takes the mounted (possibly scoped) value, as on an
-  ordinary composed root, and follows later changes until unmount.
+- An `#[environment(..)]` field is resolved at mount and subscribed. The Control
+  then applies the settings that read it through that field's own property
+  resync, with no help from a parent. A setting that reads it therefore takes the
+  mounted (possibly scoped) value, as on an ordinary composed root, and follows
+  later changes until unmount.
 - Semantic-brush settings are left out of the construct-time pass.
   `__elwindui_apply_control_brushes` resolves them against the mount Environment
-  at mount, and again on every theme change.
+  at mount, and again on every theme change. A theme change refreshes only these
+  brush settings. It never replays other settings, so a use-site value keeps
+  winning until its own source changes.
+- Whether a setting is a semantic brush is asked of the declaring class's props
+  macro when the property is inherited from an ancestor the expansion cannot
+  resolve, the same path its setter takes.
 
 A property the expansion cannot resolve, because it is inherited from a
 class-backed or external ancestor, goes through the declaring class's props

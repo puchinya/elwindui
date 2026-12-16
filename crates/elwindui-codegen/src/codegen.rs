@@ -6686,7 +6686,13 @@ fn generate_view(
 
     let template_environment_ident = format_ident!("__control_template_environment");
     if is_template_or_deferred_scope {
-        for node in &mut plan {
+        // Issue #362: a component default template's composed root is the Control itself, mounted
+        // with this component's own Environment, not a node of a template body.
+        let root_position = plan.len().saturating_sub(1);
+        for (position, node) in plan.iter_mut().enumerate() {
+            if view.is_template && position == root_position {
+                continue;
+            }
             if node.environment_scope.is_none()
                 && table
                     .resolve(from, &node.type_path)
@@ -7895,8 +7901,6 @@ fn generate_view(
                 let listener: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
                     if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
                         #reapply
-                        this.resync();
-                        #target_ext::__refresh_dynamic_regions(&*this);
                     }
                 });
                 let subscriptions = elwindui::core::theme::subscribe_semantic_brushes(
@@ -7912,8 +7916,16 @@ fn generate_view(
         }
         }
     };
-    let semantic_brush_subscribe_stmts =
-        semantic_brush_subscribe_for(&semantic_brush_queries, TokenStream::new());
+    let semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
+        &semantic_brush_queries,
+        quote! {
+            this.resync();
+            #target_ext::__refresh_dynamic_regions(&*this);
+        },
+    );
+    // Issue #362: a template component refreshes only its brush-dependent `body:` settings on a
+    // theme change; replaying its other settings would override a use-site value whose source
+    // did not change.
     let template_semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
         &template_semantic_brush_queries,
         quote! { this.__elwindui_apply_control_brushes(); },
@@ -10447,8 +10459,20 @@ fn generate_view(
         // receives the ordinary sequence after an unconditional return. This preserves the
         // existing template runtime behavior while avoiding an `unreachable_code` diagnostic.
         let build_view_stmts = if view.is_template {
+            // Issue #362: the Control applies the settings that read a mount-resolved
+            // `#[environment(..)]` field itself, through that field's own property resync (the
+            // same path a later Environment change takes), not a blanket resync that would replay
+            // unrelated settings over their use-site values.
+            let environment_dependent_resyncs = template_dependent_variants
+                .iter()
+                .filter(|property| own_environment_names.contains(property))
+                .map(|property| {
+                    let method = format_ident!("__resync_{}", property);
+                    quote! { self.#method(); }
+                });
             quote! {
                 #own_environment_resolve_stmts
+                #(#environment_dependent_resyncs)*
                 self.__elwindui_apply_control_brushes();
                 #custom_template_branch
             }
@@ -16911,7 +16935,20 @@ fn semantic_brush_query_for(
     from: &Module,
     table: &SymbolTable,
 ) -> TokenStream {
-    if let Some(info) = resolve_context_info(ctx, from, table, &node.type_path) {
+    let info = resolve_context_info(ctx, from, table, &node.type_path);
+    if let Some(info) = info {
+        // Issue #362: a property this expansion cannot resolve (one the generated type inherits
+        // from an unresolved declaring ancestor) is set through that ancestor's props macro
+        // (`emit_resync_with_receiver`), so its brush capability is asked of the same macro.
+        if name != "content"
+            && !name.starts_with("on_")
+            && syn::parse_str::<syn::Ident>(name).is_ok()
+            && !type_info_declares(info, name)
+        {
+            let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
+            let name = format_ident!("{name}");
+            return quote! { #props_macro!(@is_semantic_brush #name) };
+        }
         let value = is_semantic_brush_property(info, name);
         quote! { #value }
     } else if let Some(ctor_macro) = element_ctor_macro_path(&node.type_path, None) {

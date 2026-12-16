@@ -1086,3 +1086,147 @@ fn an_inherited_semantic_brush_setting_resolves_at_mount_and_follows_theme_chang
         "resolved against the effective scoped Environment"
     );
 }
+
+// Issue #362 (F1-R, re-review 3): the Control itself applies its mount-resolved Environment
+// value, with no wrapping parent resync to rely on.
+#[test]
+fn an_environment_control_setting_is_applied_by_a_direct_mount() {
+    let scoped = elwindui::core::environment::application_environment().derive();
+    scoped.set::<SlotEnvFocusable>(false);
+
+    let base = SlotEnvBase::__new_unmounted();
+    assert!(base.is_tab_stop(), "the key's default before mount");
+    base.mount(scoped.clone());
+    assert!(!base.can_focus(), "the field takes the mounted value");
+    assert!(!base.is_tab_stop(), "and the Control applies it at mount");
+
+    let derived = SlotEnvDerived::__new_unmounted();
+    assert!(derived.is_tab_stop());
+    SlotEnvDerivedExt::mount(&*derived, scoped.clone());
+    assert!(
+        !derived.is_tab_stop(),
+        "a base-level setting of a derived Control is applied at mount too"
+    );
+    assert_eq!(derived.width(), Some(7.0));
+
+    scoped.set::<SlotEnvFocusable>(true);
+    assert!(base.is_tab_stop() && derived.is_tab_stop());
+
+    base.unmount();
+    derived.unmount();
+    scoped.set::<SlotEnvFocusable>(false);
+    assert!(
+        base.is_tab_stop() && derived.is_tab_stop(),
+        "an unmounted Control no longer follows the Environment"
+    );
+}
+
+// Issue #362 (F1-R, re-review 3): a theme change refreshes only brush-dependent settings; a
+// field-bound setting keeps its use-site override until its own field changes.
+#[elwindui::component(inherits crate::RawAccentControl)]
+struct ThemedFocusLeaf {
+    #[prop(default = true)]
+    focusable: bool,
+
+    body: view! {
+        accent: elwindui::core::theme::BrushStyle::Primary
+        tab_stop: focusable
+    },
+
+    template: template_view!(|templated_parent: Self| { TextBlock { text: "themed" } }),
+}
+
+#[elwindui::component]
+impl ThemedFocusLeaf {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct ThemedFocusUseSite {
+    body: view! {
+        #[id("leaf")]
+        let leaf = ThemedFocusLeaf { tab_stop: false };
+
+        leaf
+    },
+}
+
+#[elwindui::component]
+impl ThemedFocusUseSite {}
+
+#[test]
+fn a_theme_change_refreshes_brushes_without_replaying_use_site_overridden_settings() {
+    use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment};
+    let environment = elwindui::core::environment::application_environment();
+    environment.set::<PrimaryBrushEnvironment>(BrushStyle::Value(solid(1, 1, 1)));
+
+    let page = ThemedFocusUseSite::new();
+    let leaf = page.leaf();
+    assert!(
+        !leaf.is_tab_stop(),
+        "the use-site value wins at construction"
+    );
+    assert_eq!(leaf.base.current_accent(), Some(solid(1, 1, 1)));
+
+    environment.set::<PrimaryBrushEnvironment>(BrushStyle::Value(solid(2, 2, 2)));
+    assert_eq!(
+        leaf.base.current_accent(),
+        Some(solid(2, 2, 2)),
+        "the theme change reaches the brush"
+    );
+    assert!(
+        !leaf.is_tab_stop(),
+        "but does not replay the field-bound setting the use site overrode"
+    );
+
+    leaf.set_focusable(false);
+    leaf.set_focusable(true);
+    assert!(
+        leaf.is_tab_stop(),
+        "only a change of its own field re-applies it"
+    );
+}
+
+// Issue #362 (F1-R, re-review 3): a reactive brush inherited through a resolved generated base
+// whose declaring ancestor is class-backed is still recognised as a brush: never resolved before
+// mount, resolved against the mounted scope, and following its field and the theme.
+#[elwindui::component(inherits crate::GeneratedAccentLeaf)]
+struct ReactiveAccentLeaf {
+    #[prop(default = elwindui::core::theme::BrushStyle::Primary)]
+    tone: elwindui::core::theme::BrushStyle,
+
+    body: view! { accent: tone },
+
+    template: template_view!(|templated_parent: Self| {
+        TextBlock {
+            text: "reactive accent",
+        }
+    }),
+}
+
+#[elwindui::component]
+impl ReactiveAccentLeaf {}
+
+#[test]
+fn a_reactive_inherited_brush_through_a_partially_resolved_chain_resolves_at_mount() {
+    use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment};
+    let scoped = elwindui::core::environment::application_environment().derive();
+    scoped.set::<PrimaryBrushEnvironment>(BrushStyle::Value(solid(3, 3, 3)));
+
+    let leaf = ReactiveAccentLeaf::__new_unmounted();
+    assert_eq!(
+        leaf.base.base.current_accent(),
+        None,
+        "nothing before mount"
+    );
+    ReactiveAccentLeafExt::mount(&*leaf, scoped.clone());
+    assert_eq!(
+        leaf.base.base.current_accent(),
+        Some(solid(3, 3, 3)),
+        "resolved against the mounted scope"
+    );
+
+    scoped.set::<PrimaryBrushEnvironment>(BrushStyle::Value(solid(5, 5, 5)));
+    assert_eq!(leaf.base.base.current_accent(), Some(solid(5, 5, 5)));
+
+    leaf.set_tone(BrushStyle::Value(solid(9, 9, 9)));
+    assert_eq!(leaf.base.base.current_accent(), Some(solid(9, 9, 9)));
+}

@@ -36,8 +36,9 @@ ROW_ORDER = [
     "OP-01", "OP-02", "OP-03", "OP-04", "OP-05", "OP-08", "OP-06", "OP-07",
     "FR-01", "FR-02", "FR-02b", "FR-03",
 ]
-# Rows whose failure is already tracked; they still report FAIL, with the Issue next to it.
-KNOWN = {"OP-06": "#360", "OP-07": "#360"}
+# Rows whose failure is already tracked (row -> Issue); they still report FAIL, with the Issue next
+# to it. Empty since #360 (OP-06/OP-07) was fixed.
+KNOWN: dict = {}
 
 
 class Blocked(Exception):

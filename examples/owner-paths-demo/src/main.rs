@@ -267,11 +267,14 @@ struct DrawnTabStop {
     #[prop(default = String::new())]
     enter_target: String,
 
-    template: template_view!(|templated_parent: Self| {
+    body: view! {
         tab_stop: true
         on_got_focus: || mark_focused(&label)
         on_lost_focus: || mark_unfocused(&label)
         on_key_down: |e| { on_drawn_enter(&e, &enter_target) }
+    },
+
+    template: template_view!(|templated_parent: Self| {
         HorizontalLayout {
             margin: 6.0
             TextBlock { text: format!("[{}]", label) }

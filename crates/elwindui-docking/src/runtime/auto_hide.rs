@@ -152,9 +152,11 @@ impl StripEntryLabel {
     }
 
     /// The title's unrotated width from this layout's measurement, at least one entry height.
+    /// Read from the template root (the one-child stack around the title), the direct child,
+    /// so Measure depends only on a child's desired size, as in WinUI.
     fn title_length(&self) -> f32 {
-        self.text()
-            .and_then(|text| text.measured_size())
+        self.__template_root()
+            .and_then(|root| root.measured_size())
             .map_or(0.0, |size| size.width)
             .max(AUTO_HIDE_ENTRY_HEIGHT)
     }
@@ -1055,6 +1057,16 @@ impl AutoHideOverlay {
             } else {
                 Visibility::Collapsed
             });
+    }
+
+    /// Appearance-only refresh (Issue #370): the caller has checked that the chrome follows the
+    /// platform appearance. Repaints the popup brushes and glyphs in place.
+    pub(crate) fn refresh_appearance(&self) {
+        self.backplate.set_fill(Some(popup_base_brush()));
+        self.pane.set_background(Some(dock_fill_brush()));
+        self.header.set_background(Some(dock_fill_brush()));
+        super::support::repaint_hosted_icon(&self.pin_button, ChromeIcon::Pinned);
+        super::support::repaint_hosted_icon(&self.close_button, ChromeIcon::Close);
     }
 
     pub(crate) fn refresh_theme(&self) {

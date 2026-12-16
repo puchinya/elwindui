@@ -87,6 +87,9 @@ pub struct CustomTabViewItem {
     owner_pointer_callback: Option<Rc<dyn Fn(TabItemPointerEvent)>>,
     #[state(default = None)]
     owner_close_callback: Option<Rc<dyn Fn()>>,
+    // Selects this item from an accessibility Activate/Select (set by the owning CustomTabView).
+    #[state(default = None)]
+    owner_activate_callback: Option<Rc<dyn Fn()>>,
     #[state(default = false)]
     header_handlers_bound: bool,
     #[state(default = false)]
@@ -127,6 +130,14 @@ pub struct CustomTabViewItem {
     header_weight: core::graphics::FontWeight,
     #[computed(expr = if icon.is_some() { Visibility::Visible } else { Visibility::Collapsed })]
     icon_visibility: Visibility,
+    // WinUI TabView `Compact` visual state of an unselected header: the title collapses and the
+    // icon keeps no trailing gap.
+    #[state(default = false)]
+    compact_title_collapsed: bool,
+    #[computed(expr = if compact_title_collapsed { Visibility::Collapsed } else { Visibility::Visible })]
+    title_visibility: Visibility,
+    #[computed(expr = if icon.is_some() && !compact_title_collapsed { Visibility::Visible } else { Visibility::Collapsed })]
+    icon_gap_visibility: Visibility,
     #[computed(expr = closable && close_button_presentation != CloseButtonPresentation::Never)]
     close_slot_visible: bool,
     #[computed(expr = closable && match close_button_presentation {
@@ -189,6 +200,7 @@ pub struct CustomTabViewItem {
         on_update(header, icon, closable, is_selected, tab_strip_position, close_button_presentation, palette_foreground) {
             this.sync_palette();
             this.sync_close_button();
+            this.request_accessibility_update();
         }
         let close_button = CustomTabCloseButton {
             Grid::column: 8
@@ -273,11 +285,12 @@ pub struct CustomTabViewItem {
                     width: icon_gap
                     height: header_height
                     fill: transparent_brush
-                    visibility: icon_visibility
+                    visibility: icon_gap_visibility
                     hit_test_visible: false
                 }
                 TextBlock {
                     Grid::column: 5
+                    visibility: title_visibility
                     text: header
                     font_size: 12.0
                     font_weight: header_weight
@@ -367,27 +380,57 @@ impl CustomTabViewItem {
     fn hit_test_content(&self) -> bool {
         true
     }
+
+    /// A tab (Issue #359): named by its header, selected while it is the shown page, and
+    /// selectable through Activate/Select.
+    #[overrides]
+    fn accessibility_intrinsic_semantics(
+        &self,
+    ) -> Option<super::core::accessibility::AccessibilitySemantics> {
+        use super::core::accessibility::{
+            AccessibilityActionKind, AccessibilityRole, AccessibilitySemantics,
+        };
+        let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Tab);
+        semantics.label = Some(self.header());
+        semantics.state.selected = Some(self.is_selected());
+        semantics.actions = vec![
+            AccessibilityActionKind::Activate,
+            AccessibilityActionKind::Select,
+        ];
+        Some(semantics)
+    }
+
+    #[overrides]
+    fn perform_accessibility_action(
+        &self,
+        action: super::core::accessibility::AccessibilityAction,
+    ) -> bool {
+        use super::core::accessibility::AccessibilityAction;
+        match action {
+            AccessibilityAction::Activate | AccessibilityAction::Select => {
+                match self.owner_activate_callback() {
+                    Some(callback) => {
+                        callback();
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
 }
 
 impl CustomTabViewItem {
-    /// Natural header width read from the retained measurement of this item's last Measure,
-    /// clamped to `maximum`. Never measures: returns `None` while the header row has not been
-    /// measured since its last invalidation.
+    /// Natural header width read from this item's own retained DesiredSize, clamped to `maximum`.
+    /// Never measures: returns `None` while the item has not been measured since its last
+    /// invalidation. The item's template Grid reports its header columns' content widths as its
+    /// desired width (WinUI Grid semantics), so the strip reads only this direct child.
     pub(crate) fn measured_intrinsic_header_width(&self, maximum: f32) -> Option<f32> {
         if let Some(width) = self.width() {
             return Some(width.clamp(0.0, maximum));
         }
-        let header = self
-            .__template_root()
-            .and_then(|root| root.visual_children().get(1).cloned())?;
-        let header = header.as_ui_element();
-        header.measured_size()?;
-        let mut width = 0.0;
-        for child in header.visual_children() {
-            if child.participates_in_layout() {
-                width += child.measured_size()?.width;
-            }
-        }
+        let width = self.measured_size()?.width;
         // The overhang is arranged outside the logical width (`header_overhang`).
         Some((width - 2.0 * self.header_overhang()).clamp(0.0, maximum))
     }
@@ -439,6 +482,10 @@ impl CustomTabViewItem {
         self.set_owner_pointer_callback(callback.map(Rc::from));
     }
 
+    pub(crate) fn set_owner_activate_handler(&self, callback: Option<Box<dyn Fn()>>) {
+        self.set_owner_activate_callback(callback.map(Rc::from));
+    }
+
     pub(crate) fn set_owner_close_handler(&self, callback: Option<Box<dyn Fn()>>) {
         self.set_owner_close_callback(callback.map(Rc::from));
         self.sync_close_button();
@@ -478,8 +525,33 @@ impl CustomTabViewItem {
         self.sync_close_button();
     }
 
+    /// Applies WinUI TabView's `Compact` visual state (title hidden) or the standard one.
+    pub(crate) fn set_title_collapsed(&self, collapsed: bool) {
+        if self.compact_title_collapsed() != collapsed {
+            self.set_compact_title_collapsed(collapsed);
+        }
+    }
+
     pub(crate) fn pointer_over(&self) -> bool {
         self.is_pointer_over()
+    }
+
+    /// Appearance-only refresh (Issue #370): re-selects the palette when the tab's foreground is
+    /// the platform default (the computed chrome brushes follow `palette_dark`), and recolors its
+    /// close and pin glyphs in place. No palette replay, no measure invalidation, no child
+    /// replacement. Returns whether anything in this tab follows the platform appearance.
+    pub(crate) fn refresh_appearance(&self) -> bool {
+        let mut follows = false;
+        if super::support::follows_platform_appearance(self.palette_foreground()) {
+            self.sync_palette();
+            follows = true;
+        }
+        for node in core::visual_tree::find_all::<CustomTabCloseButton>(self) {
+            if let Some(button) = node.as_any().downcast_ref::<CustomTabCloseButton>() {
+                follows |= button.refresh_appearance();
+            }
+        }
+        follows
     }
 
     pub(crate) fn refresh_theme(&self) {
@@ -705,6 +777,51 @@ impl CustomTabViewItem {
             }
             button.set_on_close(self.owner_close_callback());
             button.sync_glyph_paint();
+            self.expose_close_button(button, slot_visible);
+        }
+    }
+
+    /// Accessibility of the close button (Issue #359): a Button named "Close <header>", so each
+    /// tab's close button is identifiable by name, that advertises Activate, logically owned by this tab so template traversal exposes it as
+    /// the tab's child. It is hidden while the item shows no close slot.
+    fn expose_close_button(&self, button: &CustomTabCloseButton, shown: bool) {
+        use super::core::accessibility::{
+            AccessibilityAction, AccessibilityActionKind, AccessibilityRole, AccessibilitySemantics,
+        };
+        if button.accessibility_hidden() == shown {
+            button.set_accessibility_hidden(!shown);
+        }
+        // Re-evaluated on every sync, which `on_update(header, ..)` runs, so a header change
+        // renames the button; an unchanged name is not written again.
+        let label = format!("Close {}", self.header());
+        let current = button.intrinsic_accessibility_semantics();
+        if current.as_ref().and_then(|s| s.label.as_deref()) != Some(label.as_str()) {
+            let mut semantics = AccessibilitySemantics::new(AccessibilityRole::Button);
+            semantics.label = Some(label);
+            semantics.actions = vec![AccessibilityActionKind::Activate];
+            button.set_intrinsic_accessibility_semantics(semantics);
+        }
+        let owner: std::rc::Weak<dyn UIElementExt> = self.weak_self();
+        let base = button.as_ui_element();
+        let same_owner = base
+            .parent
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| std::rc::Weak::<dyn UIElementExt>::ptr_eq(current, &owner));
+        if !same_owner {
+            *base.parent.borrow_mut() = Some(owner);
+            let weak_button = super::weak_self_from_visual_owner::<CustomTabCloseButton>(button);
+            button.set_on_accessibility_action(Box::new(move |action| {
+                if action == AccessibilityAction::Activate {
+                    let button: Option<Rc<CustomTabCloseButton>> = weak_button.upgrade();
+                    if let Some(callback) =
+                        button.and_then(|button| button.current_close_callback())
+                    {
+                        callback();
+                    }
+                }
+            }));
+            button.request_accessibility_update();
         }
     }
 

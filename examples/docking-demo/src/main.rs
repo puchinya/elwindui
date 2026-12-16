@@ -5,12 +5,14 @@
 use elwindui::core::environment::application_environment;
 use elwindui::core::graphics::{Brush, Color};
 use elwindui::core::theme::{BrushStyle, Theme};
-use elwindui::core::ui::WindowExt;
+use elwindui::core::ui::{UIElementExt, ViewBuildContext, ViewFactory, WindowExt};
 
 // `primary` is left unset so Docking accent chrome follows the platform accent
 // (`docs/specs/docking_spec.md`), as in the WinUI.Dock reference.
 #[elwindui::theme]
 struct VisualStudioTheme {
+    #[theme(value = elwindui::core::theme::Appearance::Light)]
+    appearance: elwindui::core::theme::Appearance,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(243, 243, 243))))]
     secondary: BrushStyle,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(250, 250, 250))))]
@@ -35,6 +37,8 @@ struct VisualStudioTheme {
 
 #[elwindui::theme]
 struct DarkDockingTheme {
+    #[theme(value = elwindui::core::theme::Appearance::Dark)]
+    appearance: elwindui::core::theme::Appearance,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(31, 31, 31))))]
     secondary: BrushStyle,
     #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(24, 24, 24))))]
@@ -150,6 +154,8 @@ struct DockingDemoSurface {
     theme_foreground: BrushStyle,
     #[environment(placeholder)]
     theme_placeholder: BrushStyle,
+    #[computed(expr = Some(ViewFactory::new(build_appearance_popup)))]
+    appearance_popup: Option<ViewFactory>,
     #[computed(expr = elwindui_docking::DockItemId::from("document-a"))]
     document_a: elwindui_docking::DockItemId,
     #[computed(expr = elwindui_docking::DockItemId::from("document-b"))]
@@ -376,12 +382,34 @@ struct DockingDemoSurface {
             Button {
                 text: "Light theme"
                 foreground: theme_foreground
-                on_click: || { VisualStudioTheme.apply(&application_environment()); }
+                on_click: || { apply_fixed_theme(&VisualStudioTheme); }
             }
             Button {
                 text: "Dark theme"
                 foreground: theme_foreground
-                on_click: || { DarkDockingTheme.apply(&application_environment()); }
+                on_click: || { apply_fixed_theme(&DarkDockingTheme); }
+            }
+            // Native appearance checks (#370): follow the OS light/dark mode with the matching
+            // Theme, a native context menu and a windowed custom popup that hosts a native Button
+            // with the default appearance.
+            Button {
+                text: "System appearance"
+                foreground: theme_foreground
+                on_click: || { follow_os_theme(); }
+            }
+            TextBlock {
+                text: "Menu target"
+                foreground: theme_foreground
+                vertical_alignment: elwindui::core::layout::VerticalAlignment::Center
+                context_menu: Menu {
+                    MenuItem { text: "Native menu item" }
+                }
+            }
+            TextBlock {
+                text: "Popup target"
+                foreground: theme_foreground
+                vertical_alignment: elwindui::core::layout::VerticalAlignment::Center
+                context_popup: appearance_popup
             }
             TextBlock {
                 text: vm.active_status
@@ -434,6 +462,36 @@ struct DockingDemoWindow {
 
 #[elwindui::component]
 impl DockingDemoWindow {}
+
+/// Content of the toolbar's custom popup: a native Button left at its default appearance, so the
+/// popup's native light/dark appearance is visible.
+thread_local! {
+    /// The `follow_system_theme` handle while **System appearance** is active.
+    static OS_THEME_FOLLOWER: std::cell::RefCell<Option<elwindui::core::reactive::Subscription>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Follows the OS light/dark mode: the framework applies `VisualStudioTheme` or
+/// `DarkDockingTheme` now and on every OS mode change, keeping the native appearance `System`.
+fn follow_os_theme() {
+    let follower = elwindui::core::theme::follow_system_theme(VisualStudioTheme, DarkDockingTheme);
+    let previous = OS_THEME_FOLLOWER.replace(Some(follower));
+    drop(previous);
+}
+
+/// Stops following the OS and applies a fixed Theme (with its forced appearance).
+fn apply_fixed_theme(theme: &dyn Theme) {
+    let follower = OS_THEME_FOLLOWER.take();
+    drop(follower);
+    theme.apply(&application_environment());
+}
+
+fn build_appearance_popup(_context: ViewBuildContext) -> Option<std::rc::Rc<dyn UIElementExt>> {
+    use elwindui::core::ui::ButtonExt as _;
+    let button = elwindui::ui::Button::new();
+    button.set_text("Popup button");
+    Some(button as std::rc::Rc<dyn UIElementExt>)
+}
 
 #[elwindui::main]
 fn main() {

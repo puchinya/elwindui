@@ -39,6 +39,8 @@ impl UIElementVisualCollection {
     pub fn add(&self, child: Rc<dyn UIElementExt>) {
         if let Some(owner) = self.owner_rc() {
             *child.as_ui_element().visual_parent.borrow_mut() = Some(Rc::downgrade(&owner));
+            // A new Visual parent can change every inherited layout input of the subtree.
+            crate::ui::layout_cache::mark_subtree_stale(child.as_ui_element());
             owner.invalidate_measure();
         }
         self.storage.borrow_mut().push(child.clone());
@@ -51,6 +53,8 @@ impl UIElementVisualCollection {
     pub fn insert(&self, index: usize, child: Rc<dyn UIElementExt>) {
         if let Some(owner) = self.owner_rc() {
             *child.as_ui_element().visual_parent.borrow_mut() = Some(Rc::downgrade(&owner));
+            // A new Visual parent can change every inherited layout input of the subtree.
+            crate::ui::layout_cache::mark_subtree_stale(child.as_ui_element());
             owner.invalidate_measure();
         }
         let anchor = {
@@ -874,7 +878,7 @@ fn same_child<T: ?Sized>(left: &Rc<T>, right: &Rc<T>) -> bool {
 
 fn teardown_dynamic_child<T: ?Sized + 'static>(child: &Rc<T>) {
     if let Some(elem) = (child as &dyn Any).downcast_ref::<Rc<dyn UIElementExt>>() {
-        unmount_subtree(elem);
+        crate::ui::unmount_region_subtree(elem);
     }
 }
 

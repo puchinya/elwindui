@@ -653,6 +653,19 @@ fn check_binding_assignments(
         {
             match target_info {
                 Some(info) if info.two_way_fields.contains(&attribute.name) => {}
+                // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
+                // from an ancestor this expansion cannot resolve; the declaring ancestor's props
+                // macro decides (and reports) its two-way support.
+                Some(info)
+                    if !info.field_types.contains_key(&attribute.name)
+                        && !info
+                            .effective_fields
+                            .iter()
+                            .any(|f| f.name == attribute.name)
+                        && !info
+                            .param_fields
+                            .iter()
+                            .any(|(param, _)| param == &attribute.name) => {}
                 Some(_) => errors.registry_dependent(format!(
                     "{}: {owner_location}: `{}.{}` does not support #[two_way]",
                     component.name, node.type_path, attribute.name
@@ -664,6 +677,19 @@ fn check_binding_assignments(
             let location = format!("{}:{}", attribute.span.line, attribute.span.column);
             match target_info {
                 Some(info) if info.two_way_fields.contains(&attribute.name) => {}
+                // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
+                // from an ancestor this expansion cannot resolve; the declaring ancestor's props
+                // macro decides (and reports) its two-way support.
+                Some(info)
+                    if !info.field_types.contains_key(&attribute.name)
+                        && !info
+                            .effective_fields
+                            .iter()
+                            .any(|f| f.name == attribute.name)
+                        && !info
+                            .param_fields
+                            .iter()
+                            .any(|(param, _)| param == &attribute.name) => {}
                 Some(_) => errors.registry_dependent(format!(
                     "{}: {location}: `{}.{}` does not support #[two_way]",
                     component.name, node.type_path, attribute.name
@@ -1572,12 +1598,34 @@ fn check_arm_bindings(node: &ElementNode, component: &ComponentDef, errors: &mut
 }
 
 /// `docs/specs/dsl_spec.md` §5: a `for` body is a template of literal elements; no `if`/`match`
-/// may appear anywhere inside it (an item has no persistent state for a conditional region).
+/// may appear anywhere inside it (an item has no persistent state for a conditional region) —
+/// including inside an element given as an attribute value (`context_menu: Menu { .. }`), which
+/// is built with the item like any child element.
 fn check_for_body_regions(
     node: &ElementNode,
     component: &ComponentDef,
     errors: &mut ValidationErrors,
 ) {
+    fn visit_element(
+        node: &ElementNode,
+        in_for: bool,
+        component: &ComponentDef,
+        errors: &mut ValidationErrors,
+    ) {
+        for child in &node.children {
+            visit(child, in_for, component, errors);
+        }
+        let values = node
+            .attributes
+            .iter()
+            .map(|attribute| &attribute.value)
+            .chain(node.attached.iter().map(|(_, _, value)| value));
+        for value in values {
+            if let ViewExpr::Element(element) = value {
+                visit_element(element, in_for, component, errors);
+            }
+        }
+    }
     fn visit(
         entry: &ChildEntry,
         in_for: bool,
@@ -1585,11 +1633,7 @@ fn check_for_body_regions(
         errors: &mut ValidationErrors,
     ) {
         match entry {
-            ChildEntry::Literal(node) => {
-                for child in &node.children {
-                    visit(child, in_for, component, errors);
-                }
-            }
+            ChildEntry::Literal(node) => visit_element(node, in_for, component, errors),
             ChildEntry::Ref(_) => {}
             ChildEntry::If {
                 then_branch,
@@ -1626,9 +1670,7 @@ fn check_for_body_regions(
             }
         }
     }
-    for child in &node.children {
-        visit(child, false, component, errors);
-    }
+    visit_element(node, false, component, errors);
 }
 
 fn check_match_exhaustiveness(

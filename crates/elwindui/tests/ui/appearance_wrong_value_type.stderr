@@ -1,0 +1,14 @@
+error[E0308]: mismatched types
+ --> tests/ui/appearance_wrong_value_type.rs:8:21
+  |
+6 | #[elwindui::theme]
+  | ------------------ arguments to this method are incorrect
+7 | struct WrongAppearanceTheme {
+8 |     #[theme(value = true)]
+  |                     ^^^^ expected `Appearance`, found `bool`
+  |
+note: method defined here
+ --> $WORKSPACE/crates/elwindui-core/src/environment.rs
+  |
+  |     pub fn set<K: EnvironmentKey>(&self, value: K::Value) {
+  |            ^^^

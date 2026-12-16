@@ -69,10 +69,58 @@ impl Parse for TemplateViewInvocation {
             header: TemplateHeader {
                 parent_alias: alias.to_string(),
                 target,
+                bridge_only: template_body_is_bridge_only(&body, &alias.to_string()),
             },
             body,
         })
     }
+}
+
+/// Whether every occurrence of `alias` in `body` is a property read (`alias.name`, not followed by a
+/// call) or a bridged write (`alias.set_name(..)`). Anything else — a method call, the alias as a
+/// value, a path segment — needs the concrete parent type. See `TemplateHeader::bridge_only`.
+fn template_body_is_bridge_only(body: &TokenStream, alias: &str) -> bool {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    let tokens: Vec<TokenTree> = body.clone().into_iter().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => {
+                if !template_body_is_bridge_only(&group.stream(), alias) {
+                    return false;
+                }
+            }
+            TokenTree::Ident(ident) if ident == alias => {
+                // `x.alias` / `x::alias` is a member or path segment of something else.
+                let previous_is = |offset: usize, ch: char| {
+                    index >= offset
+                        && matches!(&tokens[index - offset], TokenTree::Punct(punct) if punct.as_char() == ch)
+                };
+                if previous_is(1, '.') || (previous_is(1, ':') && previous_is(2, ':')) {
+                    continue;
+                }
+                let dot = matches!(
+                    tokens.get(index + 1),
+                    Some(TokenTree::Punct(punct))
+                        if punct.as_char() == '.' && punct.spacing() == Spacing::Alone
+                );
+                let Some(TokenTree::Ident(member)) = tokens.get(index + 2).filter(|_| dot) else {
+                    return false;
+                };
+                let is_call = matches!(
+                    tokens.get(index + 3),
+                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
+                ) || matches!(
+                    tokens.get(index + 3),
+                    Some(TokenTree::Punct(punct)) if punct.as_char() == ':'
+                );
+                if is_call && !member.to_string().starts_with("set_") {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Parses the complete lambda-style invocation used by all template frontends.
@@ -284,9 +332,14 @@ impl<'a> Parser<'a> {
             let mut id = None;
             if self.eat_char('#') {
                 self.expect_char('[')?;
+                self.skip_trivia();
                 let attr_name = self.parse_ident()?;
                 if attr_name != "id" {
-                    return Err(self.err(&format!("unknown view-level attribute #[{attr_name}] (only #[id(\"...\")] is supported here)")));
+                    // Not a `let` binding: a body-level attribute annotation such as
+                    // `#[shortcut(..)]` on the first setting, which the element-body parser below
+                    // owns (and diagnoses if unknown).
+                    self.pos = checkpoint;
+                    break;
                 }
                 self.expect_char('(')?;
                 self.skip_trivia();
@@ -692,8 +745,13 @@ impl<'a> Parser<'a> {
             self.expect_char('=')?;
             self.expect_char('>')?;
             self.skip_trivia();
+            // A brace-less arm holds one child: rustfmt rewrites `0 => { Card {} }` into
+            // `0 => Card {},` and `1 => { pinned }` into `1 => pinned,` (Issue #360), so a bare
+            // `let` reference is accepted there like an element.
             let body = if self.peek_char() == Some('{') {
                 self.parse_child_block()?
+            } else if let Some(name) = self.try_parse_let_reference() {
+                vec![ChildEntry::Ref(name)]
             } else {
                 vec![ChildEntry::Literal(self.parse_element_node()?)]
             };
@@ -714,6 +772,11 @@ impl<'a> Parser<'a> {
             }
             if self.peek_keyword("if") || self.peek_keyword("match") || self.peek_keyword("for") {
                 entries.push(self.parse_control_child()?);
+            } else if let Some(name) = self.try_parse_let_reference() {
+                // A bare identifier followed by neither `{` nor `::`: a reference to an earlier
+                // `let` element placed directly in the branch, as among an element's children
+                // (Issue #360, `docs/specs/dsl_spec.md` §3/§5).
+                entries.push(ChildEntry::Ref(name));
             } else {
                 let mut modifiers = Vec::new();
                 while self.peek_char() == Some('#') {
@@ -728,6 +791,28 @@ impl<'a> Parser<'a> {
             self.eat_char(',');
         }
         Ok(entries)
+    }
+
+    /// Consumes a bare `let` reference (`name` not followed by `{`, `::` or `:`), restoring the
+    /// position and returning `None` for anything else.
+    fn try_parse_let_reference(&mut self) -> Option<String> {
+        let start = self.pos;
+        let Ok(name) = self.parse_ident() else {
+            self.pos = start;
+            return None;
+        };
+        self.skip_trivia();
+        let is_reference = !matches!(self.peek_char(), Some('{' | ':'))
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_');
+        if is_reference {
+            Some(name)
+        } else {
+            self.pos = start;
+            None
+        }
     }
 
     fn parse_view_modifier(&mut self) -> Result<ViewModifier, String> {
@@ -1569,6 +1654,32 @@ fn split_top_level(source: &str, separator: char) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Issue #310 addendum D2: only property reads and `set_*` writes through the parent alias are
+    /// bridge shapes; anything else keeps the template bound to its concrete target.
+    #[test]
+    fn template_bridge_only_detection_accepts_only_bridge_shapes() {
+        let header = |body: &str| {
+            parse_template_view_invocation(format!("|parent: Self| {{ {body} }}").parse().unwrap())
+                .expect("template invocation parses")
+                .header
+                .bridge_only
+        };
+        assert!(header("TextBlock { text: parent.title }"));
+        assert!(header("TextBlock { text: title }"));
+        assert!(header(
+            "Button { on_click: move || parent.set_count(parent.count + 1) }"
+        ));
+        assert!(header(
+            "TextBlock { text: format!(\"{}\", parent.title.len()) }"
+        ));
+        assert!(header("TextBlock { text: other.parent }"));
+        assert!(header("TextBlock { text: module::parent::VALUE }"));
+        assert!(!header("Button { on_click: move || parent.refresh() }"));
+        assert!(!header("Probe { owner: parent }"));
+        assert!(!header("Probe { owner: parent.clone() }"));
+        assert!(!header("TextBlock { text: helper(parent) }"));
+    }
     use super::*;
 
     #[test]

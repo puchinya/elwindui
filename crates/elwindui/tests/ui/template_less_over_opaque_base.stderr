@@ -1,0 +1,7 @@
+error: the default template of `elwindui_template_capability_fixture :: OpaqueTemplateBase` uses its template parent beyond template properties (for example a method call or the alias as a value), so it cannot be inherited by a derived control; declare `template: template_view!(|alias: Self| { .. })` on the derived component
+  --> tests/ui/template_less_over_opaque_base.rs:10:1
+   |
+10 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `elwindui_template_capability_fixture::__elwindui_template_capabilities_OpaqueTemplateBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

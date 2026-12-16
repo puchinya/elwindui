@@ -76,7 +76,7 @@ unsafe extern "C" {
     /// Native ABI generation anchor exported by `cpp/app_host.cpp` (Issue #294). Referencing it
     /// makes a stale prebuilt native library from another ABI generation fail at link time. See
     /// that definition for the bump rules.
-    fn elwindui_winui3_native_abi_v2();
+    fn elwindui_winui3_native_abi_v3();
     fn elwindui_winui3_run(startup: extern "C" fn());
 }
 
@@ -159,6 +159,7 @@ pub(crate) fn release_window(id: u64) {
 
     let is_empty = WINDOWS.with(|windows| windows.borrow().is_empty());
     if is_empty {
+        crate::appearance::uninstall();
         bindings::Microsoft::UI::Xaml::Application::Current()
             .expect("Microsoft.UI.Xaml.Application::Current")
             .Exit()
@@ -207,7 +208,7 @@ where
     // `docs/design/runtime/theme_environment_design.md`'s "Application boundary" and
     // `elwindui-backend-appkit`'s `app::run` for the mirrored AppKit shape.
     unsafe {
-        elwindui_winui3_native_abi_v2();
+        elwindui_winui3_native_abi_v3();
         elwindui_winui3_run(startup_trampoline);
     }
 }

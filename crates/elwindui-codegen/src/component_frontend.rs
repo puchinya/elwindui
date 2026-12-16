@@ -72,12 +72,36 @@ pub fn component_and_view_from_item_struct(
         .iter()
         .filter(|f| is_presentation_macro_field(f))
         .collect();
+    // Issue #362: a `body: view! { .. }` next to a `template:` holds only top-level settings,
+    // which (as in any `body:`) apply to the component itself: the Control's own settings, kept
+    // out of the template (see `parse_template_component_settings`).
+    let settings_body_field = match view_fields.as_slice() {
+        [first, second] => {
+            let named_template = |field: &syn::Field| {
+                field
+                    .ident
+                    .as_ref()
+                    .is_some_and(|ident| ident == "template")
+            };
+            match (named_template(first), named_template(second)) {
+                (true, false) => Some(*second),
+                (false, true) => Some(*first),
+                _ => None,
+            }
+            .filter(|field| is_settings_body_field(field))
+        }
+        _ => None,
+    };
     let view_field = match view_fields.as_slice() {
+        _ if settings_body_field.is_some() => view_fields
+            .iter()
+            .copied()
+            .find(|field| !std::ptr::eq(*field, settings_body_field.unwrap())),
         [only] => Some(*only),
         [] => None,
         _ => {
             return Err(format!(
-                "`{name}`: expected at most one authored presentation field (`body: view! {{ .. }}` or `template: template_view!(|alias: Self| {{ .. }})`), found {}",
+                "`{name}`: expected at most one authored presentation field (`body: view! {{ .. }}` or `template: template_view!(|alias: Self| {{ .. }})`), found {}; a `body:` next to a `template:` may contain only the Control's own top-level settings",
                 view_fields.len()
             ));
         }
@@ -121,8 +145,24 @@ pub fn component_and_view_from_item_struct(
             } else {
                 (None, view_macro.mac.tokens.to_string())
             };
-            let (on_mount, on_unmount, on_update, lets, root) = parser::parse_view_body(&view_src)
-                .map_err(|e| format!("`{name}`: invalid authored presentation body: {e}"))?;
+            let (on_mount, on_unmount, on_update, lets, mut root) =
+                parser::parse_view_body(&view_src)
+                    .map_err(|e| format!("`{name}`: invalid authored presentation body: {e}"))?;
+            if is_template {
+                if view_body_has_top_level_settings(&root) {
+                    return Err(format!("`{name}`: {TEMPLATE_TOP_LEVEL_SETTINGS_ERROR}"));
+                }
+                // The composed-root wiring applies `root`'s top-level settings to the Control
+                // itself at construction; for a template component they come only from the
+                // settings-only `body:`, and the template compiler never sees them
+                // (`template_visual_body`).
+                if let Some(body) = settings_body_field {
+                    let settings = parse_template_component_settings(&name, body)?;
+                    root.attributes = settings.attributes;
+                    root.attached = settings.attached;
+                    root.attribute_shortcuts = settings.attribute_shortcuts;
+                }
+            }
             Ok::<_, String>(ViewDef {
                 target: name.clone(),
                 is_template,
@@ -272,6 +312,44 @@ fn component_item_attrs(
         }
     }
     Ok((sealed, is_abstract, text_style, content_field))
+}
+
+/// Issue #362 R1: the compile error for top-level settings written in a `template_view!` body.
+pub(crate) const TEMPLATE_TOP_LEVEL_SETTINGS_ERROR: &str = "a `template_view!` body cannot have top-level settings (`key: value`, `on_*`, attached properties, or `#[shortcut]`) before its root element; a ControlTemplate holds only the visual tree. Write a setting meant for the root element inside that element, or declare a setting meant for the Control itself at the top level of the component's `body: view! { .. }`";
+
+pub(crate) fn view_body_has_top_level_settings(body: &ast::ViewBody) -> bool {
+    !body.attributes.is_empty() || !body.attached.is_empty() || !body.attribute_shortcuts.is_empty()
+}
+
+/// `body: view! { .. }`: the field that, next to a `template:`, holds the Control's own settings.
+fn is_settings_body_field(field: &syn::Field) -> bool {
+    field.ident.as_ref().is_some_and(|ident| ident == "body")
+        && matches!(&field.ty, syn::Type::Macro(tm) if tm.mac.path.is_ident("view"))
+}
+
+/// Parses the `body: view! { .. }` of a component with its own `template:`, which may contain
+/// only the Control's own top-level settings (Issue #362 R2).
+fn parse_template_component_settings(
+    name: &str,
+    field: &syn::Field,
+) -> Result<ast::ViewBody, String> {
+    let syn::Type::Macro(view_macro) = &field.ty else {
+        unreachable!("is_settings_body_field only accepts macro-typed fields");
+    };
+    let (on_mount, on_unmount, on_update, lets, body) =
+        parser::parse_view_body(&view_macro.mac.tokens.to_string())
+            .map_err(|e| format!("`{name}`: invalid authored presentation body: {e}"))?;
+    if on_mount.is_some()
+        || on_unmount.is_some()
+        || on_update.is_some()
+        || !lets.is_empty()
+        || !body.children.is_empty()
+    {
+        return Err(format!(
+            "`{name}`: a `body: view! {{ .. }}` next to a `template:` may contain only the Control's own top-level settings (`key: value`, `<=>` bindings, `on_*` handlers, attached properties, `#[shortcut]`); elements, `let`, `if`/`match`/`for`, and lifecycle blocks belong in `template:`"
+        ));
+    }
+    Ok(body)
 }
 
 fn is_presentation_macro_field(field: &syn::Field) -> bool {
@@ -1022,6 +1100,7 @@ pub fn lookup_same_crate_environment_key(name: &str) -> Option<(String, String)>
 pub fn lookup_environment_key(name: &str) -> Option<(String, String)> {
     lookup_same_crate_environment_key(name)
         .or_else(|| lookup_builtin_semantic_style_key(name))
+        .or_else(|| lookup_builtin_appearance_key(name))
         .or_else(|| lookup_builtin_popup_dismiss_key(name))
 }
 
@@ -1034,7 +1113,22 @@ pub fn lookup_environment_key(name: &str) -> Option<(String, String)> {
 /// is still writable — this only excludes the *framework builtin* fallback, exactly mirroring how a
 /// user key of any other builtin name already shadows that builtin for both resolvers.
 pub fn lookup_writable_environment_key(name: &str) -> Option<(String, String)> {
-    lookup_same_crate_environment_key(name).or_else(|| lookup_builtin_semantic_style_key(name))
+    lookup_same_crate_environment_key(name)
+        .or_else(|| lookup_builtin_semantic_style_key(name))
+        .or_else(|| lookup_builtin_appearance_key(name))
+}
+
+/// `appearance` — the framework built-in key selecting the native light/dark appearance
+/// (`theme_environment_spec.md` §6a, Issue #370). Readable and writable like the Semantic Style
+/// keys, but with its own `Value = Appearance`.
+fn lookup_builtin_appearance_key(name: &str) -> Option<(String, String)> {
+    if name != "appearance" {
+        return None;
+    }
+    Some((
+        "elwindui::core::theme::AppearanceEnvironment".to_string(),
+        "elwindui::core::theme::Appearance".to_string(),
+    ))
 }
 
 /// The framework's fixed Semantic Style keys (`theme_environment_spec.md` §7, Issue #97) — every
@@ -1494,6 +1588,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn appearance_builtin_key_resolves_for_read_and_write() {
+        for resolved in [
+            lookup_environment_key("appearance"),
+            lookup_writable_environment_key("appearance"),
+        ] {
+            let (key_type, value_type) = resolved.expect("appearance must resolve");
+            assert_eq!(key_type, "elwindui::core::theme::AppearanceEnvironment");
+            assert_eq!(value_type, "elwindui::core::theme::Appearance");
+        }
+        // Adding the key must not change how the other built-ins resolve.
+        assert!(lookup_writable_environment_key("popup_dismiss").is_none());
+        assert_eq!(
+            lookup_environment_key("foreground").map(|(_, value)| value),
+            Some("elwindui::core::theme::BrushStyle".to_string())
+        );
+    }
+
     fn generate(base: Option<&str>, src: &str) -> proc_macro2::TokenStream {
         let item_struct: syn::ItemStruct =
             syn::parse_str(src).expect("struct should parse as valid Rust");
@@ -1527,9 +1639,9 @@ mod tests {
         )
         .expect("slot probe should parse");
         let error = component_and_view_from_item_struct(Some("VerticalLayout".to_string()), &both)
-            .expect_err("body and template must not coexist");
+            .expect_err("a body next to a template holds no elements");
         assert!(
-            error.contains("at most one authored presentation field"),
+            error.contains("may contain only the Control's own top-level settings"),
             "{error}"
         );
 
@@ -1560,6 +1672,108 @@ mod tests {
         let error = component_and_view_from_item_struct(None, &ordinary_template_field)
             .expect_err("template is a reserved component pseudo-field");
         assert!(error.contains("reserved"), "{error}");
+    }
+
+    fn frontend_error(base: &str, src: &str) -> String {
+        let item: syn::ItemStruct = syn::parse_str(src).expect("probe should parse");
+        component_and_view_from_item_struct(Some(base.to_string()), &item)
+            .expect_err("probe must be rejected")
+    }
+
+    /// Issue #362 R1: a default template carries only the visual tree.
+    #[test]
+    fn template_top_level_settings_are_rejected_with_both_migration_targets() {
+        for setting in [
+            "tab_stop: true",
+            "on_tapped: |e| { }",
+            "Grid::row: 1",
+            "#[shortcut(\"Ctrl+D\")] on_tapped: |e| { }",
+        ] {
+            let error = frontend_error(
+                "ContentControl",
+                &format!(
+                    r#"
+                    struct TopLevel {{
+                        template: template_view!(|p: Self| {{
+                            {setting}
+                            TextBlock {{ text: "x" }}
+                        }}),
+                    }}
+                    "#
+                ),
+            );
+            assert!(
+                error.contains(TEMPLATE_TOP_LEVEL_SETTINGS_ERROR),
+                "{setting}: {error}"
+            );
+            assert!(
+                error.contains("inside that element") && error.contains("`body: view!"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Issue #362 R2: a `body:` next to a `template:` holds the Control's top-level settings only.
+    #[test]
+    fn a_body_next_to_a_template_accepts_only_top_level_settings() {
+        for body in [
+            "TextBlock { text: \"child\" }",
+            "let label = TextBlock { text: \"x\" }; label",
+            "on_mount { }",
+            "if true { TextBlock { text: \"x\" } }",
+        ] {
+            let error = frontend_error(
+                "ContentControl",
+                &format!(
+                    r#"
+                    struct SettingsBody {{
+                        body: view! {{ {body} }},
+                        template: template_view!(|p: Self| {{ TextBlock {{ text: "x" }} }}),
+                    }}
+                    "#
+                ),
+            );
+            assert!(
+                error.contains("may contain only the Control's own"),
+                "{body}: {error}"
+            );
+        }
+
+        let item: syn::ItemStruct = syn::parse_str(
+            r#"
+            struct SettingsBody {
+                #[prop(default = false)]
+                is_checked: bool,
+                body: view! {
+                    tab_stop: true
+                    #[shortcut("Ctrl+D")]
+                    on_tapped: |e| { is_checked = !is_checked }
+                },
+                template: template_view!(|p: Self| { TextBlock { text: "x" } }),
+            }
+            "#,
+        )
+        .expect("probe should parse");
+        let (component, view) =
+            component_and_view_from_item_struct(Some("ContentControl".to_string()), &item)
+                .expect("a settings-only body with a template is accepted");
+        let view = view.expect("template view");
+        assert!(
+            view.is_template,
+            "the template is the component's presentation"
+        );
+        assert!(
+            component.fields.iter().all(|field| field.name != "body"),
+            "`body:` is a pseudo-field, not a property"
+        );
+        let names: Vec<_> = view
+            .root
+            .attributes
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["tab_stop", "on_tapped"]);
+        assert_eq!(view.root.attribute_shortcuts.len(), 1);
     }
 
     #[test]

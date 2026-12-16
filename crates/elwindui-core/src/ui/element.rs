@@ -251,6 +251,9 @@ pub struct UIElement {
     pub arranged_width: Cell<Option<f32>>,
     pub arranged_height: Cell<Option<f32>>,
     pub arranged_offset: Cell<Option<Point>>,
+    /// Measure / Arrange validity and dirty-path state used to reuse layout results (WinUI's
+    /// per-element layout flags). See `crate::ui::layout_cache`.
+    pub(crate) layout_cache: LayoutCacheState,
     /// `#[routed]`-tagged callback fields (`on_click`, and any future one — see
     /// `docs/specs/dsl_spec.md` §12), keyed by field name. Each value is a
     /// `Box<dyn Fn(&T, &RoutedEventArgs)>` erased to `Box<dyn Any>` (`T` is that field's own
@@ -349,6 +352,12 @@ pub struct UIElement {
     pub mount_hooks: RefCell<Vec<Box<dyn Fn()>>>,
     /// Unmount hooks registered on this element (e.g. Component teardown closures).
     pub unmount_hooks: RefCell<Vec<Box<dyn Fn()>>>,
+    /// The component that owns this element as a view `let` element (Issue #360). Such an element
+    /// lives as long as its owner, not as long as the dynamic region it is currently placed in:
+    /// tearing down that region detaches it instead of unmounting it, unless the owner itself is
+    /// being unmounted in the same teardown.
+    #[doc(hidden)]
+    pub region_owner: RefCell<Option<Weak<dyn UIElementExt>>>,
 }
 
 impl std::fmt::Debug for UIElement {
@@ -528,6 +537,7 @@ impl UIElement {
             arranged_width: Cell::new(None),
             arranged_height: Cell::new(None),
             arranged_offset: Cell::new(None),
+            layout_cache: LayoutCacheState::default(),
             routed_handlers: Rc::new(RefCell::new(HashMap::new())),
             attached: RefCell::new(HashMap::new()),
             parent: RefCell::new(None),
@@ -561,6 +571,7 @@ impl UIElement {
             begin_unmount_hooks: RefCell::new(Vec::new()),
             mount_hooks: RefCell::new(Vec::new()),
             unmount_hooks: RefCell::new(Vec::new()),
+            region_owner: RefCell::new(None),
         }
     }
 
@@ -990,6 +1001,10 @@ impl UIElement {
     }
     fn set_environment_context(&self, env: crate::environment::EnvironmentContext) {
         *self.as_ui_element().environment.borrow_mut() = Some(env);
+        // Environment values are inherited by the whole subtree. Mark cached layout stale without
+        // scheduling a pass: this runs during construction and popup preparation, and the caller
+        // that attaches or measures the subtree already schedules the pass it needs.
+        crate::ui::layout_cache::mark_subtree_stale(self.as_ui_element());
     }
     fn effective_environment(&self) -> crate::environment::EnvironmentContext {
         if let Some(env) = self.as_ui_element().environment.borrow().as_ref() {
@@ -1278,6 +1293,10 @@ impl UIElement {
     /// `measure_override`/`arrange_override` (font/text/size/margin/visibility changes must stay
     /// `Arrange` or `Measure`; only a provably paint-only change is safe to migrate to
     /// `invalidate_render`). See `InvalidationKind::Render`'s own doc comment.
+    ///
+    /// Layout result reuse (#288) follows WinUI: like WPF's `InvalidateVisual`, this invalidates
+    /// arrange only, so a valid Measure result is reused. A change that can affect
+    /// `measure_override`'s result must call `invalidate_measure` instead.
     #[track_caller]
     fn invalidate(&self) {
         self.invalidate_arrange();
@@ -1296,6 +1315,7 @@ impl UIElement {
     /// big it wants to be, is in question (e.g. `UIElement::set_horizontal_alignment`).
     #[track_caller]
     fn invalidate_arrange(&self) {
+        crate::ui::layout_cache::mark_arrange_invalid(self.as_ui_element());
         self.as_ui_element().arranged_width.set(None);
         self.as_ui_element().arranged_height.set(None);
         self.as_ui_element().arranged_offset.set(None);
@@ -1308,6 +1328,7 @@ impl UIElement {
     /// `set_width`).
     #[track_caller]
     fn invalidate_measure(&self) {
+        crate::ui::layout_cache::mark_measure_invalid(self.as_ui_element());
         self.as_ui_element().measured_size.set(None);
         self.as_ui_element().arranged_width.set(None);
         self.as_ui_element().arranged_height.set(None);
@@ -1342,6 +1363,12 @@ impl UIElement {
     /// which also picks `T` via an explicit turbofish matching the `#[attached]` field's declared
     /// type — never inferred from `value` alone, since a mismatched inferred type here would make
     /// `get_attached`'s `downcast_ref` silently miss and fall back to its caller's default.
+    ///
+    /// An attached property is a layout input of the Visual parent that owns it (`Grid` reads
+    /// `Grid::row`/`Grid::column` in both overrides), so the parent's Measure is invalidated too,
+    /// as WinUI `CFrameworkElement::OnPropertyChanged` invalidates the parent Grid's Measure when a
+    /// child's `Grid.Row`/`Grid.Column` changes. The child's own DesiredSize may be unchanged, so
+    /// its dirty path alone would let the parent reuse its old placement.
     fn set_attached<T: 'static>(&self, owner: &'static str, field: &'static str, value: T)
     where
         Self: Sized,
@@ -1351,6 +1378,15 @@ impl UIElement {
             .borrow_mut()
             .insert((owner, field), Box::new(value));
         self.invalidate_measure();
+        let parent = self
+            .as_ui_element()
+            .visual_parent
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(parent) = parent {
+            parent.invalidate_measure();
+        }
     }
     /// Stores a concrete, equality-aware attached-property value only when its effective value
     /// changes. The generic `set_attached` surface intentionally remains type-erased and accepts
@@ -1590,10 +1626,29 @@ impl UIElement {
     /// (margin-inclusive) against `available`, recursing into children as `measure_override` (still
     /// freely overridable, unlike this method) needs them, and caches the result in
     /// `measured_size()`. `void` like WinUI3's own `Measure` — callers read the result back via
-    /// `measured_size()` rather than this method's return value (there isn't one). Always
-    /// recomputes when called, regardless of whether `measured_size()` was already `Some` — see
-    /// `UIElement::measured_size`'s own doc comment for why this isn't a memoizing cache.
+    /// `measured_size()` rather than this method's return value (there isn't one).
+    ///
+    /// Like WinUI3, a call on an element whose Measure is still valid, with a bit-identical
+    /// `available`, returns without running `measure_override` or visiting children. A valid
+    /// element on a measure dirty path re-measures only its dirty children and runs its own
+    /// override only if one of their desired sizes changed. See `crate::ui::layout_cache`.
     fn measure(&self, available: Size) {
+        let base = self.as_ui_element();
+        let cache = &base.layout_cache;
+        match cache.measure_reuse(available, base.measured_size.get()) {
+            crate::ui::layout_cache::MeasureReuse::Clean => return,
+            crate::ui::layout_cache::MeasureReuse::DirtyPath => {
+                if crate::ui::layout_cache::remeasure_dirty_path(base) {
+                    return;
+                }
+            }
+            crate::ui::layout_cache::MeasureReuse::Full => {}
+        }
+        let previous_desired = cache.last_desired();
+        cache.begin_full_measure();
+        // WinUI `GetIsMeasuringSelf`: template application and the override may invalidate this
+        // element while it measures itself; the result produced here is already current.
+        cache.set_measuring_self(true);
         let result = if !self.participates_in_layout() {
             Size {
                 width: 0.0,
@@ -1605,10 +1660,14 @@ impl UIElement {
                 self,
                 shrink_by_margin(available, self.presentation_margin()),
             );
+            crate::ui::layout_cache::count_measure_override();
             let desired = constrain(self, self.measure_override(inner_available));
             grow_by_margin(desired, self.presentation_margin())
         };
+        cache.set_measuring_self(false);
         self.as_ui_element().measured_size.set(Some(result));
+        cache.finish_measure(available, result);
+        crate::ui::layout_cache::notify_parent_of_desired_change(base, previous_desired);
     }
     /// WinUI3's `UIElement.Arrange(Rect finalRect)` — `finalRect` is relative to this element's own
     /// parent (not absolute screen/window coordinates — see `elwindui_core::ui::layout_root`'s
@@ -1628,6 +1687,7 @@ impl UIElement {
             if self.visual_participation() == VisualParticipation::Exiting {
                 return;
             }
+            self.as_ui_element().layout_cache.forget_arrangement();
             self.as_ui_element().arranged_width.set(Some(0.0));
             self.as_ui_element().arranged_height.set(Some(0.0));
             // `arranged_offset` is set too (unlike width/height, which the non-participating
@@ -1640,14 +1700,35 @@ impl UIElement {
                 .set(Some(Point { x: 0.0, y: 0.0 }));
             return;
         }
-        // WinUI3: `Arrange` implicitly re-`Measure`s if `Measure` hasn't run since the last
-        // invalidation — `measured_size()` being `None` here means exactly that.
-        if self.measured_size().is_none() {
-            self.measure(Size {
+        // WinUI3 `ArrangeInternal`: a pending Measure runs first, with the element's previous
+        // constraint (the final size only if it was never measured). A pending Measure also
+        // covers a measure dirty path below this element, which WinUI's layout manager always
+        // resolves before arranging.
+        if let Some(constraint) = crate::ui::layout_cache::pending_measure_constraint(
+            self.as_ui_element(),
+            Size {
                 width: final_rect.width,
                 height: final_rect.height,
-            });
+            },
+        ) {
+            let previous = self.as_ui_element().layout_cache.last_desired();
+            let cache = &self.as_ui_element().layout_cache;
+            cache.set_measuring_during_arrange(true);
+            self.measure(constraint);
+            cache.set_measuring_during_arrange(false);
+            crate::ui::layout_cache::note_measure_during_arrange(self.as_ui_element(), previous);
         }
+        let cache = &self.as_ui_element().layout_cache;
+        match cache.arrange_reusable(final_rect, self.arranged_offset().is_some()) {
+            Some(false) => return,
+            Some(true) => {
+                if crate::ui::layout_cache::rearrange_dirty_path(self.as_ui_element()) {
+                    return;
+                }
+            }
+            None => {}
+        }
+        cache.begin_full_arrange(final_rect);
         let desired_with_margin = self.measured_size().unwrap_or_default();
         let slot = shrink_rect_by_margin(final_rect, self.presentation_margin());
         let desired_without_margin =
@@ -1690,6 +1771,7 @@ impl UIElement {
             x: own_rect.x,
             y: own_rect.y,
         }));
+        crate::ui::layout_cache::count_arrange_override();
         self.arrange_override(own_size);
     }
     /// The parent property-inheritance (font, and any future inherited property) should walk from
@@ -1820,6 +1902,7 @@ fn schedule_scalar_animation(
             if let Some(owner) = owner {
                 let base = owner.as_ui_element();
                 apply(base, value);
+                crate::ui::layout_cache::mark_invalid_for_kind(base, kind);
                 request_relayout(base, kind);
             }
         }),
@@ -2337,6 +2420,9 @@ pub fn begin_exit(node: &Rc<dyn UIElementExt>) -> bool {
     }
     node.clear_focus_in_subtree();
     base.visual_participation.set(VisualParticipation::Exiting);
+    // Participation is a Measure input. Mark the cache only: the retained arranged geometry stays
+    // the transition baseline, which `invalidate_measure` would clear.
+    crate::ui::layout_cache::mark_measure_invalid(base);
     node.request_accessibility_update();
     if let Some(parent) = node.visual_parent() {
         parent.as_ui_element().visual_collection.begin_exit(node);
@@ -2364,16 +2450,100 @@ pub fn finish_exit(node: &Rc<dyn UIElementExt>) -> bool {
         .visual_participation
         .set(VisualParticipation::Active);
     node.request_accessibility_update();
-    unmount_subtree(node);
+    unmount_region_subtree(node);
     true
+}
+
+thread_local! {
+    /// Depth of active dynamic-region teardowns (`unmount_region_subtree`) on this UI thread.
+    static REGION_TEARDOWN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// The elements whose unmount is in progress, outermost first (Issue #360).
+    static UNMOUNT_PATH: RefCell<Vec<*const ()>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Tears down the content a dynamic region (`if`/`match`/`for`) removed. Unlike
+/// [`unmount_subtree`], an element owned by a component as a view `let` element whose owner is
+/// not being unmounted here is detached from the removed content and left mounted, so the owner
+/// can place the same instance again when the region selects it (Issue #360).
+#[doc(hidden)]
+pub fn unmount_region_subtree(node: &Rc<dyn UIElementExt>) {
+    REGION_TEARDOWN_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            REGION_TEARDOWN_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    let _leave = Leave;
+    // The region removed the element itself: the slot has already taken it out of its host.
+    if survives_region_teardown(node) {
+        return;
+    }
+    unmount_subtree(node);
+}
+
+/// Records `owner` as the owner of the view `let` element `element` (Issue #360). A dynamic region
+/// teardown then detaches `element` instead of unmounting it ([`unmount_region_subtree`]), and
+/// `owner`'s own unmount also unmounts `element` when it is detached at that moment — outside the
+/// subtree an ordinary teardown walks.
+#[doc(hidden)]
+pub fn set_view_let_owner(owner: &Rc<dyn UIElementExt>, element: &Rc<dyn UIElementExt>) {
+    *element.as_ui_element().region_owner.borrow_mut() = Some(Rc::downgrade(owner));
+    let element = Rc::downgrade(element);
+    owner.add_unmount_hook(Box::new(move || {
+        if let Some(element) = element.upgrade()
+            && element.visual_parent().is_none()
+        {
+            unmount_subtree(&element);
+        }
+    }));
+}
+
+fn element_ptr(node: &Rc<dyn UIElementExt>) -> *const () {
+    Rc::as_ptr(node) as *const ()
+}
+
+/// Whether `child` is a view `let` element that survives this region teardown: its owner is
+/// alive and is not one of the elements being unmounted.
+fn survives_region_teardown(child: &Rc<dyn UIElementExt>) -> bool {
+    if REGION_TEARDOWN_DEPTH.with(Cell::get) == 0 {
+        return false;
+    }
+    let owner = child.as_ui_element().region_owner.borrow().clone();
+    let Some(owner) = owner.and_then(|owner| owner.upgrade()) else {
+        return false;
+    };
+    let owner = element_ptr(&owner);
+    !UNMOUNT_PATH.with(|path| path.borrow().contains(&owner))
 }
 
 fn unmount_subtree_inner(node: &Rc<dyn UIElementExt>) {
     if !node.begin_unmount() {
         return;
     }
+    UNMOUNT_PATH.with(|path| path.borrow_mut().push(element_ptr(node)));
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            UNMOUNT_PATH.with(|path| {
+                path.borrow_mut().pop();
+            });
+        }
+    }
+    let _pop = Pop;
     let children = node.visual_children();
     for child in &children {
+        if survives_region_teardown(child) {
+            // Detach only: the owner keeps the instance (and its subscriptions) for reuse.
+            node.as_ui_element().visual_collection.remove(child);
+            let logical_parent_is_node = child
+                .parent()
+                .is_some_and(|parent| element_ptr(&parent) == element_ptr(node));
+            if logical_parent_is_node {
+                *child.as_ui_element().parent.borrow_mut() = None;
+            }
+            continue;
+        }
         unmount_subtree_inner(child);
     }
     node.unmount();
@@ -2657,22 +2827,24 @@ mod tests {
             calls: Rc::clone(&calls),
         })));
 
+        // A change invalidates the child and the parent that consumes the attached value: two
+        // requests, which the host coalesces into one pass.
         assert!(
             leaf.as_ui_element()
                 .set_attached_if_changed("Grid", "row", 1i32)
         );
-        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(*calls.borrow(), 2);
         assert!(
             !leaf
                 .as_ui_element()
                 .set_attached_if_changed("Grid", "row", 1i32)
         );
-        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(*calls.borrow(), 2);
         assert!(
             leaf.as_ui_element()
                 .set_attached_if_changed("Grid", "row", 2i32)
         );
-        assert_eq!(*calls.borrow(), 2);
+        assert_eq!(*calls.borrow(), 4);
     }
 
     #[test]

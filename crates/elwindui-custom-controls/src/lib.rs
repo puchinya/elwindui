@@ -28,7 +28,7 @@ mod custom_tab_view_item;
 mod support;
 mod types;
 
-pub use chrome_icon::{ChromeIcon, chrome_icon};
+pub use chrome_icon::{ChromeIcon, chrome_icon, repaint_chrome_icon};
 pub use custom_grid_splitter::{CustomGridSplitter, CustomGridSplitterExt};
 pub(crate) use custom_tab_close_button::{CustomTabCloseButton, CustomTabCloseButtonExt};
 pub(crate) use custom_tab_content_presenter::{
@@ -43,5 +43,5 @@ pub use types::{
     GridSplitterResizeCompletedEventArgs, GridSplitterResizeDeltaEventArgs,
     GridSplitterResizeStartedEventArgs, TabCloseRequested, TabCloseRequestedEventArgs,
     TabDragCompleted, TabDragCompletedEventArgs, TabDragMoved, TabDragMovedEventArgs,
-    TabDragStarted, TabDragStartedEventArgs, TabStripPosition,
+    TabDragStarted, TabDragStartedEventArgs, TabStripPosition, TabWidthMode,
 };

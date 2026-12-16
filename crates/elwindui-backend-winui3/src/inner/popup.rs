@@ -83,6 +83,8 @@ impl InnerPopupSurface {
         // (island-hosted) app; without one it is never displayed. Bind it to the owner's root.
         popup.SetXamlRoot(&owner_canvas.XamlRoot().ok()?).ok()?;
         popup.SetChild(&uie).ok()?;
+        // A Popup outside the visual tree does not inherit its owner's theme (Issue #370).
+        crate::appearance::register_root(&uie);
         popup.SetHorizontalOffset(local.x as f64).ok()?;
         popup.SetVerticalOffset(local.y as f64).ok()?;
         popup.SetShouldConstrainToRootBounds(false).ok()?;

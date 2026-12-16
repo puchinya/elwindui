@@ -121,7 +121,20 @@ include it. Measure and Arrange subtract its gap and slot width from the strip b
 share the rest, then place it after the last header's logical edge. Its logical parent is the
 owning `CustomTabView`, so template accessibility traversal exposes it (a Button named by
 `add_button_label`, Activate forwarding to the same request) while it is a visual child; a
-hidden button is not a visual child and is not exposed. Unchanged add-button state never
+hidden button is not a visual child and is not exposed.
+
+Header items follow the same rule (Issue #359). The strip adds each `CustomTabViewItem` as its own
+visual child, which makes the strip the item's logical parent; `reconcile_items` then re-adopts
+every item under the owning `CustomTabView` (`adopt_items`), so template accessibility traversal
+finds the items and, through their logical edge, the selected page's content. Environment
+resolution and routed events follow the visual parent, so they are unchanged. The item supplies
+its own `Tab` semantics (header, selected state, Activate/Select through an owner callback that
+calls `select_index`), and `sync_close_button` makes the item the close button's logical parent
+with Button semantics named "Close <header>" (re-evaluated on every sync, so a header edit
+renames it) and an Activate that runs the
+current close callback; a hidden close slot is `accessibility_hidden`. Unselected pages stay out
+of the snapshot because Core's template traversal does not descend below their collapsed
+wrappers. Unchanged add-button state never
 invalidates the strip's measure. A click forwards through the
 presenter to `CustomTabView`'s add callback, which only notifies. The `on_add_request` and
 `on_close_request` event fields are exported in the component's class shape (no generated storage),
@@ -133,19 +146,26 @@ passes the result to child `measure`/`arrange`. It does not write persistent ite
 from transient parent constraints can feed back when the retained tree alternates between bounded
 and unbounded measurements.
 
-Measure and allocation are separate. Measure measures each visible header once and retains its
-natural width: compact headers are measured against a fixed ceiling (200 pixels connected,
-240 generic) and read their natural width from the header row's retained child measurements, with no
-second measurement walk; other headers are measured at their equal slot. The retained pass records
-the ordered item identities, the measurement inputs (ceiling or slot, height, compact/connected mode,
-strip position, close-button presentation) and each header subtree's measured sizes and layout
-participation. A later Measure with the same inputs and unchanged subtrees reuses the natural widths,
-so a strip-width-only change does not remeasure compact headers; a header text, visibility or marker
-change invalidates its subtree and the next Measure refreshes it. Arrange never measures: it
-allocates from the retained natural widths (each capped by the current slot, or the equal slot) and,
-if compact widths exceed their finite strip, scales them proportionally to fit the content span.
-This keeps Core's unconditional `UIElement.measure` semantics and the compact/non-compact width
-rules. Each header uses a Grid with a Star title column and
+The strip follows WinUI TabView widths (Issue #288 Revision 3): headers are never reduced to fit.
+Headers are Visual children of a private clipping viewport (`TabStripViewport`) whose Measure and
+Arrange are the strip's header layout. Measure measures each visible header once, with the
+constraint Arrange gives it: compact headers against a fixed ceiling (200 pixels connected, 240
+generic), equal headers at their equal width (connected: an equal share capped at 200; generic:
+`clamp(floor(width / count), 100, 240)`). A header's width is then its DesiredSize, so a header
+change reaches the strip through Core's DesiredSize notification; there is no natural-width memo.
+Arrange never measures: it places the headers left to right at those widths. The connected strip
+reports its full content width and its owning tab view clips the overflow, as WinUI.Dock's
+template (no ScrollViewer). The generic strip decides overflow in Arrange, from the width it is
+actually allocated (WinUI updates its buttons from the items presenter's arranged size), so a
+Measure/Arrange width difference never strands headers without scrolling. While it overflows it
+shows the two scroll buttons and arranges the viewport between them, shifted by a scroll offset
+kept in `[0, content − viewport]`; Measure never toggles the buttons. A button at its end is
+disabled (pointer input and Activate ignored, accessibility `disabled`, drawn dimmed), as WinUI's
+`IsEnabled(false)`. A scroll changes only arrangement (`invalidate_arrange` on the viewport); the
+selected header is brought into view on selection, strip-width and viewport-width changes. A
+width-mode or chrome change invalidates the viewport's Measure as well as the strip's, because the
+viewport's header Measure reads them from the strip.
+Header hit testing and insertion points use the viewport's offset plus the header's own. Each header uses a Grid with a Star title column and
 Auto marker/icon/action columns between fixed edge insets, so Arrange constrains the title to
 the remaining tab width instead of preserving an unbounded horizontal-stack width. Header bounds
 also clip their chrome; labels and action slots cannot paint over neighboring tabs.

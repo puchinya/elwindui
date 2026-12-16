@@ -478,6 +478,8 @@ fn role_code(role: AccessibilityRole) -> u32 {
         AccessibilityRole::Slider => 8,
         AccessibilityRole::ComboBox => 9,
         AccessibilityRole::Group => 10,
+        // `cpp/accessibility_host.cpp` maps 11 to the UIA TabItem control type (Issue #364).
+        AccessibilityRole::Tab => 11,
     }
 }
 
@@ -543,8 +545,10 @@ fn patterns_mask(
     {
         mask |= PATTERN_VALUE;
     }
-    if role == AccessibilityRole::RadioButton
-        && selected.is_some()
+    if matches!(
+        role,
+        AccessibilityRole::RadioButton | AccessibilityRole::Tab
+    ) && selected.is_some()
         && action_is_present(actions_mask, AccessibilityActionKind::Select)
     {
         mask |= PATTERN_SELECTION_ITEM;
@@ -1063,6 +1067,48 @@ mod tests {
         missing_action.semantics.actions.clear();
         assert_eq!(patterns_mask_for(&missing_action), 0);
         assert_eq!(patterns_mask_for(&radio), PATTERN_SELECTION_ITEM);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn role_codes_are_stable_and_tab_has_its_own_tab_item_code() {
+        // These values are the contract with `control_type` in `cpp/accessibility_host.cpp`.
+        let expected = [
+            (AccessibilityRole::Button, 1),
+            (AccessibilityRole::StaticText, 2),
+            (AccessibilityRole::TextInput, 3),
+            (AccessibilityRole::SecureTextInput, 4),
+            (AccessibilityRole::CheckBox, 5),
+            (AccessibilityRole::RadioButton, 6),
+            (AccessibilityRole::Switch, 7),
+            (AccessibilityRole::Slider, 8),
+            (AccessibilityRole::ComboBox, 9),
+            (AccessibilityRole::Group, 10),
+            (AccessibilityRole::Tab, 11),
+        ];
+        for (role, code) in expected {
+            assert_eq!(role_code(role), code, "{role:?}");
+        }
+
+        let mut tab = node(1, vec![]);
+        tab.semantics.role = AccessibilityRole::Tab;
+        tab.semantics.state.selected = Some(false);
+        tab.semantics.actions = vec![
+            AccessibilityActionKind::Activate,
+            AccessibilityActionKind::Select,
+        ];
+        let mut record: AccessibilityNodeRecord = unsafe { std::mem::zeroed() };
+        fill_record(&mut record, &tab);
+        assert_eq!(record.role, 11);
+        // A tab is selected through SelectionItem; Invoke stays Button-only.
+        assert_eq!(record.patterns_mask, PATTERN_SELECTION_ITEM);
+
+        let mut no_select = tab.clone();
+        no_select.semantics.actions = vec![AccessibilityActionKind::Activate];
+        assert_eq!(patterns_mask_for(&no_select), 0);
+        let mut no_state = tab.clone();
+        no_state.semantics.state.selected = None;
+        assert_eq!(patterns_mask_for(&no_state), 0);
     }
 
     #[cfg(windows)]

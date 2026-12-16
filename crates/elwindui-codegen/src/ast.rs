@@ -397,6 +397,12 @@ pub enum TemplateTarget {
 pub struct TemplateHeader {
     pub parent_alias: String,
     pub target: TemplateTarget,
+    /// `true` when the body reaches the parent alias only as `alias.property` reads and
+    /// `alias.set_property(..)` writes — the shapes lowered through `TemplateProperty` /
+    /// `WritableTemplateProperty` bridges. Only such a component default template can be
+    /// instantiated for a derived target (Issue #310 addendum D2). Conservative: a lexical
+    /// shadowing of the alias counts as a non-bridge use.
+    pub bridge_only: bool,
 }
 
 /// `view Name { on_mount { .. } on_unmount { .. } let-bindings... ElementTree }`. See

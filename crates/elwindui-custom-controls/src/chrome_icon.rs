@@ -24,6 +24,11 @@ pub enum ChromeIcon {
     /// `CustomTabView`'s add-tab affordance: a plus, like the standard WinUI 3 TabView add button
     /// (Issue #334).
     Add,
+    /// `CustomTabView`'s scroll-backward affordance: a left chevron, like the standard WinUI 3
+    /// TabView `ScrollDecreaseButton`.
+    ScrollBackward,
+    /// The scroll-forward affordance: a right chevron (`ScrollIncreaseButton`).
+    ScrollForward,
 }
 
 impl ChromeIcon {
@@ -34,6 +39,8 @@ impl ChromeIcon {
             Self::Float => 2,
             Self::Pinned => 1,
             Self::Add => 3,
+            Self::ScrollBackward => 4,
+            Self::ScrollForward => 5,
         }
     }
 }
@@ -88,9 +95,28 @@ fn add_path() -> Path {
     path.build().expect("static add icon geometry is valid")
 }
 
-fn chrome_geometry() -> &'static [Path; 4] {
-    static CACHE: OnceLock<[Path; 4]> = OnceLock::new();
-    CACHE.get_or_init(|| [close_path(), pin_path(), float_path(), add_path()])
+fn chevron_path(forward: bool) -> Path {
+    let mut path = PathBuilder::new();
+    // A 5×10 chevron centered in the 16-pixel box.
+    let (tip, base) = if forward { (10.5, 5.5) } else { (5.5, 10.5) };
+    path.move_to(point(base, 3.0))
+        .line_to(point(tip, 8.0))
+        .line_to(point(base, 13.0));
+    path.build().expect("static chevron icon geometry is valid")
+}
+
+fn chrome_geometry() -> &'static [Path; 6] {
+    static CACHE: OnceLock<[Path; 6]> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        [
+            close_path(),
+            pin_path(),
+            float_path(),
+            add_path(),
+            chevron_path(false),
+            chevron_path(true),
+        ]
+    })
 }
 
 fn badge_path() -> &'static Path {
@@ -129,8 +155,11 @@ fn stroke_node(
     })
 }
 
-/// Creates a crisp, backend-neutral vector glyph with a centered 16x16 drawing box.
-pub fn chrome_icon(kind: ChromeIcon, foreground: Option<Brush>) -> Rc<dyn UIElementExt> {
+/// The 16x16 vector image of `kind` stroked with `foreground` (the text default when `None`).
+fn chrome_icon_source(
+    kind: ChromeIcon,
+    foreground: Option<Brush>,
+) -> super::core::graphics::IconSource {
     let brush = foreground.unwrap_or_else(|| {
         super::core::graphics::text_backend()
             .default_text_style()
@@ -176,11 +205,13 @@ pub fn chrome_icon(kind: ChromeIcon, foreground: Option<Brush>) -> Rc<dyn UIElem
     })
     .finish()
     .expect("static chrome icon scene is valid");
+    super::core::graphics::IconSource::Image(ImageSource::Vector(image))
+}
 
+/// Creates a crisp, backend-neutral vector glyph with a centered 16x16 drawing box.
+pub fn chrome_icon(kind: ChromeIcon, foreground: Option<Brush>) -> Rc<dyn UIElementExt> {
     let icon = IconSourceElement::new();
-    icon.set_icon_source(Some(super::core::graphics::IconSource::Image(
-        ImageSource::Vector(image),
-    )));
+    icon.set_icon_source(Some(chrome_icon_source(kind, foreground)));
     icon.set_width(16.0);
     icon.set_height(16.0);
     icon.set_horizontal_alignment(HorizontalAlignment::Center);
@@ -208,4 +239,20 @@ mod tests {
         assert_eq!(first[ChromeIcon::Float.index()].commands().len(), 10);
         assert_eq!(first[ChromeIcon::Add.index()].commands().len(), 4);
     }
+}
+
+/// Repaints an icon made by [`chrome_icon`] in place with a new foreground: the element keeps its
+/// identity and size, so only rendering is invalidated. Returns `false` when `icon` is not a
+/// chrome icon element.
+#[doc(hidden)]
+pub fn repaint_chrome_icon(
+    icon: &Rc<dyn UIElementExt>,
+    kind: ChromeIcon,
+    foreground: Option<Brush>,
+) -> bool {
+    let Some(element) = icon.as_any().downcast_ref::<IconSourceElement>() else {
+        return false;
+    };
+    element.set_icon_source(Some(chrome_icon_source(kind, foreground)));
+    true
 }

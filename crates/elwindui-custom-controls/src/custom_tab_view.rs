@@ -258,8 +258,8 @@ pub struct CustomTabView {
     selected_index: usize,
     #[prop(default = TabStripPosition::Top)]
     tab_strip_position: TabStripPosition,
-    #[prop(default = false)]
-    compact: bool,
+    #[prop(default = crate::TabWidthMode::Equal)]
+    tab_width_mode: crate::TabWidthMode,
     #[state(default = false)]
     connected_chrome_internal: bool,
     // Docking's active group: like WinUI.Dock's `IsActive` state, every connected strip and
@@ -337,7 +337,7 @@ pub struct CustomTabView {
     #[state(default = None)]
     last_presented_tab_strip_position: Option<TabStripPosition>,
     #[state(default = None)]
-    last_presented_compact_tabs: Option<bool>,
+    last_presented_compact_tabs: Option<crate::TabWidthMode>,
     #[state(default = None)]
     last_presented_close_button_presentation: Option<CloseButtonPresentation>,
     #[computed(expr = template_items.clone())]
@@ -353,7 +353,10 @@ pub struct CustomTabView {
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
-        on_update(children, template_items, selected_index, tab_strip_position, compact, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
+        on_mount {
+            super::support::follow_platform_appearance(this.as_ref(), CustomTabView::refresh_appearance);
+        }
+        on_update(children, template_items, selected_index, tab_strip_position, tab_width_mode, close_button_presentation, show_add_button, add_button_label, palette_foreground) {
             this.sync_palette();
             this.reconcile_children();
         }
@@ -385,7 +388,7 @@ pub struct CustomTabView {
                 items: tab_items
                 selected_index: selected_index
                 tab_strip_position: tab_strip_position
-                compact: compact
+                tab_width_mode: tab_width_mode
                 close_button_presentation: close_button_presentation
                 show_add_button: show_add_button
                 add_button_label: add_button_label
@@ -775,6 +778,34 @@ impl CustomTabView {
         self.forward_item_pointer_event(index, event);
     }
 
+    /// Appearance-only refresh after the effective platform appearance changed (Issue #370).
+    /// Separate from [`Self::refresh_theme`]: only parts whose foreground resolves to the platform
+    /// default react, in place. Selection, content, items and glyph elements keep their identity,
+    /// and measure is never invalidated; text drawn in the default foreground is repainted.
+    pub(crate) fn refresh_appearance(&self) {
+        let mut follows = false;
+        if super::support::follows_platform_appearance(self.palette_foreground()) {
+            self.sync_palette();
+            follows = true;
+        }
+        for item in &self.children_values() {
+            follows |= item.refresh_appearance();
+        }
+        if let Some(button) = self.add_button()
+            && let Some(button) = button
+                .as_any()
+                .downcast_ref::<super::CustomTabCloseButton>()
+        {
+            follows |= button.refresh_appearance();
+        }
+        if !follows {
+            return;
+        }
+        #[cfg(test)]
+        APPEARANCE_REFRESH_COUNT.with(|count| count.set(count.get() + 1));
+        self.invalidate_render();
+    }
+
     /// Reapplies runtime-owned tab chrome that is resolved from the application theme.
     pub fn refresh_theme(&self) {
         // The view's own palette (content background, frame) and the add button follow the same
@@ -860,10 +891,24 @@ impl CustomTabView {
         for old in old_items {
             old.set_owner_pointer_handler(None);
             old.set_owner_close_handler(None);
+            old.set_owner_activate_handler(None);
         }
 
         let weak_view: std::rc::Weak<CustomTabView> = self.weak_self();
         for item in &children {
+            let weak_item: std::rc::Weak<CustomTabViewItem> = Rc::downgrade(item);
+            let weak_view_for_activate = weak_view.clone();
+            // An accessibility Activate on a tab selects it through the same user-selection path
+            // as a header press, so `on_selected_index_change` is notified once (Issue #359).
+            item.set_owner_activate_handler(Some(Box::new(move || {
+                let view: Option<Rc<CustomTabView>> = weak_view_for_activate.upgrade();
+                let item: Option<Rc<CustomTabViewItem>> = weak_item.upgrade();
+                if let (Some(view), Some(item)) = (view, item) {
+                    if let Some(index) = view.index_of(&item) {
+                        let _ = view.select_index(index);
+                    }
+                }
+            })));
             let weak_item: std::rc::Weak<CustomTabViewItem> = Rc::downgrade(item);
             let weak_view_for_pointer = weak_view.clone();
             item.set_owner_pointer_handler(Some(Box::new(move |event| {
@@ -967,7 +1012,7 @@ impl CustomTabView {
     fn sync_presenters_structural(&self, children: &[Rc<CustomTabViewItem>]) {
         let selected = self.selected_index();
         let position = self.tab_strip_position();
-        let compact = self.compact();
+        let compact = self.tab_width_mode();
         let close = self.close_button_presentation();
 
         self.sync_grid_rows();
@@ -977,7 +1022,7 @@ impl CustomTabView {
             presenter.set_items(children.to_vec());
             presenter.set_selected_index(selected);
             presenter.set_tab_strip_position(position);
-            presenter.set_compact(compact);
+            presenter.set_tab_width_mode(compact);
             presenter.set_close_button_presentation(close);
             presenter
                 .as_ui_element()
@@ -1006,7 +1051,7 @@ impl CustomTabView {
     fn sync_presentation(&self, children: &[Rc<CustomTabViewItem>]) {
         let selected = self.selected_index();
         let position = self.tab_strip_position();
-        let compact = self.compact();
+        let compact = self.tab_width_mode();
         let close = self.close_button_presentation();
         let previous = self.last_presented_selected_index();
         let presentation_unchanged = previous == Some(selected)
@@ -1039,7 +1084,7 @@ impl CustomTabView {
             if let Some(presenter) = strip_presenter.as_ref() {
                 presenter.set_selected_index(selected);
                 presenter.set_tab_strip_position(position);
-                presenter.set_compact(compact);
+                presenter.set_tab_width_mode(compact);
                 presenter.set_close_button_presentation(close);
                 presenter
                     .as_ui_element()
@@ -1199,12 +1244,11 @@ impl CustomTabView {
                     owner
                         .as_ref()
                         .is_some_and(|owner: &Rc<CustomTabStripPresenter>| {
+                            // Headers live in the strip's private clipping viewport.
                             parent
                                 .as_any()
-                                .downcast_ref::<CustomTabStripPresenter>()
-                                .is_some_and(|parent: &CustomTabStripPresenter| {
-                                    std::ptr::eq(parent, owner.as_ref())
-                                })
+                                .downcast_ref::<crate::custom_tab_strip_presenter::TabStripViewport>()
+                                .is_some_and(|viewport| viewport.is_owned_by(owner))
                         }),
                     "CustomTabViewItem is already owned by another Visual parent; detach it before attaching"
                 );
@@ -1460,11 +1504,228 @@ fn concrete_element<T: 'static>(element: Rc<dyn UIElementExt>) -> Rc<T> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static APPEARANCE_REFRESH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn appearance_refresh_count_for_test() -> usize {
+    APPEARANCE_REFRESH_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::ui::{ContentControlExt, UIElement, UIElementExt, layout_root};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// The first icon element painted by `button`, for identity checks.
+    fn glyph_element(button: &Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
+        crate::core::visual_tree::find_all::<crate::core::ui::IconSourceElement>(button.as_ref())
+            .into_iter()
+            .next()
+            .expect("a painted glyph")
+    }
+
+    struct AppearanceFixture {
+        dark: Rc<Cell<bool>>,
+        view: Rc<CustomTabView>,
+        first: Rc<CustomTabViewItem>,
+        root: Rc<dyn UIElementExt>,
+    }
+
+    /// Mounts a view after `configure` has set the application environment, with a test
+    /// platform appearance provider (light).
+    fn appearance_fixture(
+        configure: impl FnOnce(&crate::core::environment::EnvironmentContext),
+    ) -> AppearanceFixture {
+        use crate::core::theme::set_platform_appearance_provider;
+        configure(&crate::core::environment::application_environment());
+        let dark = Rc::new(Cell::new(false));
+        let provider_dark = Rc::clone(&dark);
+        set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+        let first = CustomTabViewItem::new_item();
+        let view = CustomTabView::new_view();
+        view.set_children(vec![first.clone(), CustomTabViewItem::new_item()]);
+        view.set_show_add_button(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        layout_root(
+            &root,
+            Size {
+                width: 600.0,
+                height: 200.0,
+            },
+        );
+        AppearanceFixture {
+            dark,
+            view,
+            first,
+            root,
+        }
+    }
+
+    fn reset_appearance_environment() {
+        use crate::core::theme::{
+            ForegroundBrushEnvironment, SecondaryBrushEnvironment, set_platform_appearance_provider,
+        };
+        let environment = crate::core::environment::application_environment();
+        environment.clear::<ForegroundBrushEnvironment>();
+        environment.clear::<SecondaryBrushEnvironment>();
+        set_platform_appearance_provider(None);
+    }
+
+    /// Issue #370 re-review: with the platform-default foreground, a published appearance change
+    /// repaints the view in place exactly once (no explicit refresh), keeping item, close-glyph
+    /// and add-glyph identities, and the view stops following once it unmounts.
+    #[test]
+    fn a_default_foreground_view_follows_an_appearance_change_in_place() {
+        use crate::core::theme::notify_platform_appearance_changed;
+        let fixture = appearance_fixture(|_| {});
+        let size = Size {
+            width: 600.0,
+            height: 200.0,
+        };
+        let close = glyph_element(&fixture.first.close_button());
+        let add = glyph_element(&fixture.view.add_button().expect("shown add button"));
+        let rebuilds = fixture.first.close_button_glyph_rebuild_count_for_test();
+        let refreshes = appearance_refresh_count_for_test();
+        let light = (
+            fixture.view.content_background(),
+            fixture.first.chrome_background(),
+        );
+
+        fixture.dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            appearance_refresh_count_for_test(),
+            refreshes + 1,
+            "one effective refresh"
+        );
+        layout_root(&fixture.root, size);
+        let after = (
+            fixture.view.content_background(),
+            fixture.first.chrome_background(),
+        );
+        assert_ne!(after.0, light.0, "content background follows");
+        assert_ne!(after.1, light.1, "header background follows");
+        assert!(
+            Rc::ptr_eq(&fixture.view.children_values()[0], &fixture.first),
+            "same item"
+        );
+        assert!(
+            Rc::ptr_eq(&glyph_element(&fixture.first.close_button()), &close),
+            "close glyph kept"
+        );
+        assert!(
+            Rc::ptr_eq(
+                &glyph_element(&fixture.view.add_button().expect("add")),
+                &add
+            ),
+            "add glyph kept"
+        );
+        assert_eq!(
+            fixture.first.close_button_glyph_rebuild_count_for_test(),
+            rebuilds,
+            "the glyph is recolored, not rebuilt"
+        );
+
+        crate::core::ui::unmount_subtree(&fixture.root);
+        fixture.dark.set(false);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            fixture.view.content_background(),
+            after.0,
+            "an unmounted view no longer follows"
+        );
+        reset_appearance_environment();
+    }
+
+    /// Issue #370 re-review: a concrete foreground ignores appearance-only notifications: no
+    /// refresh, no palette change, no glyph rebuild, same glyph identity.
+    #[test]
+    fn a_concrete_foreground_view_ignores_an_appearance_change() {
+        use crate::core::graphics::{Brush, Color};
+        use crate::core::theme::{
+            BrushStyle, ForegroundBrushEnvironment, notify_platform_appearance_changed,
+        };
+        let fixture = appearance_fixture(|environment| {
+            environment.set::<ForegroundBrushEnvironment>(BrushStyle::Value(Brush::Solid(
+                Color::rgb(20, 20, 20),
+            )));
+        });
+        let close = glyph_element(&fixture.first.close_button());
+        let rebuilds = fixture.first.close_button_glyph_rebuild_count_for_test();
+        let refreshes = appearance_refresh_count_for_test();
+        let before = (
+            fixture.view.content_background(),
+            fixture.first.chrome_background(),
+        );
+
+        fixture.dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            appearance_refresh_count_for_test(),
+            refreshes,
+            "no appearance refresh"
+        );
+        assert_eq!(
+            (
+                fixture.view.content_background(),
+                fixture.first.chrome_background()
+            ),
+            before
+        );
+        assert_eq!(
+            fixture.first.close_button_glyph_rebuild_count_for_test(),
+            rebuilds
+        );
+        assert!(Rc::ptr_eq(
+            &glyph_element(&fixture.first.close_button()),
+            &close
+        ));
+        reset_appearance_environment();
+    }
+
+    /// Issue #370 re-review: a semantic alias counts by what it resolves to: an alias ending in
+    /// the platform default follows, an alias ending in a concrete brush does not.
+    #[test]
+    fn a_semantic_alias_follows_only_when_it_resolves_to_the_default() {
+        use crate::core::graphics::{Brush, Color};
+        use crate::core::theme::{
+            BrushStyle, ForegroundBrushEnvironment, SecondaryBrushEnvironment,
+            notify_platform_appearance_changed,
+        };
+        let fixture = appearance_fixture(|environment| {
+            environment.set::<ForegroundBrushEnvironment>(BrushStyle::Secondary);
+        });
+        let refreshes = appearance_refresh_count_for_test();
+        fixture.dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            appearance_refresh_count_for_test(),
+            refreshes + 1,
+            "default alias follows"
+        );
+        crate::core::ui::unmount_subtree(&fixture.root);
+        reset_appearance_environment();
+
+        let fixture = appearance_fixture(|environment| {
+            environment.set::<ForegroundBrushEnvironment>(BrushStyle::Secondary);
+            environment.set::<SecondaryBrushEnvironment>(BrushStyle::Value(Brush::Solid(
+                Color::rgb(240, 240, 240),
+            )));
+        });
+        let refreshes = appearance_refresh_count_for_test();
+        fixture.dark.set(true);
+        notify_platform_appearance_changed();
+        assert_eq!(
+            appearance_refresh_count_for_test(),
+            refreshes,
+            "concrete alias ignores"
+        );
+        reset_appearance_environment();
+    }
 
     /// Issue #347 review: with the foreground left at the platform default, an explicit
     /// `refresh_theme` after the platform appearance changes repaints the view's content

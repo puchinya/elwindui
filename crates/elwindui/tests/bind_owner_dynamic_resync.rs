@@ -120,8 +120,8 @@ fn bind_owner_driven_if_condition_switches_on_property_change() {
     vm.set_show_then(true);
     assert_eq!(
         THEN_MOUNTS.with(|c| c.get()),
-        1,
-        "switching back to `then` must not reconstruct it"
+        2,
+        "switching back to `then` builds it afresh (dsl_spec §5: a left branch is discarded)"
     );
 
     drop(host);

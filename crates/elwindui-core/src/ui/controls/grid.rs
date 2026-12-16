@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::layout::{
-    GridTrackConstraint, grid_arrange_track_sizes, grid_arrange_with_constraints,
-    grid_resolve_track_sizes_with_constraints,
+    GridTrackConstraint, grid_arrange_track_sizes, grid_arrange_track_sizes_from_measure,
+    grid_cell_rects, grid_measure,
 };
 
 /// WPF/WinUI3-style row/column layout (`elwindui::ui::Grid`, docs/specs/dsl_spec.md §3). Each child's
@@ -51,6 +51,10 @@ pub struct Grid {
     pub column_constraints: RefCell<Vec<GridTrackConstraint>>,
     resolved_row_sizes: RefCell<Vec<f32>>,
     resolved_column_sizes: RefCell<Vec<f32>>,
+    /// Each track's effective min size from the latest Measure (WinUI `CDefinitionBase`'s
+    /// `EffectiveMinSize`), consumed by Arrange.
+    measured_row_min_sizes: RefCell<Vec<f32>>,
+    measured_column_min_sizes: RefCell<Vec<f32>>,
 }
 
 #[elwindui_macros::class]
@@ -73,113 +77,36 @@ impl Grid {
             column_spacing,
         );
 
-        // Fixed tracks and finite Star tracks resolve without child metrics. Probing them
-        // naturally first would double every descendant measurement at each nested Grid.
-        // Auto/implicit tracks and unconstrained Star tracks still need the natural-size pass.
-        let pass1_sizes: Vec<Size> =
-            if tracks_resolve_without_children(&rows, track_available.height)
-                && tracks_resolve_without_children(&columns, track_available.width)
-            {
-                Vec::new()
-            } else {
-                let mut pass1_available = grid_measure_pass1_available(&rows, &columns, &cells);
-                if tracks_resolve_without_children(&columns, track_available.width) {
-                    // Auto row heights can depend on a known column width (wrapped text).
-                    // Keep the natural height probe, using the final width without an extra pass.
-                    let (known_rows, known_columns) = grid_resolve_track_sizes_with_constraints(
-                        &rows,
-                        &columns,
-                        &cells,
-                        &[],
-                        track_available,
-                        &row_constraints,
-                        &column_constraints,
-                    );
-                    let known_cells =
-                        grid_pass2_available(&rows, &columns, &cells, &known_rows, &known_columns);
-                    for (natural, known) in pass1_available.iter_mut().zip(known_cells) {
-                        natural.width = known.width;
-                    }
-                }
-                for (child, avail) in children.iter().zip(&pass1_available) {
-                    child.measure(*avail);
-                }
-                let mut sizes: Vec<Size> = children
-                    .iter()
-                    .map(|child| child.measured_size().unwrap_or_default())
-                    .collect();
-                // WinUI order: Auto/Fixed columns resolve from natural sizes first, then finite
-                // Star columns take the remaining width, and their children are measured again at
-                // that width so Auto rows get the height of wrapped content.
-                if track_available.width.is_finite()
-                    && columns
-                        .iter()
-                        .any(|track| matches!(track, GridLength::Star(_)))
-                    && !tracks_resolve_without_children(&columns, track_available.width)
-                {
-                    let (_, star_columns) = grid_resolve_track_sizes_with_constraints(
-                        &rows,
-                        &columns,
-                        &cells,
-                        &sizes,
-                        track_available,
-                        &row_constraints,
-                        &column_constraints,
-                    );
-                    for (index, (child, cell)) in children.iter().zip(&cells).enumerate() {
-                        let column = (cell.column.max(0) as usize)
-                            .min(columns.len().max(1).saturating_sub(1));
-                        if !matches!(columns.get(column), Some(GridLength::Star(_))) {
-                            continue;
-                        }
-                        let Some(width) = star_columns.get(column).copied() else {
-                            continue;
-                        };
-                        child.measure(Size {
-                            width,
-                            height: pass1_available[index].height,
-                        });
-                        sizes[index] = child.measured_size().unwrap_or_default();
-                    }
-                }
-                sizes
-            };
-
-        let (row_sizes, col_sizes) = grid_resolve_track_sizes_with_constraints(
+        // WinUI `CGrid::MeasureOverride`: every child is measured once, at the size its cell
+        // group allows, except group-2 cells in the Auto-row × Star-column cyclic case. The
+        // desired size is the sum of the tracks' effective min sizes, not the resolved Star
+        // sizes, so a Star Grid reports its content size. See `crate::layout::grid_measure`.
+        let result = grid_measure(
             &rows,
             &columns,
             &cells,
-            &pass1_sizes,
             track_available,
             &row_constraints,
             &column_constraints,
+            &mut |index, cell_available| {
+                let child = &children[index];
+                child.measure(cell_available);
+                child.measured_size().unwrap_or_default()
+            },
         );
 
-        // Measure every child against its now-fully-resolved cell size, so
-        // `measured_size()` afterward — read back by `arrange_override`'s own track resolution
-        // below, and by whatever measured this `Grid` for its own desired size returned here —
-        // reflects the size each child will actually occupy, not pass 1's Auto/Star-unconstrained
-        // probe size.
-        let pass2_available = grid_pass2_available(&rows, &columns, &cells, &row_sizes, &col_sizes);
-        for (child, avail) in children.iter().zip(&pass2_available) {
-            child.measure(*avail);
-        }
-
-        Size {
-            width: col_sizes.iter().sum::<f32>()
-                + grid_spacing_total(columns.len().max(1), column_spacing),
-            height: row_sizes.iter().sum::<f32>()
-                + grid_spacing_total(rows.len().max(1), row_spacing),
-        }
+        let desired = Size {
+            width: result.desired.width + grid_spacing_total(columns.len().max(1), column_spacing),
+            height: result.desired.height + grid_spacing_total(rows.len().max(1), row_spacing),
+        };
+        *self.measured_row_min_sizes.borrow_mut() = result.row_min_sizes;
+        *self.measured_column_min_sizes.borrow_mut() = result.column_min_sizes;
+        desired
     }
     #[overrides]
     fn arrange_override(&self, final_size: Size) -> Size {
         let children = self.children().to_vec();
         let cells: Vec<GridCell> = children.iter().map(grid_cell_of).collect();
-        let child_sizes: Vec<Size> = children
-            .iter()
-            .map(|c| c.measured_size().unwrap_or_default())
-            .collect();
         let rows = self.rows.borrow();
         let columns = self.columns.borrow();
         let row_constraints = self.row_constraints.borrow();
@@ -193,24 +120,40 @@ impl Grid {
             row_spacing,
             column_spacing,
         );
-        let (row_sizes, col_sizes) = grid_arrange_track_sizes(
-            track_area,
-            &rows,
-            &columns,
-            &cells,
-            &child_sizes,
-            &row_constraints,
-            &column_constraints,
-        );
-        let child_rects = grid_arrange_with_constraints(
-            track_area,
-            &rows,
-            &columns,
-            &cells,
-            &child_sizes,
-            &row_constraints,
-            &column_constraints,
-        );
+        // WinUI `CGrid::SetFinalSize` sizes the tracks from the effective min sizes its Measure
+        // left on the definitions. Fall back to the children's DesiredSize only when this Grid
+        // has no Measure result for the current definitions.
+        let row_min_sizes = self.measured_row_min_sizes.borrow();
+        let column_min_sizes = self.measured_column_min_sizes.borrow();
+        let (row_sizes, col_sizes) = if row_min_sizes.len() == rows.len().max(1)
+            && column_min_sizes.len() == columns.len().max(1)
+        {
+            grid_arrange_track_sizes_from_measure(
+                track_area,
+                &rows,
+                &columns,
+                &row_min_sizes,
+                &column_min_sizes,
+                &row_constraints,
+                &column_constraints,
+            )
+        } else {
+            let child_sizes: Vec<Size> = children
+                .iter()
+                .map(|c| c.measured_size().unwrap_or_default())
+                .collect();
+            grid_arrange_track_sizes(
+                track_area,
+                &rows,
+                &columns,
+                &cells,
+                &child_sizes,
+                &row_constraints,
+                &column_constraints,
+            )
+        };
+        drop((row_min_sizes, column_min_sizes));
+        let child_rects = grid_cell_rects(&rows, &columns, &cells, &row_sizes, &col_sizes);
         let row_track_count = row_sizes.len();
         let column_track_count = col_sizes.len();
         *self.resolved_row_sizes.borrow_mut() = row_sizes;
@@ -311,17 +254,10 @@ impl Grid {
             column_constraints: RefCell::new(Vec::new()),
             resolved_row_sizes: RefCell::new(Vec::new()),
             resolved_column_sizes: RefCell::new(Vec::new()),
+            measured_row_min_sizes: RefCell::new(Vec::new()),
+            measured_column_min_sizes: RefCell::new(Vec::new()),
         }
     }
-}
-
-fn tracks_resolve_without_children(tracks: &[GridLength], available: f32) -> bool {
-    !tracks.is_empty()
-        && tracks.iter().all(|track| match track {
-            GridLength::Fixed(_) => true,
-            GridLength::Star(_) => available.is_finite(),
-            GridLength::Auto => false,
-        })
 }
 
 fn effective_grid_spacing(spacing: f32) -> f32 {
@@ -421,8 +357,10 @@ mod tests {
     }
 
     #[test]
-    fn grid_measures_children_in_two_passes_per_track_kind() {
-        // Single Auto row; Fixed(50)/Auto/Star(1.0) columns, one child per column.
+    fn grid_measures_each_child_once_by_cell_group() {
+        // WinUI `CGrid::MeasureOverride`. Single Auto row; Fixed(50)/Auto/Star(1.0) columns. The
+        // Fixed and Auto cells are group 1 and the Star cell is group 3 (Auto row × Star column,
+        // no group-2 cells): group 1 first, then the Star column is resolved, then group 3.
         let root = Grid::new();
         root.set_rows(vec![GridLength::Auto]);
         root.set_columns(vec![
@@ -444,48 +382,56 @@ mod tests {
 
         root.measure(size(300.0, 100.0));
 
-        // Pass 1: `Fixed` measures at its own literal size; `Auto`/`Star` measure unconstrained
-        // (on both axes -- the row is `Auto` too) so each child's own natural size is exactly what
-        // comes back to resolve its track.
+        // Every child is measured exactly once. An Auto track measures with infinity; the
+        // Fixed column with its size; the Star column with what remains after 50 + 30.
         assert_eq!(
-            fixed_child.calls.borrow()[0],
-            Size {
-                width: 50.0,
-                height: f32::INFINITY
-            }
-        );
-        assert!(auto_child.calls.borrow()[0].width.is_infinite());
-        assert!(star_child.calls.borrow()[0].width.is_infinite());
-
-        // Pass 2: every child is re-measured at its now-fully-resolved cell size — `Fixed` column
-        // stays 50, `Auto` column becomes its own natural width (30), `Star` column gets whatever's
-        // left (300 - 50 - 30 = 220). The `Auto` row resolves to 10 (every child's own natural
-        // height) and every child is re-measured at that height too.
-        assert_eq!(
-            fixed_child.last_available(),
-            Size {
-                width: 50.0,
-                height: 10.0
-            }
+            fixed_child.calls.borrow().as_slice(),
+            &[size(50.0, f32::INFINITY)]
         );
         assert_eq!(
-            auto_child.last_available(),
-            Size {
-                width: 30.0,
-                height: 10.0
-            }
+            auto_child.calls.borrow().as_slice(),
+            &[size(f32::INFINITY, f32::INFINITY)]
         );
         assert_eq!(
-            star_child.last_available(),
-            Size {
-                width: 220.0,
-                height: 10.0
-            }
+            star_child.calls.borrow().as_slice(),
+            &[size(220.0, f32::INFINITY)]
         );
+        // DesiredSize is the sum of the tracks' effective min sizes: 50 + 30 + 20 by 10.
+        assert_eq!(root.measured_size(), Some(size(100.0, 10.0)));
     }
 
     #[test]
-    fn nested_determined_grids_measure_the_leaf_once_and_recompute_for_a_new_viewport() {
+    fn cyclic_group_two_cells_are_measured_twice_and_others_once() {
+        // Auto row × Star column (group 3) plus a Star row × Auto column cell (group 2): WinUI's
+        // cyclic case measures group 2 with infinite height, resolves Star columns, measures
+        // group 3, resolves Star rows, then measures group 2 again without its widths.
+        let root = Grid::new();
+        root.set_rows(vec![GridLength::Auto, GridLength::Star(1.0)]);
+        root.set_columns(vec![GridLength::Auto, GridLength::Star(1.0)]);
+        let group2 = MeasureProbe::new(size(40.0, 15.0));
+        group2.set_attached("Grid", "row", 1i32);
+        let group3 = MeasureProbe::new(size(20.0, 12.0));
+        group3.set_attached("Grid", "column", 1i32);
+        root.children().add(group2.clone());
+        root.children().add(group3.clone());
+
+        root.measure(size(200.0, 100.0));
+        assert_eq!(
+            group2.calls.borrow().as_slice(),
+            &[
+                size(f32::INFINITY, f32::INFINITY),
+                size(f32::INFINITY, 88.0)
+            ]
+        );
+        assert_eq!(
+            group3.calls.borrow().as_slice(),
+            &[size(160.0, f32::INFINITY)]
+        );
+        assert_eq!(root.measured_size(), Some(size(60.0, 27.0)));
+    }
+
+    #[test]
+    fn nested_star_grids_measure_the_leaf_once_and_report_content_size() {
         let leaf = MeasureProbe::new(size(10.0, 10.0));
         let mut root: Rc<dyn UIElementExt> = leaf.clone();
         for _ in 0..12 {
@@ -498,7 +444,8 @@ mod tests {
 
         root.measure(size(300.0, 80.0));
         assert_eq!(leaf.calls.borrow().as_slice(), &[size(300.0, 80.0)]);
-        assert_eq!(root.measured_size(), Some(size(300.0, 80.0)));
+        // A Star track's effective min is its content, so the Grid reports the leaf's width.
+        assert_eq!(root.measured_size(), Some(size(10.0, 80.0)));
         root.arrange(Rect {
             x: 0.0,
             y: 0.0,
@@ -511,11 +458,11 @@ mod tests {
         root.measure(size(320.0, 80.0));
         assert_eq!(leaf.calls.borrow().len(), 2);
         assert_eq!(leaf.last_available(), size(320.0, 80.0));
-        assert_eq!(root.measured_size(), Some(size(320.0, 80.0)));
+        assert_eq!(root.measured_size(), Some(size(10.0, 80.0)));
     }
 
     #[test]
-    fn determined_grid_keeps_spacing_and_track_constraints_without_a_natural_probe() {
+    fn star_grid_keeps_spacing_and_track_constraints_in_one_measure() {
         let root = Grid::new();
         root.set_rows(vec![GridLength::Fixed(20.0)]);
         root.set_columns(vec![GridLength::Star(1.0), GridLength::Star(1.0)]);
@@ -537,7 +484,9 @@ mod tests {
         root.measure(size(300.0, 80.0));
         assert_eq!(left.calls.borrow().as_slice(), &[size(200.0, 30.0)]);
         assert_eq!(right.calls.borrow().as_slice(), &[size(88.0, 30.0)]);
-        assert_eq!(root.measured_size(), Some(size(300.0, 30.0)));
+        // Effective mins: 200 (constraint) + 10 (content) + one 12 px gap; the Fixed row is
+        // raised to its 30 px minimum.
+        assert_eq!(root.measured_size(), Some(size(222.0, 30.0)));
         root.arrange(Rect {
             x: 0.0,
             y: 0.0,
@@ -549,23 +498,23 @@ mod tests {
     }
 
     #[test]
-    fn unconstrained_star_and_implicit_tracks_still_measure_natural_sizes() {
+    fn unconstrained_star_and_implicit_tracks_measure_once_with_infinity() {
         let root = Grid::new();
         root.set_rows(vec![GridLength::Fixed(30.0)]);
         root.set_columns(vec![GridLength::Star(1.0)]);
         let leaf = MeasureProbe::new(size(20.0, 10.0));
         root.children().add(leaf.clone());
 
+        // An infinite axis treats Star as Auto (WinUI `treatStarAsAuto`).
         root.measure(size(f32::INFINITY, 80.0));
-        assert_eq!(leaf.calls.borrow().len(), 2);
-        assert_eq!(leaf.calls.borrow()[0], size(f32::INFINITY, 30.0));
-        assert_eq!(leaf.last_available(), size(20.0, 30.0));
+        assert_eq!(leaf.calls.borrow().as_slice(), &[size(f32::INFINITY, 30.0)]);
         assert_eq!(root.measured_size(), Some(size(20.0, 30.0)));
 
+        // A missing column definition is an implicit Auto track: the leaf's constraint is
+        // unchanged, so its measurement is reused.
         root.set_columns(Vec::new());
         root.measure(size(300.0, 80.0));
-        assert_eq!(leaf.calls.borrow().len(), 4);
-        assert_eq!(leaf.last_available(), size(20.0, 30.0));
+        assert_eq!(leaf.calls.borrow().len(), 1);
         assert_eq!(root.measured_size(), Some(size(20.0, 30.0)));
     }
 
@@ -628,8 +577,8 @@ mod tests {
         root.measure(size(212.0, 112.0));
         assert_eq!(
             root.measured_size(),
-            Some(size(212.0, 112.0)),
-            "desired size includes one row and column gap"
+            Some(size(32.0, 32.0)),
+            "desired size is the content (two 10 px tracks) plus one row and column gap"
         );
 
         root.arrange(Rect {

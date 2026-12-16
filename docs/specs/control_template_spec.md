@@ -77,7 +77,26 @@ Typed template-parent property paths are capability-gated:
   `WritableTemplateProperty<KEY>`.
 
 Generated Control-derived `#[component]` types export these capabilities from
-their effective property metadata. Raw framework/class-managed `ControlExt`
+their effective property metadata. That metadata covers the target's own fields
+and every property a generated component ancestor declares, whether the target
+authors its own view, a typed template, or inherits an ordinary view. As in
+WinUI, a derived control exposes its inherited properties to templates without
+re-declaring or referencing them. A generated component that authors no
+presentation of its own but derives from a generated Control is itself a
+Control (a composition over its base), whether its base authors an ordinary
+view or a typed template, and it bridges the same own and inherited properties.
+An inherited property's read, write, and
+change subscription delegate to the declaring ancestor's bridge, with no
+duplicated storage. A subscription fires only for its own property. Properties
+declared by raw framework/class-managed classes (for example `Control` or
+`UIElement` properties) have no per-property change notification, so they are
+bridged only for a target whose own view references them. "Control-derived" means that the target's
+class chain carries the explicit `#[class(capabilities(template_properties))]`
+declaration ([`macro_class_spec.md`](macro_class_spec.md) §3); the framework's
+`Control` declares it, so every class inheriting `Control` has it. A class
+outside such a chain receives no automatic bridge, whatever its name, and a
+class inheriting the declaration receives the bridge once. An explicit
+`template_view!` target keeps its bridge regardless. Raw framework/class-managed `ControlExt`
 types are not required by this contract to export a template-property bridge;
 the absence of that capability is a compile-time boundary, not a runtime
 reflection or string-lookup fallback. PR #187 does not add class-wide reactive
@@ -103,11 +122,49 @@ struct CustomButton {
 }
 ```
 
-`body: view!` remains ordinary component composition. A component may declare
-only one authored presentation slot: `body` or `template`, never both.
-Control-derived authored chrome must use `template`; using `body` on a
-Control-derived component is rejected with migration guidance. Layout-derived
-ordinary components continue to use `body`.
+A `template_view!` body (component default or standalone) holds only the
+visual tree. Top-level settings before its root element — `key: value`,
+`<=>` bindings, `on_*` handlers, attached properties, and `#[shortcut]` —
+are a compile error. A setting meant for the root element is written inside
+that element. A setting meant for the Control itself is written at the top
+level of the component's `body: view! { .. }`, next to its `template:`, where
+a top-level setting already means the component itself (WinUI: the Control's
+own behavior is declared on the Control, never inside its template):
+
+```rust
+#[elwindui::component(inherits ContentControl)]
+struct CustomCheckBox {
+    #[prop(default = false)]
+    is_checked: bool,
+
+    body: view! {
+        tab_stop: true
+        on_tapped: |e| { is_checked = !is_checked }
+    },
+
+    template: template_view!(|check_box: Self| {
+        HorizontalLayout { TextBlock { text: "check" } }
+    }),
+}
+```
+
+Next to a `template:`, `body:` contains top-level settings only, with their
+ordinary syntax and semantics; elements, `let`, `if`/`match`/`for`, and
+lifecycle blocks are compile errors there (they belong in `template:`). The
+settings are applied to the Control itself at construction, independently of
+template selection and application: they hold before the template is applied
+and after an Environment override replaces the template. The Control is
+therefore its single focus target, and programmatic focus and Tab traversal
+deliver the same got-focus/lost-focus. Settings apply the base component's
+`body:` first, then the derived component's, then the use site, the later
+value winning. A setting that reads a field follows that field: a later change
+of the field re-applies it, replacing a use-site value set at construction.
+
+`body: view!` with a root element remains ordinary component composition, and
+a component may declare `body:` with a root element or `template:`, never
+both. Control-derived authored chrome must use `template`; using a `body` with
+elements on a Control-derived component is rejected with migration guidance.
+Layout-derived ordinary components continue to use `body`.
 
 ## 3. Content independence
 
@@ -177,7 +234,31 @@ impl EnvironmentContext {
 `Some` overrides the component default at that exact context. `None` is an
 explicit entry that shadows an ancestor value and selects the component
 default; it does not remove the local entry. Lookup is exact target type:
-`ControlTemplate<Base>` does not satisfy `ControlTemplate<Derived>`.
+`ControlTemplate<Base>` does not satisfy `ControlTemplate<Derived>`. This
+matches WinUI implicit styles, which are keyed by the exact type.
+
+A generated Control that declares no default template of its own inherits the
+nearest generated ancestor's component-declared default template, as WinUI
+derived controls inherit their base's default style. The inherited template is
+the ancestor's template body instantiated for the derived target type: every
+parent access goes through the derived target's own (delegated)
+`TemplateProperty`/`WritableTemplateProperty` bridges, so reads, writes,
+bindings, and resynchronization act on the derived instance. Only a default
+template whose body reaches the parent alias solely as `<alias>.<property>`
+reads and `<alias>.set_<property>(...)` writes can be inherited. If the nearest
+ancestor's template uses the alias in any other way (a method call, or the
+alias as a value), deriving a template-less control from it is a compile-time
+error that asks the derived component to declare its own template. The
+classification is deliberately conservative: a call to an `Ext`-trait method,
+which would compile for the derived type, also makes a template
+non-inheritable (widening is tracked by
+[#378](https://github.com/puchinya/elwindui/issues/378)). Unlike WinUI, where
+template logic lives in the control class and is inherited with it, logic that
+needs the concrete parent type belongs in the class (for example
+`on_apply_template`) for the template to stay inheritable
+([#379](https://github.com/puchinya/elwindui/issues/379)). A derived component
+that declares its own template is unaffected by the base's classification. A raw
+framework/class-managed class has no component default template to inherit.
 
 Selection is evaluated when the control first successfully applies its
 template, either through explicit `UIElement::apply_template()` or through a
@@ -187,7 +268,9 @@ or has already started or completed application does not apply a template.
 Selection order at that first application is:
 
 1. effective Environment `ControlTemplateEnvironment<Self>` containing `Some`;
-2. otherwise the component-declared default template.
+2. otherwise the component-declared default template;
+3. otherwise the nearest generated ancestor's default template, instantiated
+   for `Self`.
 
 The selected factory receives the effective Environment. If an Environment
 override wins, the default factory is not executed.

@@ -1,5 +1,18 @@
 use super::core::base::Point;
 
+/// How `CustomTabView` sizes its tab headers, as WinUI `TabViewWidthMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabWidthMode {
+    /// Every header has the same width, sharing the strip within the presentation's bounds.
+    #[default]
+    Equal,
+    /// Every header keeps its content width.
+    SizeToContent,
+    /// Like `SizeToContent`, but an unselected header shows only its icon (WinUI `Compact`
+    /// visual state). Docking's connected presentation keeps titles, like WinUI.Dock's template.
+    Compact,
+}
+
 /// The edge on which a tab strip is authored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabStripPosition {

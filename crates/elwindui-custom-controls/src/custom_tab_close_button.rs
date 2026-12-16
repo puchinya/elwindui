@@ -47,6 +47,10 @@ pub(crate) struct CustomTabCloseButton {
     action_background: BrushStyle,
     #[state(default = false)]
     handlers_bound: bool,
+    // A disabled action (WinUI `IsEnabled(false)`) ignores pointer input and Activate, reports
+    // `disabled` to accessibility, and is drawn dimmed.
+    #[state(default = true)]
+    action_enabled: bool,
     #[state(default = None)]
     last_glyph_signature: Option<(bool, ChromeIcon, Option<Brush>)>,
     #[computed(expr = if slot_visible { Visibility::Visible } else { Visibility::Collapsed })]
@@ -87,6 +91,18 @@ impl CustomTabCloseButton {
         if self.palette_dark() != dark {
             self.set_palette_dark(dark);
         }
+    }
+
+    /// Appearance-only refresh (Issue #370): with a platform-default palette foreground, re-selects
+    /// the palette and recolors the glyph in place. Returns whether this button follows the
+    /// platform appearance; a concrete foreground does nothing.
+    pub(crate) fn refresh_appearance(&self) -> bool {
+        if !super::support::follows_platform_appearance(self.palette_foreground()) {
+            return false;
+        }
+        self.sync_palette();
+        self.sync_glyph_paint();
+        true
     }
 
     /// Re-evaluates the palette (the platform appearance may have changed while the foreground
@@ -142,6 +158,20 @@ impl CustomTabCloseButton {
         if self.last_glyph_signature() == Some(signature.clone()) && structure_matches {
             return;
         }
+        // Only the color changed (a palette or appearance change): repaint the retained glyph in
+        // place, keeping its identity, instead of replacing it (Issue #370).
+        let recolor_only = signature.0
+            && structure_matches
+            && self
+                .last_glyph_signature()
+                .is_some_and(|(visible, kind, _)| visible && kind == signature.1);
+        if recolor_only
+            && let Some(glyph) = slot.children().to_vec().into_iter().next()
+            && super::repaint_chrome_icon(&glyph, self.glyph_kind(), foreground.clone())
+        {
+            self.set_last_glyph_signature(Some(signature));
+            return;
+        }
         slot.children().clear();
         if self.glyph_visible() {
             let glyph = chrome_icon(self.glyph_kind(), foreground);
@@ -164,8 +194,36 @@ impl CustomTabCloseButton {
         GLYPH_REBUILD_COUNTS.with(|counts| counts.borrow().get(&key).copied().unwrap_or(0))
     }
 
+    /// The click callback currently installed (also run by an accessibility Activate).
+    pub(crate) fn current_close_callback(&self) -> Option<Rc<dyn Fn()>> {
+        self.close_callback()
+    }
+
     pub(crate) fn set_on_close(&self, callback: Option<Rc<dyn Fn()>>) {
         self.set_close_callback(callback);
+    }
+
+    /// Whether the action can run (WinUI `Control.IsEnabled`).
+    pub(crate) fn is_action_enabled(&self) -> bool {
+        self.action_enabled()
+    }
+
+    /// Enables or disables the action: a disabled button ignores pointer input and accessibility
+    /// Activate, reports `disabled`, and is drawn at 40% opacity.
+    pub(crate) fn set_action_enabled_state(&self, enabled: bool) {
+        if self.action_enabled() == enabled {
+            return;
+        }
+        self.set_action_enabled(enabled);
+        if !enabled {
+            self.set_pressed(false);
+        }
+        self.set_opacity(if enabled { 1.0 } else { 0.4 });
+        if let Some(mut semantics) = self.intrinsic_accessibility_semantics() {
+            semantics.state.disabled = !enabled;
+            self.set_intrinsic_accessibility_semantics(semantics);
+            self.request_accessibility_update();
+        }
     }
 
     fn bind_pointer_handlers(&self) {
@@ -202,7 +260,7 @@ impl CustomTabCloseButton {
                     return;
                 }
                 let button = button.expect("close button alive");
-                if !button.slot_visible() {
+                if !button.slot_visible() || !button.action_enabled() {
                     return;
                 }
                 button.set_pressed(true);
@@ -224,6 +282,7 @@ impl CustomTabCloseButton {
                 button.set_pressed(false);
                 args.handled.set(true);
                 if button.slot_visible()
+                    && button.action_enabled()
                     && button.contains_root_point(event.position)
                     && let Some(callback) = button.close_callback()
                 {

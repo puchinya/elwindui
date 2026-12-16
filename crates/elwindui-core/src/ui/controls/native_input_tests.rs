@@ -325,7 +325,8 @@ fn check_box_realizes_once_and_separates_programmatic_and_user_changes() {
             "checked:Indeterminate",
             "enabled:false",
             "on_change:true",
-            "measure",
+            // The second identical Measure reuses the valid result (#288), so the native peer is
+            // measured once.
             "measure",
         ]
     );

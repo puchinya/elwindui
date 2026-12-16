@@ -101,6 +101,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method_id(accessibilitySubrole))]
+        fn accessibility_subrole(&self) -> Option<Retained<NSString>> {
+            current_node(self)
+                .and_then(|node| subrole_name(node.semantics.role))
+                .map(NSString::from_str)
+        }
+
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
             current_node(self).and_then(|node| node.semantics.label.clone().map(|value| NSString::from_str(&value)))
@@ -124,6 +131,10 @@ define_class!(
                             elwindui_core::accessibility::AccessibilityCheckState::Mixed => 2.0,
                         };
                         Some(number_as_any(NSNumber::new_f64(value)))
+                    } else if node.semantics.role == AccessibilityRole::Tab {
+                        // Like an AppKit tab button: 1 for the shown tab, 0 otherwise.
+                        let selected = node.semantics.state.selected == Some(true);
+                        Some(number_as_any(NSNumber::new_f64(if selected { 1.0 } else { 0.0 })))
                     } else {
                         node.semantics.value.clone().map(string_as_any)
                     }
@@ -244,6 +255,10 @@ fn current_node(element: &SyntheticAccessibilityElement) -> Option<Accessibility
     find_node(&snapshot, element.ivars().id).cloned()
 }
 
+fn subrole_name(role: AccessibilityRole) -> Option<&'static str> {
+    (role == AccessibilityRole::Tab).then_some("AXTabButton")
+}
+
 fn role_name(role: AccessibilityRole) -> &'static str {
     match role {
         AccessibilityRole::Button => "AXButton",
@@ -255,6 +270,8 @@ fn role_name(role: AccessibilityRole) -> &'static str {
         AccessibilityRole::Slider => "AXSlider",
         AccessibilityRole::ComboBox => "AXComboBox",
         AccessibilityRole::Group => "AXGroup",
+        // AppKit's own tab buttons are radio buttons with the AXTabButton subrole (Issue #359).
+        AccessibilityRole::Tab => "AXRadioButton",
     }
 }
 
@@ -476,6 +493,9 @@ mod tests {
         assert_eq!(role_name(AccessibilityRole::Button), "AXButton");
         assert_eq!(role_name(AccessibilityRole::SecureTextInput), "AXTextField");
         assert_eq!(role_name(AccessibilityRole::Slider), "AXSlider");
+        assert_eq!(role_name(AccessibilityRole::Tab), "AXRadioButton");
+        assert_eq!(subrole_name(AccessibilityRole::Tab), Some("AXTabButton"));
+        assert_eq!(subrole_name(AccessibilityRole::RadioButton), None);
     }
 
     #[test]

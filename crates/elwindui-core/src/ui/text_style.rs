@@ -186,7 +186,12 @@ pub trait TextStyleOwner: UIElementExt {
     fn on_text_style_property_changed(&self, property: crate::graphics::TextStyleProperty) {
         match property {
             crate::graphics::TextStyleProperty::Foreground => self.invalidate_render(),
-            _ => self.invalidate_measure(),
+            _ => {
+                // Text style is inherited through the Visual tree, so every descendant that
+                // measures text may now produce a different desired size.
+                crate::ui::layout_cache::mark_subtree_stale(self.as_ui_element());
+                self.invalidate_measure();
+            }
         }
     }
 

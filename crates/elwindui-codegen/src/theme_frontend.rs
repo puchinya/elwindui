@@ -246,6 +246,25 @@ mod tests {
     }
 
     #[test]
+    fn writes_the_appearance_builtin_key() {
+        let item: ItemStruct = syn::parse_quote! {
+            struct LightTheme {
+                #[theme(value = elwindui::core::theme::Appearance::Light)]
+                appearance: elwindui::core::theme::Appearance,
+            }
+        };
+        let output = generate_theme_from_item_struct(TokenStream::new(), &item)
+            .unwrap()
+            .to_string();
+        assert!(
+            output
+                .contains("env . set :: < elwindui :: core :: theme :: AppearanceEnvironment > ("),
+            "{output}"
+        );
+        assert!(!output.contains("compile_error"), "{output}");
+    }
+
+    #[test]
     fn rejects_theme_field_writing_the_popup_dismiss_builtin_key() {
         // Distinct from `rejects_field_with_no_registered_environment_key`: `popup_dismiss` DOES
         // resolve (it's a real, readable framework built-in key), it just isn't writable — a Theme

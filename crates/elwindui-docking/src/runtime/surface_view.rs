@@ -128,6 +128,11 @@ impl SurfaceRuntime {
         ]);
     }
 
+    /// Appearance-only refresh (Issue #370); see `RuntimeRealization::refresh_appearance`.
+    pub(crate) fn refresh_appearance(&self) {
+        self.auto_hide.refresh_appearance();
+    }
+
     pub(crate) fn refresh_theme(&self) {
         self.surface
             .content_root()

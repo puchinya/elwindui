@@ -1,0 +1,13 @@
+[package]
+name = "elwindui-template-capability-fixture"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+elwindui = { path = "../elwindui" }
+elwindui-external-component-fixture = { path = "../elwindui-external-component-fixture" }
+elwindui-template-capability-class-fixture = { path = "../elwindui-template-capability-class-fixture" }
+
+[lints]
+workspace = true

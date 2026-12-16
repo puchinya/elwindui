@@ -37,6 +37,12 @@ fn new_of_an_unknown_local_type_is_rejected() {
 }
 
 #[test]
+fn invalid_class_capability_declarations_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/class_capability_args.rs");
+}
+
+#[test]
 fn removed_class_modes_are_rejected_by_name() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/removed_class_modes.rs");
@@ -59,4 +65,34 @@ fn a_conditional_region_inside_a_for_item_template_is_rejected() {
 fn native_tab_view_add_and_close_surface_is_removed() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/native_tab_view_add_close_removed.rs");
+}
+
+#[test]
+fn appearance_theme_field_rejects_a_wrong_value_type() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/appearance_wrong_value_type.rs");
+}
+
+#[test]
+fn a_generated_accessor_shadowing_an_inherited_method_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/accessor_shadows_inherited_method.rs");
+}
+
+#[test]
+fn a_template_less_control_over_a_non_inheritable_default_template_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/template_less_over_opaque_base.rs");
+}
+
+#[test]
+fn unsupported_inherited_unresolved_properties_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/inherited_unresolved_property_errors.rs");
+}
+
+#[test]
+fn shortcut_on_an_event_with_arguments_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/shortcut_on_event_with_arguments.rs");
 }

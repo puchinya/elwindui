@@ -202,7 +202,7 @@ module path、Cargo alias、およびeffective inheritanceの既存の保証は�
 | 書く内容 | 型・制約・初期値のみ | `if`/`for`/`match`による要素ツリーの組み立て |
 | 変更頻度 | 低い(型は安定) | 高い(レイアウト調整で頻繁に変わる) |
 
-**`body: view! { .. }` フィールドを持つcomponentは、必ず`inherits`(次項)で何らかのbaseを指定する。** これは単なる制限ではなく、`view!`の中身の書き込み先そのものがbaseに依存するためである——`view!`のトップレベルの属性設定(`padding: padding`のような`key: value`行)はbaseが持つ同名フィールドへの設定・バインディングであり、属性名を書かない裸のネスト子要素は、baseの**実効**`#[content(field_name)]` metadataが指定するフィールドへ lower される。destination の型が scalar なら `set_<field>(child)` に、collection なら collection surface への順序付き挿入になる。`Control`を継承するcomponentのvisual chromeは`body`ではなく`template: template_view!(|alias: Self| { ... })`で宣言する。テンプレートの既定rootはtyped `ControlTemplate<Self>`としてprivateなtemplate-root経路へ接続され、これは公開`children` collectionではない。一方、`template`のuse-siteで書かれた裸の子要素は、baseの**実効**`#[content(field_name)]` metadataが指定する通常のcontent destinationへlowerされる。`inherits`で指定するbaseが無ければ、このどちらにも書き込み先が存在しない。したがってbase無しで自分自身の視覚ツリーを一から組み立てるcomponentは現状サポートされない——`view`を持つcomponentは常に何らかの合成可能なbase(`VerticalLayout`/`HorizontalLayout`等、または他のユーザー定義component)の上に構築する。子要素を並べたいだけの単純なcomponentは、`inherits VerticalLayout`/`inherits HorizontalLayout`(次項の2番目のケース、シェイプ合成)を使うのが最も基本的な書き方になる——この場合`view`の中身がそのままそのレイアウトの子要素になるため、ラッパー要素を書く必要もない。`view!`/`template_view!`を持たないcomponent(データ定義のみ、§4参照)にはこの制約はない。
+**`body: view! { .. }` フィールドを持つcomponentは、必ず`inherits`(次項)で何らかのbaseを指定する。** これは単なる制限ではなく、`view!`の中身の書き込み先そのものがbaseに依存するためである——`view!`のトップレベルの属性設定(`padding: padding`のような`key: value`行)はbaseが持つ同名フィールドへの設定・バインディングであり、属性名を書かない裸のネスト子要素は、baseの**実効**`#[content(field_name)]` metadataが指定するフィールドへ lower される。destination の型が scalar なら `set_<field>(child)` に、collection なら collection surface への順序付き挿入になる。`Control`を継承するcomponentのvisual chromeは`body`ではなく`template: template_view!(|alias: Self| { ... })`で宣言する。`template_view!`本体にはこのトップレベル属性設定を書けず(視覚ツリーのみ)、Control自身の設定(`tab_stop`・`on_*`・`#[shortcut]`等)は`template:`と並べた、トップレベル設定だけの`body: view! { .. }`に書く([`control_template_spec.md`](control_template_spec.md) §2)。テンプレートの既定rootはtyped `ControlTemplate<Self>`としてprivateなtemplate-root経路へ接続され、これは公開`children` collectionではない。一方、`template`のuse-siteで書かれた裸の子要素は、baseの**実効**`#[content(field_name)]` metadataが指定する通常のcontent destinationへlowerされる。`inherits`で指定するbaseが無ければ、このどちらにも書き込み先が存在しない。したがってbase無しで自分自身の視覚ツリーを一から組み立てるcomponentは現状サポートされない——`view`を持つcomponentは常に何らかの合成可能なbase(`VerticalLayout`/`HorizontalLayout`等、または他のユーザー定義component)の上に構築する。子要素を並べたいだけの単純なcomponentは、`inherits VerticalLayout`/`inherits HorizontalLayout`(次項の2番目のケース、シェイプ合成)を使うのが最も基本的な書き方になる——この場合`view`の中身がそのままそのレイアウトの子要素になるため、ラッパー要素を書く必要もない。`view!`/`template_view!`を持たないcomponent(データ定義のみ、§4参照)にはこの制約はない。
 
 ```rust
 #[elwindui::component(inherits VerticalLayout)]
@@ -505,6 +505,8 @@ component の各フィールドには、実体化時に固定されるか実行�
 | 主な用途 | 構造分岐(`if`/`for`の条件)、レイアウト決定 | 表示内容・状態の動的更新 | componentが内部だけで使う非公開の状態(外部の構築引数・公開APIには現れない、§9参照) | 他フィールドから導出される算出値(例:合計金額、書式化した文字列) |
 | 実行時アクセス | `instance.field()`(getterのみ。代入相当の操作はコンパイルエラー) | `instance.field()`/`instance.set_field(value)`(後述) | component内部の`self.field()`/`self.set_field(value)` | `instance.field()`(getterのみ) |
 
+フィールドのgetter/setterは`inherits`した基底classのメソッドと同じ名前にできない(§13の検証項目40)。
+
 ### `#[param]`:実体化時に固定
 
 `#[param]`フィールドの初期化式には**静的評価式**のみを書ける。初期化式を持たない
@@ -582,7 +584,7 @@ impl SettingsView {}
 
 - bare識別子(`locale`): 次の優先順位で解決される(`component_frontend::lookup_environment_key`)。
   1. 宣言元と**同一crate内**で先に宣言された`#[elwindui::environment_key(name = locale, ..)]`のKey(従来通り、ユーザー/ライブラリ定義)。
-  2. 上記に該当がなければ、**フレームワーク組み込みのEnvironment Key**——`#[elwindui::environment_key]`宣言なしに常に解決可能な固定名の集合。現在の組み込みKeyは、Semantic Style Brush Key群(`primary`/`secondary`/`tertiary`/`foreground`/`background`/`window_background`/`tint`/`selection`/`separator`/`placeholder`/`link`、`Value = BrushStyle`、`theme_environment_spec.md`§7)と、`popup_dismiss`(`Value = Option<PopupDismissAction>`——Keyの既定値は`None`、`ContextMenuService::open_custom_popup`がpopup-scoped Environmentへ`Some(..)`を設定する。DSL管理経路（popup機構自体）はpopup scopeの外側で`Some(..)`を設定しない。低レベルの型付きRust API（`EnvironmentContext::set`）による明示的な上書きは制限されない——詳細は`theme_environment_spec.md`§2参照)。
+  2. 上記に該当がなければ、**フレームワーク組み込みのEnvironment Key**——`#[elwindui::environment_key]`宣言なしに常に解決可能な固定名の集合。現在の組み込みKeyは、Semantic Style Brush Key群(`primary`/`secondary`/`tertiary`/`foreground`/`background`/`window_background`/`tint`/`selection`/`separator`/`placeholder`/`link`、`Value = BrushStyle`、`theme_environment_spec.md`§7)と、`appearance`(`Value = Appearance`、既定値`Appearance::System`、`theme_environment_spec.md`§6a)と、`popup_dismiss`(`Value = Option<PopupDismissAction>`——Keyの既定値は`None`、`ContextMenuService::open_custom_popup`がpopup-scoped Environmentへ`Some(..)`を設定する。DSL管理経路（popup機構自体）はpopup scopeの外側で`Some(..)`を設定しない。低レベルの型付きRust API（`EnvironmentContext::set`）による明示的な上書きは制限されない——詳細は`theme_environment_spec.md`§2参照)。
   3. どちらにも該当しなければ、コード生成時の`compile_error!`(13章ルール34)。
   - ユーザー定義Keyと組み込みKeyの名前が衝突した場合、ユーザー定義Keyが優先される(組み込みKeyへは決してフォールバックしない、フレームワーク自身が同名を再定義することはない)。
 - 完全修飾クレートパス(`some_crate::locale`): 宣言元crateが`pub`にエクスポートしたKeyへ、**クレート境界を越えて**解決される。パスの先頭部分(最終セグメントを除く全体)は、呼び出し側で解決可能な任意のcrateパス(依存クレート名、`use`で導入したエイリアス、ネストしたモジュールパスなど)でよい——`#[elwindui::environment_key]`は宣言元クレートのルートへ常にエクスポートされるため、Key構造体自身がどのモジュールに置かれているかとは無関係である。組み込みKeyには完全修飾形式は存在しない(常にbare識別子でのみ参照する)。
@@ -590,7 +592,7 @@ impl SettingsView {}
 **読み取り（read）専用の解決規則であることに注意**: 上記の bare識別子解決順序(`component_frontend::lookup_environment_key`)は `#[environment(name)]` フィールド(値の**読み取り**)専用であり、Environment値を**書き込む**DSL構文(`EnvironmentScope { key: value }`、5章、および `#[elwindui::theme]`、`docs/specs/theme_environment_spec.md`§3/§4)は別の解決関数(`component_frontend::lookup_writable_environment_key`)を用いる。書き込み側の優先順位は次の2段階のみである。
 
 1. 宣言元と同一crate内で先に宣言された`#[elwindui::environment_key(name = ..)]`のKey(read側と同じ、ユーザー定義Keyは常に書き込み可能)。
-2. Semantic Style Brush Key群(`theme_environment_spec.md`§7)。
+2. Semantic Style Brush Key群(`theme_environment_spec.md`§7)と`appearance`(同spec§6a)。
 
 **`popup_dismiss` はこの書き込み側の解決には含まれない**——`ContextMenuService::open_custom_popup`のみがpopup-scoped Environmentへ`PopupDismissAction`を設定でき、`EnvironmentScope`や`#[elwindui::theme]`経由でフレームワークの現在のdismissアクションを上書きすることはできない(`docs/specs/theme_environment_spec.md`§2参照)。同名のユーザー定義Key(`#[elwindui::environment_key(name = popup_dismiss, ..)]`)を同一crate内で宣言した場合は、その優先順位(ルール1)により通常のユーザーKeyとして書き込み可能になる——これは他の組み込みKey名のシャドーイングと同じ挙動であり、`popup_dismiss`という名前文字列自体を特別扱いして拒否するわけではない。
 
@@ -929,7 +931,7 @@ impl ItemList {}
 
 ### `for`:繰り返し
 
-`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)は**リテラル要素のみ**で、その中にさらに`if`/`match`/`for`を入れ子にすることはできない(各item は使い捨てのローカル構造体であり、入れ子の動的領域を持つ永続状態を持たないため)。itemのテンプレート内(子要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
+`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)は**リテラル要素のみ**で、その中にさらに`if`/`match`/`for`を入れ子にすることはできない(各item は使い捨てのローカル構造体であり、入れ子の動的領域を持つ永続状態を持たないため)。itemのテンプレート内(子要素の中、および`context_menu: Menu { .. }`のように属性値として書いた要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
 
 `collection`が変わった際にどの要素を作り直し、どの要素を使い回すかは、対象コレクションの型によって決まる:
 
@@ -940,11 +942,15 @@ impl ItemList {}
 
 `match` は列挙体の全メンバーを網羅していれば `_ =>` を省略できる。網羅されていない場合はコンパイルエラーとなる(Rustの`match`と同じ挙動)。
 
+`match`の腕は`パターン => { 子要素… }`のブロック形のほか、子が1つなら`パターン => 要素 { … },`・`パターン => let要素の名前,`のブロックなし形でも書ける(rustfmtはマクロ本体の`{ X {} }`/`{ pinned }`の腕をこの形に書き換えるため、どちらも同じ意味として受け付ける)。
+
 `if`/`match`の条件式はプロパティ参照またはowner path(§9)のみを受け付ける——`if is_admin`のような真偽値フィールドの参照や`match status`のような列挙体フィールドの参照はできるが、`if orientation == Orientation::Horizontal`のような比較式は書けない(§3参照)。enumによる分岐は常に`match`を使う。
 
 `if`/`match`の各分岐(`else if`チェーンを含む)には、さらに`if`/`match`/`for`を入れ子で書ける——`else if`は`else`ブロックの中にネストした`if`が1つある形として扱われる。
 
 実際にUI要素として構築されるのは、選択された1つの分岐だけである——選択されなかった分岐は構築されない。条件/`match`対象の値が変わって選択される分岐が切り替わると、それまで構築されていた要素は破棄され、新しく選択された分岐が構築される(分岐間で要素が使い回されることはない)。
+
+ただし、分岐の中に子要素として置いた`let`要素(§3。分岐の直下に裸の識別子で置いてもよい)は分岐ではなくviewが持つ要素なので、分岐が切り替わっても破棄されない。その分岐から外れるだけで(状態・購読はそのまま保たれる)、その分岐が再び選ばれると同じインスタンスが分岐内の元の位置に付き直す。`let`要素がunmountされるのは、それを持つcomponentがunmountされるときである(ControlTemplateの`let`要素は、テンプレートを適用したcontrolがunmountされるとき)。`let`要素以外の分岐の要素は、隣に`let`要素や入れ子の`if`/`match`/`for`があっても、分岐が選ばれるたびに新しく構築される。
 
 ### `if let` / `match`の束縛(Issue #138)
 
@@ -1010,7 +1016,8 @@ body: view! {
 - `EnvironmentScope`自身はUI要素・Render nodeを生成しない——親のEnvironmentをderiveし、指定したKeyだけを上書きした派生Environmentをchildrenの`mount`に渡すだけである(構築時ではない——`docs/design/runtime/component_lifecycle_design.md`参照)
 - 上書きされなかったKeyは親のEnvironment値をそのまま参照する(`docs/specs/theme_environment_spec.md`の継承規則を参照)
 - `EnvironmentScope`は入れ子にできる——内側の`EnvironmentScope`は自身を囲む(外側の)`EnvironmentScope`の派生Environmentからさらにderiveする(コンポーネント自身の`__mount_environment`から直接deriveするわけではない)
-- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`if`/`match`分岐が(分岐内が子要素を持たない単一の裸要素のみで構成されるなど)本来ならlazy-once化(初回到達時まで構築を遅延)の対象になる形であっても、`EnvironmentScope`の内側にある場合は常に即時(eager)構築される(例外: `if let`/`match`の束縛を固定入力として受け取る要素の作り直し用の領域は、scopeが保持するEnvironmentContextでmountされるlazy要素になる、§5「`if let` / `match`の束縛」)——lazy化された枝は`__build_view()`とは別の生成メソッド(`__refresh_dynamic_regions`)から後で構築されるため、scopeが導出した`EnvironmentContext`を保持するローカル変数を参照できないための制約であり、mount先のEnvironmentが誤る(scopeが適用されない)ことはない
+- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`EnvironmentScope`の内側の`if`/`match`分岐も、ほかの分岐と同じく選ばれたときに構築され(§5「`if`/`match`:条件分岐」)、scopeが保持するEnvironmentContextでmountされる。
+- 逆に`if`/`match`分岐の中(分岐の直下、または分岐内の要素の子)に書いた`EnvironmentScope`は分岐のものであり、分岐が選ばれるたびにその時点の上書き値で改めてderiveされ、分岐が選ばれている間は上書き値の変化がその場で反映される(内側の要素は作り直されない)。分岐の直下に書いた場合も`EnvironmentScope`自身は要素を生成せず、その子要素が分岐の要素として親に置かれる。
 - `EnvironmentScope`の直下に`for`を直接書いた場合もscope付きmountの対象になる。初回構築時の各itemと、collectionの後続refreshで追加される各itemは、scopeがderiveした同じEnvironmentContextにmountされる。rendererはscopeの保持済みcontextを後から取得するため、scope overrideの値が変化した後に追加されたitemも現在の値を観測する
 
 ---
@@ -1467,7 +1474,11 @@ struct SaveButton {
 impl SaveButton {}
 ```
 
-`#[shortcut(...)]`が付けられるのは`#[routed]`なフィールド(`on_click`/`on_key_down`等)のみ。
+`#[shortcut(...)]`が付けられるのは、イベント引数を持たない`#[routed]`なフィールド(`on_click`等)のみ。
+ショートカットはイベント引数なしでイベントを発生させる(WinUI3の`KeyboardAccelerator`が`Tapped`ではなく
+Click相当を起こすのと同じ)。`on_tapped`/`on_key_down`のようにイベント引数を持つイベント(宣言型が`fn(T)`、
+またはハンドラーが引数を取るクロージャ)に付けるとコンパイルエラーになる。ショートカットで操作させたい
+Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣言し、使用箇所でそれに付ける。
 `winui3: "..."`と`appkit: "..."`でbackend別の表記を指定でき、`scope: local`は登録範囲を
 対象subtreeへ限定する。共通表記の`Ctrl`はmacOSでは`Cmd`へ変換する。登録と配送の内部構造は
 [`input_focus_design.md`](../design/runtime/input_focus_design.md)を参照する。
@@ -1522,15 +1533,17 @@ codegen はこの metadata を保持し、fake ordinary property に変換しな
 30. standalone `template_view!(|alias: Self| { ... })`を使用する、またはtemplate body内で宣言済みparent aliasをlocal bindingとしてshadowする → エラー
 31. templateが複数の`ContentPresenter`を含む、またはdynamic region内に`ContentPresenter`を含む → エラー
 32. `#[shortcut(...)]` が `#[routed]` でない属性に付与されている → エラー(12章「`#[shortcut(...)]`」参照。`on_click`等のコールバック属性以外に付けても意味を持たない)
+32. `#[shortcut(...)]` がイベント引数を持つイベント(`on_tapped`/`on_key_down`等、宣言型が`fn(T)`、またはハンドラーが引数を取るクロージャ)に付与されている → エラー(ショートカットはイベント引数なしでイベントを発生させるため)
 32. `#[shortcut(...)]` に指定されたキー表記(修飾キー名/キー名)が不正 → エラー(`docs/design/runtime/input_focus_design.md`参照。`codegen::parse_shortcut_spec`と同じパーサーで検査するため、ここを通れば必ずコード生成もパースに成功する)
 33. `elwindui::core::graphics::Brush`/`Color`(または`Option<..>`)型のフィールドへ文字列リテラルを代入する場合(例: `Rectangle { fill: "#3a3a3c" }`)、その文字列が`"#rrggbb"`/`"#rrggbbaa"`(`#`省略可)のいずれの形式にも一致しない → コード生成時エラー(`codegen::coerce_color_literal`。動的な`String`式には適用されない——`Brush`/`Color`型の値を直接渡す必要がある)。`foreground`/`background`/`fill`/`stroke`は`BrushStyle`も受け付け、effective Environmentから解決した後に同じsetter/clear contractへ接続する。
 34. `#[environment(...)]` が同一フィールドの `#[param]`/`#[prop]`/`#[state]`/`#[bindable]` と併用されている → エラー(4章「`#[environment(name)]`」参照)
-34. `#[environment(name)]` の `name` が、解決可能な `#[elwindui::environment_key]` 定義または組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、または`popup_dismiss`、同spec§2)を持たない → エラー。bare識別子(同一crate内解決または組み込みKey fallback)の場合はコード生成時の`compile_error!`。完全修飾クレートパス(Issue #129、クレート境界を越えた解決)の場合は、生成コードが実際にコンパイルされた時点の`rustc`自身の「マクロが見つからない」エラー——proc-macro展開からは他クレートが何をエクスポートしているか分からないため、`elwindui-codegen`側の早期検査は原理的に行えない(`docs/design/tools/environment_key_macro_design.md`参照)。
-35. `EnvironmentScope { key: value .. }` の `key` が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7——ルール34の読み取り専用集合とは別で、`popup_dismiss`を含まない。4章「`#[environment(name)]`」の書き込み側解決規則を参照)を持たない、または `value` の型がそのKeyの `Value` 型と一致しない → エラー(5章「`EnvironmentScope`」参照)。名前解決エラーの検出方式(コード生成時`compile_error!` vs 実コンパイル時`rustc`エラー)はルール34と同じ、bare/完全修飾の別で決まる。`value`の型不一致はどちらの形式でも常に通常の`rustc`型エラー。`popup_dismiss`を`EnvironmentScope`で上書きしようとした場合は、書き込み可能な集合に含まれないため、bare識別子の「未解決」と同じコード生成時`compile_error!`となる。
+34. `#[environment(name)]` の `name` が、解決可能な `#[elwindui::environment_key]` 定義または組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、`appearance`、同spec§6a、または`popup_dismiss`、同spec§2)を持たない → エラー。bare識別子(同一crate内解決または組み込みKey fallback)の場合はコード生成時の`compile_error!`。完全修飾クレートパス(Issue #129、クレート境界を越えた解決)の場合は、生成コードが実際にコンパイルされた時点の`rustc`自身の「マクロが見つからない」エラー——proc-macro展開からは他クレートが何をエクスポートしているか分からないため、`elwindui-codegen`側の早期検査は原理的に行えない(`docs/design/tools/environment_key_macro_design.md`参照)。
+35. `EnvironmentScope { key: value .. }` の `key` が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、および`appearance`、同spec§6a——ルール34の読み取り専用集合とは別で、`popup_dismiss`を含まない。4章「`#[environment(name)]`」の書き込み側解決規則を参照)を持たない、または `value` の型がそのKeyの `Value` 型と一致しない → エラー(5章「`EnvironmentScope`」参照)。名前解決エラーの検出方式(コード生成時`compile_error!` vs 実コンパイル時`rustc`エラー)はルール34と同じ、bare/完全修飾の別で決まる。`value`の型不一致はどちらの形式でも常に通常の`rustc`型エラー。`popup_dismiss`を`EnvironmentScope`で上書きしようとした場合は、書き込み可能な集合に含まれないため、bare識別子の「未解決」と同じコード生成時`compile_error!`となる。
 36. `#[elwindui::theme] struct Name { #[theme(value = ..)] field: Type, .. }` の `field` の識別子が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みsemantic Key名を持たない → コード生成時エラー(`docs/specs/theme_environment_spec.md`§2/§3/§4/§7参照。ルール35の`EnvironmentScope`と同じ書き込み側解決規則——`#[environment(name)]`の読み取り側解決規則とは異なり、`popup_dismiss`は含まない)
  37. `view! { .. }`(deferred view、本章「`view! { .. }`を属性値とする糖衣構文」参照)が代入されるフィールドが`ViewFactory`/`Option<ViewFactory>`型でない、または`TwoWay`/`once!(..)`で代入されている → エラー(deferred viewはOneWayの一方向構築のみ許可する。書き戻し先が存在せず、`once!`のような構築時一回評価とも意味的に異なる——実際の評価は宣言時ではなく用途が定める時点まで遅延される)
 38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(`docs/design/runtime/component_lifecycle_design.md`§4i参照。この2つはWindowのバックエンド実装がフレームワーク内部のライフサイクルフックへ接続するために予約された名前であり、DSL作者向けのライフサイクルフックではない——同じ目的には`on_mount`/`on_unmount`を使う)
 39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱うが、診断対象のfield shapeを先に検証するため、重複fieldの検出はその式を評価する前に行う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
+40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよいので、生成コードの型境界でrustcが検出する。エラーは該当するフィールド名(`set_field`ならその`field`)または`#[id("…")]`の文字列を指す
 
 ---
 

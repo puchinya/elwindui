@@ -48,6 +48,9 @@ pub enum AccessibilityRole {
     Slider,
     ComboBox,
     Group,
+    /// One tab of a tab list: `state.selected` tells whether it is the shown one and `Activate`
+    /// selects it.
+    Tab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,6 +444,11 @@ fn collect_template_accessibility_children(
     seen: &mut HashSet<AccessibilityId>,
     children: &mut Vec<Rc<dyn UIElementExt>>,
 ) {
+    // A collapsed, exiting or hidden element excludes its descendants (spec §4), including
+    // projected content below it, such as the page of an unselected tab.
+    if !is_accessible_participant(node) {
+        return;
+    }
     let mut logical_parent = node.parent();
     while let Some(parent) = logical_parent {
         if parent.accessibility_id() == owner_id {
@@ -699,6 +707,61 @@ mod tests {
         assert_eq!(snapshot.roots[0].id, content.accessibility_id());
         assert_eq!(snapshot.roots[0].semantics.role, AccessibilityRole::Button);
         assert_eq!(snapshot.roots[0].semantics.label.as_deref(), Some("Save"));
+    }
+
+    /// Issue #359: projected content reached through the template is still subject to §4, so
+    /// content below a collapsed template element (an unselected tab page) is not exposed.
+    #[test]
+    fn template_traversal_skips_projected_content_under_a_collapsed_template_element() {
+        let control = ContentControl::new();
+        let content = button("Hidden page");
+        control.set_content(content.clone());
+        control.__enable_template_presentation();
+        let presenter = ContentPresenter::new();
+        ContentPresenter::__bind_templated_parent(&presenter, &control);
+        let wrapper = stack(
+            Orientation::Vertical,
+            0.0,
+            vec![presenter as Rc<dyn UIElementExt>],
+        );
+        let template_root = stack(Orientation::Vertical, 0.0, vec![wrapper.clone()]);
+        control.__set_template_root(template_root);
+        let owner: Rc<dyn UIElementExt> = control;
+        let runtime = AccessibilityRuntime::new();
+
+        assert_eq!(
+            runtime.rebuild(&owner).roots.len(),
+            1,
+            "shown content is exposed"
+        );
+
+        wrapper.set_visibility(Visibility::Collapsed);
+        assert!(
+            runtime.rebuild(&owner).roots.is_empty(),
+            "content under a collapsed template element is excluded"
+        );
+
+        wrapper.set_visibility(Visibility::Visible);
+        assert_eq!(
+            runtime.rebuild(&owner).roots[0].id,
+            content.accessibility_id()
+        );
+
+        wrapper.set_accessibility_hidden(true);
+        assert!(
+            runtime.rebuild(&owner).roots.is_empty(),
+            "content under an accessibility-hidden template element is excluded"
+        );
+        wrapper.set_accessibility_hidden(false);
+
+        wrapper
+            .as_ui_element()
+            .visual_participation
+            .set(crate::ui::VisualParticipation::Exiting);
+        assert!(
+            runtime.rebuild(&owner).roots.is_empty(),
+            "content under an exiting template element is excluded"
+        );
     }
 
     #[test]

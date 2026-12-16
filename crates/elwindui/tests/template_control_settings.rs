@@ -783,3 +783,306 @@ fn an_inherited_unresolved_property_on_a_resolved_chain_follows_one_way_bindings
     );
     assert!(plain.is_tab_stop());
 }
+
+// Issue #362 (F2-R): the same inherited-unresolved `value` bound from a `for` item. The item
+// template element resolves to a generated component, but `value` is declared only by its
+// class-backed ancestor, so both the item observer and the two-way write-back go through the
+// declaring class's props macro.
+
+#[elwindui::viewmodel]
+mod value_row {
+    pub struct ValueRow {
+        #[observable(default = 3.0f32)]
+        amount: f32,
+    }
+}
+
+#[elwindui::viewmodel]
+mod value_rows {
+    use super::ValueRow;
+
+    pub struct ValueRows {
+        #[observable(default = Vec::new())]
+        rows: Vec<ValueRow>,
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct InheritedForHost {
+    #[bindable]
+    vm: Rc<ValueRows>,
+
+    body: view! {
+        for row in vm.rows {
+            GeneratedValueLeaf { value <=> row.amount }
+        }
+    },
+}
+
+#[elwindui::component]
+impl InheritedForHost {}
+
+#[test]
+fn an_inherited_unresolved_two_way_property_in_a_for_item_round_trips() {
+    let row = ValueRow::new();
+    let rows = ValueRows::new();
+    rows.rows_push(row.clone());
+    let host = elwindui::new!(InheritedForHost(vm: rows.clone()));
+    let children = host.visual_children();
+    let leaf = children[0]
+        .as_any()
+        .downcast_ref::<GeneratedValueLeaf>()
+        .expect("the item template builds the generated leaf");
+
+    assert_eq!(
+        leaf.base.current_value(),
+        3.0,
+        "initial value from the item"
+    );
+    row.set_amount(5.0);
+    assert_eq!(
+        leaf.base.current_value(),
+        5.0,
+        "item change reaches the widget"
+    );
+    leaf.base.user_edit(8.0);
+    assert_eq!(
+        row.amount(),
+        8.0,
+        "a widget edit writes back to the same item"
+    );
+    assert_eq!(rows.rows()[0].amount(), 8.0);
+}
+
+// Issue #362 (F1-R): a Control's `body:` setting that reads an `#[environment(..)]` field takes
+// the value of the Environment it is mounted with (not the key's default), follows later changes
+// at every composed level, and stops after unmount. A semantic brush resolves at mount, against
+// the effective (scoped) Environment, and follows theme changes.
+
+#[elwindui::environment_key(name = slot_env_focusable, value = bool, default = true)]
+pub struct SlotEnvFocusable;
+
+#[elwindui::component(inherits ContentControl)]
+struct SlotEnvBase {
+    #[environment(slot_env_focusable)]
+    can_focus: bool,
+
+    body: view! { tab_stop: can_focus },
+
+    template: template_view!(|templated_parent: Self| { TextBlock { text: "env base" } }),
+}
+
+#[elwindui::component]
+impl SlotEnvBase {}
+
+#[elwindui::component(inherits crate::SlotEnvBase)]
+struct SlotEnvDerived {
+    body: view! { width: 7.0 },
+
+    template: template_view!(|templated_parent: Self| {
+        TextBlock {
+            text: "env derived",
+        }
+    }),
+}
+
+#[elwindui::component]
+impl SlotEnvDerived {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct SlotEnvScopeHost {
+    body: view! {
+        EnvironmentScope {
+            slot_env_focusable: false,
+            SlotEnvBase {}
+            SlotEnvDerived {}
+        }
+    },
+}
+
+#[elwindui::component]
+impl SlotEnvScopeHost {}
+
+#[test]
+fn an_environment_control_setting_takes_the_mounted_override_not_the_default() {
+    let host = SlotEnvScopeHost::new();
+    let children = host.visual_children();
+    assert_eq!(children.len(), 2);
+    assert!(
+        !children[0].is_tab_stop(),
+        "the scoped `false` wins over the key's default `true`"
+    );
+    assert!(
+        !children[1].is_tab_stop(),
+        "a base-level setting of a derived Control too"
+    );
+    assert_eq!(children[1].width(), Some(7.0));
+}
+
+#[elwindui::environment_key(name = slot_env_live_focusable, value = bool, default = true)]
+pub struct SlotEnvLiveFocusable;
+
+#[elwindui::component(inherits ContentControl)]
+struct SlotEnvLiveBase {
+    #[environment(slot_env_live_focusable)]
+    can_focus: bool,
+
+    body: view! { tab_stop: can_focus },
+
+    template: template_view!(|templated_parent: Self| { TextBlock { text: "live base" } }),
+}
+
+#[elwindui::component]
+impl SlotEnvLiveBase {}
+
+#[elwindui::component(inherits crate::SlotEnvLiveBase)]
+struct SlotEnvLiveDerived {
+    template: template_view!(|templated_parent: Self| {
+        TextBlock {
+            text: "live derived",
+        }
+    }),
+}
+
+#[elwindui::component]
+impl SlotEnvLiveDerived {}
+
+#[test]
+fn an_environment_control_setting_follows_later_changes_until_unmount() {
+    let environment = elwindui::core::environment::application_environment();
+    environment.set::<SlotEnvLiveFocusable>(true);
+    let base = SlotEnvLiveBase::new();
+    let derived = SlotEnvLiveDerived::new();
+    assert!(base.is_tab_stop() && derived.is_tab_stop());
+
+    environment.set::<SlotEnvLiveFocusable>(false);
+    assert!(!base.is_tab_stop(), "a later change reaches the Control");
+    assert!(
+        !derived.is_tab_stop(),
+        "and the base-level setting of a derived Control"
+    );
+
+    base.unmount();
+    derived.unmount();
+    environment.set::<SlotEnvLiveFocusable>(true);
+    assert!(
+        !base.is_tab_stop() && !derived.is_tab_stop(),
+        "an unmounted Control no longer follows the Environment"
+    );
+}
+
+#[elwindui::component(inherits elwindui::core::ui::Control)]
+#[prop(semantic_brush, accent: Option<elwindui::core::graphics::Brush>)]
+pub struct RawAccentControl {
+    accent: RefCell<Option<elwindui::core::graphics::Brush>>,
+}
+
+#[elwindui::component]
+impl RawAccentControl {
+    fn set_accent(&self, value: Option<elwindui::core::graphics::Brush>) {
+        *self.accent.borrow_mut() = value;
+    }
+
+    fn clear_accent(&self) {
+        *self.accent.borrow_mut() = None;
+    }
+
+    #[inherent]
+    pub fn current_accent(&self) -> Option<elwindui::core::graphics::Brush> {
+        self.accent.borrow().clone()
+    }
+
+    fn construct() -> Self {
+        Self {
+            base: elwindui::core::ui::Control::construct(),
+            accent: RefCell::new(None),
+        }
+    }
+}
+
+#[elwindui::component(inherits crate::RawAccentControl)]
+struct GeneratedAccentLeaf {
+    body: view! { accent: elwindui::core::theme::BrushStyle::Primary },
+
+    template: template_view!(|templated_parent: Self| { TextBlock { text: "accent" } }),
+}
+
+#[elwindui::component]
+impl GeneratedAccentLeaf {}
+
+#[elwindui::component(inherits crate::GeneratedAccentLeaf)]
+struct DerivedAccentLeaf {
+    template: template_view!(|templated_parent: Self| {
+        TextBlock {
+            text: "derived accent",
+        }
+    }),
+}
+
+#[elwindui::component]
+impl DerivedAccentLeaf {}
+
+fn solid(r: u8, g: u8, b: u8) -> elwindui::core::graphics::Brush {
+    elwindui::core::graphics::Brush::Solid(elwindui::core::graphics::Color::rgb(r, g, b))
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct AccentScopeHost {
+    #[prop(default = elwindui::core::theme::BrushStyle::Value(solid(4, 5, 6)))]
+    scoped_primary: elwindui::core::theme::BrushStyle,
+
+    body: view! {
+        EnvironmentScope {
+            primary: scoped_primary,
+            GeneratedAccentLeaf {}
+        }
+    },
+}
+
+#[elwindui::component]
+impl AccentScopeHost {}
+
+#[test]
+fn an_inherited_semantic_brush_setting_resolves_at_mount_and_follows_theme_changes() {
+    use elwindui::core::theme::BrushStyle;
+    let environment = elwindui::core::environment::application_environment();
+    environment
+        .set::<elwindui::core::theme::PrimaryBrushEnvironment>(BrushStyle::Value(solid(1, 2, 3)));
+
+    // Constructed but not mounted: nothing is resolved yet, and nothing panics.
+    let unmounted = GeneratedAccentLeaf::__new_unmounted();
+    assert_eq!(unmounted.base.current_accent(), None);
+    unmounted.mount(environment.clone());
+    assert_eq!(unmounted.base.current_accent(), Some(solid(1, 2, 3)));
+
+    environment
+        .set::<elwindui::core::theme::PrimaryBrushEnvironment>(BrushStyle::Value(solid(7, 8, 9)));
+    assert_eq!(
+        unmounted.base.current_accent(),
+        Some(solid(7, 8, 9)),
+        "a later theme change reaches the Control"
+    );
+
+    let derived = DerivedAccentLeaf::new();
+    assert_eq!(
+        derived.base.base.current_accent(),
+        Some(solid(7, 8, 9)),
+        "a base-level brush setting of a derived Control resolves at mount"
+    );
+    environment
+        .set::<elwindui::core::theme::PrimaryBrushEnvironment>(BrushStyle::Value(solid(2, 4, 6)));
+    assert_eq!(derived.base.base.current_accent(), Some(solid(2, 4, 6)));
+    assert_eq!(unmounted.base.current_accent(), Some(solid(2, 4, 6)));
+
+    let host = AccentScopeHost::new();
+    let leaf = host.visual_children()[0].clone();
+    let leaf = leaf
+        .as_any()
+        .downcast_ref::<GeneratedAccentLeaf>()
+        .expect("the scope builds the generated leaf");
+    assert_eq!(
+        leaf.base.current_accent(),
+        Some(solid(4, 5, 6)),
+        "resolved against the effective scoped Environment"
+    );
+}

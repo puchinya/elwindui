@@ -1,32 +1,43 @@
 error: `GeneratedLabelLeaf` (or any of its ancestors) has no such property: no_such_property
-  --> tests/ui/inherited_unresolved_property_errors.rs:6:32
+  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
    |
- 6 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+ 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
    |                                ^^^^^^^^
 ...
-41 | #[elwindui::component]
+42 | #[elwindui::component]
    | ---------------------- in this attribute macro expansion
    |
    = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `no_such_property` is not a property this class or an ancestor declares
-  --> tests/ui/inherited_unresolved_property_errors.rs:6:32
+  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
    |
- 6 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+ 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
    |                                ^^^^^^^^
 ...
-41 | #[elwindui::component]
+42 | #[elwindui::component]
    | ---------------------- in this attribute macro expansion
    |
    = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: property `label` does not support two-way binding
-  --> tests/ui/inherited_unresolved_property_errors.rs:6:32
+  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
    |
- 6 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+ 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
    |                                ^^^^^^^^
 ...
-54 | #[elwindui::component]
+55 | #[elwindui::component]
+   | ---------------------- in this attribute macro expansion
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: property `label` does not support two-way binding
+  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
+   |
+ 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+   |                                ^^^^^^^^
+...
+88 | #[elwindui::component]
    | ---------------------- in this attribute macro expansion
    |
    = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -57,6 +57,25 @@ gets its initial value at the end of `construct`, through those resync methods,
 since the value it reads exists only then. Base settings therefore apply before
 derived ones, and use-site settings after both.
 
+These settings observe their sources with the ordinary root mechanisms, at every
+composed level:
+
+- `#[bindable]` and store owner paths are subscribed, rebound and released through
+  an owner graph built from the `body:` settings alone.
+- An `#[environment(..)]` field is resolved at mount and subscribed. A setting
+  that reads it therefore takes the mounted (possibly scoped) value, as on an
+  ordinary composed root, and follows later changes until unmount.
+- Semantic-brush settings are left out of the construct-time pass.
+  `__elwindui_apply_control_brushes` resolves them against the mount Environment
+  at mount, and again on every theme change.
+
+A property the expansion cannot resolve, because it is inherited from a
+class-backed or external ancestor, goes through the declaring class's props
+macro, both on an ordinary element and in a `for` item. Resync uses
+`@set_with_environment` and two-way binding uses `@set_on_change`, which is
+forwarded up the chain. A name that no ancestor declares, and `<=>` on a
+property that is not two-way, remain compile errors.
+
 A template body cannot carry top-level settings. Before #362 they were folded
 into the template root and also applied to the Control, so a self-drawn Control
 had two tab stops and its handlers ran only on the template root: Tab reached

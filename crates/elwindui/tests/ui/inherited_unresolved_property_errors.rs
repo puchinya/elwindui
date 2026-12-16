@@ -1,6 +1,7 @@
 // Issue #362: a generated component forwards a property it inherits from an ancestor it cannot
 // resolve to that ancestor through its props macro. A name no ancestor declares, and a `<=>` on
-// an inherited property that is not two-way, are still compile errors.
+// an inherited property that is not two-way (on an element or from a `for` item), are still
+// compile errors.
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 #[elwindui::component(inherits elwindui::core::ui::Control)]
@@ -53,5 +54,38 @@ struct NotTwoWayInherited {
 
 #[elwindui::component]
 impl NotTwoWayInherited {}
+
+#[elwindui::viewmodel]
+mod label_row {
+    pub struct LabelRow {
+        #[observable(default = String::new())]
+        text: String,
+    }
+}
+
+#[elwindui::viewmodel]
+mod label_rows {
+    use super::LabelRow;
+
+    pub struct LabelRows {
+        #[observable(default = Vec::new())]
+        rows: Vec<LabelRow>,
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct NotTwoWayInheritedForItem {
+    #[bindable]
+    vm: std::rc::Rc<LabelRows>,
+
+    body: view! {
+        for row in vm.rows {
+            GeneratedLabelLeaf { label <=> row.text }
+        }
+    },
+}
+
+#[elwindui::component]
+impl NotTwoWayInheritedForItem {}
 
 fn main() {}

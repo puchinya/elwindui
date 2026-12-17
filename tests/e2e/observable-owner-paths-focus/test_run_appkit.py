@@ -203,10 +203,18 @@ class FakeRunner:
         pass
 
     def ensure_front(self, wid=None) -> None:
-        pass
+        if not self.front(wid):
+            raise ra.Blocked("the demo window could not be brought to the front")
 
     def front(self, wid=None) -> bool:
-        return True
+        # As on AppKit: a popup never becomes main, and while it is open the main window
+        # is not the AX-focused window either.
+        return wid != POPUP and not self.popup_open
+
+    def popup_key(self, name: str, popup: int) -> None:
+        self._check_alive()
+        if popup == POPUP and name == "escape" and "escape_noop" not in self.faults:
+            self.popup_open = False
 
     def _check_alive(self) -> None:
         if self.dead:
@@ -220,6 +228,8 @@ class FakeRunner:
     def state(self, wid=None) -> dict:
         self._check_alive()
         if wid == POPUP:
+            if "popup_unreadable" in self.faults:
+                raise ra.Blocked("popup tree unreadable")
             value = f"popup={self.store}|{self.env}|{self.cur}"
             return {"status": {"popup": value.split("=", 1)[1]},
                     "statics": [{"value": value, "x": 0, "y": 0, "w": 100, "h": 20}],
@@ -395,6 +405,16 @@ class InjectedDefects(unittest.TestCase):
 
     def test_duplicate_subscription_after_reentry_fails_op06(self):
         self.assert_not_pass("duplicate_after_reentry", "OP-06", "FAIL")
+
+    def test_popup_that_escape_does_not_close_fails_op08(self):
+        self.assert_not_pass("escape_noop", "OP-08", "FAIL")
+
+    def test_interrupted_op08_does_not_block_the_following_rows(self):
+        code, results = run({"popup_unreadable"})
+        status = {r["row"]: r["status"] for r in results}
+        self.assertEqual(status["OP-08"], "BLOCKED")
+        self.assertTrue(all(v == "PASS" for k, v in status.items() if k != "OP-08"), status)
+        self.assertNotEqual(code, 0)
 
     def test_evaluation_while_unmounted_fails_op07(self):
         self.assert_not_pass("eval_while_unmounted", "OP-07", "FAIL")

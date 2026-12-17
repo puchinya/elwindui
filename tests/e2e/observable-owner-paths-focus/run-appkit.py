@@ -192,6 +192,13 @@ class Runner:
                  "--key", name)
         self.settle()
 
+    def popup_key(self, name: str, popup: int) -> None:
+        """Sends a key to an open popup. A popup is never the main/AX-focused window, so it can
+        not pass the frontmost gate; the row judges the key by its effect (the popup closing)."""
+        self.drv("press-key", "--pid", str(self.pid), "--window-id", str(popup), "--key", name,
+                 check=False)
+        self.settle()
+
     def type_into(self, field_id: str, text: str) -> None:
         """Types into the field that already has keyboard focus (no focus change by the driver).
         The driver must confirm that this field is focused; the resulting value is judged by the
@@ -521,11 +528,22 @@ def open_popup(r) -> int:
 
 
 def close_popup(r, popup: int) -> bool:
-    if not r.front(popup):
-        raise Blocked("the popup could not be brought to the front")
-    r.key("escape", wid=popup)
-    time.sleep(0.2)
-    return popup not in r.windows()
+    r.popup_key("escape", popup)
+    for _ in range(20):
+        if popup not in r.windows():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def dismiss_strays(r) -> list[int]:
+    """Closes windows a row left open (an interrupted OP-08), so they do not block the main
+    window's frontmost gate for the following rows. Returns the windows that stayed open."""
+    left = []
+    for wid in r.windows():
+        if wid != r.wid and not close_popup(r, wid):
+            left.append(wid)
+    return left
 
 
 def popup_value(r, popup: int) -> str | None:
@@ -544,7 +562,9 @@ def row_op08(r, m, notes):
     ok &= expect(popup in r.windows(), "popup still open after ax-press", notes)
     ok &= expect(m.store == store_before + "+" and popup_value(r, popup) == tuple_(),
                  f"live: popup={popup_value(r, popup)} want={tuple_()}", notes)
-    ok &= expect(close_popup(r, popup), "escape closed the popup", notes)
+    if not close_popup(r, popup):
+        raise Failed("escape did not close the popup")
+    notes.append("ok: escape closed the popup")
     env_before, cur_before = m.env, m.cur
     r.click(r.button("Swap owners"))
     m.swap()
@@ -553,7 +573,9 @@ def row_op08(r, m, notes):
     r.capture("OP-08-reopen", popup)
     ok &= expect(popup_value(r, popup) == tuple_() and m.env != env_before
                  and m.cur != cur_before, f"reopen: popup={popup_value(r, popup)}", notes)
-    ok &= expect(close_popup(r, popup), "escape closed the reopened popup", notes)
+    if not close_popup(r, popup):
+        raise Failed("escape did not close the reopened popup")
+    notes.append("ok: escape closed the reopened popup")
     return ok
 
 
@@ -779,6 +801,11 @@ def run_rows(r, rows: list[str]) -> list[dict]:
             notes.append(f"error: {type(err).__name__}: {err}")
         image = ""
         if r.alive():
+            stray = dismiss_strays(r)
+            if stray:
+                notes.append(f"blocked: windows {stray} stayed open after the row")
+                if status == "PASS":
+                    status = "BLOCKED"
             image = f"{row}.png"
             if not r.capture(row):
                 notes.append("blocked: evidence capture failed")

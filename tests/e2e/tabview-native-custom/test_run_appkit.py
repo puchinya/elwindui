@@ -90,6 +90,9 @@ class FakeApp:
             out += [{"role": "AXStaticText", "value": t} for t in shown]
             return out
         unknown = self._f("focus_unknown")
+        if getattr(self, "flap", False):
+            # Every tree read after the stale key read reports the other element.
+            self.focus = GROUP if self.focus != GROUP else ("editor", self.docs[self.sel]["id"])
         out = [{"role": "AXGroup", "identifier": "",
                 "focused": self.focus == GROUP and not unknown}]
         for i, _ in enumerate(self.docs):
@@ -146,6 +149,12 @@ class FakeApp:
                 self.focus = ("editor", self.docs[0]["id"])
             elif "tab_into_doc2" in self.faults:
                 self.focus = ("editor", self.docs[self.sel]["id"])
+            elif modifiers == "shift" and self.faults & {"stale_shift_tab", "flapping_focus"}:
+                # As observed on AppKit: Shift+Tab moves into the visible editor, but press-key
+                # reads the focus before the move has settled.
+                self.focus = ("editor", self.docs[self.sel]["id"])
+                self.flap = "flapping_focus" in self.faults
+                return {"role": "AXGroup", "identifier": ""}
         if self._f("focus_unknown"):
             return {"role": "", "identifier": ""}
         if self.focus == GROUP:
@@ -229,6 +238,14 @@ class CleanRun(unittest.TestCase):
         self.assertEqual(status_of(results, "CT-06"), "PASS")
         self.assertEqual(code, 0)
 
+    def test_stale_press_key_read_settled_by_two_tree_reads_is_accepted(self):
+        code, results = run({"stale_shift_tab"})
+        self.assertEqual(status_of(results, "CT-06"), "PASS")
+        notes = next(r["notes"] for r in results if r["row"] == "CT-06")
+        self.assertTrue(any(n.startswith("note: shift+tab") for n in notes), notes)
+        self.assertTrue(any("delivered to doc 2" in n for n in notes), notes)
+        self.assertEqual(code, 0)
+
     def test_ct06_alone_prepares_its_own_second_document_text(self):
         code, results = run(rows="CT-06")
         self.assertEqual([r["row"] for r in results if r["row"] in ra.ROW_ORDER],
@@ -287,6 +304,9 @@ class InjectedDefects(unittest.TestCase):
 
     def test_focus_left_on_the_hidden_editor_is_not_pass(self):
         self.assert_not_pass("focus_stays_hidden", "CT-06")
+
+    def test_focus_that_does_not_settle_blocks_ct06(self):
+        self.assert_not_pass("flapping_focus", "CT-06", "BLOCKED")
 
     def test_dropped_typing_fails_the_positive_control(self):
         self.assert_not_pass("drop_typing:CT-06", "CT-06", "FAIL")

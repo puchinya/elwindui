@@ -469,11 +469,20 @@ def row_ct06(r, ctx: dict, notes: list[str]) -> bool:
             step = f"{'shift+' if modifiers else ''}tab -> key:{from_key} tree:{from_tree}"
             if from_key == "unknown" and from_tree == "unknown":
                 raise Blocked(f"{step}: the focus could not be read")
-            if from_key != "unknown" and from_tree != "unknown" and from_key != from_tree:
-                # An editor the tree cannot see (hidden) may still be the key window's focus.
-                if "doc1" not in (from_key, from_tree):
-                    raise Blocked(f"{step}: the two focus reads disagree")
             where = from_key if from_key != "unknown" else from_tree
+            if "doc1" in (from_key, from_tree):
+                where = "doc1"
+            elif "doc1" not in (from_key, from_tree) and from_tree != "unknown" \
+                    and from_key != from_tree:
+                # press-key reads AXFocusedUIElement 50 ms after the key, before a focus move has
+                # always settled; the tree is read later. Trust the tree only if a second read
+                # agrees with it.
+                again = classify(tree_focus(r.nodes()), d1, d2)
+                if again != from_tree:
+                    raise Blocked(f"{step}: the focus reads disagree (second tree read: {again})")
+                notes.append(f"note: {step}: press-key read the focus before it settled; two "
+                             f"tree reads agree on {from_tree}")
+                where = from_tree
             ok &= expect(where != "doc1" and not where.startswith("editor:"), step, notes)
             if selected(nodes) != [1]:
                 raise Failed(f"{step}: the selection moved to {selected(nodes)}")

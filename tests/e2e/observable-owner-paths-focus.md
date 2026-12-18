@@ -65,7 +65,11 @@ HEAD, the binary hash, the driver hash and freshness, the doctor result, macOS a
 `--rows` subset must hold a leading run of each group (OP, FR) in the order below. Every requested
 row ends PASS, FAIL (the product differed from the expectation), BLOCKED (could not be judged:
 precondition, driver, evidence capture) or NOT RUN (the app exited); the exit status is 0 only when
-every requested row is PASS. `test_run_appkit.py` checks the judgements and the reporting against a
+every requested row is PASS. A row is decided together with its clean-up and capture: if the app
+exits after the row's last read, a stray window cannot be closed, or the capture fails or raises,
+the row is not PASS. A failure outside the rows (build, driver freshness, doctor, launch, an
+unexpected runner error, terminate) still gives every requested row a terminal status and writes
+the evidence. `test_run_appkit.py` checks the judgements and the reporting against a
 simulated fixture (`python3 -m unittest discover -s tests/e2e/observable-owner-paths-focus`).
 Without the runner, use the AppKit tester procedure in
 [`docs/agents/appkit-e2e.md`](../../docs/agents/appkit-e2e.md).
@@ -102,14 +106,18 @@ line equals the expected current and previous owners.
   `popup=<store>|<env>|<nested>` of the current owners. The popup is its own key window, so a real
   click outside it light-dismisses it: with the popup open, trigger `Bump store` with
   `click --via ax-press` (a model-change stimulus, not evidence of native input). PASS: the popup,
-  still open, shows exactly the new tuple (store with one more `+`). Send Escape to the popup window
+  still open, shows exactly the new tuple (store with one more `+`). Still with the popup open,
+  trigger `Rename owners` the same way. PASS: the same popup, still open, shows env and nested
+  with one more `*` (the Environment and nested paths are live, not read once at open). Send Escape to the popup window
   (without the frontmost gate: the popup is never the main/AX-focused window). PASS: the popup
   window disappears; if it stays open the row is FAIL. Press `Swap owners` with real input, reopen:
   it shows exactly the new tuple, with env and nested different from before the swap. A window a
   row leaves open is closed before the next row; if it cannot be closed, that row is not PASS.
 - **OP-06 Binding re-entry.** Click A, press `Clear selected`. PASS: the view matches
   (`iflet=none`, `match=none`, no if-let/match fields; store/env/nested lines not evaluated).
-  `Rename owners` evaluates env and nested once each. Click A, press `Swap owners`. PASS: the view
+  Press `Poke old owners`. PASS: `owners=` shows `STALE-<n>` on the selected owner just cleared
+  (and the other previous owners), the view still matches, and no line was evaluated (the owner
+  the branch left no longer drives the view). `Rename owners` evaluates env and nested once each. Click A, press `Swap owners`. PASS: the view
   matches the new `selected-` owner with both fields present; typing into the restored if-let and
   match fields reaches the new owner; `Rename owners` then evaluates env, nested, iflet and match
   exactly once each (no duplicate subscription after re-entry).
@@ -118,8 +126,8 @@ line equals the expected current and previous owners.
   PASS: `owners=` shows the changes and no line was evaluated (the unmounted block holds no live
   subscription). Click A, press `Toggle mounted`. PASS: the view matches the current owners;
   typing into the restored nested field reaches the owner; `Rename owners` evaluates env, nested,
-  iflet and match exactly once each and `Bump store` the store line exactly once (no duplicate
-  subscription after remount).
+  iflet and match exactly once each; `Bump store` then makes the view match (store field and line
+  gain `+`) and evaluates the store line exactly once (no duplicate subscription after remount).
 
 ### Refused focus requests (R9)
 

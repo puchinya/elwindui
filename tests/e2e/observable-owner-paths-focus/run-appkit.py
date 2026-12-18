@@ -562,6 +562,15 @@ def row_op08(r, m, notes):
     ok &= expect(popup in r.windows(), "popup still open after ax-press", notes)
     ok &= expect(m.store == store_before + "+" and popup_value(r, popup) == tuple_(),
                  f"live: popup={popup_value(r, popup)} want={tuple_()}", notes)
+    # Environment and nested owner paths must be live too, not read once at open.
+    env_open, cur_open = m.env, m.cur
+    r.ax_press(r.button("Rename owners"))
+    m.rename()
+    time.sleep(0.2)
+    ok &= expect(popup in r.windows(), "popup still open after the rename", notes)
+    ok &= expect(m.env == env_open + "*" and m.cur == cur_open + "*"
+                 and popup_value(r, popup) == tuple_(),
+                 f"live rename: popup={popup_value(r, popup)} want={tuple_()}", notes)
     if not close_popup(r, popup):
         raise Failed("escape did not close the popup")
     notes.append("ok: escape closed the popup")
@@ -605,6 +614,17 @@ def row_op06(r, m, notes):
     ok &= check_owners(owners, m, notes, "after clear")
     d = delta(after, before)
     ok &= expect(d["store"] == d["env"] == d["nested"] == 0, f"clear evals delta={d}", notes)
+    # The selected owner the branch just left must no longer drive the view.
+    ok &= expect(m.psel is not None, "clear kept the previous selected owner to poke", notes)
+    before = after
+    r.click(r.button("Poke old owners"))
+    m.poke()
+    ok &= check_view(r, m, notes, "after poking the cleared selected owner")
+    after, owners = report(r)
+    ok &= check_owners(owners, m, notes, "after poking the cleared selected owner")
+    zero = {k: 0 for k in PATHS}
+    ok &= expect(delta(after, before) == zero,
+                 f"poke after clear evals delta={delta(after, before)}", notes)
     ok &= renamed_once(r, m, notes, "while cleared")
     focus_a(r)
     r.click(r.button("Swap owners"))
@@ -655,7 +675,9 @@ def row_op07(r, m, notes):
     before, _ = report(r)
     r.click(r.button("Bump store"))
     m.store += "+"
-    after, _ = report(r)
+    ok &= check_view(r, m, notes, "after remount: after bump")
+    after, owners = report(r)
+    ok &= check_owners(owners, m, notes, "after remount: after bump")
     want = {k: (1 if k == "store" else 0) for k in PATHS}
     ok &= expect(delta(after, before) == want, f"after remount: bump evals delta="
                  f"{delta(after, before)}", notes)
@@ -781,9 +803,39 @@ def select_rows(spec: str) -> list[str]:
     return [n for n in ROW_ORDER if n in names]
 
 
-def run_rows(r, rows: list[str]) -> list[dict]:
-    """Runs `rows` against a launched runner; returns one terminal result per requested row."""
-    results: list[dict] = []
+def finish_row(r, row: str, status: str, notes: list[str]) -> tuple[str, str]:
+    """Cleans up after a row and captures its evidence. A row is PASS only with its image; any
+    failure here (process exit, stray window, capture error or exception) makes it not PASS."""
+
+    def demote(reason: str) -> None:
+        nonlocal status
+        notes.append(f"blocked: {reason}")
+        if status == "PASS":
+            status = "BLOCKED"
+
+    image = ""
+    try:
+        if not r.alive():
+            demote("the demo process exited before the evidence capture")
+            return status, image
+        stray = dismiss_strays(r)
+        if stray:
+            demote(f"windows {stray} stayed open after the row")
+        if r.capture(row):
+            image = f"{row}.png"
+        else:
+            demote("evidence capture failed")
+    except Exception as err:  # noqa: BLE001 - every failure must end in a terminal status
+        demote(f"evidence step failed: {type(err).__name__}: {err}")
+        image = ""
+    if status == "PASS" and not image:
+        demote("no evidence image")
+    return status, image
+
+
+def run_rows(r, rows: list[str], results: list[dict]) -> None:
+    """Runs `rows` against a launched runner, appending one terminal result per row to `results`
+    as soon as it is decided, so a later failure cannot lose earlier rows."""
     m = Model()
     for index, row in enumerate(rows):
         notes: list[str] = []
@@ -799,29 +851,28 @@ def run_rows(r, rows: list[str]) -> list[dict]:
         except Exception as err:  # a runner defect must not hide the other rows
             status = "BLOCKED"
             notes.append(f"error: {type(err).__name__}: {err}")
-        image = ""
-        if r.alive():
-            stray = dismiss_strays(r)
-            if stray:
-                notes.append(f"blocked: windows {stray} stayed open after the row")
-                if status == "PASS":
-                    status = "BLOCKED"
-            image = f"{row}.png"
-            if not r.capture(row):
-                notes.append("blocked: evidence capture failed")
-                image = ""
-                if status == "PASS":
-                    status = "BLOCKED"
+        status, image = finish_row(r, row, status, notes)
         results.append({"row": row, "status": status, "notes": notes, "image": image,
                         "seconds": round(time.time() - started, 1)})
         print(f"{row:7} {status:8} "
               f"{'; '.join(n for n in notes if not n.startswith('ok: ')) or 'all checks ok'}",
               flush=True)
-        if not r.alive():
-            for rest in rows[index + 1:]:
-                results.append({"row": rest, "status": "NOT RUN",
-                                "notes": ["demo process exited"], "image": "", "seconds": 0})
-            break
+        try:
+            alive = r.alive()
+        except Exception:  # noqa: BLE001
+            alive = False
+        if not alive:
+            complete(results, rows, "NOT RUN", "demo process exited")
+            return
+
+
+def complete(results: list[dict], rows: list[str], status: str, reason: str) -> list[dict]:
+    """Gives every requested row without a result the terminal `status`."""
+    done = {res["row"] for res in results}
+    for row in rows:
+        if row not in done:
+            results.append({"row": row, "status": status, "notes": [reason], "image": "",
+                            "seconds": 0})
     return results
 
 
@@ -882,50 +933,72 @@ def main(argv: list[str] | None = None,
     run_dir.mkdir(parents=True)
     session: dict = {"head": head, "dirty": dirty, "rows": rows}
 
-    if not simulated:
-        build = subprocess.run(["cargo", "build", "-p", "owner-paths-demo"], cwd=ROOT,
-                               capture_output=True, text=True)
-        (run_dir / "build.log").write_text(build.stdout + build.stderr)
-        fresh = subprocess.run([str(ROOT / "tools/macos-ui-driver/verify-e2e-binary.sh")],
-                               capture_output=True, text=True)
-        session.update(origin_master=git("rev-parse", "origin/master"),
-                       macos=platform.mac_ver()[0], arch=platform.machine(),
-                       build_exit=build.returncode, driver_sha256=sha256(BIN),
-                       driver_freshness=fresh.stdout.strip(),
-                       app_sha256=sha256(APP) if APP.exists() else None)
-        if build.returncode != 0 or fresh.returncode != 0:
-            results = blocked_all(rows, "build or driver freshness failed")
-            write_evidence(run_dir, session, results)
-            print("BLOCKED: build or driver freshness failed", file=sys.stderr)
-            return 3
-
-    r = (make_runner or Runner)(run_dir, args.wait_front)
-    if not simulated:
-        doctor = r.drv("doctor", check=False)
-        session["doctor"] = doctor
-        if not (doctor.get("success") and doctor.get("accessibility")
-                and doctor.get("screen_recording")):
-            results = blocked_all(rows, "driver doctor failed")
-            write_evidence(run_dir, session, results)
-            print("BLOCKED: driver doctor failed", file=sys.stderr)
-            return 3
-
+    # Every exit below goes through `finally`, which gives each requested row a terminal status
+    # and writes the evidence, whatever failed (build, driver, launch, a row, terminate).
     results: list[dict] = []
+    r = None
+    setup_failure: str | None = None
     try:
-        try:
-            r.launch()
-            session.update(pid=r.pid, window_id=r.wid)
-            r.ensure_front()
-        except Blocked as err:
-            results = blocked_all(rows, f"before rows: {err}")
-            print(f"BLOCKED before rows: {err}", file=sys.stderr)
-        else:
-            results = run_rows(r, rows)
+        if not simulated:
+            setup_failure = prepare_host(session, run_dir)
+        if setup_failure is None:
+            r = (make_runner or Runner)(run_dir, args.wait_front)
+            if not simulated:
+                doctor = r.drv("doctor", check=False)
+                session["doctor"] = doctor
+                if not (doctor.get("success") and doctor.get("accessibility")
+                        and doctor.get("screen_recording")):
+                    setup_failure = "driver doctor failed"
+        if setup_failure is None:
+            try:
+                r.launch()
+                session.update(pid=r.pid, window_id=r.wid)
+                r.ensure_front()
+            except Blocked as err:
+                print(f"BLOCKED before rows: {err}", file=sys.stderr)
+                complete(results, rows, "BLOCKED", f"blocked: before rows: {err}")
+            else:
+                run_rows(r, rows, results)
+    except Exception as err:  # noqa: BLE001
+        session["runner_error"] = f"{type(err).__name__}: {err}"
+        print(f"BLOCKED: runner error: {session['runner_error']}", file=sys.stderr)
+        complete(results, rows, "BLOCKED", f"error: runner error: {session['runner_error']}")
     finally:
-        r.terminate()
+        if setup_failure is not None:
+            session["setup_failure"] = setup_failure
+            print(f"BLOCKED: {setup_failure}", file=sys.stderr)
+            complete(results, rows, "BLOCKED", f"blocked: {setup_failure}")
+        if r is not None:
+            try:
+                r.terminate()
+            except Exception as err:  # noqa: BLE001
+                session["terminate_error"] = f"{type(err).__name__}: {err}"
+        complete(results, rows, "BLOCKED", "blocked: no result was recorded for this row")
         write_evidence(run_dir, session, results)
         print(f"\nevidence: {run_dir}")
-    return exit_code(results, rows)
+    return 3 if setup_failure is not None else exit_code(results, rows)
+
+
+def prepare_host(session: dict, run_dir: Path) -> str | None:
+    """Builds the fixture and records provenance; returns why the host is not usable, or None."""
+    build = subprocess.run(["cargo", "build", "-p", "owner-paths-demo"], cwd=ROOT,
+                           capture_output=True, text=True)
+    (run_dir / "build.log").write_text(build.stdout + build.stderr)
+    fresh = subprocess.run([str(ROOT / "tools/macos-ui-driver/verify-e2e-binary.sh")],
+                           capture_output=True, text=True)
+    session.update(origin_master=git("rev-parse", "origin/master"),
+                   macos=platform.mac_ver()[0], arch=platform.machine(),
+                   build_exit=build.returncode,
+                   driver_sha256=sha256(BIN) if BIN.is_file() else None,
+                   driver_freshness=fresh.stdout.strip(),
+                   app_sha256=sha256(APP) if APP.is_file() else None)
+    if build.returncode != 0:
+        return "the fixture build failed"
+    if fresh.returncode != 0:
+        return "the driver binary is missing or not fresh"
+    if session["driver_sha256"] is None or session["app_sha256"] is None:
+        return "the driver or app binary is missing"
+    return None
 
 
 if __name__ == "__main__":

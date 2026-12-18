@@ -48,6 +48,9 @@ class FakeRunner:
         self.hidden = True
         self.a_value = ""
         self.b_value = ""
+        self.popup_cache: tuple[str, str] | None = None
+        self.remounted = False
+        self.stale_store_field: str | None = None
 
     # --- model ----------------------------------------------------------------------------------
 
@@ -82,7 +85,7 @@ class FakeRunner:
             self._eval("iflet", "match")
 
     def _value(self, fid: str) -> str:
-        return {"f-store": self.store, "f-env": self.env, "f-nested": self.cur,
+        return {"f-store": self.stale_store_field or self.store, "f-env": self.env, "f-nested": self.cur,
                 "f-iflet": self.sel or "", "f-match": self.sel or "",
                 "f-A": self.a_value, "f-B": self.b_value}[fid]
 
@@ -161,14 +164,21 @@ class FakeRunner:
             if "stale_label_on_poke" in self.faults:
                 self.cur = stale
                 self._eval("nested")
+            if "cleared_selected_still_subscribed" in self.faults and self.sel is None \
+                    and self.psel is not None:
+                self.evals["iflet"] += 1
+                self.evals["match"] += 1
         elif desc == "Clear selected":
             self.psel, self.sel = self.sel, None
         elif desc == "Bump store":
+            if "stale_store_field_after_remount" in self.faults and self.remounted:
+                self.stale_store_field = self.store
             self.store += "+"
             self._eval("store")
         elif desc == "Toggle mounted":
             self.mounted = not self.mounted
             if self.mounted:
+                self.remounted = True
                 self._eval(*ra.PATHS, n=2)
                 if "duplicate_after_remount" in self.faults:
                     self._dup_armed = True
@@ -197,10 +207,13 @@ class FakeRunner:
     def launch(self) -> None:
         if "launch_fail" in self.faults:
             raise ra.Blocked("driver launch failed: simulated")
+        if "launch_error" in self.faults:
+            raise RuntimeError("simulated driver crash during launch")
         self.pid, self.wid = 4242, MAIN
 
     def terminate(self) -> None:
-        pass
+        if "terminate_raises" in self.faults:
+            raise RuntimeError("simulated terminate failure")
 
     def ensure_front(self, wid=None) -> None:
         if not self.front(wid):
@@ -215,6 +228,7 @@ class FakeRunner:
         self._check_alive()
         if popup == POPUP and name == "escape" and "escape_noop" not in self.faults:
             self.popup_open = False
+            self.popup_cache = None
 
     def _check_alive(self) -> None:
         if self.dead:
@@ -230,7 +244,8 @@ class FakeRunner:
         if wid == POPUP:
             if "popup_unreadable" in self.faults:
                 raise ra.Blocked("popup tree unreadable")
-            value = f"popup={self.store}|{self.env}|{self.cur}"
+            env, cur = self.popup_cache or (self.env, self.cur)
+            value = f"popup={self.store}|{env}|{cur}"
             return {"status": {"popup": value.split("=", 1)[1]},
                     "statics": [{"value": value, "x": 0, "y": 0, "w": 100, "h": 20}],
                     "fields": []}
@@ -289,6 +304,8 @@ class FakeRunner:
         return f"b-{description}"
 
     def windows(self) -> list[int]:
+        if f"windows_raise:{self.row}" in self.faults:
+            raise RuntimeError("simulated list-windows failure")
         return [MAIN] + ([POPUP] if self.popup_open else [])
 
     def click(self, identifier: str) -> None:
@@ -302,6 +319,8 @@ class FakeRunner:
     def secondary_click_at(self, x: float, y: float) -> None:
         if self.mounted and 255 <= y <= 285:
             self.popup_open = True
+            if "popup_env_cached" in self.faults:
+                self.popup_cache = (self.env, self.cur)
 
     def ax_press(self, identifier: str) -> None:
         self._press(identifier[2:])
@@ -311,6 +330,7 @@ class FakeRunner:
         if wid == POPUP:
             if name == "escape":
                 self.popup_open = False
+                self.popup_cache = None
             return
         if name == "backspace" and self.focus and self.focus.startswith("f-"):
             self._set_value(self.focus, self._value(self.focus)[:-1])
@@ -332,10 +352,13 @@ class FakeRunner:
             self._set_value(field_id, self._value(field_id) + ch)
 
     def capture(self, name: str, wid=None) -> bool:
+        if f"capture_raises:{self.row}" in self.faults:
+            raise ra.Blocked("simulated capture-window failure")
         return "capture_fail" not in self.faults
 
 
-def run(faults: set[str] | None = None, rows: str | None = None) -> tuple[int, list[dict]]:
+def run(faults: set[str] | None = None, rows: str | None = None,
+        session: dict | None = None) -> tuple[int, list[dict]]:
     holder: dict = {}
 
     def make(run_dir, wait_front):
@@ -347,7 +370,10 @@ def run(faults: set[str] | None = None, rows: str | None = None) -> tuple[int, l
     def wrap(name, fn):
         def wrapped(r, m, notes):
             r.row = name
-            return fn(r, m, notes)
+            result = fn(r, m, notes)
+            if f"die_after_row:{name}" in r.faults:
+                r.dead = True  # the process exits after the row's last read, before capture
+            return result
         return wrapped
 
     ra.ROWS.update({name: wrap(name, fn) for name, fn in original.items()})
@@ -356,9 +382,11 @@ def run(faults: set[str] | None = None, rows: str | None = None) -> tuple[int, l
             argv = ["--rows", rows] if rows else []
             code = ra.main(argv, make_runner=make, run_root=Path(tmp))
             results = []
+            import json
             for path in Path(tmp).rglob("results.json"):
-                import json
                 results = json.loads(path.read_text())
+                if session is not None:
+                    session.update(json.loads((path.parent / "session.json").read_text()))
     finally:
         ra.ROWS.clear()
         ra.ROWS.update(original)
@@ -416,6 +444,15 @@ class InjectedDefects(unittest.TestCase):
         self.assertTrue(all(v == "PASS" for k, v in status.items() if k != "OP-08"), status)
         self.assertNotEqual(code, 0)
 
+    def test_popup_env_and_nested_read_only_at_open_fail_op08(self):
+        self.assert_not_pass("popup_env_cached", "OP-08", "FAIL")
+
+    def test_cleared_selected_still_driving_the_view_fails_op06(self):
+        self.assert_not_pass("cleared_selected_still_subscribed", "OP-06", "FAIL")
+
+    def test_stale_store_field_after_remount_fails_op07(self):
+        self.assert_not_pass("stale_store_field_after_remount", "OP-07", "FAIL")
+
     def test_evaluation_while_unmounted_fails_op07(self):
         self.assert_not_pass("eval_while_unmounted", "OP-07", "FAIL")
 
@@ -453,6 +490,47 @@ class InjectedDefects(unittest.TestCase):
         later = ra.ROW_ORDER[ra.ROW_ORDER.index("OP-03") + 1:]
         self.assertEqual([status_of(results, row) for row in later], ["NOT RUN"] * len(later))
         self.assertEqual(code, 1)
+
+    def test_process_exit_after_the_rows_last_read_is_not_pass(self):
+        code, results = run({"die_after_row:OP-01"}, rows="OP-01")
+        self.assertEqual(results[0]["status"], "BLOCKED")
+        self.assertEqual(results[0]["image"], "")
+        self.assertEqual(code, 1)
+
+    def test_process_exit_after_a_row_marks_the_rest_not_run(self):
+        code, results = run({"die_after_row:OP-02"})
+        self.assertEqual(status_of(results, "OP-01"), "PASS")
+        self.assertEqual(status_of(results, "OP-02"), "BLOCKED")
+        later = ra.ROW_ORDER[ra.ROW_ORDER.index("OP-02") + 1:]
+        self.assertEqual([status_of(results, row) for row in later], ["NOT RUN"] * len(later))
+        self.assertEqual(code, 1)
+
+    def test_capture_exception_keeps_earlier_rows_and_blocks_the_row(self):
+        code, results = run({"capture_raises:OP-02"})
+        self.assertEqual([r["row"] for r in results], ra.ROW_ORDER)
+        self.assertEqual(status_of(results, "OP-01"), "PASS")
+        self.assertEqual(status_of(results, "OP-02"), "BLOCKED")
+        self.assertEqual(status_of(results, "OP-03"), "PASS")
+        self.assertEqual(code, 1)
+
+    def test_cleanup_exception_keeps_earlier_rows_and_blocks_the_row(self):
+        code, results = run({"windows_raise:OP-02"})
+        self.assertEqual([r["row"] for r in results], ra.ROW_ORDER)
+        self.assertEqual(status_of(results, "OP-01"), "PASS")
+        self.assertEqual(status_of(results, "OP-02"), "BLOCKED")
+        self.assertEqual(code, 1)
+
+    def test_unexpected_launch_error_blocks_every_requested_row(self):
+        code, results = run({"launch_error"})
+        self.assertEqual([r["row"] for r in results], ra.ROW_ORDER)
+        self.assertTrue(all(r["status"] == "BLOCKED" for r in results))
+        self.assertEqual(code, 1)
+
+    def test_terminate_failure_still_writes_the_evidence(self):
+        session: dict = {}
+        code, results = run({"terminate_raises"}, session=session)
+        self.assertEqual([r["status"] for r in results], ["PASS"] * len(ra.ROW_ORDER))
+        self.assertIn("terminate_error", session)
 
     def test_a_blocked_row_never_counts_as_success(self):
         results = [{"row": "OP-01", "status": "PASS"}, {"row": "OP-02", "status": "BLOCKED"}]

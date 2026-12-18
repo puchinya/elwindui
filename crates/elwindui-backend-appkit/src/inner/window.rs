@@ -8,7 +8,7 @@ use elwindui_core::base::Rect;
 use elwindui_core::input::FocusState;
 use elwindui_core::ui::UIElementExt;
 use objc2::rc::Retained;
-use objc2::runtime::Bool;
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
@@ -152,6 +152,20 @@ define_class!(
     unsafe impl NSWindowDelegate for ElwinduiWindow {}
 
     impl ElwinduiWindow {
+        /// AX focus follows the public synthetic projection (Issue #387): when the first
+        /// responder is a native view (or its field editor) inside a `TreeHost` island, report
+        /// that owner's synthetic element instead of the hidden native view, which carries no
+        /// Core identifier. `NSApp.accessibilityFocusedUIElement` asks the key window, so it
+        /// follows. Anything else keeps AppKit's answer. Read-only: moves no focus and runs no
+        /// Core user code.
+        #[unsafe(method_id(accessibilityFocusedUIElement))]
+        fn accessibility_focused_ui_element(&self) -> Option<Retained<AnyObject>> {
+            match resolve_focus_owner(self.firstResponder()) {
+                Some((host, owner_id)) => Some(host.accessibility_focus_for_native_owner(owner_id)),
+                None => unsafe { msg_send![super(self), accessibilityFocusedUIElement] },
+            }
+        }
+
         /// Detects a real, click/API-driven focus change (`ok == true`) and bridges it into
         /// `elwindui_core::focus`. Whether `responder` lands on a *native leaf* window's own
         /// `resolve_focus_owner` decides whether anything happens at all — see that function's own

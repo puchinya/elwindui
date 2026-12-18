@@ -73,7 +73,12 @@ containment boundary, but it is not a public semantic child of `TreeHost`.
 Core `AccessibilityId`; their children, order, role/name/value/state, bounds,
 focus, hit testing, and actions come only from the Core snapshot. The island
 returns no public accessibility children in both Active and Exiting states, so
-raw inner native controls cannot duplicate Core semantics. Exiting still
+raw inner native controls cannot duplicate Core semantics. AX focus follows the
+same rule: while a native view (or its field editor) inside an island is first
+responder, `ElwinduiWindow.accessibilityFocusedUIElement`, and so the application's,
+reports the owner's synthetic element, or the host when the owner has no current
+node, never the hidden native view
+([#387](https://github.com/puchinya/elwindui/issues/387)). Exiting still
 synchronously suppresses accessibility and hit testing while retaining visual
 transition geometry. Cache pruning and advisory notifications follow effective
 snapshot changes, and cache/callback teardown happens before native host release.

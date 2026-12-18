@@ -27,6 +27,11 @@ _spec.loader.exec_module(ra)
 ra.SELECT_POLL = 0
 
 GROUP = ("group",)
+WINDOW = {"role": "AXWindow", "position": {"x": 200, "y": 200},
+          "size": {"width": 640, "height": 480}}
+TAB_SIZE = {"width": 240, "height": 32}
+CLOSE_SIZE = {"width": 32, "height": 24}
+EDITOR_POS, EDITOR_SIZE = {"x": 200, "y": 288}, {"width": 640, "height": 368}
 
 
 class FakeApp:
@@ -42,6 +47,7 @@ class FakeApp:
         self.docs = [{"id": "25", "value": ""}]
         self.next_id = 63
         self.focus = GROUP
+        self.closed: list[dict] = []
 
     def _f(self, fault: str) -> bool:
         return fault in self.faults or f"{fault}:{self.row}" in self.faults
@@ -101,17 +107,23 @@ class FakeApp:
         if getattr(self, "flap", False):
             # Every tree read after the stale key read reports the other element.
             self.focus = GROUP if self.focus != GROUP else ("editor", self.docs[self.sel]["id"])
-        out = [{"role": "AXGroup", "identifier": "",
-                "focused": self.focus == GROUP and not unknown}]
+        out = [WINDOW, {"role": "AXGroup", "identifier": "",
+                        "focused": self.focus == GROUP and not unknown}]
         for i, _ in enumerate(self.docs):
             out.append({"role": "AXRadioButton", "subrole": "AXTabButton",
                         "identifier": f"tab{i}", "description": f"Untitled {i + 1}",
-                        "value": "1" if i == self.sel else "0"})
+                        "value": "1" if i == self.sel else "0",
+                        "position": {"x": 204 + 240 * i, "y": 256}, "size": TAB_SIZE})
+            out.append({"role": "AXButton", "description": f"Close Untitled {i + 1}",
+                        "identifier": f"close{i}",
+                        "position": {"x": 411 + 240 * i, "y": 260}, "size": CLOSE_SIZE})
         out.append({"role": "AXButton", "description": "New document", "identifier": "b-new"})
         shown = self.docs if "hidden_editor_exposed" in self.faults else [self.docs[self.sel]]
+        shown = shown + [d for d in self.closed if "closed_editor_exposed" in self.faults]
         for doc in shown:
             out.append({"role": "AXTextField", "identifier": doc["id"], "value": doc["value"],
-                        "focused": self.focus == ("editor", doc["id"]) and not unknown})
+                        "focused": self.focus == ("editor", doc["id"]) and not unknown,
+                        "position": EDITOR_POS, "size": EDITOR_SIZE})
         return out
 
     # --- input --------------------------------------------------------------------------------
@@ -137,6 +149,8 @@ class FakeApp:
             return
         if identifier.startswith("tab"):
             self._select(int(identifier[3:]))
+        elif identifier.startswith("close"):
+            self._close(int(identifier[5:]))
         elif identifier == "b-new":
             if "new_doc_noop" in self.faults:
                 return
@@ -149,6 +163,34 @@ class FakeApp:
                 self.focus = ("editor", others[0])
             else:
                 self.focus = ("editor", identifier)
+
+    def _close(self, i: int) -> None:
+        # notepad's close_tab: the last document is kept; a surviving selected document stays
+        # selected by identity; closing the selected one selects the document now at its index.
+        if len(self.docs) <= 1 or i >= len(self.docs):
+            if "last_doc_closed" in self.faults:
+                self.docs = [{"id": str(self.next_id), "value": ""}]
+                self.next_id += 1
+            return
+        self.closed.append(self.docs.pop(i))
+        if "close_keeps_index" in self.faults:
+            self.sel = min(self.sel, len(self.docs) - 1)
+        elif i < self.sel:
+            self.sel -= 1
+        elif self.sel >= len(self.docs):
+            self.sel = len(self.docs) - 1
+
+    def ink(self, name: str, area: dict, window: dict) -> tuple[int, int]:
+        self._check()
+        if not self.capture(name):
+            raise ra.Blocked(f"capture {name}.png failed")
+        if "paint_blind" in self.faults:
+            return 0, 1000
+        ink = 500 if self.docs[self.sel]["value"] else 0
+        if "paint_leak" in self.faults and any(
+                d["value"] for i, d in enumerate(self.docs) if i != self.sel):
+            ink += 300
+        return ink, 1000
 
     def key(self, name: str, modifiers: str = "") -> dict:
         self._check()
@@ -282,6 +324,27 @@ class InjectedDefects(unittest.TestCase):
             self.assertEqual(status, expected, results)
         self.assertNotEqual(code, 0)
         return results
+
+    # CT-05-paint, NP-02, NP-03 (#316 G-1)
+    def test_hidden_document_painting_over_fails_ct05_paint(self):
+        self.assert_not_pass("paint_leak", "CT-05-paint", "FAIL")
+
+    def test_a_measurement_that_sees_no_text_fails_the_positive_control(self):
+        results = self.assert_not_pass("paint_blind", "CT-05-paint", "FAIL")
+        notes = next(r["notes"] for r in results if r["row"] == "CT-05-paint")
+        self.assertTrue(any(n.startswith("MISMATCH: positive control") for n in notes), notes)
+
+    def test_paint_capture_failure_blocks_ct05_paint(self):
+        self.assert_not_pass("capture_fail:CT-05-paint-doc2", "CT-05-paint", "BLOCKED")
+
+    def test_wrong_selection_after_closing_fails_np02(self):
+        self.assert_not_pass("close_keeps_index", "NP-02", "FAIL")
+
+    def test_closed_document_still_exposed_fails_np02(self):
+        self.assert_not_pass("closed_editor_exposed", "NP-02")
+
+    def test_closing_the_last_document_fails_np03(self):
+        self.assert_not_pass("last_doc_closed", "NP-03", "FAIL")
 
     # CT-05
     def test_other_page_exposed_fails_ct05_ccd(self):
@@ -550,6 +613,105 @@ class RowSelection(unittest.TestCase):
 
     def test_prerequisite_is_added_in_run_order(self):
         self.assertEqual(ra.select_rows("CT-06,CT-05-ccd"), ["CT-05-ccd", "NP-01", "CT-06"])
+
+    def test_prerequisites_chain(self):
+        self.assertEqual(ra.select_rows("NP-03"), ["NP-01", "NP-02", "NP-03"])
+        self.assertEqual(ra.select_rows("CT-05-paint"), ["NP-01", "CT-05-paint"])
+
+
+def encode_png(width: int, height: int, pixels, filters) -> bytes:
+    """An 8-bit RGB PNG of `pixels` (rows of (r, g, b)), row y encoded with filters[y % len]."""
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (len(body).to_bytes(4, "big") + kind + body
+                + zlib.crc32(kind + body).to_bytes(4, "big"))
+
+    raw, prev = b"", bytes(width * 3)
+    for y, row in enumerate(pixels):
+        line = bytes(c for px in row for c in px)
+        kind = filters[y % len(filters)]
+        out = bytearray()
+        for i, value in enumerate(line):
+            a = line[i - 3] if i >= 3 else 0
+            b = prev[i]
+            c = prev[i - 3] if i >= 3 else 0
+            if kind == 0:
+                pred = 0
+            elif kind == 1:
+                pred = a
+            elif kind == 2:
+                pred = b
+            elif kind == 3:
+                pred = (a + b) >> 1
+            else:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            out.append((value - pred) & 0xFF)
+        raw += bytes([kind]) + bytes(out)
+        prev = line
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    return (ra.PNG_MAGIC + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b""))
+
+
+class PaintMeasurement(unittest.TestCase):
+    """CT-05-paint's pixel path on real PNG bytes: decoding (every filter type), the AX-to-pixel
+    mapping and the ink count."""
+
+    def picture(self, ink_at=()) -> list[list[tuple[int, int, int]]]:
+        rows = [[(31, 31, 31)] * 40 for _ in range(30)]
+        for x, y in ink_at:
+            rows[y][x] = (230, 230, 230)
+        return rows
+
+    def decode(self, rows, filters=(0, 1, 2, 3, 4)):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "p.png"
+            path.write_bytes(encode_png(40, 30, rows, filters))
+            return ra.decode_png(path)
+
+    def test_every_filter_type_decodes_to_the_original_pixels(self):
+        rows = [[((x * 7 + y * 3) % 256, (x * 11) % 256, (y * 13) % 256) for x in range(40)]
+                for y in range(30)]
+        image = self.decode(rows)
+        self.assertEqual(image[:3], (40, 30, 3))
+        self.assertEqual(image[3], [bytes(c for px in row for c in px) for row in rows])
+
+    def test_ink_counts_only_pixels_away_from_the_background(self):
+        image = self.decode(self.picture(ink_at=[(10, 10), (11, 10), (30, 20)]))
+        self.assertEqual(ra.ink_in(image, (0, 0, 40, 30)), (3, 1200))
+        self.assertEqual(ra.ink_in(image, (20, 0, 40, 30)), (1, 600))
+        self.assertEqual(ra.ink_in(self.decode(self.picture()), (0, 0, 40, 30)), (0, 1200))
+
+    def test_area_maps_points_to_capture_pixels_without_the_caret_strip(self):
+        window = {"position": {"x": 200, "y": 200}, "size": {"width": 640, "height": 480}}
+        editor = {"position": {"x": 200, "y": 288}, "size": {"width": 640, "height": 368}}
+        x0, y0, x1, y1 = ra.area_pixels(editor, window, 1280, 960)
+        inset, strip = ra.INSET * 2, ra.CARET_STRIP * 2
+        self.assertEqual((x0, y0, x1, y1), (inset + strip, 176 + inset, 1280 - inset,
+                                            176 + 736 - inset))
+
+    def test_missing_or_outside_frames_are_blocked(self):
+        window = {"position": {"x": 200, "y": 200}, "size": {"width": 640, "height": 480}}
+        with self.assertRaises(ra.Blocked):
+            ra.area_pixels({"position": {"x": 200}}, window, 1280, 960)
+        with self.assertRaises(ra.Blocked):
+            ra.area_pixels({"position": {"x": 900, "y": 288},
+                            "size": {"width": 640, "height": 368}}, window, 1280, 960)
+
+    def test_non_rgb_png_is_not_decoded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "g.png"
+            raw = b"".join(b"\x00" + bytes(4) for _ in range(2))
+            header = (4).to_bytes(4, "big") + (2).to_bytes(4, "big") + bytes([8, 0, 0, 0, 0])
+
+            def chunk(kind, body):
+                return (len(body).to_bytes(4, "big") + kind + body
+                        + zlib.crc32(kind + body).to_bytes(4, "big"))
+            path.write_bytes(ra.PNG_MAGIC + chunk(b"IHDR", header)
+                             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+            self.assertTrue(ra.valid_png(path))
+            self.assertIsNone(ra.decode_png(path))
 
 
 if __name__ == "__main__":

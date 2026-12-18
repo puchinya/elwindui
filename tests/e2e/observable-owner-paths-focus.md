@@ -102,9 +102,11 @@ line equals the expected current and previous owners.
   `popup=<store>|<env>|<nested>` of the current owners. The popup is its own key window, so a real
   click outside it light-dismisses it: with the popup open, trigger `Bump store` with
   `click --via ax-press` (a model-change stimulus, not evidence of native input). PASS: the popup,
-  still open, shows exactly the new tuple (store with one more `+`). Close it with Escape (focus the
-  popup window first), press `Swap owners` with real input, reopen: it shows exactly the new tuple,
-  with env and nested different from before the swap.
+  still open, shows exactly the new tuple (store with one more `+`). Send Escape to the popup window
+  (without the frontmost gate: the popup is never the main/AX-focused window). PASS: the popup
+  window disappears; if it stays open the row is FAIL. Press `Swap owners` with real input, reopen:
+  it shows exactly the new tuple, with env and nested different from before the swap. A window a
+  row leaves open is closed before the next row; if it cannot be closed, that row is not PASS.
 - **OP-06 Binding re-entry.** Click A, press `Clear selected`. PASS: the view matches
   (`iflet=none`, `match=none`, no if-let/match fields; store/env/nested lines not evaluated).
   `Rename owners` evaluates env and nested once each. Click A, press `Swap owners`. PASS: the view

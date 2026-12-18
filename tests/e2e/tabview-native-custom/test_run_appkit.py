@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
 import tempfile
+import zlib
 import unittest
 from pathlib import Path
 
@@ -21,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("run_appkit", HERE / "run-appkit.py")
 ra = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ra)
+ra.SELECT_POLL = 0
 
 GROUP = ("group",)
 
@@ -60,6 +64,10 @@ class FakeApp:
             raise RuntimeError("simulated terminate failure")
         if self.name == "notepad" and "terminate_fail" in self.faults:
             return {"success": False, "error": "simulated"}
+        if self.name == "notepad" and "terminate_empty" in self.faults:
+            return {}
+        if self.name == "notepad" and "terminate_already_exited" in self.faults:
+            return {"success": True, "already_exited": True}
         if self.name == "notepad" and "terminate_forced" in self.faults:
             return {"success": True, "terminated": True, "forced": True}
         return {"success": True, "terminated": True, "forced": False}
@@ -155,8 +163,12 @@ class FakeApp:
                 self.focus = ("editor", self.docs[self.sel]["id"])
                 self.flap = "flapping_focus" in self.faults
                 return {"role": "AXGroup", "identifier": ""}
-        if self._f("focus_unknown"):
+        if self._f("focus_unknown") or self._f("key_unreadable"):
             return {"role": "", "identifier": ""}
+        if self._f("key_editor_unknown"):
+            return {"role": "AXTextField", "identifier": ""}
+        if self._f("key_editor_other"):
+            return {"role": "AXTextField", "identifier": "999"}
         if self.focus == GROUP:
             return {"role": "AXGroup", "identifier": ""}
         return {"role": "AXTextField", "identifier": self.focus[1]}
@@ -246,6 +258,11 @@ class CleanRun(unittest.TestCase):
         self.assertTrue(any("delivered to doc 2" in n for n in notes), notes)
         self.assertEqual(code, 0)
 
+    def test_unreadable_press_key_with_two_agreeing_tree_reads_is_accepted(self):
+        code, results = run({"key_unreadable:CT-06"})
+        self.assertEqual(status_of(results, "CT-06"), "PASS")
+        self.assertEqual(code, 0)
+
     def test_ct06_alone_prepares_its_own_second_document_text(self):
         code, results = run(rows="CT-06")
         self.assertEqual([r["row"] for r in results if r["row"] in ra.ROW_ORDER],
@@ -308,6 +325,13 @@ class InjectedDefects(unittest.TestCase):
     def test_focus_that_does_not_settle_blocks_ct06(self):
         self.assert_not_pass("flapping_focus", "CT-06", "BLOCKED")
 
+    def test_unidentified_editor_focus_is_not_overridden_by_the_tree(self):
+        # press-key reports an editor without an id; the tree reports the group twice.
+        self.assert_not_pass("key_editor_unknown:CT-06", "CT-06", "BLOCKED")
+
+    def test_focus_on_another_known_editor_fails_ct06(self):
+        self.assert_not_pass("key_editor_other:CT-06", "CT-06", "FAIL")
+
     def test_dropped_typing_fails_the_positive_control(self):
         self.assert_not_pass("drop_typing:CT-06", "CT-06", "FAIL")
 
@@ -321,7 +345,8 @@ class InjectedDefects(unittest.TestCase):
         self.assertEqual(code, 1)
 
     def test_unclean_terminate_blocks_that_apps_rows(self):
-        for fault in ("terminate_fail", "terminate_forced", "terminate_raises"):
+        for fault in ("terminate_fail", "terminate_forced", "terminate_raises", "terminate_empty",
+                      "terminate_already_exited"):
             session: dict = {}
             code, results = run({fault}, session=session)
             st = statuses(results)
@@ -365,6 +390,154 @@ class InjectedDefects(unittest.TestCase):
         self.assertEqual(ra.exit_code([ok], ["NP-01"]), 0)
         self.assertEqual(ra.exit_code([dict(ok, image="")], ["NP-01"]), 1)
         self.assertEqual(ra.exit_code([ok], ["NP-01", "CT-06"]), 1)
+
+
+# --- the real Runner against mocked driver processes ----------------------------------------------
+
+def tiny_png(width: int = 2, height: int = 2) -> bytes:
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (len(body).to_bytes(4, "big") + kind + body
+                + zlib.crc32(kind + body).to_bytes(4, "big"))
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    raw = b"".join(b"\x00" + b"\x10\x20\x30" * width for _ in range(height))
+    return (ra.PNG_MAGIC + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b""))
+
+
+def node(role: str, children=None, **extra) -> dict:
+    children = children or []
+    return dict({"role": role, "identifier": "", "children": children,
+                 "child_count": len(children)}, **extra)
+
+
+class DriverResponses(unittest.TestCase):
+    """`Runner` with `subprocess.run` replaced: one queue of (exit, stdout) per driver command."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.run_dir = Path(self.tmp.name)
+        self.r = ra.Runner("notepad", self.run_dir, 0.0)
+        self.r.pid, self.r.wid = os.getpid(), 1
+        self.replies: dict[str, list] = {}
+        self.calls: list[list[str]] = []
+        self.original_run, self.original_sleep = ra.subprocess.run, ra.time.sleep
+        ra.subprocess.run = self.fake_run
+        ra.time.sleep = lambda _s: None
+
+    def tearDown(self):
+        ra.subprocess.run, ra.time.sleep = self.original_run, self.original_sleep
+        self.r.log.close()
+        self.tmp.cleanup()
+
+    def reply(self, command: str, *responses) -> None:
+        self.replies.setdefault(command, []).extend(responses)
+
+    def fake_run(self, cmd, capture_output=True, text=True):
+        command = cmd[1]
+        self.calls.append(cmd)
+        queue = self.replies.get(command) or []
+        code, out = queue.pop(0) if len(queue) > 1 else (queue[0] if queue else (0, ""))
+        if callable(out):
+            out = out(cmd)
+        if not isinstance(out, str):
+            out = json.dumps(out)
+        return subprocess.CompletedProcess(cmd, code, stdout=out, stderr="")
+
+    # driver contract
+    def test_malformed_responses_are_blocked_even_without_check(self):
+        for code, out in [(0, ""), (0, "not json"), (0, "[]"), (1, {"success": True}),
+                          (0, {"success": False}), (-9, {"success": True}),
+                          (0, {"success": "yes"})]:
+            with self.subTest(code=code, out=out):
+                self.replies.clear()
+                self.reply("terminate", (code, out))
+                with self.assertRaises(ra.Blocked):
+                    self.r.drv("terminate", check=False)
+
+    def test_a_well_formed_failure_is_returned_without_check(self):
+        self.reply("terminate", (1, {"success": False, "error": "x"}))
+        self.assertEqual(self.r.drv("terminate", check=False)["error"], "x")
+        with self.assertRaises(ra.Blocked):
+            self.r.drv("terminate")
+
+    def test_front_with_a_malformed_response_is_blocked(self):
+        self.reply("focus-window", (0, ""))
+        with self.assertRaises(ra.Blocked):
+            self.r.ensure_front()
+
+    # type-text
+    def front_ok(self):
+        self.reply("focus-window", (0, {"success": True}))
+
+    def test_type_text_known_value_mismatch_is_accepted(self):
+        self.front_ok()
+        self.reply("type-text", (1, {"success": False, "focus_confirmed": True,
+                                     "value_matches_expected": False, "before_value": "",
+                                     "after_value": ""}))
+        self.r.type_text("M1T")
+
+    def test_type_text_empty_partial_or_error_response_is_blocked(self):
+        self.assertFalse(ra.typed({}))
+        for code, out in [(0, {}), (0, {"success": True}),
+                          (1, {"success": False, "error": "could not resolve element"}),
+                          (1, {"success": False, "focus_confirmed": True,
+                               "value_matches_expected": True, "before_value": "",
+                               "after_value": ""})]:
+            with self.subTest(out=out):
+                self.replies.clear()
+                self.front_ok()
+                self.reply("type-text", (code, out))
+                with self.assertRaises(ra.Blocked):
+                    self.r.type_text("M1T")
+
+    # capture
+    def capture_writing(self, data: bytes):
+        def write(cmd):
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(data)
+            return {"success": True}
+        self.reply("capture-window", (0, write))
+
+    def test_capture_needs_a_decodable_png(self):
+        self.capture_writing(tiny_png())
+        self.assertTrue(self.r.capture("ok"))
+        for name, data in [("magic-only", ra.PNG_MAGIC + b"x" * 80),
+                           ("truncated", tiny_png()[:-12]),
+                           ("bad-crc", tiny_png()[:-1] + b"\x00")]:
+            with self.subTest(name):
+                self.replies.clear()
+                self.capture_writing(data)
+                self.assertFalse(self.r.capture(name))
+
+    def test_capture_failure_response_is_not_an_image(self):
+        self.reply("capture-window", (1, {"success": False, "error": "no window"}))
+        self.assertFalse(self.r.capture("none"))
+
+    # dump-tree completeness
+    def tree(self, root, truncated=False):
+        return (0, {"success": True, "truncated": truncated, "root": root})
+
+    def test_complete_tree_is_flattened(self):
+        self.reply("dump-tree", self.tree(node("AXWindow", [node("AXGroup", [node("AXButton")])])))
+        self.assertEqual([n["role"] for n in self.r.nodes()], ["AXWindow", "AXGroup", "AXButton"])
+        self.assertIn("--max-depth", self.calls[0])
+
+    def test_truncated_or_cut_tree_is_blocked(self):
+        cut = node("AXWindow", [node("AXGroup")])
+        cut["children"][0]["child_count"] = 3  # children cut at the depth limit
+        for reply in [self.tree(node("AXWindow"), truncated=True),
+                      (0, {"success": True, "root": node("AXWindow")}),
+                      self.tree(cut)]:
+            with self.subTest(reply=reply):
+                self.replies.clear()
+                self.reply("dump-tree", reply)
+                with self.assertRaises(ra.Blocked):
+                    self.r.nodes()
+
+    def test_a_child_list_that_changed_between_reads_is_read_again(self):
+        cut = node("AXWindow", [node("AXGroup")])
+        cut["child_count"] = 2
+        self.reply("dump-tree", self.tree(cut), self.tree(node("AXWindow", [node("AXGroup")])))
+        self.assertEqual(len(self.r.nodes()), 2)
 
 
 class RowSelection(unittest.TestCase):

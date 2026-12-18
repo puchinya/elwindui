@@ -50,6 +50,7 @@ import platform
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Callable
 
@@ -82,6 +83,8 @@ CCD_PAGES = {"Overview": "CustomTabView", "Inspector": "CustomTabViewItem",
              "Activity": "CustomGridSplitter"}
 EDITOR_ROLES = ("AXTextField", "AXTextArea")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+# A header click may update the selection a moment later; read it up to this many times.
+SELECT_READS, SELECT_POLL = 5, 0.2
 
 
 class Blocked(Exception):
@@ -107,22 +110,17 @@ class Runner:
         self.log = open(run_dir / "driver.log", "a")
 
     def drv(self, *args: str, check: bool = True) -> dict:
+        """Runs one driver command. The driver's contract is one JSON object with a boolean
+        `success`, exit 0 when it is true and exit 1 when it is false; any other response (empty,
+        not JSON, a signal, exit and `success` disagreeing) is BLOCKED whatever `check` says.
+        With `check`, `success: false` is BLOCKED too; without it the caller judges the object."""
         cmd = [str(BIN), *args]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         self.log.write(f"$ {' '.join(cmd)}\nexit {proc.returncode}\n{proc.stdout.strip()}\n")
         if proc.stderr.strip():
             self.log.write(f"stderr: {proc.stderr.strip()}\n")
         self.log.flush()
-        try:
-            out = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        except json.JSONDecodeError:
-            out = {"raw": proc.stdout}
-        if not isinstance(out, dict):
-            out = {"raw": proc.stdout}
-        if check and (proc.returncode != 0 or not out.get("success", False)):
-            raise Blocked(f"driver {args[0]} failed (exit {proc.returncode}): "
-                          f"{out.get('error', proc.stdout.strip()[:200])}")
-        return out
+        return driver_response(args[0], proc.returncode, proc.stdout, check)
 
     def alive(self) -> bool:
         if not self.pid:
@@ -149,18 +147,17 @@ class Runner:
         return self.drv("terminate", "--pid", str(self.pid), "--timeout", "5", check=False)
 
     def nodes(self) -> list[dict]:
-        tree = self.drv("dump-tree", "--pid", str(self.pid), "--window-id", str(self.wid))
-        if not isinstance(tree.get("root"), dict):
-            raise Blocked("dump-tree returned no root")
-        flat: list[dict] = []
-
-        def walk(node: dict) -> None:
-            flat.append(node)
-            for child in node.get("children", []):
-                walk(child)
-
-        walk(tree["root"])
-        return flat
+        """The window's whole AX tree, flattened. Absence checks rely on it being complete, so a
+        truncated tree is BLOCKED (read once more first: a child list can change between the
+        driver's two reads of it)."""
+        problem = ""
+        for _ in range(2):
+            tree = self.drv("dump-tree", "--pid", str(self.pid), "--window-id", str(self.wid),
+                            "--max-depth", "200")
+            flat, problem = flatten_tree(tree)
+            if not problem:
+                return flat
+        raise Blocked(f"dump-tree is incomplete: {problem}")
 
     def front(self) -> bool:
         out = self.drv("focus-window", "--pid", str(self.pid), "--window-id", str(self.wid),
@@ -206,8 +203,8 @@ class Runner:
         out = self.drv("type-text", "--pid", str(self.pid), "--window-id", str(self.wid),
                        "--role", "AXGroup", "--index", "0", "--focus-via", "none",
                        "--text", text, check=False)
-        if out.get("error") or "raw" in out:
-            raise Blocked(f"type-text {text!r} failed: {out.get('error', out.get('raw'))}")
+        if not typed(out):
+            raise Blocked(f"type-text {text!r} did not report posting the keys: {out}")
         self.settle()
 
     def settle(self) -> None:
@@ -219,15 +216,94 @@ class Runner:
         path = self.run_dir / f"{name}.png"
         out = self.drv("capture-window", "--pid", str(self.pid), "--window-id", str(self.wid),
                        "--out", str(path), check=False)
-        return bool(out.get("success")) and valid_png(path)
+        return out["success"] is True and valid_png(path)
+
+
+def driver_response(command: str, returncode: int, stdout: str, check: bool) -> dict:
+    try:
+        out = json.loads(stdout)
+    except json.JSONDecodeError:
+        out = None
+    if not isinstance(out, dict) or not isinstance(out.get("success"), bool) \
+            or returncode != (0 if out["success"] else 1):
+        raise Blocked(f"driver {command}: malformed response (exit {returncode}): "
+                      f"{stdout.strip()[:200]!r}")
+    if check and not out["success"]:
+        raise Blocked(f"driver {command} failed: {out.get('error', '')}")
+    return out
+
+
+def typed(out: dict) -> bool:
+    """True when a `type-text` response says the keys were posted: success, or the one known
+    `success: false` -- its own value check on the target group did not match (the rows judge the
+    value themselves). Anything else (an error, missing fields) means the keys may not be posted."""
+    fields = ("focus_confirmed", "value_matches_expected", "before_value", "after_value")
+    if "error" in out or any(f not in out for f in fields) or out["focus_confirmed"] is not True:
+        return False
+    return out["success"] is True or out["value_matches_expected"] is False
+
+
+def flatten_tree(tree: dict) -> tuple[list[dict], str]:
+    """Flattens a dump-tree response; the second value says why it is incomplete ('' when not)."""
+    if tree.get("truncated") is not False:
+        return [], f"truncated={tree.get('truncated')!r}"
+    if not isinstance(tree.get("root"), dict):
+        return [], "no root"
+    flat: list[dict] = []
+    stack = [tree["root"]]
+    while stack:
+        node = stack.pop()
+        children = node.get("children", [])
+        if not isinstance(children, list) or node.get("child_count") != len(children):
+            return [], (f"{node.get('role')} {node.get('identifier')!r} lists {len(children)} of "
+                        f"{node.get('child_count')} children")
+        flat.append(node)
+        stack.extend(reversed(children))
+    return flat, ""
 
 
 def valid_png(path: Path) -> bool:
+    """True when `path` decodes as a PNG: signature, every chunk's CRC, a sane IHDR, IDAT data that
+    inflates to exactly the size the header implies (non-interlaced), and an IEND."""
     try:
-        with open(path, "rb") as f:
-            return f.read(8) == PNG_MAGIC and path.stat().st_size > 64
+        data = path.read_bytes()
     except OSError:
         return False
+    if data[:8] != PNG_MAGIC:
+        return False
+    pos, header, idat, ended = 8, None, b"", False
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + length]
+        crc = data[pos + 8 + length:pos + 12 + length]
+        if len(body) != length or len(crc) != 4 or \
+                zlib.crc32(kind + body) != int.from_bytes(crc, "big"):
+            return False
+        if kind == b"IHDR":
+            if length != 13:
+                return False
+            header = body
+        elif kind == b"IDAT":
+            idat += body
+        elif kind == b"IEND":
+            ended = True
+            break
+        pos += 12 + length
+    if not (header and idat and ended):
+        return False
+    width, height = int.from_bytes(header[0:4], "big"), int.from_bytes(header[4:8], "big")
+    depth, color, interlace = header[8], header[9], header[12]
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
+    if not width or not height or channels is None or depth not in (1, 2, 4, 8, 16):
+        return False
+    try:
+        raw = zlib.decompress(idat)
+    except zlib.error:
+        return False
+    if interlace:
+        return len(raw) > 0
+    return len(raw) == height * (1 + (width * channels * depth + 7) // 8)
 
 
 # --- AX helpers ----------------------------------------------------------------------------------
@@ -304,11 +380,14 @@ def select_tab(r, index: int) -> list[dict]:
     if index >= len(ts):
         raise Blocked(f"tab {index} not exposed ({len(ts)} tabs)")
     r.click(ts[index]["identifier"])
-    nodes = r.nodes()
-    sel = selected(nodes)
-    if sel != [index]:
-        raise Failed(f"clicking tab {index} left the selection at {sel}")
-    return nodes
+    for attempt in range(SELECT_READS):
+        if attempt:
+            time.sleep(SELECT_POLL)
+        nodes = r.nodes()
+        sel = selected(nodes)
+        if sel == [index]:
+            return nodes
+    raise Failed(f"clicking tab {index} left the selection at {sel}")
 
 
 def click_editor(r, editor_id: str, doc1: str, doc2: str) -> list[dict]:
@@ -424,6 +503,51 @@ def row_g_ax(r, ctx: dict, notes: list[str]) -> bool:
     return ok
 
 
+def check_editor_read(read: str) -> None:
+    """An editor focus that is neither document's: unidentifiable is BLOCKED, another known
+    editor is FAIL. Neither can be shown not to be document 1's."""
+    if read == "editor:?":
+        raise Blocked("an editor without an identifier holds the focus")
+    if read.startswith("editor:"):
+        raise Failed(f"editor {read[7:]} (neither document's) holds the focus")
+
+
+def observe_focus(r, d1: str, d2: str, key_read: dict | None) -> tuple[str, list[dict], str]:
+    """The settled focus after a switch (`key_read` None) or a key press (`key_read` is press-key's
+    `focused_element_after`). Returns (where, tree nodes, note).
+
+    - A `doc1` report from any read wins (the row fails on it).
+    - An editor of neither document is BLOCKED (no identifier) or FAIL (another editor).
+    - Otherwise the result is accepted when press-key and the tree agree; in every other case
+      (no key read, an unreadable key read, disagreement) only two tree reads that agree count,
+      and a disagreeing key read may only be a non-editor (press-key reads 50 ms after the key,
+      before a move into document 2's editor has always settled).
+    """
+    key = classify(key_read, d1, d2) if key_read is not None else None
+    nodes = r.nodes()
+    first = classify(tree_focus(nodes), d1, d2)
+    reads = [x for x in (key, first) if x is not None]
+    if "doc1" in reads:
+        return "doc1", nodes, ""
+    for read in reads:
+        check_editor_read(read)
+    if key is not None and key == first and first != "unknown":
+        return first, nodes, ""
+    nodes = r.nodes()
+    second = classify(tree_focus(nodes), d1, d2)
+    if second == "doc1":
+        return "doc1", nodes, ""
+    check_editor_read(second)
+    if first == "unknown" or second != first:
+        raise Blocked(f"the focus did not settle (key {key}, tree {first} then {second})")
+    if key in (None, "unknown"):
+        return first, nodes, (f"press-key could not read the focus; two tree reads agree on {first}"
+                              if key == "unknown" else "")
+    if not key.startswith("other:"):
+        raise Blocked(f"the focus reads disagree (key {key}, tree {first} twice)")
+    return first, nodes, f"press-key read {key} before the focus settled; two tree reads agree on {first}"
+
+
 MARKER_KEYS = [("", "T"), ("shift", "S")]
 
 
@@ -450,43 +574,27 @@ def row_ct06(r, ctx: dict, notes: list[str]) -> bool:
     select_tab(r, 0)
     click_editor(r, d1, d1, d2)
     notes.append("ok: after the click, document 1's editor holds the focus")
-    nodes = select_tab(r, 1)
-    where = classify(tree_focus(nodes), d1, d2)
-    if where == "unknown":
-        raise Blocked("no exposed element reports focus right after selecting document 2")
-    ok &= expect(where != "doc1" and not where.startswith("editor:"),
-                 f"right after the switch the focus is {where}", notes)
+    select_tab(r, 1)
+    where, _, note = observe_focus(r, d1, d2, None)
+    ok &= expect(where != "doc1", f"right after the switch the focus is {where}", notes)
 
     markers: list[str] = []
     for n in range(1, 4):
         for modifiers, suffix in MARKER_KEYS:
             marker = f"M{n}{suffix}"
             markers.append(marker)
+            step = f"{'shift+' if modifiers else ''}tab"
             after = r.key("tab", modifiers=modifiers)
-            nodes = r.nodes()
-            from_key = classify(after, d1, d2)
-            from_tree = classify(tree_focus(nodes), d1, d2)
-            step = f"{'shift+' if modifiers else ''}tab -> key:{from_key} tree:{from_tree}"
-            if from_key == "unknown" and from_tree == "unknown":
-                raise Blocked(f"{step}: the focus could not be read")
-            where = from_key if from_key != "unknown" else from_tree
-            if "doc1" in (from_key, from_tree):
-                where = "doc1"
-            elif "doc1" not in (from_key, from_tree) and from_tree != "unknown" \
-                    and from_key != from_tree:
-                # press-key reads AXFocusedUIElement 50 ms after the key, before a focus move has
-                # always settled; the tree is read later. Trust the tree only if a second read
-                # agrees with it.
-                again = classify(tree_focus(r.nodes()), d1, d2)
-                if again != from_tree:
-                    raise Blocked(f"{step}: the focus reads disagree (second tree read: {again})")
-                notes.append(f"note: {step}: press-key read the focus before it settled; two "
-                             f"tree reads agree on {from_tree}")
-                where = from_tree
-            ok &= expect(where != "doc1" and not where.startswith("editor:"), step, notes)
+            where, nodes, note = observe_focus(r, d1, d2, after)
+            if note:
+                notes.append(f"note: {step}: {note}")
+            ok &= expect(where != "doc1", f"{step} -> focus {where}", notes)
             if selected(nodes) != [1]:
                 raise Failed(f"{step}: the selection moved to {selected(nodes)}")
-            before = str(only_editor(nodes).get("value") or "")
+            target = only_editor(nodes)
+            if target["identifier"] != d2:
+                raise Failed(f"{step}: the exposed editor is {target['identifier']}, not doc 2's")
+            before = str(target.get("value") or "")
             r.type_text(marker)
             now = str(only_editor(r.nodes()).get("value") or "")
             if where == "doc2":
@@ -600,18 +708,19 @@ def run_app(r, rows: list[str], results: list[dict], ctx: dict) -> None:
 
 
 def stop_app(r, rows: list[str], results: list[dict], session: dict) -> None:
-    """Terminates the app; an unclean stop (driver failure, forced kill, already gone) makes the
-    app's PASS rows BLOCKED."""
+    """Terminates a launched app. Only an explicit clean exit counts (`success`, `terminated`,
+    `forced: false`); anything else -- an empty or partial response, a forced kill, an app already
+    gone, an exception -- makes the app's PASS rows BLOCKED."""
+    launched = bool(getattr(r, "pid", 0))
     try:
         out = r.terminate()
         problem = None
-        if out and not (out.get("success") and out.get("terminated")):
-            problem = f"terminate did not confirm a clean exit: {out}"
-        elif out.get("forced"):
-            problem = "the app ignored SIGTERM and was killed"
+        if launched and not (isinstance(out, dict) and out.get("success") is True
+                             and out.get("terminated") is True and out.get("forced") is False):
+            problem = f"terminate did not confirm a clean exit: {out!r}"
     except Exception as err:  # noqa: BLE001
         out, problem = {}, f"terminate failed: {type(err).__name__}: {err}"
-    session.setdefault("terminate", {})[r.name] = out or problem
+    session.setdefault("terminate", {})[r.name] = {"response": out, "problem": problem}
     if problem:
         for res in results:
             if res["row"] in rows and res["status"] == "PASS":
@@ -678,14 +787,15 @@ def prepare_host(session: dict, run_dir: Path, apps: list[str]) -> str | None:
     if session["driver_sha256"] is None or None in session["app_sha256"].values():
         return "the driver or an app binary is missing"
     doctor_proc = subprocess.run([str(BIN), "doctor"], capture_output=True, text=True)
+    session["doctor_exit"] = doctor_proc.returncode
     try:
-        doctor = json.loads(doctor_proc.stdout)
-    except json.JSONDecodeError:
-        doctor = {"raw": doctor_proc.stdout}
+        doctor = driver_response("doctor", doctor_proc.returncode, doctor_proc.stdout, True)
+    except Blocked as err:
+        session["doctor"] = doctor_proc.stdout
+        return f"driver doctor failed: {err}"
     session["doctor"] = doctor
-    if not (isinstance(doctor, dict) and doctor.get("success") and doctor.get("accessibility")
-            and doctor.get("screen_recording")):
-        return "driver doctor failed"
+    if not (doctor.get("accessibility") is True and doctor.get("screen_recording") is True):
+        return "driver doctor reports missing permissions"
     return None
 
 

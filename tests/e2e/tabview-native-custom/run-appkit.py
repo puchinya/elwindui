@@ -41,6 +41,9 @@ APPS = {
 ROW_ORDER = ["CT-05-ccd", "NP-01", "CT-05-np", "G-AX", "CT-06"]
 ROW_APP = {"CT-05-ccd": "ccd", "NP-01": "notepad", "CT-05-np": "notepad", "G-AX": "notepad",
            "CT-06": "notepad"}
+# Rows that judge the two documents NP-01 creates; they are BLOCKED unless NP-01 passed, and
+# requesting one of them runs NP-01 too.
+ROW_NEEDS = {"CT-05-np": "NP-01", "G-AX": "NP-01", "CT-06": "NP-01"}
 CCD_PAGES = {"Overview": "CustomTabView", "Inspector": "CustomTabViewItem",
              "Activity": "CustomGridSplitter"}
 
@@ -147,21 +150,26 @@ class App:
                  "--identifier", identifier, "--via", "mouse")
         self.settle()
 
-    def key(self, name: str, modifiers: str = "") -> None:
+    def key(self, name: str, modifiers: str = "") -> dict:
+        """Presses a key and returns the element the driver reports as focused afterwards."""
         self.ensure_front()
         args = ["press-key", "--pid", str(self.pid), "--window-id", str(self.wid), "--key", name]
         if modifiers:
             args += ["--modifiers", modifiers]
-        self.drv(*args, check=False)
+        out = self.drv(*args)
         self.settle()
+        return out.get("focused_element_after") or {}
 
     def type_text(self, text: str) -> None:
         self.ensure_front()
         # Keys go to the current first responder; the command's own value check targets the
-        # group, so its success flag is not meaningful here.
-        self.drv("type-text", "--pid", str(self.pid), "--window-id", str(self.wid),
-                 "--role", "AXGroup", "--index", "0", "--focus-via", "none", "--text", text,
-                 check=False)
+        # group, so its success flag is not meaningful here. A driver error or an unconfirmed
+        # window focus still means the keys were not delivered.
+        out = self.drv("type-text", "--pid", str(self.pid), "--window-id", str(self.wid),
+                       "--role", "AXGroup", "--index", "0", "--focus-via", "none",
+                       "--text", text, check=False)
+        if out.get("error") or not out.get("focus_confirmed"):
+            raise Blocked(f"type-text {text!r} not delivered: {out.get('error', out)}")
         self.settle()
 
     def select_tab(self, index: int) -> None:
@@ -262,17 +270,24 @@ def row_ct06(app: App, notes: list[str], ctx: dict) -> bool:
     app.select_tab(0)
     app.click(only_editor(app)["identifier"])
     app.select_tab(1)
+    ok = expect(app.selected_tab() == 1, f"document 2 selected ({app.selected_tab()})", notes)
+    # The markers may land nowhere when focus rests on a non-text element, so the row also judges
+    # focus directly: after every key press it must never be document 1's (hidden) editor.
+    focused = []
     for n in range(1, 4):
-        app.key("tab")
-        app.type_text(f"M{n}T")
-        app.key("tab", modifiers="shift")
-        app.type_text(f"M{n}S")
+        for modifiers, suffix in (("", "T"), ("shift", "S")):
+            after = app.key("tab", modifiers=modifiers)
+            focused.append(after.get("identifier") or after.get("role", "?"))
+            app.type_text(f"M{n}{suffix}")
+    ok &= expect(ctx["doc1_editor"] not in focused,
+                 f"focus never on doc 1's editor {ctx['doc1_editor']} (focus after each key: "
+                 f"{focused})", notes)
     doc2 = only_editor(app)["value"]
     notes.append(f"doc 2 after the markers: {doc2!r}")
     app.select_tab(0)
     doc1 = only_editor(app)
-    ok = expect("M1" not in doc1["value"] and "M2" not in doc1["value"]
-                and "M3" not in doc1["value"], f"no marker in doc 1: {doc1['value']!r}", notes)
+    ok &= expect("M1" not in doc1["value"] and "M2" not in doc1["value"]
+                 and "M3" not in doc1["value"], f"no marker in doc 1: {doc1['value']!r}", notes)
     ok &= expect(doc1["value"] == "DOC1-ORIGINAL", "doc 1 still holds its text", notes)
     ok &= expect(doc1["identifier"] == ctx["doc1_editor"], "doc 1 editor kept (same element)",
                  notes)
@@ -302,7 +317,13 @@ def main() -> int:
     parser.add_argument("--rows", default=",".join(ROW_ORDER))
     parser.add_argument("--wait-front", type=float, default=120.0)
     args = parser.parse_args()
-    rows = [r for r in ROW_ORDER if r in args.rows.split(",")]
+    requested = {r.strip() for r in args.rows.split(",") if r.strip()}
+    unknown = requested - set(ROW_ORDER)
+    if unknown or not requested:
+        print(f"unknown rows {sorted(unknown)}; choose from {ROW_ORDER}", file=sys.stderr)
+        return 2
+    requested |= {ROW_NEEDS[r] for r in requested if r in ROW_NEEDS}
+    rows = [r for r in ROW_ORDER if r in requested]
     for name in {ROW_APP[r] for r in rows}:
         if not APPS[name].exists():
             print(f"missing {APPS[name]}; build it first", file=sys.stderr)
@@ -338,6 +359,9 @@ def main() -> int:
             started = time.time()
             app = None
             try:
+                need = ROW_NEEDS.get(row)
+                if need and not any(r["row"] == need and r["status"] == "PASS" for r in results):
+                    raise Blocked(f"needs {need} to PASS first (it sets up the two documents)")
                 if name not in apps:
                     apps[name] = App(name, run_dir, args.wait_front, log)
                     time.sleep(0.5)

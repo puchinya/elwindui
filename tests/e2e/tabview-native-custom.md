@@ -26,6 +26,18 @@ Use `tools/windows-ui-driver/windows-ui-driver.ps1` and the tester procedure in
 recomputed from a fresh `list-windows`/`search` before every real-input action. Tooltips and flyouts
 are captured with `capture-window --capture-screen`.
 
+On AppKit, [`tabview-native-custom/run-appkit.py`](tabview-native-custom/run-appkit.py) runs CT-05
+(custom-controls-demo and notepad), NP-01 and CT-06 with real input through `macos-ui-driver`,
+judging them from the AX tree (tabs are `AXRadioButton`/`AXTabButton`, Issue #359). Its `G-AX` row
+covers the AX part of #316 G: only the selected document's editor is exposed, and it keeps its Core
+logical identifier across switches. What a PASS does not cover is reported as `NOT RUN` on every
+run: paint-over (judge the per-selection images by eye), clicks on custom-controls-demo pages
+(they hold no clickable content), G-1 after closing a document, and the native part of G-2 (NSView
+identity, `setHidden`, detach, caret/scroll, first-responder move). The runner builds both
+fixtures, refuses a dirty worktree, and exits 0 only when every requested row passed with its
+image. `python3 -m unittest discover -s tests/e2e/tabview-native-custom` checks its judgements
+against simulated apps.
+
 ## Rows
 
 Every row records PASS / FAIL / NOT RUN / BLOCKED with a screenshot and the named UIA/status

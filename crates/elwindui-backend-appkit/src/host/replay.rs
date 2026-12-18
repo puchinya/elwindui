@@ -2217,7 +2217,7 @@ mod tests {
             let Some(text_layer) = layer.downcast_ref::<CATextLayer>() else {
                 continue;
             };
-            let string = unsafe { text_layer.string() }.expect("text layer string");
+            let string = text_layer.string().expect("text layer string");
             let attributed = string
                 .downcast_ref::<NSAttributedString>()
                 .expect("attributed string");

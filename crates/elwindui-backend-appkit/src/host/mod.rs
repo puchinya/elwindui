@@ -599,11 +599,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), viewDidChangeEffectiveAppearance];
             }
-            let previous = self.ivars().pending_invalidation.get();
-            self.ivars().pending_invalidation.set(Some(
-                previous.map_or(InvalidationKind::Render, |p| p.max(InvalidationKind::Render)),
-            ));
-            self.setNeedsLayout(true);
+            self.request_appearance_repaint();
         }
 
         /// A hosted gesture cannot survive detaching from its native window or moving to a
@@ -1215,6 +1211,24 @@ impl TreeHost {
             .handle_text_input(&tree, RawTextInputEvent { text });
     }
 
+    /// The effective appearance changed: keep the strongest pending kind (at least `Render`) and
+    /// make sure a pass follows. Inside `relayout()` (a reentrant notification, e.g. user code run
+    /// from a native focus change forcing `appearance`) `setNeedsLayout(true)` may be dropped when
+    /// AppKit's own layout pass ends, so defer it through `needs_another_pass`, exactly like a
+    /// reentrant `request_relayout` (Issue #384). Touches only `Cell`s.
+    pub(crate) fn request_appearance_repaint(&self) {
+        let previous = self.ivars().pending_invalidation.get();
+        self.ivars().pending_invalidation.set(Some(
+            previous.map_or(InvalidationKind::Render, |p| {
+                p.max(InvalidationKind::Render)
+            }),
+        ));
+        if self.ivars().relaying_out.get() {
+            self.ivars().needs_another_pass.set(true);
+        }
+        self.setNeedsLayout(true);
+    }
+
     /// Replaces this host's entire content, discarding whatever native subviews were there before.
     pub(crate) fn set_tree(&self, tree: Rc<dyn UIElementExt>) {
         self.cancel_and_unregister_current_tree();
@@ -1475,6 +1489,12 @@ impl TreeHost {
         self.ivars().relaying_out.set(true);
         self.relayout_inner();
         self.ivars().relaying_out.set(false);
+        self.finish_relayout();
+    }
+
+    /// The tail of `relayout()` after `relaying_out` is cleared: applies dirty marks and the
+    /// follow-up pass that reentrant requests deferred while the pass held `render_tree`.
+    pub(crate) fn finish_relayout(&self) {
         self.rebuild_accessibility();
 
         let pending: Vec<u64> = self
@@ -1547,7 +1567,17 @@ impl TreeHost {
         // only kind safe to assume with no other information.
         let requested = self.ivars().pending_invalidation.take();
         let frame_changed = self.ivars().last_layout_size.get() != frame.size;
-        let kind = if frame_changed {
+        // A root with no retained render tree yet (just installed by `set_tree`, or reactivated)
+        // has never been laid out by this host, and `RenderTree::new` needs a laid-out root. A
+        // pending `Render` (e.g. from `viewDidChangeEffectiveAppearance`, Issue #384) must not
+        // skip that first `Measure`.
+        let fresh_root = self
+            .ivars()
+            .render_tree
+            .borrow()
+            .as_ref()
+            .is_none_or(|render_tree| render_tree.root_id() != tree.render_group_id());
+        let kind = if frame_changed || fresh_root {
             InvalidationKind::Measure
         } else {
             requested.unwrap_or(InvalidationKind::Measure)

@@ -19,7 +19,7 @@ use crate::render::{
     try_add_gradient_fill_layer, try_add_image_fill_layer,
 };
 use elwindui_core::graphics::{
-    Brush, CommandKind, ImageId, RenderCommand, RenderGroup, VectorImageId,
+    Brush, Color, CommandKind, ImageId, RenderCommand, RenderGroup, VectorImageId,
 };
 use elwindui_core::ui::TextAlignment;
 use objc2::rc::Retained;
@@ -107,6 +107,9 @@ pub(crate) struct GroupCacheKey {
     opacity: f32,
     generation: u64,
     scale: CGFloat,
+    /// The resolved label color unset-foreground text was baked with (Issue #384): an effective
+    /// appearance change rebuilds every group once, like a `scale` change.
+    default_text: Option<Color>,
 }
 
 /// Everything a `GroupCacheKey` hit/miss needs to restore without replaying `group.commands` —
@@ -203,6 +206,10 @@ pub(crate) struct ReplayState {
     /// pointer identity since the *same* `VectorImage` may legitimately need re-rasterizing at a
     /// different pixel size. At most one entry per id.
     pub(crate) vector_raster_cache: HashMap<VectorImageId, (u32, u32, u8, CFRetained<CGImage>)>,
+    /// `NSColor::labelColor()` resolved under the host view's `effectiveAppearance` for this pass,
+    /// used for `RenderCommand::Text` with no `foreground` and as part of `GroupCacheKey` (Issue
+    /// #384). `None` (tests, or a color that cannot be converted) keeps the dynamic label color.
+    pub(crate) default_text_color: Option<Color>,
 }
 
 /// The one thing a replay pass genuinely needs a live `NSView`-backed host for: the container
@@ -317,6 +324,8 @@ fn replay_flat_commands(
     opacity: f32,
     image_cache: &mut HashMap<ImageId, CFRetained<CGImage>>,
     vector_raster_cache: &mut HashMap<VectorImageId, (u32, u32, u8, CFRetained<CGImage>)>,
+    // The host view's label color for `RenderCommand::Text` with no `foreground` (Issue #384).
+    default_text: Option<Color>,
 ) -> Vec<Option<Retained<CALayer>>> {
     let origin = elwindui_core::base::Point { x: 0.0, y: 0.0 };
     let mut fast_path_layers = vec![None; commands.len()];
@@ -349,6 +358,7 @@ fn replay_flat_commands(
                 opacity,
                 image_cache,
                 vector_raster_cache,
+                default_text,
             );
             idx += 1;
         } else {
@@ -579,6 +589,7 @@ fn replay_group_with_input(
         opacity,
         generation: group.generation,
         scale,
+        default_text: state.default_text_color,
     };
     let stale =
         visible && (is_new || state.group_cache.get(&group.id).map(|entry| entry.key) != Some(key));
@@ -644,6 +655,7 @@ fn replay_group_with_input(
                         opacity,
                         &mut state.image_cache,
                         &mut state.vector_raster_cache,
+                        state.default_text_color,
                     );
                     let kinds = group.commands.iter().map(|c| c.kind()).collect();
                     (kinds, layers)
@@ -664,6 +676,7 @@ fn replay_group_with_input(
                         &mut native_controls,
                         &mut state.image_cache,
                         &mut state.vector_raster_cache,
+                        state.default_text_color,
                     );
                     (Vec::new(), Vec::new())
                 };
@@ -778,6 +791,8 @@ pub(crate) fn replay_commands(
     )>,
     image_cache: &mut HashMap<ImageId, CFRetained<CGImage>>,
     vector_raster_cache: &mut HashMap<VectorImageId, (u32, u32, u8, CFRetained<CGImage>)>,
+    // The host view's label color for `RenderCommand::Text` with no `foreground` (Issue #384).
+    default_text: Option<Color>,
 ) -> usize {
     let mut idx = start;
     while idx < commands.len() {
@@ -827,6 +842,7 @@ pub(crate) fn replay_commands(
                     native_control_rects,
                     image_cache,
                     vector_raster_cache,
+                    default_text,
                 );
             }
             RenderCommand::PushTransform { transform: pushed } => {
@@ -846,6 +862,7 @@ pub(crate) fn replay_commands(
                     native_control_rects,
                     image_cache,
                     vector_raster_cache,
+                    default_text,
                 );
             }
             RenderCommand::PushOpacity { opacity: pushed } => {
@@ -865,6 +882,7 @@ pub(crate) fn replay_commands(
                     native_control_rects,
                     image_cache,
                     vector_raster_cache,
+                    default_text,
                 );
             }
             RenderCommand::NativeControl {
@@ -969,6 +987,7 @@ pub(crate) fn replay_commands(
                                 opacity,
                                 image_cache,
                                 vector_raster_cache,
+                                default_text,
                             );
                             idx += 1;
                         } else {
@@ -998,6 +1017,8 @@ pub(crate) fn replay_paint_command(
     opacity: f32,
     image_cache: &mut HashMap<ImageId, CFRetained<CGImage>>,
     vector_raster_cache: &mut HashMap<VectorImageId, (u32, u32, u8, CFRetained<CGImage>)>,
+    // The host view's label color for `RenderCommand::Text` with no `foreground` (Issue #384).
+    default_text: Option<Color>,
 ) {
     let world =
         elwindui_core::base::AffineTransform::translation(origin.x, origin.y).concat(&transform);
@@ -1231,11 +1252,18 @@ pub(crate) fn replay_paint_command(
                 TextAlignment::Center => unsafe { kCAAlignmentCenter },
                 TextAlignment::Right => unsafe { kCAAlignmentRight },
             });
+            // An unset foreground is baked as the host's resolved label color, so the text layer
+            // never depends on when Core Animation resolves the dynamic `labelColor` and is rebuilt
+            // through `GroupCacheKey::default_text` when the appearance changes (Issue #384).
+            let resolved_default = foreground
+                .is_none()
+                .then(|| default_text.map(Brush::from))
+                .flatten();
             unsafe {
                 text_layer.setString(Some(&crate::render::attributed_string(
                     content,
                     style,
-                    foreground.as_ref(),
+                    foreground.as_ref().or(resolved_default.as_ref()),
                     *alignment,
                     *wrapping,
                 )));
@@ -1366,6 +1394,7 @@ mod tests {
                 opacity: 1.0,
                 generation: 0,
                 scale: 1.0,
+                default_text: None,
             },
             native_controls: vec![
                 (
@@ -2160,5 +2189,132 @@ mod tests {
         // never skipped over or merged into a batch with either fill.
         assert_eq!(stats.layers_created, 4);
         assert_eq!(stats.text_layers_created, 1);
+    }
+
+    fn text_command(x: f32, foreground: Option<Brush>) -> RenderCommand {
+        RenderCommand::Text {
+            content: "hi".to_string(),
+            rect: Rect {
+                x,
+                y: 0.0,
+                width: 50.0,
+                height: 20.0,
+            },
+            style: elwindui_core::graphics::ComputedTextStyle::default(),
+            foreground,
+            alignment: elwindui_core::ui::TextAlignment::Left,
+            wrapping: elwindui_core::graphics::TextWrapping::NoWrap,
+        }
+    }
+
+    /// The sRGB foreground of every `CATextLayer` under group `id`'s container, in layer order.
+    fn text_layer_colors(state: &ReplayState, id: u64) -> Vec<Color> {
+        use objc2_app_kit::{NSColor, NSColorSpace, NSForegroundColorAttributeName};
+        use objc2_foundation::NSAttributedString;
+        let container = state.group_layers.get(&id).expect("group container");
+        let mut colors = Vec::new();
+        for layer in unsafe { container.sublayers() }.unwrap_or_default().iter() {
+            let Some(text_layer) = layer.downcast_ref::<CATextLayer>() else {
+                continue;
+            };
+            let string = text_layer.string().expect("text layer string");
+            let attributed = string
+                .downcast_ref::<NSAttributedString>()
+                .expect("attributed string");
+            let value = unsafe {
+                attributed.attribute_atIndex_effectiveRange(
+                    NSForegroundColorAttributeName,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            }
+            .expect("foreground attribute");
+            let color = value.downcast_ref::<NSColor>().expect("NSColor");
+            let srgb = color
+                .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                .expect("sRGB");
+            let channel = |v: CGFloat| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            colors.push(Color::rgba(
+                channel(srgb.redComponent()),
+                channel(srgb.greenComponent()),
+                channel(srgb.blueComponent()),
+                channel(srgb.alphaComponent()),
+            ));
+        }
+        colors
+    }
+
+    /// Issue #384: the label color is resolved under the given appearance, so a light host and a
+    /// dark host get different, readable text colors.
+    #[test]
+    fn resolved_label_color_follows_the_given_appearance() {
+        use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+        let luminance = |c: Color| u16::from(c.r) + u16::from(c.g) + u16::from(c.b);
+        let aqua = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }).unwrap();
+        let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
+        let light_text = crate::render::resolved_label_color(&aqua).expect("Aqua label color");
+        let dark_text = crate::render::resolved_label_color(&dark).expect("DarkAqua label color");
+        assert!(
+            luminance(light_text) < 384,
+            "Aqua label must be dark: {light_text:?}"
+        );
+        assert!(
+            luminance(dark_text) > 384,
+            "DarkAqua label must be light: {dark_text:?}"
+        );
+    }
+
+    /// Issue #384: unset-foreground text is baked with the pass's resolved default, a concrete
+    /// foreground keeps its own color, and without a resolved default the dynamic label color is
+    /// still used (no hard-coded fallback).
+    #[test]
+    fn unset_foreground_text_uses_the_resolved_default_and_concrete_text_keeps_its_color() {
+        let root_layer = CALayer::new();
+        let mut group = RenderGroup::new(1, Point { x: 0.0, y: 0.0 }, None);
+        let red = Color::rgba(255, 0, 0, 255);
+        let default_text = Color::rgba(10, 20, 30, 255);
+        group.commands = vec![
+            text_command(0.0, None),
+            text_command(60.0, Some(Brush::Solid(red))),
+        ];
+        let mut state = ReplayState {
+            default_text_color: Some(default_text),
+            ..ReplayState::default()
+        };
+        replay_once(&root_layer, &group, &mut state);
+        assert_eq!(text_layer_colors(&state, 1), vec![default_text, red]);
+    }
+
+    /// Issue #384: a change of the resolved default text color rebuilds the group once (like a
+    /// `scale` change), and an unchanged color keeps the cache hit.
+    #[test]
+    fn a_default_text_color_change_rebuilds_once_and_an_unchanged_one_hits_the_cache() {
+        let root_layer = CALayer::new();
+        let mut group = RenderGroup::new(1, Point { x: 0.0, y: 0.0 }, None);
+        group.commands = vec![text_command(0.0, None)];
+        let light = Color::rgba(0, 0, 0, 216);
+        let dark = Color::rgba(255, 255, 255, 216);
+        let mut state = ReplayState {
+            default_text_color: Some(dark),
+            ..ReplayState::default()
+        };
+        replay_once(&root_layer, &group, &mut state);
+
+        crate::render::stats::reset();
+        replay_once(&root_layer, &group, &mut state);
+        let stats = crate::render::stats::snapshot();
+        assert_eq!((stats.groups_rebuilt, stats.groups_cache_hit), (0, 1));
+
+        state.default_text_color = Some(light);
+        crate::render::stats::reset();
+        replay_once(&root_layer, &group, &mut state);
+        let stats = crate::render::stats::snapshot();
+        assert_eq!((stats.groups_rebuilt, stats.groups_cache_hit), (1, 0));
+        assert_eq!(text_layer_colors(&state, 1), vec![light]);
+
+        crate::render::stats::reset();
+        replay_once(&root_layer, &group, &mut state);
+        let stats = crate::render::stats::snapshot();
+        assert_eq!((stats.groups_rebuilt, stats.groups_cache_hit), (0, 1));
     }
 }

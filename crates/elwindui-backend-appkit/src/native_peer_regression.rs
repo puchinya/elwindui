@@ -1554,4 +1554,196 @@ pub(crate) fn run_all() {
     native_islands_follow_culling_and_paint_reorder();
     nested_hosted_trees_are_spliced_into_the_owner();
     default_button_answers_return_from_tree_host();
+    appearance_change_during_relayout_keeps_a_follow_up_pass();
+    set_tree_after_an_appearance_request_measures_the_new_root();
+}
+
+/// The sRGB foreground of every unset-or-set `CATextLayer` this host's replay produced.
+fn host_text_colors(host: &crate::host::TreeHost) -> Vec<elwindui_core::graphics::Color> {
+    use objc2::DefinedClass;
+    use objc2_app_kit::{NSColor, NSColorSpace, NSForegroundColorAttributeName};
+    use objc2_foundation::NSAttributedString;
+    use objc2_quartz_core::CATextLayer;
+    let state = host.ivars().replay_state.borrow();
+    let mut colors = Vec::new();
+    for container in state.group_layers.values() {
+        for layer in unsafe { container.sublayers() }.unwrap_or_default().iter() {
+            let Some(text_layer) = layer.downcast_ref::<CATextLayer>() else {
+                continue;
+            };
+            let string = text_layer.string().expect("text layer string");
+            let attributed = string
+                .downcast_ref::<NSAttributedString>()
+                .expect("attributed string");
+            let value = unsafe {
+                attributed.attribute_atIndex_effectiveRange(
+                    NSForegroundColorAttributeName,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            }
+            .expect("foreground attribute");
+            let srgb = value
+                .downcast_ref::<NSColor>()
+                .expect("NSColor")
+                .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                .expect("sRGB");
+            let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            colors.push(elwindui_core::graphics::Color::rgba(
+                channel(srgb.redComponent() as f64),
+                channel(srgb.greenComponent() as f64),
+                channel(srgb.blueComponent() as f64),
+                channel(srgb.alphaComponent() as f64),
+            ));
+        }
+    }
+    colors
+}
+
+fn is_light(color: elwindui_core::graphics::Color) -> bool {
+    u16::from(color.r) + u16::from(color.g) + u16::from(color.b) > 384
+}
+
+/// A window with one `TreeHost` showing an unthemed `TextBlock`, for the Issue #384 checks.
+fn appearance_host(
+    text: &str,
+) -> (
+    Retained<objc2_app_kit::NSWindow>,
+    Retained<crate::host::TreeHost>,
+) {
+    use crate::host::TreeHost;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    let mtm = crate::ffi::mtm();
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 120.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    let block = TextBlock::new();
+    block.set_text(text);
+    host.set_tree(block as Rc<dyn UIElementExt>);
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    (window, host)
+}
+
+fn set_host_appearance(host: &crate::host::TreeHost, dark: bool) {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSView,
+    };
+    let name = if dark {
+        unsafe { NSAppearanceNameDarkAqua }
+    } else {
+        unsafe { NSAppearanceNameAqua }
+    };
+    let view: &NSView = host;
+    view.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+}
+
+/// Issue #384 (PR #385 review): an effective-appearance change that arrives while `relayout()` is
+/// running (after the old label color was resolved) must still produce a follow-up pass, even when
+/// the `setNeedsLayout(true)` made mid-pass is dropped by AppKit, and must not weaken a stronger
+/// pending kind.
+fn appearance_change_during_relayout_keeps_a_follow_up_pass() {
+    use elwindui_core::ui::InvalidationKind;
+    use objc2::DefinedClass;
+    let (window, host) = appearance_host("reentrant");
+    set_host_appearance(&host, false);
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    let before = host_text_colors(&host);
+    assert!(
+        !before.is_empty() && before.iter().all(|c| !is_light(*c)),
+        "Aqua host draws dark text: {before:?}"
+    );
+
+    // A stronger pending kind survives the appearance request.
+    host.ivars().relaying_out.set(true);
+    host.ivars()
+        .pending_invalidation
+        .set(Some(InvalidationKind::Measure));
+    host.request_appearance_repaint();
+    assert_eq!(
+        host.ivars().pending_invalidation.get(),
+        Some(InvalidationKind::Measure)
+    );
+    host.ivars().pending_invalidation.set(None);
+    host.ivars().needs_another_pass.set(false);
+
+    // Mid-pass notification: the appearance changes while `relaying_out` is set.
+    set_host_appearance(&host, true);
+    host.request_appearance_repaint();
+    host.ivars().relaying_out.set(false);
+    // AppKit may drop the mid-pass request when its layout pass ends.
+    host.setNeedsLayout(false);
+    assert_eq!(
+        host.ivars().pending_invalidation.get(),
+        Some(InvalidationKind::Render)
+    );
+    assert!(
+        host.ivars().needs_another_pass.get(),
+        "a mid-pass appearance request is deferred like a reentrant request_relayout"
+    );
+    host.finish_relayout();
+    assert!(
+        host.needsLayout(),
+        "the deferred follow-up pass is scheduled after relayout"
+    );
+    host.layoutSubtreeIfNeeded();
+    let after = host_text_colors(&host);
+    assert!(
+        !after.is_empty() && after.iter().all(|c| is_light(*c)),
+        "DarkAqua host draws light text without another trigger: {after:?}"
+    );
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS appearance_change_during_relayout (Measure kept, follow-up pass, {before:?} -> {after:?})"
+    );
+}
+
+/// Issue #384 (PR #385 review): a pending paint-only appearance request must not let `set_tree`
+/// skip the new root's first `Measure` on a same-size host; the next stable pass is a cache hit.
+fn set_tree_after_an_appearance_request_measures_the_new_root() {
+    let (window, host) = appearance_host("old");
+    set_host_appearance(&host, true);
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    host.request_appearance_repaint();
+
+    let fresh = TextBlock::new();
+    fresh.set_text("fresh content");
+    host.set_tree(fresh.clone() as Rc<dyn UIElementExt>);
+    let width = fresh.as_ui_element().arranged_width();
+    assert!(
+        width.is_some_and(|w| w > 0.0),
+        "the new root is arranged when set_tree returns: {width:?}"
+    );
+    let colors = host_text_colors(&host);
+    assert!(
+        !colors.is_empty() && colors.iter().all(|c| is_light(*c)),
+        "the new root's text uses the host's DarkAqua label color: {colors:?}"
+    );
+
+    let rebuilt_before = crate::render::stats::snapshot().groups_rebuilt;
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    assert_eq!(
+        crate::render::stats::snapshot().groups_rebuilt,
+        rebuilt_before,
+        "a stable pass after set_tree is a cache hit"
+    );
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS set_tree_after_appearance_request (arranged width {width:?}, cache hit)"
+    );
 }

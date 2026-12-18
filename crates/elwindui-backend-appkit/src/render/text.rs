@@ -87,6 +87,29 @@ fn color_to_nscolor(color: Color) -> Retained<NSColor> {
     )
 }
 
+/// `NSColor::labelColor()` resolved to concrete sRGB under `appearance` — the color self-drawn text
+/// with no `foreground` is drawn in by a host whose effective appearance is `appearance` (Issue
+/// #384). `None` when the color has no sRGB representation.
+pub(crate) fn resolved_label_color(appearance: &objc2_app_kit::NSAppearance) -> Option<Color> {
+    let resolved = std::cell::Cell::new(None);
+    let block = block2::RcBlock::new(|| {
+        let Some(srgb) = NSColor::labelColor()
+            .colorUsingColorSpace(&objc2_app_kit::NSColorSpace::sRGBColorSpace())
+        else {
+            return;
+        };
+        let channel = |value: CGFloat| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        resolved.set(Some(Color::rgba(
+            channel(srgb.redComponent()),
+            channel(srgb.greenComponent()),
+            channel(srgb.blueComponent()),
+            channel(srgb.alphaComponent()),
+        )));
+    });
+    appearance.performAsCurrentDrawingAppearance(&block);
+    resolved.get()
+}
+
 /// A flat foreground color for an explicit `foreground` override, or `NSColor::labelColor()`
 /// when `None` — the same "unset means follow the platform appearance" fallback
 /// `ffi.rs::flat_foreground_nscolor` already applies for native controls. `Brush::Solid` is exact;

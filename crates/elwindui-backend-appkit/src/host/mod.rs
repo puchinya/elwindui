@@ -589,6 +589,23 @@ define_class!(
             self.setNeedsLayout(true);
         }
 
+        /// Fires for this view when its effective appearance changes: the OS app mode under
+        /// `appearance = System`, or a forced `NSApp.appearance` (Issue #384). Self-drawn text
+        /// with no `foreground` is baked with the label color resolved per pass, so request a
+        /// paint-only pass; `GroupCacheKey::default_text` then rebuilds every group once. Only
+        /// marks state and schedules layout: no borrow is held and no Core code runs here.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidChangeEffectiveAppearance];
+            }
+            let previous = self.ivars().pending_invalidation.get();
+            self.ivars().pending_invalidation.set(Some(
+                previous.map_or(InvalidationKind::Render, |p| p.max(InvalidationKind::Render)),
+            ));
+            self.setNeedsLayout(true);
+        }
+
         /// A hosted gesture cannot survive detaching from its native window or moving to a
         /// different one. Cancel before AppKit performs that ownership transition.
         #[unsafe(method(viewWillMoveToWindow:))]
@@ -1602,6 +1619,10 @@ impl TreeHost {
         let mut new_group_order = Vec::new();
         let mut new_native_order = Vec::new();
         let mut state = self.ivars().replay_state.borrow_mut();
+        // Resolved once per pass under this view's own effective appearance (Issue #384).
+        state.default_text_color = crate::render::resolved_label_color(
+            &objc2_app_kit::NSAppearanceCustomization::effectiveAppearance(&**self as &NSView),
+        );
         replay_group(
             self,
             &layer,

@@ -1,20 +1,41 @@
 #!/usr/bin/env python3
 """AppKit runner for the CustomTabView rows of tests/e2e/tabview-native-custom.md.
 
-Runs CT-05, CT-06 and NP-01 (and the AX/identity checks #316 G asks for) on
-`examples/custom-controls-demo` and `examples/notepad` with real mouse and keyboard input through
-the checked-in `macos-ui-driver`, judges each row from AX values, and writes evidence under
-`.agent-state/issues/<issue>/e2e/<head>/<run-id>/` (`results.json`, `summary.md`, one PNG per row).
+Runs CT-05, CT-06 and NP-01 (and the AX part of #316 G) on `examples/custom-controls-demo` and
+`examples/notepad` with real mouse and keyboard input through the checked-in `macos-ui-driver`,
+judges each row from AX values, and writes evidence under
+`.agent-state/issues/<issue>/e2e/<head>/<run-id>/` (`session.json`, `results.json`, `summary.md`,
+`build.log`, `driver.log`, PNGs).
 
 It relies on CustomTabView exposing its tabs (`AXRadioButton`/`AXTabButton`) and the selected
 page (Issue #359).
 
-Usage (from the repository root, after `cargo build -p notepad -p custom-controls-demo`):
+Usage (from the repository root, on a clean worktree; the runner builds both fixtures itself):
 
     python3 tests/e2e/tabview-native-custom/run-appkit.py [--issue 316] [--rows CT-05-ccd,NP-01]
 
-macOS only lets the frontmost application yield activation, so when a demo window cannot be
-brought to the front the runner prints a prompt and waits for one click on it. Do not use the
+What a PASS covers, and what it does not:
+
+- `CT-05-ccd` judges the AX exposure only (selected tab, the page's own title, other pages'
+  titles absent) and saves one image per selection.
+- `CT-05-np` adds real input: a mouse click on the visible editor must focus that editor, and the
+  typed text must reach the selected document only.
+- `G-AX` judges AX exposure and the Core logical identifier (the editor's accessibility
+  identifier), not the NSView.
+- `CT-06` observes the focus after the click into document 1, right after switching, and after
+  every key; an unknown focus is BLOCKED, and a marker must land in document 2 whenever its editor
+  holds the focus.
+
+The conditions in `UNCOVERED` (paint-over, clicks on custom-controls-demo pages, G-1 after close,
+the native part of G-2) are never judged here; every run reports them as `NOT RUN`. They do not
+change the exit code, which covers the automated rows only.
+
+Exit codes: 0 every requested row PASS (with its image); 1 a row is not PASS; 2 invalid arguments
+or dirty worktree; 3 the host is not usable (build, driver freshness, doctor).
+
+Rows that use NP-01's two documents (CT-05-np, G-AX, CT-06) pull NP-01 in and are BLOCKED unless it
+passed. macOS only lets the frontmost application yield activation, so when a demo window cannot
+be brought to the front the runner prints a prompt and waits for one click on it. Do not use the
 mouse or keyboard while it runs.
 """
 
@@ -30,6 +51,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[3]
 BIN = ROOT / "tools/macos-ui-driver/bin/macos-ui-driver"
@@ -37,37 +59,57 @@ APPS = {
     "ccd": ROOT / "target/debug/custom-controls-demo",
     "notepad": ROOT / "target/debug/notepad",
 }
-# Row id -> app. Notepad rows share one process and run in this order.
+PACKAGES = {"ccd": "custom-controls-demo", "notepad": "notepad"}
+# Automated rows, in run order. Notepad rows share one process.
 ROW_ORDER = ["CT-05-ccd", "NP-01", "CT-05-np", "G-AX", "CT-06"]
 ROW_APP = {"CT-05-ccd": "ccd", "NP-01": "notepad", "CT-05-np": "notepad", "G-AX": "notepad",
            "CT-06": "notepad"}
-# Rows that judge the two documents NP-01 creates; they are BLOCKED unless NP-01 passed, and
-# requesting one of them runs NP-01 too.
+# Rows that judge the two documents NP-01 creates.
 ROW_NEEDS = {"CT-05-np": "NP-01", "G-AX": "NP-01", "CT-06": "NP-01"}
+# Conditions of the case and of #316 G that this runner does not judge. Always reported NOT RUN.
+UNCOVERED = {
+    "CT-05-paint": "nothing of a non-selected page paints over the selected one: judge the "
+                   "per-selection images (CT-05-ccd-*.png, CT-05-np-*.png) by eye; no pixel "
+                   "check is automated",
+    "CT-05-ccd-click": "the custom-controls-demo pages hold no clickable content, so 'a hidden page "
+                       "receives no clicks' is only exercised in notepad (CT-05-np)",
+    "G-1-close": "selection and exposure after closing a document are not exercised",
+    "G-2-native": "NSView identity, setHidden, detach on close, caret and scroll position, and the "
+                  "first-responder move before hiding are not observable through AX; G-AX checks "
+                  "only the Core logical identifier",
+}
 CCD_PAGES = {"Overview": "CustomTabView", "Inspector": "CustomTabViewItem",
              "Activity": "CustomGridSplitter"}
+EDITOR_ROLES = ("AXTextField", "AXTextArea")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 class Blocked(Exception):
-    pass
+    """The row could not be judged (missing precondition, driver failure, unknown state)."""
 
 
-class App:
-    def __init__(self, name: str, run_dir: Path, wait_front: float, log):
+class Failed(Exception):
+    """The product visibly misbehaved before the row could finish (the row is FAIL)."""
+
+
+# --- driver-backed runner ------------------------------------------------------------------------
+
+class Runner:
+    """Real input through `macos-ui-driver` for one app. Rows use only the public methods below, so
+    a simulated runner with the same surface can stand in for it (`test_run_appkit.py`)."""
+
+    def __init__(self, name: str, run_dir: Path, wait_front: float):
         self.name = name
         self.run_dir = run_dir
         self.wait_front = wait_front
-        self.log = log
-        out = self.drv("launch", "--path", str(APPS[name]), "--wait-window-timeout", "5")
-        self.pid = out["pid"]
-        self.wid = out["window"]["window_id"]
-
-    # --- driver ---------------------------------------------------------------------------
+        self.pid = 0
+        self.wid = 0
+        self.log = open(run_dir / "driver.log", "a")
 
     def drv(self, *args: str, check: bool = True) -> dict:
         cmd = [str(BIN), *args]
         proc = subprocess.run(cmd, capture_output=True, text=True)
-        self.log.write(f"$ {' '.join(cmd)}\n{proc.stdout.strip()}\n")
+        self.log.write(f"$ {' '.join(cmd)}\nexit {proc.returncode}\n{proc.stdout.strip()}\n")
         if proc.stderr.strip():
             self.log.write(f"stderr: {proc.stderr.strip()}\n")
         self.log.flush()
@@ -75,25 +117,41 @@ class App:
             out = json.loads(proc.stdout) if proc.stdout.strip() else {}
         except json.JSONDecodeError:
             out = {"raw": proc.stdout}
-        if check and not out.get("success", False):
-            raise Blocked(f"driver {args[0]} failed: {out.get('error', proc.stdout.strip())}")
+        if not isinstance(out, dict):
+            out = {"raw": proc.stdout}
+        if check and (proc.returncode != 0 or not out.get("success", False)):
+            raise Blocked(f"driver {args[0]} failed (exit {proc.returncode}): "
+                          f"{out.get('error', proc.stdout.strip()[:200])}")
         return out
 
     def alive(self) -> bool:
+        if not self.pid:
+            return False
         try:
             os.kill(self.pid, 0)
             return True
         except OSError:
             return False
 
-    def terminate(self) -> None:
-        if self.alive():
-            self.drv("terminate", "--pid", str(self.pid), "--timeout", "5", check=False)
+    def launch(self) -> None:
+        out = self.drv("launch", "--path", str(APPS[self.name]), "--wait-window-timeout", "5")
+        try:
+            self.pid = int(out["pid"])
+            self.wid = int(out["window"]["window_id"])
+        except (KeyError, TypeError, ValueError) as err:
+            raise Blocked(f"launch returned no pid/window: {err}") from err
+        time.sleep(0.5)
 
-    # --- AX reads -------------------------------------------------------------------------
+    def terminate(self) -> dict:
+        """Stops the app and returns the driver's verdict ({} when it was never launched)."""
+        if not self.pid:
+            return {}
+        return self.drv("terminate", "--pid", str(self.pid), "--timeout", "5", check=False)
 
     def nodes(self) -> list[dict]:
         tree = self.drv("dump-tree", "--pid", str(self.pid), "--window-id", str(self.wid))
+        if not isinstance(tree.get("root"), dict):
+            raise Blocked("dump-tree returned no root")
         flat: list[dict] = []
 
         def walk(node: dict) -> None:
@@ -103,28 +161,6 @@ class App:
 
         walk(tree["root"])
         return flat
-
-    def tabs(self) -> list[dict]:
-        return [n for n in self.nodes() if n.get("subrole") == "AXTabButton"]
-
-    def selected_tab(self) -> int | None:
-        return next((i for i, t in enumerate(self.tabs()) if str(t.get("value")) in ("1", "1.0")),
-                    None)
-
-    def editors(self) -> list[dict]:
-        return [n for n in self.nodes() if n["role"] in ("AXTextField", "AXTextArea")]
-
-    def texts(self) -> list[str]:
-        return [str(n.get("value")) for n in self.nodes()
-                if n["role"] == "AXStaticText" and n.get("value")]
-
-    def button(self, description: str) -> str:
-        for n in self.nodes():
-            if n["role"] == "AXButton" and n.get("description") == description:
-                return n["identifier"]
-        raise Blocked(f"button {description!r} not found")
-
-    # --- real input -----------------------------------------------------------------------
 
     def front(self) -> bool:
         out = self.drv("focus-window", "--pid", str(self.pid), "--window-id", str(self.wid),
@@ -151,156 +187,456 @@ class App:
         self.settle()
 
     def key(self, name: str, modifiers: str = "") -> dict:
-        """Presses a key and returns the element the driver reports as focused afterwards."""
+        """Presses a key; returns the driver's `focused_element_after` (the app's
+        AXFocusedUIElement, `role` empty when it could not be read)."""
         self.ensure_front()
         args = ["press-key", "--pid", str(self.pid), "--window-id", str(self.wid), "--key", name]
         if modifiers:
             args += ["--modifiers", modifiers]
         out = self.drv(*args)
         self.settle()
-        return out.get("focused_element_after") or {}
+        after = out.get("focused_element_after")
+        return after if isinstance(after, dict) else {}
 
     def type_text(self, text: str) -> None:
+        """Posts the keys to whatever holds keyboard focus. With `--focus-via none` the driver
+        neither moves nor confirms focus and its value check targets the group, so the rows judge
+        focus and delivery from their own AX reads; only a driver error is fatal here."""
         self.ensure_front()
-        # Keys go to the current first responder; the command's own value check targets the
-        # group, so its success flag is not meaningful here. A driver error or an unconfirmed
-        # window focus still means the keys were not delivered.
         out = self.drv("type-text", "--pid", str(self.pid), "--window-id", str(self.wid),
                        "--role", "AXGroup", "--index", "0", "--focus-via", "none",
                        "--text", text, check=False)
-        if out.get("error") or not out.get("focus_confirmed"):
-            raise Blocked(f"type-text {text!r} not delivered: {out.get('error', out)}")
+        if out.get("error") or "raw" in out:
+            raise Blocked(f"type-text {text!r} failed: {out.get('error', out.get('raw'))}")
         self.settle()
-
-    def select_tab(self, index: int) -> None:
-        tabs = self.tabs()
-        if index >= len(tabs):
-            raise Blocked(f"tab {index} not exposed ({len(tabs)} tabs)")
-        self.click(tabs[index]["identifier"])
 
     def settle(self) -> None:
         time.sleep(0.2)
         if not self.alive():
             raise Blocked(f"{self.name} exited")
 
-    def capture(self, name: str) -> str:
+    def capture(self, name: str) -> bool:
         path = self.run_dir / f"{name}.png"
-        self.drv("capture-window", "--pid", str(self.pid), "--window-id", str(self.wid),
-                 "--out", str(path), check=False)
-        return path.name
+        out = self.drv("capture-window", "--pid", str(self.pid), "--window-id", str(self.wid),
+                       "--out", str(path), check=False)
+        return bool(out.get("success")) and valid_png(path)
 
+
+def valid_png(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(8) == PNG_MAGIC and path.stat().st_size > 64
+    except OSError:
+        return False
+
+
+# --- AX helpers ----------------------------------------------------------------------------------
 
 def expect(cond: bool, msg: str, notes: list[str]) -> bool:
     notes.append(("ok: " if cond else "MISMATCH: ") + msg)
-    return cond
+    return bool(cond)
 
 
-def only_editor(app: App) -> dict:
-    editors = app.editors()
-    if len(editors) != 1:
-        raise Blocked(f"expected exactly one exposed editor, found {len(editors)}")
-    return editors[0]
+def tabs(nodes: list[dict]) -> list[dict]:
+    return [n for n in nodes if n.get("subrole") == "AXTabButton"]
 
 
-# --- rows -------------------------------------------------------------------------------------
+def selected(nodes: list[dict]) -> list[int]:
+    return [i for i, t in enumerate(tabs(nodes)) if str(t.get("value")) in ("1", "1.0")]
 
-def row_ct05_ccd(app: App, notes: list[str], _ctx: dict) -> bool:
+
+def editors(nodes: list[dict]) -> list[dict]:
+    return [n for n in nodes if n.get("role") in EDITOR_ROLES]
+
+
+def texts(nodes: list[dict]) -> list[str]:
+    return [str(n.get("value")) for n in nodes
+            if n.get("role") == "AXStaticText" and n.get("value")]
+
+
+def button(nodes: list[dict], description: str) -> str:
+    for n in nodes:
+        if n.get("role") == "AXButton" and n.get("description") == description:
+            return n["identifier"]
+    raise Blocked(f"button {description!r} not found")
+
+
+def only_editor(nodes: list[dict]) -> dict:
+    eds = editors(nodes)
+    if not eds:
+        raise Blocked("no editor is exposed")
+    if len(eds) > 1:
+        raise Failed(f"{len(eds)} editors exposed: {[e.get('identifier') for e in eds]}")
+    if not eds[0].get("identifier"):
+        raise Blocked("the exposed editor has no identifier")
+    return eds[0]
+
+
+def tree_focus(nodes: list[dict]) -> dict | None:
+    """The focused element as the AX tree reports it: an editor wins over its focused ancestors.
+    None when no exposed element reports focus."""
+    focused = [n for n in nodes if n.get("focused")]
+    eds = [n for n in focused if n.get("role") in EDITOR_ROLES]
+    if len(eds) > 1:
+        raise Failed(f"several editors report focus: {[e.get('identifier') for e in eds]}")
+    if eds:
+        return eds[0]
+    return focused[-1] if focused else None
+
+
+def classify(node: dict | None, doc1: str, doc2: str) -> str:
+    """'doc1', 'doc2', 'editor:<id>' (an editor of neither document), 'other:<role>' or 'unknown'."""
+    if not node or not node.get("role"):
+        return "unknown"
+    if node["role"] in EDITOR_ROLES:
+        ident = str(node.get("identifier") or "")
+        if ident and ident == doc1:
+            return "doc1"
+        if ident and ident == doc2:
+            return "doc2"
+        return f"editor:{ident or '?'}"
+    return f"other:{node['role']}"
+
+
+def select_tab(r, index: int) -> list[dict]:
+    """Clicks tab `index`'s header and requires it to be the one selected tab afterwards."""
+    ts = tabs(r.nodes())
+    if index >= len(ts):
+        raise Blocked(f"tab {index} not exposed ({len(ts)} tabs)")
+    r.click(ts[index]["identifier"])
+    nodes = r.nodes()
+    sel = selected(nodes)
+    if sel != [index]:
+        raise Failed(f"clicking tab {index} left the selection at {sel}")
+    return nodes
+
+
+def click_editor(r, editor_id: str, doc1: str, doc2: str) -> list[dict]:
+    """Clicks the editor with the mouse; the click must focus that very editor. No exposed focus
+    at all is BLOCKED (it may be a hidden editor, but the tree cannot tell)."""
+    r.click(editor_id)
+    nodes = r.nodes()
+    got = tree_focus(nodes)
+    if got is None:
+        raise Blocked(f"no exposed element reports focus after clicking editor {editor_id}")
+    if got.get("identifier") != editor_id:
+        raise Failed(f"clicking editor {editor_id} left the focus at "
+                     f"{classify(got, doc1, doc2)} ({(got or {}).get('identifier')})")
+    return nodes
+
+
+def type_checked(r, editor_id: str, text: str) -> str:
+    """Types into the focused `editor_id` (focus confirmed from the tree first) and returns the
+    editor's value afterwards. The caller judges the value."""
+    got = tree_focus(r.nodes())
+    if not got or got.get("identifier") != editor_id:
+        raise Blocked(f"editor {editor_id} is not focused before typing {text!r}")
+    r.type_text(text)
+    return str(only_editor(r.nodes()).get("value") or "")
+
+
+def capture_step(r, name: str, notes: list[str]) -> None:
+    if not r.capture(name):
+        raise Blocked(f"evidence capture {name}.png failed")
+    notes.append(f"image: {name}.png")
+
+
+# --- rows ----------------------------------------------------------------------------------------
+
+def row_ct05_ccd(r, ctx: dict, notes: list[str]) -> bool:
     ok = True
-    names = [t.get("description") for t in app.tabs()]
+    names = [t.get("description") for t in tabs(r.nodes())]
     ok &= expect(names == list(CCD_PAGES), f"tabs={names}", notes)
     for index, (tab, title) in enumerate(CCD_PAGES.items()):
-        app.select_tab(index)
-        texts = app.texts()
-        ok &= expect(app.selected_tab() == index, f"{tab}: selected tab index {app.selected_tab()}",
+        shown = texts(select_tab(r, index))
+        ok &= expect(title in shown, f"{tab}: its page title {title!r} is exposed", notes)
+        others = [t for name, t in CCD_PAGES.items() if name != tab and t in shown]
+        ok &= expect(not others, f"{tab}: other pages' titles absent (found {others})", notes)
+        capture_step(r, f"CT-05-ccd-{tab}", notes)
+    notes.append("scope: AX exposure only; paint-over is CT-05-paint, clicks CT-05-ccd-click "
+                 "(both NOT RUN)")
+    return ok
+
+
+def row_np01(r, ctx: dict, notes: list[str]) -> bool:
+    nodes = r.nodes()
+    ok = expect(len(tabs(nodes)) == 1 and selected(nodes) == [0],
+                f"one document, selected ({len(tabs(nodes))} tabs, selection {selected(nodes)})",
+                notes)
+    doc1 = only_editor(nodes)
+    d1 = doc1["identifier"]
+    if doc1.get("value"):
+        raise Blocked(f"document 1 does not start empty ({doc1.get('value')!r})")
+    click_editor(r, d1, d1, "")
+    value = type_checked(r, d1, "DOC1-ORIGINAL")
+    ok &= expect(value == "DOC1-ORIGINAL", f"doc 1 holds {value!r}", notes)
+    r.click(button(r.nodes(), "New document"))
+    nodes = r.nodes()
+    ok &= expect(len(tabs(nodes)) == 2, f"{len(tabs(nodes))} tabs after New document", notes)
+    ok &= expect(selected(nodes) == [1], f"selection {selected(nodes)}", notes)
+    doc2 = only_editor(nodes)
+    ok &= expect(doc2["identifier"] != d1, f"doc 2 has its own editor ({doc2['identifier']})",
+                 notes)
+    ok &= expect(doc2.get("value") == "", f"new document is empty ({doc2.get('value')!r})", notes)
+    again = only_editor(select_tab(r, 0))
+    ok &= expect(again.get("value") == "DOC1-ORIGINAL",
+                 f"doc 1 after reselect holds {again.get('value')!r}", notes)
+    ctx.update(doc1=d1, doc2=doc2["identifier"], doc1_text="DOC1-ORIGINAL")
+    return ok
+
+
+def row_ct05_np(r, ctx: dict, notes: list[str]) -> bool:
+    d1, d2 = ctx["doc1"], ctx["doc2"]
+    doc2 = only_editor(select_tab(r, 1))
+    ok = expect(doc2["identifier"] == d2, f"document 2's editor exposed ({doc2['identifier']})",
+                notes)
+    before = str(doc2.get("value") or "")
+    # Hit test: the mouse click at the visible editor must land on it, not on document 1's.
+    click_editor(r, d2, d1, d2)
+    notes.append("ok: the click on the visible editor focused document 2's editor")
+    value = type_checked(r, d2, "DOC2-TEXT")
+    ok &= expect(value == before + "DOC2-TEXT", f"doc 2 holds {value!r}", notes)
+    capture_step(r, "CT-05-np-doc2", notes)
+    doc1 = only_editor(select_tab(r, 0))
+    ok &= expect(doc1["identifier"] == d1 and doc1.get("value") == ctx["doc1_text"],
+                 f"doc 1 unchanged: {doc1['identifier']} {doc1.get('value')!r}", notes)
+    capture_step(r, "CT-05-np-doc1", notes)
+    doc2 = only_editor(select_tab(r, 1))
+    ok &= expect(doc2.get("value") == value, f"doc 2 unchanged: {doc2.get('value')!r}", notes)
+    ctx["doc2_text"] = value
+    notes.append("scope: AX exposure, mouse hit test and typing; paint-over is CT-05-paint "
+                 "(NOT RUN)")
+    return ok
+
+
+def row_g_ax(r, ctx: dict, notes: list[str]) -> bool:
+    """#316 G, AX part: only the selected document's editor is exposed, and the editor keeps its
+    Core logical identifier across switches. Native (NSView) identity is G-2-native (NOT RUN)."""
+    d1, d2 = ctx["doc1"], ctx["doc2"]
+    ok = expect(bool(d1) and bool(d2) and d1 != d2, f"editor ids non-empty and distinct "
+                f"({d1!r}, {d2!r})", notes)
+    for index, want in [(0, d1), (1, d2), (0, d1), (1, d2)]:
+        exposed = [e.get("identifier") for e in editors(select_tab(r, index))]
+        ok &= expect(exposed == [want], f"tab {index}: exposed editors {exposed} (want [{want}])",
                      notes)
-        ok &= expect(title in texts, f"{tab}: its page title {title!r} is exposed", notes)
-        others = [t for name, t in CCD_PAGES.items() if name != tab and t in texts]
-        ok &= expect(not others, f"{tab}: other pages hidden (found {others})", notes)
+    notes.append("scope: AX exposure and Core logical id; NSView identity, setHidden, caret and "
+                 "scroll are G-2-native (NOT RUN)")
     return ok
 
 
-def row_np01(app: App, notes: list[str], ctx: dict) -> bool:
-    editor = only_editor(app)
-    app.click(editor["identifier"])
-    app.type_text("DOC1-ORIGINAL")
-    ctx["doc1_editor"] = editor["identifier"]
-    ok = expect(only_editor(app)["value"] == "DOC1-ORIGINAL",
-                f"doc 1 holds {only_editor(app)['value']!r}", notes)
-    app.click(app.button("New document"))
-    ok &= expect(len(app.tabs()) == 2, f"{len(app.tabs())} tabs after New document", notes)
-    ok &= expect(app.selected_tab() == 1, f"selected tab {app.selected_tab()}", notes)
-    new_editor = only_editor(app)
-    ctx["doc2_editor"] = new_editor["identifier"]
-    ok &= expect(new_editor["value"] == "", f"new document is empty ({new_editor['value']!r})",
-                 notes)
-    app.select_tab(0)
-    editor = only_editor(app)
-    return ok & expect(editor["value"] == "DOC1-ORIGINAL",
-                       f"doc 1 after reselect holds {editor['value']!r}", notes)
+MARKER_KEYS = [("", "T"), ("shift", "S")]
 
 
-def row_ct05_np(app: App, notes: list[str], ctx: dict) -> bool:
-    app.select_tab(1)
-    editor = only_editor(app)
-    app.click(editor["identifier"])
-    app.type_text("DOC2-TEXT")
-    ok = expect(only_editor(app)["value"] == "DOC2-TEXT",
-                f"doc 2 holds {only_editor(app)['value']!r}", notes)
-    app.select_tab(0)
-    ok &= expect(only_editor(app)["value"] == "DOC1-ORIGINAL",
-                 f"doc 1 unchanged: {only_editor(app)['value']!r}", notes)
-    app.select_tab(1)
-    return ok & expect(only_editor(app)["value"] == "DOC2-TEXT",
-                       f"doc 2 unchanged: {only_editor(app)['value']!r}", notes)
-
-
-def row_g_ax(app: App, notes: list[str], ctx: dict) -> bool:
-    """#316 G-1/G-2: only the selected document's editor is exposed, and switching back returns
-    the same editor element (kept in place, not recreated)."""
+def row_ct06(r, ctx: dict, notes: list[str]) -> bool:
+    d1, d2 = ctx["doc1"], ctx["doc2"]
     ok = True
-    for index, key in [(0, "doc1_editor"), (1, "doc2_editor"), (0, "doc1_editor")]:
-        app.select_tab(index)
-        editors = [e["identifier"] for e in app.editors()]
-        ok &= expect(editors == [ctx[key]],
-                     f"tab {index}: exposed editors {editors} (want only {ctx[key]})", notes)
+    # Two documents with different, known text, whatever ran before.
+    doc1 = only_editor(select_tab(r, 0))
+    doc1_text = str(doc1.get("value") or "")
+    ok &= expect(doc1["identifier"] == d1 and doc1_text != "",
+                 f"doc 1 is {doc1['identifier']} holding {doc1_text!r}", notes)
+    doc2 = only_editor(select_tab(r, 1))
+    if doc2["identifier"] != d2:
+        raise Failed(f"document 2's editor is {doc2['identifier']}, expected {d2}")
+    doc2_text = str(doc2.get("value") or "")
+    if not doc2_text or doc2_text == doc1_text:
+        click_editor(r, d2, d1, d2)
+        doc2_text = type_checked(r, d2, "DOC2-CT06")
+        if "DOC2-CT06" not in doc2_text:
+            raise Blocked(f"could not give document 2 its own text ({doc2_text!r})")
+    notes.append(f"doc 1 {doc1_text!r}, doc 2 {doc2_text!r}")
+
+    # Focus document 1's editor, then select document 2 by its header.
+    select_tab(r, 0)
+    click_editor(r, d1, d1, d2)
+    notes.append("ok: after the click, document 1's editor holds the focus")
+    nodes = select_tab(r, 1)
+    where = classify(tree_focus(nodes), d1, d2)
+    if where == "unknown":
+        raise Blocked("no exposed element reports focus right after selecting document 2")
+    ok &= expect(where != "doc1" and not where.startswith("editor:"),
+                 f"right after the switch the focus is {where}", notes)
+
+    markers: list[str] = []
+    for n in range(1, 4):
+        for modifiers, suffix in MARKER_KEYS:
+            marker = f"M{n}{suffix}"
+            markers.append(marker)
+            after = r.key("tab", modifiers=modifiers)
+            nodes = r.nodes()
+            from_key = classify(after, d1, d2)
+            from_tree = classify(tree_focus(nodes), d1, d2)
+            step = f"{'shift+' if modifiers else ''}tab -> key:{from_key} tree:{from_tree}"
+            if from_key == "unknown" and from_tree == "unknown":
+                raise Blocked(f"{step}: the focus could not be read")
+            if from_key != "unknown" and from_tree != "unknown" and from_key != from_tree:
+                # An editor the tree cannot see (hidden) may still be the key window's focus.
+                if "doc1" not in (from_key, from_tree):
+                    raise Blocked(f"{step}: the two focus reads disagree")
+            where = from_key if from_key != "unknown" else from_tree
+            ok &= expect(where != "doc1" and not where.startswith("editor:"), step, notes)
+            if selected(nodes) != [1]:
+                raise Failed(f"{step}: the selection moved to {selected(nodes)}")
+            before = str(only_editor(nodes).get("value") or "")
+            r.type_text(marker)
+            now = str(only_editor(r.nodes()).get("value") or "")
+            if where == "doc2":
+                ok &= expect(marker in now and len(now) == len(before) + len(marker),
+                             f"{marker} delivered to doc 2 ({now!r})", notes)
+            else:
+                ok &= expect(now == before,
+                             f"{marker} consumed by {where}, doc 2 unchanged ({now!r})", notes)
+
+    # Positive control: typing reaches document 2 once its editor is clicked.
+    click_editor(r, d2, d1, d2)
+    before = str(only_editor(r.nodes()).get("value") or "")
+    now = type_checked(r, d2, "POS")
+    ok &= expect("POS" in now and len(now) == len(before) + 3,
+                 f"positive control: typing reaches doc 2 ({now!r})", notes)
+
+    doc1 = only_editor(select_tab(r, 0))
+    value = str(doc1.get("value") or "")
+    leaked = [m for m in markers + ["POS"] if m in value]
+    ok &= expect(not leaked, f"no marker in doc 1 (found {leaked}): {value!r}", notes)
+    ok &= expect(value == doc1_text, "doc 1 still holds its text", notes)
+    ok &= expect(doc1["identifier"] == d1, "doc 1 keeps its Core logical id", notes)
+    click_editor(r, d1, d1, d2)
+    now = type_checked(r, d1, "OK1")
+    # The click places the caret where it lands, so only the insertion itself is checked.
+    ok &= expect("OK1" in now and len(now) == len(value) + 3,
+                 f"editing works after reselect: {now!r}", notes)
     return ok
 
 
-def row_ct06(app: App, notes: list[str], ctx: dict) -> bool:
-    app.select_tab(0)
-    app.click(only_editor(app)["identifier"])
-    app.select_tab(1)
-    ok = expect(app.selected_tab() == 1, f"document 2 selected ({app.selected_tab()})", notes)
-    # The markers may land nowhere when focus rests on a non-text element, so the row also judges
-    # focus directly: after every key press it must never be document 1's (hidden) editor.
-    focused = []
-    for n in range(1, 4):
-        for modifiers, suffix in (("", "T"), ("shift", "S")):
-            after = app.key("tab", modifiers=modifiers)
-            focused.append(after.get("identifier") or after.get("role", "?"))
-            app.type_text(f"M{n}{suffix}")
-    ok &= expect(ctx["doc1_editor"] not in focused,
-                 f"focus never on doc 1's editor {ctx['doc1_editor']} (focus after each key: "
-                 f"{focused})", notes)
-    doc2 = only_editor(app)["value"]
-    notes.append(f"doc 2 after the markers: {doc2!r}")
-    app.select_tab(0)
-    doc1 = only_editor(app)
-    ok &= expect("M1" not in doc1["value"] and "M2" not in doc1["value"]
-                 and "M3" not in doc1["value"], f"no marker in doc 1: {doc1['value']!r}", notes)
-    ok &= expect(doc1["value"] == "DOC1-ORIGINAL", "doc 1 still holds its text", notes)
-    ok &= expect(doc1["identifier"] == ctx["doc1_editor"], "doc 1 editor kept (same element)",
-                 notes)
-    app.click(doc1["identifier"])
-    app.type_text("OK1")
-    value = only_editor(app)["value"]
-    # The click places the caret where it lands, so only the insertion itself is checked.
-    return ok & expect("OK1" in value and len(value) == len(doc1["value"]) + 3,
-                       f"editing works after reselect: {value!r}", notes)
+ROWS: dict[str, Callable] = {"CT-05-ccd": row_ct05_ccd, "NP-01": row_np01,
+                             "CT-05-np": row_ct05_np, "G-AX": row_g_ax, "CT-06": row_ct06}
 
 
-ROWS = {"CT-05-ccd": row_ct05_ccd, "NP-01": row_np01, "CT-05-np": row_ct05_np,
-        "G-AX": row_g_ax, "CT-06": row_ct06}
+# --- orchestration -------------------------------------------------------------------------------
+
+def select_rows(spec: str) -> list[str]:
+    """Rows to run, in run order, or ValueError. A row's prerequisite is added."""
+    names = {n.strip() for n in spec.split(",") if n.strip()}
+    if not names:
+        raise ValueError("no rows requested")
+    unknown = sorted(names - set(ROW_ORDER))
+    if unknown:
+        raise ValueError(f"unknown rows {unknown}; choose from {ROW_ORDER}")
+    names |= {ROW_NEEDS[n] for n in names if n in ROW_NEEDS}
+    return [n for n in ROW_ORDER if n in names]
+
+
+def result(row: str, status: str, notes: list[str], image: str = "", seconds: float = 0.0) -> dict:
+    return {"row": row, "app": ROW_APP.get(row, ""), "status": status, "notes": notes,
+            "image": image, "seconds": seconds}
+
+
+def finish_row(r, row: str, status: str, notes: list[str]) -> tuple[str, str]:
+    """Captures the row's image. A row is PASS only with a valid image from a live app."""
+
+    def demote(reason: str) -> None:
+        nonlocal status
+        notes.append(f"blocked: {reason}")
+        if status == "PASS":
+            status = "BLOCKED"
+
+    image = ""
+    try:
+        if not r.alive():
+            demote("the app exited before the evidence capture")
+        elif r.capture(row):
+            image = f"{row}.png"
+        else:
+            demote("evidence capture failed")
+    except Exception as err:  # noqa: BLE001 - every failure must end in a terminal status
+        demote(f"evidence step failed: {type(err).__name__}: {err}")
+        image = ""
+    return status, image
+
+
+def run_app(r, rows: list[str], results: list[dict], ctx: dict) -> None:
+    """Runs one app's rows; appends one terminal result per row as soon as it is decided."""
+    for index, row in enumerate(rows):
+        notes: list[str] = []
+        started = time.time()
+        need = ROW_NEEDS.get(row)
+        if need and not any(x["row"] == need and x["status"] == "PASS" for x in results):
+            results.append(result(row, "BLOCKED", [f"blocked: needs {need} to PASS first"]))
+            print(f"{row:10} BLOCKED  needs {need}", flush=True)
+            continue
+        try:
+            status = "PASS" if ROWS[row](r, ctx, notes) else "FAIL"
+        except Failed as err:
+            status = "FAIL"
+            notes.append(f"MISMATCH: {err}")
+        except Blocked as err:
+            status = "BLOCKED"
+            notes.append(f"blocked: {err}")
+        except Exception as err:  # noqa: BLE001 - a runner defect must not hide the other rows
+            status = "BLOCKED"
+            notes.append(f"error: {type(err).__name__}: {err}")
+        status, image = finish_row(r, row, status, notes)
+        results.append(result(row, status, notes, image, round(time.time() - started, 1)))
+        print(f"{row:10} {status:8} "
+              f"{'; '.join(n for n in notes if not n.startswith(('ok: ', 'image: '))) or 'ok'}",
+              flush=True)
+        try:
+            alive = r.alive()
+        except Exception:  # noqa: BLE001
+            alive = False
+        if not alive:
+            for later in rows[index + 1:]:
+                results.append(result(later, "NOT RUN", [f"{r.name} exited"]))
+            return
+
+
+def stop_app(r, rows: list[str], results: list[dict], session: dict) -> None:
+    """Terminates the app; an unclean stop (driver failure, forced kill, already gone) makes the
+    app's PASS rows BLOCKED."""
+    try:
+        out = r.terminate()
+        problem = None
+        if out and not (out.get("success") and out.get("terminated")):
+            problem = f"terminate did not confirm a clean exit: {out}"
+        elif out.get("forced"):
+            problem = "the app ignored SIGTERM and was killed"
+    except Exception as err:  # noqa: BLE001
+        out, problem = {}, f"terminate failed: {type(err).__name__}: {err}"
+    session.setdefault("terminate", {})[r.name] = out or problem
+    if problem:
+        for res in results:
+            if res["row"] in rows and res["status"] == "PASS":
+                res["status"] = "BLOCKED"
+                res["notes"].append(f"blocked: cleanup: {problem}")
+
+
+def complete(results: list[dict], rows: list[str], status: str, reason: str) -> None:
+    done = {res["row"] for res in results}
+    for row in rows:
+        if row not in done:
+            results.append(result(row, status, [reason]))
+
+
+def uncovered() -> list[dict]:
+    return [{"row": key, "app": "", "status": "NOT RUN", "notes": [f"not automated: {why}"],
+             "image": "", "seconds": 0} for key, why in UNCOVERED.items()]
+
+
+def write_evidence(run_dir: Path, session: dict, results: list[dict]) -> None:
+    (run_dir / "session.json").write_text(json.dumps(session, indent=2))
+    (run_dir / "results.json").write_text(json.dumps(results, indent=2))
+    lines = ["| Row | App | Status | Notes | Image |", "|---|---|---|---|---|"]
+    for res in results:
+        lines.append(f"| {res['row']} | {res['app']} | {res['status']} | "
+                     f"{'<br>'.join(res['notes'])} | {res['image']} |")
+    (run_dir / "summary.md").write_text("\n".join(lines) + "\n")
+
+
+def exit_code(results: list[dict], rows: list[str]) -> int:
+    judged = [res for res in results if res["row"] in rows]
+    complete_ = sorted(res["row"] for res in judged) == sorted(rows)
+    return 0 if complete_ and all(res["status"] == "PASS" and res["image"]
+                                  for res in judged) else 1
 
 
 def sha256(path: Path) -> str:
@@ -311,84 +647,108 @@ def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True).stdout.strip()
 
 
-def main() -> int:
+def prepare_host(session: dict, run_dir: Path, apps: list[str]) -> str | None:
+    """Builds the fixtures at this HEAD and records provenance; returns why the host is not usable,
+    or None."""
+    cmd = ["cargo", "build"] + [arg for a in apps for arg in ("-p", PACKAGES[a])]
+    build = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    (run_dir / "build.log").write_text(f"$ {' '.join(cmd)}\nexit {build.returncode}\n"
+                                       + build.stdout + build.stderr)
+    fresh = subprocess.run([str(ROOT / "tools/macos-ui-driver/verify-e2e-binary.sh")],
+                           capture_output=True, text=True)
+    session.update(origin_master=git("rev-parse", "origin/master"), macos=platform.mac_ver()[0],
+                   arch=platform.machine(), build_command=" ".join(cmd),
+                   build_exit=build.returncode,
+                   driver_sha256=sha256(BIN) if BIN.is_file() else None,
+                   driver_freshness=fresh.stdout.strip(),
+                   app_sha256={a: sha256(APPS[a]) if APPS[a].is_file() else None for a in apps})
+    if build.returncode != 0:
+        return "the fixture build failed (build.log)"
+    if fresh.returncode != 0:
+        return "the driver binary is missing or not fresh"
+    if session["driver_sha256"] is None or None in session["app_sha256"].values():
+        return "the driver or an app binary is missing"
+    doctor_proc = subprocess.run([str(BIN), "doctor"], capture_output=True, text=True)
+    try:
+        doctor = json.loads(doctor_proc.stdout)
+    except json.JSONDecodeError:
+        doctor = {"raw": doctor_proc.stdout}
+    session["doctor"] = doctor
+    if not (isinstance(doctor, dict) and doctor.get("success") and doctor.get("accessibility")
+            and doctor.get("screen_recording")):
+        return "driver doctor failed"
+    return None
+
+
+def main(argv: list[str] | None = None,
+         make_runner: Callable[[str, Path, float], Runner] | None = None,
+         run_root: Path | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--issue", default="316")
     parser.add_argument("--rows", default=",".join(ROW_ORDER))
     parser.add_argument("--wait-front", type=float, default=120.0)
-    args = parser.parse_args()
-    requested = {r.strip() for r in args.rows.split(",") if r.strip()}
-    unknown = requested - set(ROW_ORDER)
-    if unknown or not requested:
-        print(f"unknown rows {sorted(unknown)}; choose from {ROW_ORDER}", file=sys.stderr)
-        return 2
-    requested |= {ROW_NEEDS[r] for r in requested if r in ROW_NEEDS}
-    rows = [r for r in ROW_ORDER if r in requested]
-    for name in {ROW_APP[r] for r in rows}:
-        if not APPS[name].exists():
-            print(f"missing {APPS[name]}; build it first", file=sys.stderr)
-            return 2
-
-    head = git("rev-parse", "HEAD")
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = ROOT / ".agent-state/issues" / args.issue / "e2e" / head[:12] / run_id
-    run_dir.mkdir(parents=True)
-    log = open(run_dir / "driver.log", "w")
-    fresh = subprocess.run([str(ROOT / "tools/macos-ui-driver/verify-e2e-binary.sh")],
-                           capture_output=True, text=True)
-    doctor = json.loads(subprocess.run([str(BIN), "doctor"], capture_output=True,
-                                       text=True).stdout or "{}")
-    session = {
-        "head": head, "dirty": bool(git("status", "--porcelain")), "macos": platform.mac_ver()[0],
-        "arch": platform.machine(), "driver_sha256": sha256(BIN),
-        "driver_freshness": fresh.stdout.strip(), "doctor": doctor,
-        "apps": {name: sha256(path) for name, path in APPS.items() if path.exists()},
-        "rows": rows,
-    }
-    if fresh.returncode != 0 or not (doctor.get("success") and doctor.get("accessibility")
-                                     and doctor.get("screen_recording")):
-        (run_dir / "session.json").write_text(json.dumps(session, indent=2))
-        print("BLOCKED: driver freshness or doctor failed", file=sys.stderr)
-        return 3
-
-    results, apps, ctx = [], {}, {}
+    parser.add_argument("--allow-dirty", action="store_true",
+                        help="run on a dirty worktree (recorded; not acceptance evidence)")
+    args = parser.parse_args(argv)
     try:
-        for row in rows:
-            notes: list[str] = []
-            name = ROW_APP[row]
-            started = time.time()
-            app = None
-            try:
-                need = ROW_NEEDS.get(row)
-                if need and not any(r["row"] == need and r["status"] == "PASS" for r in results):
-                    raise Blocked(f"needs {need} to PASS first (it sets up the two documents)")
-                if name not in apps:
-                    apps[name] = App(name, run_dir, args.wait_front, log)
-                    time.sleep(0.5)
-                    apps[name].ensure_front()
-                app = apps[name]
-                status = "PASS" if ROWS[row](app, notes, ctx) else "FAIL"
-            except Blocked as err:
-                status = "BLOCKED"
-                notes.append(f"blocked: {err}")
-            image = app.capture(row) if app and app.alive() else ""
-            results.append({"row": row, "app": name, "status": status, "notes": notes,
-                            "image": image, "seconds": round(time.time() - started, 1)})
-            print(f"{row:10} {status:7} "
-                  f"{'; '.join(n for n in notes if not n.startswith('ok: ')) or 'all checks ok'}",
-                  flush=True)
+        rows = select_rows(args.rows)
+    except ValueError as err:
+        print(f"invalid --rows: {err}", file=sys.stderr)
+        return 2
+
+    simulated = make_runner is not None
+    head = "simulated" if simulated else git("rev-parse", "HEAD")
+    dirty = False if simulated else bool(git("status", "--porcelain"))
+    if dirty and not args.allow_dirty:
+        print("refusing to run on a dirty worktree (the tested HEAD would not match the binaries); "
+              "commit first or pass --allow-dirty", file=sys.stderr)
+        return 2
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    base = run_root or ROOT / ".agent-state/issues" / args.issue / "e2e"
+    run_dir = base / head[:12] / run_id
+    run_dir.mkdir(parents=True)
+    apps = list(dict.fromkeys(ROW_APP[row] for row in rows))
+    session: dict = {"head": head, "dirty": dirty, "rows": rows, "uncovered": list(UNCOVERED)}
+
+    # Every exit below goes through `finally`, which gives each requested row a terminal status
+    # and writes the evidence, whatever failed (build, driver, launch, a row, terminate).
+    results: list[dict] = []
+    setup_failure: str | None = None
+    try:
+        if not simulated:
+            setup_failure = prepare_host(session, run_dir, apps)
+        if setup_failure is None:
+            ctx: dict = {}
+            for app in apps:
+                app_rows = [row for row in rows if ROW_APP[row] == app]
+                r = (make_runner or Runner)(app, run_dir, args.wait_front)
+                try:
+                    r.launch()
+                    session.setdefault("launch", {})[app] = {"pid": r.pid, "window_id": r.wid}
+                    r.ensure_front()
+                except Exception as err:  # noqa: BLE001
+                    print(f"{app}: BLOCKED before rows: {err}", file=sys.stderr)
+                    complete(results, app_rows, "BLOCKED", f"blocked: {app} before rows: {err}")
+                else:
+                    run_app(r, app_rows, results, ctx)
+                finally:
+                    stop_app(r, app_rows, results, session)
+    except Exception as err:  # noqa: BLE001
+        session["runner_error"] = f"{type(err).__name__}: {err}"
+        print(f"BLOCKED: runner error: {session['runner_error']}", file=sys.stderr)
+        complete(results, rows, "BLOCKED", f"error: runner error: {session['runner_error']}")
     finally:
-        for app in apps.values():
-            app.terminate()
-        (run_dir / "session.json").write_text(json.dumps(session, indent=2))
-        (run_dir / "results.json").write_text(json.dumps(results, indent=2))
-        lines = ["| Row | App | Status | Notes | Image |", "|---|---|---|---|---|"]
-        for res in results:
-            lines.append(f"| {res['row']} | {res['app']} | {res['status']} | "
-                         f"{'<br>'.join(res['notes'])} | {res['image']} |")
-        (run_dir / "summary.md").write_text("\n".join(lines) + "\n")
-        print(f"\nevidence: {run_dir}")
-    return 0 if results and all(r["status"] == "PASS" for r in results) else 1
+        if setup_failure is not None:
+            session["setup_failure"] = setup_failure
+            print(f"BLOCKED: {setup_failure}", file=sys.stderr)
+            complete(results, rows, "BLOCKED", f"blocked: {setup_failure}")
+        complete(results, rows, "BLOCKED", "blocked: no result was recorded for this row")
+        results.sort(key=lambda res: rows.index(res["row"]))
+        results += uncovered()
+        write_evidence(run_dir, session, results)
+        print(f"\nNOT RUN (not automated): {', '.join(UNCOVERED)}")
+        print(f"evidence: {run_dir}")
+    return 3 if setup_failure is not None else exit_code(results, rows)
 
 
 if __name__ == "__main__":

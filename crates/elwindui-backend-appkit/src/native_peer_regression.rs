@@ -1556,6 +1556,7 @@ pub(crate) fn run_all() {
     default_button_answers_return_from_tree_host();
     appearance_change_during_relayout_keeps_a_follow_up_pass();
     set_tree_after_an_appearance_request_measures_the_new_root();
+    ax_focus_reports_the_synthetic_owner();
     keyboard_traversal_moves_the_first_responder();
 }
 
@@ -1746,6 +1747,95 @@ fn set_tree_after_an_appearance_request_measures_the_new_root() {
     window.close();
     eprintln!(
         "native_peer_runtime: PASS set_tree_after_appearance_request (arranged width {width:?}, cache hit)"
+    );
+}
+
+/// Issue #387: AX focus on a native control reports the owner's synthetic element (Core
+/// identifier), never the hidden native view, for both the window and `NSApp`.
+fn ax_focus_reports_the_synthetic_owner() {
+    use crate::host::TreeHost;
+    use objc2_app_kit::{NSApplication, NSTextField, NSView};
+
+    let pad = VerticalLayout::new();
+    pad.set_tab_stop(true);
+    let field = TextBox::new();
+    let root = VerticalLayout::new();
+    root.children().add(pad.clone() as Rc<dyn UIElementExt>);
+    root.children().add(field.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root as Rc<dyn UIElementExt>);
+    window.__window_peer();
+    let field_ns: Retained<NSTextField> = native(&field);
+    let host = {
+        let mut view: Option<Retained<NSView>> = unsafe { field_ns.superview() };
+        loop {
+            let current = view.expect("the field sits under a TreeHost");
+            match current.downcast::<TreeHost>() {
+                Ok(host) => break host,
+                Err(current) => view = unsafe { current.superview() },
+            }
+        }
+    };
+    for _ in 0..3 {
+        host.setNeedsLayout(true);
+        host.layoutSubtreeIfNeeded();
+    }
+    let ns_window = field_ns
+        .window()
+        .expect("the field is in the Window's view tree");
+    ns_window.makeKeyAndOrderFront(None);
+    let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new().expect("main"));
+    let focused = |from_app: bool| -> Option<Retained<AnyObject>> {
+        if from_app {
+            unsafe { msg_send![&*app, accessibilityFocusedUIElement] }
+        } else {
+            unsafe { msg_send![&*ns_window, accessibilityFocusedUIElement] }
+        }
+    };
+    let is_native_view = |object: &AnyObject| -> bool {
+        object
+            .downcast_ref::<NSView>()
+            .is_some_and(|view| view.isDescendantOf(&field_ns))
+            || object.class().name().to_string_lossy().contains("Cell")
+    };
+
+    assert!(field.focus(), "focus() on the TextBox");
+    // Re-run the semantic projection so the snapshot reflects Core focus.
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    let expected = field.accessibility_id().raw().to_string();
+    let mut identifiers = Vec::new();
+    for from_app in [false, true] {
+        let object = focused(from_app).expect("an AX focused element");
+        assert!(
+            !is_native_view(&object),
+            "AX focus (app={from_app}) is not the hidden native view: {:?}",
+            object.class().name()
+        );
+        let identifier: Retained<NSString> =
+            unsafe { msg_send![&*object, accessibilityIdentifier] };
+        let ax_focused: bool = unsafe { msg_send![&*object, isAccessibilityFocused] };
+        assert_eq!(
+            identifier.to_string(),
+            expected,
+            "AX focus (app={from_app}) carries the TextBox's Core identifier"
+        );
+        assert!(
+            ax_focused,
+            "the reported element is AX-focused (app={from_app})"
+        );
+        identifiers.push(identifier.to_string());
+    }
+
+    assert!(pad.focus(), "focus() on the self-drawn tab stop");
+    let object = focused(false).expect("an AX focused element");
+    assert!(
+        !is_native_view(&object),
+        "with the host first responder, AX focus is not a native view"
+    );
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS ax_focus_synthetic_owner (window and app report {identifiers:?}, self-drawn -> not native)"
     );
 }
 

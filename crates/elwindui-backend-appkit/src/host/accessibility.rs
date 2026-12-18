@@ -551,6 +551,38 @@ impl TreeHost {
         element
     }
 
+    /// The public AX object for focus held by the native view of Core owner `owner_id` (Issue
+    /// #387). A native island is never a public accessibility element, so AX focus reports the
+    /// owner element's synthetic node, which carries its Core identifier, role and value. If the
+    /// owner has no node in the current snapshot, it reports this host, never the hidden native
+    /// view. Only reads: the render-tree borrow ends before any other call.
+    pub(crate) fn accessibility_focus_for_native_owner(
+        &self,
+        owner_id: u64,
+    ) -> Retained<AnyObject> {
+        let owner = self
+            .ivars()
+            .render_tree
+            .borrow()
+            .as_ref()
+            .and_then(|rt| elwindui_core::focus::resolve_native_focus_target(rt, owner_id));
+        let id = owner.map(|owner| owner.accessibility_id()).filter(|id| {
+            let snapshot = self.ivars().accessibility_runtime.snapshot();
+            find_node(&snapshot, *id).is_some()
+        });
+        match id {
+            Some(id) => element_as_any(self.accessibility_element_for(id)),
+            None => {
+                let host_view: Retained<objc2_app_kit::NSView> =
+                    Retained::into_super(objc2::Message::retain(self));
+                let host_view: Retained<objc2_app_kit::NSResponder> =
+                    Retained::into_super(host_view);
+                let host_view: Retained<NSObject> = Retained::into_super(host_view);
+                Retained::into_super(host_view)
+            }
+        }
+    }
+
     pub(crate) fn accessibility_parent_for(
         &self,
         id: AccessibilityId,

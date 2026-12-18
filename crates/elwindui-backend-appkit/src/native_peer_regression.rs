@@ -1557,6 +1557,7 @@ pub(crate) fn run_all() {
     appearance_change_during_relayout_keeps_a_follow_up_pass();
     set_tree_after_an_appearance_request_measures_the_new_root();
     ax_focus_reports_the_synthetic_owner();
+    keyboard_traversal_moves_the_first_responder();
 }
 
 /// The sRGB foreground of every unset-or-set `CATextLayer` this host's replay produced.
@@ -1835,5 +1836,139 @@ fn ax_focus_reports_the_synthetic_owner() {
     window.close();
     eprintln!(
         "native_peer_runtime: PASS ax_focus_synthetic_owner (window and app report {identifiers:?}, self-drawn -> not native)"
+    );
+}
+
+/// Issue #383: Tab and Shift+Tab traversal handled by the host moves AppKit's first responder
+/// with Core focus, so a native TextBox reached by the keyboard receives the keys typed next.
+fn keyboard_traversal_moves_the_first_responder() {
+    use crate::host::TreeHost;
+    use elwindui_core::input::FocusState;
+    use objc2_app_kit::{
+        NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSTextField, NSView,
+    };
+    use objc2_foundation::NSPoint;
+
+    for shift in [false, true] {
+        let pad = VerticalLayout::new();
+        pad.set_tab_stop(true);
+        let field = TextBox::new();
+        let (got, lost) = (Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)));
+        let got_cb = Rc::clone(&got);
+        field.register_routed_handler::<()>(
+            "on_got_focus",
+            Box::new(move |_, _| got_cb.set(got_cb.get() + 1)),
+        );
+        let lost_cb = Rc::clone(&lost);
+        field.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| lost_cb.set(lost_cb.get() + 1)),
+        );
+        let root = VerticalLayout::new();
+        root.children().add(pad.clone() as Rc<dyn UIElementExt>);
+        root.children().add(field.clone() as Rc<dyn UIElementExt>);
+        let window = Window::new();
+        window.set_content(root as Rc<dyn UIElementExt>);
+        window.__window_peer();
+        let field_ns: Retained<NSTextField> = native(&field);
+        let host = {
+            let mut view: Option<Retained<NSView>> = unsafe { field_ns.superview() };
+            loop {
+                let current = view.expect("the field sits under a TreeHost");
+                match current.downcast::<TreeHost>() {
+                    Ok(host) => break host,
+                    Err(current) => view = unsafe { current.superview() },
+                }
+            }
+        };
+        for _ in 0..3 {
+            host.setNeedsLayout(true);
+            host.layoutSubtreeIfNeeded();
+        }
+        let ns_window = field_ns
+            .window()
+            .expect("the field is in the Window's view tree");
+        ns_window.makeKeyAndOrderFront(None);
+        let send = |code: u16, chars: &str, flags: NSEventModifierFlags| {
+            let chars = NSString::from_str(chars);
+            ns_window.sendEvent(
+                &NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NSEventType::KeyDown,
+                    NSPoint::new(0.0, 0.0),
+                    flags,
+                    0.0,
+                    ns_window.windowNumber(),
+                    None,
+                    &chars,
+                    &chars,
+                    false,
+                    code,
+                )
+                .expect("synthetic key event"),
+            );
+        };
+        let tab = |shift: bool| {
+            if shift {
+                send(48, "\u{19}", NSEventModifierFlags::Shift);
+            } else {
+                send(48, "\t", NSEventModifierFlags::empty());
+            }
+        };
+        let first_responder_is_within = |view: &NSView| -> bool {
+            let mut current: Option<Retained<NSView>> = ns_window
+                .firstResponder()
+                .and_then(|responder| responder.downcast::<NSView>().ok());
+            while let Some(candidate) = current {
+                if std::ptr::eq::<NSView>(&*candidate, view) {
+                    return true;
+                }
+                current = unsafe { candidate.superview() };
+            }
+            false
+        };
+
+        assert!(pad.focus(), "focus() on the self-drawn tab stop");
+        tab(shift);
+        assert_eq!(
+            field.focus_state(),
+            FocusState::Keyboard,
+            "Tab (shift={shift}) focuses the TextBox by keyboard"
+        );
+        assert!(
+            first_responder_is_within(&field_ns),
+            "Tab (shift={shift}) makes the TextBox's native field first responder"
+        );
+        assert_eq!(
+            (got.get(), lost.get()),
+            (1, 0),
+            "one got_focus, no lost_focus"
+        );
+        send(7, "x", NSEventModifierFlags::empty());
+        assert_eq!(
+            field_ns.stringValue().to_string(),
+            "x",
+            "the key typed after Tab (shift={shift}) reaches the field"
+        );
+
+        // Back onto the self-drawn stop: Core moves first, then the host takes first responder.
+        // The field editor consumes Tab itself (#381), so this goes through Core focus directly.
+        let previous = host.focused_element();
+        assert!(pad.focus(), "focus() back on the self-drawn tab stop");
+        assert!(previous.is_some());
+        assert!(
+            ns_window
+                .firstResponder()
+                .is_some_and(|r| std::ptr::eq::<NSResponder>(&*r, &***host)),
+            "a self-drawn target takes first responder back to the host"
+        );
+        assert_eq!(
+            (got.get(), lost.get()),
+            (1, 1),
+            "the TextBox loses focus once"
+        );
+        window.close();
+    }
+    eprintln!(
+        "native_peer_runtime: PASS keyboard_traversal_first_responder (Tab and Shift+Tab: Keyboard, field first responder, typed text, events (1,0)->(1,1))"
     );
 }

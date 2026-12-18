@@ -316,25 +316,7 @@ impl FocusHost for AppKitFocusHost {
         if !elwindui_core::focus::FocusTracker::can_focus(target) {
             return false;
         }
-        if let Some(window) = view.window() {
-            let responder: Option<Retained<NSView>> =
-                match view.native_view_for_owner(target.render_group_id()) {
-                    Some(native) => Some(native),
-                    None => {
-                        let elsewhere = window.firstResponder().is_some_and(|current| {
-                            !std::ptr::eq(
-                                Retained::as_ptr(&current).cast::<()>(),
-                                Retained::as_ptr(&view).cast::<()>(),
-                            )
-                        });
-                        elsewhere.then(|| Retained::into_super(view.clone()))
-                    }
-                };
-            if let Some(responder) = responder {
-                let _guard = ProgrammaticFocusGuard::new(&view.ivars().programmatic_focus);
-                let _ = window.makeFirstResponder(Some(&responder));
-            }
-        }
+        view.sync_first_responder_to(target);
         view.ivars()
             .keyboard
             .focus
@@ -1123,12 +1105,43 @@ impl TreeHost {
     /// `KeyboardDispatcher::handle_key` against whatever tree this view currently hosts. A no-op if
     /// no tree is hosted yet, or if `event` maps to no `Key` at all (`nsevent_key` returning `None`
     /// — practically never, since it always falls back to the raw character).
+    /// Makes AppKit's first responder follow Core focus on `target` (Issues #341, #383): a native
+    /// leaf becomes first responder itself, and a self-drawn target takes first responder back to
+    /// this host when another view holds it. The move is marked programmatic for the
+    /// `ElwinduiWindow::makeFirstResponder:` bridge; when Core already focuses `target` (keyboard
+    /// traversal) the bridge's `set_focus` is a same-target no-op, so the acquisition mode and the
+    /// once-only got/lost events stay as Core set them. AppKit may refuse the native view (an
+    /// `NSSlider` without keyboard navigation); Core focus is then left as it is.
+    fn sync_first_responder_to(&self, target: &Rc<dyn UIElementExt>) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let responder: Option<Retained<NSView>> =
+            match self.native_view_for_owner(target.render_group_id()) {
+                Some(native) => Some(native),
+                None => {
+                    let elsewhere = window.firstResponder().is_some_and(|current| {
+                        !std::ptr::eq(
+                            Retained::as_ptr(&current).cast::<()>(),
+                            (self as *const Self).cast::<()>(),
+                        )
+                    });
+                    elsewhere.then(|| Retained::into_super(self.retain()))
+                }
+            };
+        if let Some(responder) = responder {
+            let _guard = ProgrammaticFocusGuard::new(&self.ivars().programmatic_focus);
+            let _ = window.makeFirstResponder(Some(&responder));
+        }
+    }
+
     fn dispatch_key(&self, event: &NSEvent, is_down: bool) {
         let tree = self.ivars().tree.borrow().clone();
         let Some(tree) = tree else { return };
         let Some(key) = nsevent_key(event) else {
             return;
         };
+        let focused_before = self.ivars().keyboard.focus.focused();
         self.ivars().keyboard.handle_key(
             &tree,
             RawKeyEvent {
@@ -1144,6 +1157,17 @@ impl TreeHost {
                 timestamp_ms: event.timestamp() * 1000.0,
             },
         );
+        // Tab traversal moves Core focus without a `FocusHost` request; make the first responder
+        // follow the element focused now, as `request_focus` does (Issue #383).
+        let focused_after = self.ivars().keyboard.focus.focused();
+        if let Some(after) = focused_after {
+            let moved = focused_before
+                .as_ref()
+                .is_none_or(|before| !Rc::ptr_eq(before, &after));
+            if moved {
+                self.sync_first_responder_to(&after);
+            }
+        }
     }
 
     /// Hands an unmodified Return on to the window's key equivalents after Core has seen it, so a

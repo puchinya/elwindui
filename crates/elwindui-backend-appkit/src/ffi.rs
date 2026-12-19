@@ -226,8 +226,10 @@ pub struct AnyView {
 #[derive(Clone, Copy, Default)]
 struct Measurement {
     size: Option<elwindui_core::base::Size>,
-    /// Whether `size` was compared with the view's size after its own AppKit layout.
-    checked: bool,
+    /// The window backing scale at which `size` was compared with the view's size after its own
+    /// AppKit layout. A view outside the host while the scale changes (a deselected tab page) is
+    /// thereby compared again once it is back.
+    checked_scale: Option<f64>,
     /// The latest provisional reading and the size it settled to. AppKit returns to that reading
     /// when the view leaves its window (a deselected tab page), where it cannot settle; reporting
     /// the settled size then avoids measuring every control twice when the page comes back.
@@ -285,7 +287,7 @@ impl AnyView {
         };
         self.measurement.set(Measurement {
             size: Some(size),
-            checked: false,
+            checked_scale: None,
             ..previous
         });
         size
@@ -303,27 +305,28 @@ impl AnyView {
     ///
     /// AppKit rounds a control's fitting size for the window's backing scale only once the
     /// control's own `layout` has run in that window, and a content change makes the value
-    /// provisional again. This runs that layout and compares. Each measurement is checked once; one
-    /// made outside a window stays unchecked until there is a window. Only an `NSControl` has a
+    /// provisional again. This runs that layout and compares. Each measurement is checked once per
+    /// backing scale; one made outside a window stays unchecked until there is a window. Only an `NSControl` has a
     /// content-driven size; laying out a native container here could run a nested `TreeHost`.
     pub(crate) fn measurement_settled_differently(&self) -> bool {
         let measurement = self.measurement.get();
-        let Measurement {
-            size: Some(measured),
-            checked: false,
-            ..
-        } = measurement
-        else {
+        let Some(measured) = measurement.size else {
             return false;
         };
         let view = self.as_nsview();
-        if view.downcast_ref::<NSControl>().is_none() || view.window().is_none() {
+        if view.downcast_ref::<NSControl>().is_none() {
+            return false;
+        }
+        let Some(scale) = view.window().map(|window| window.backingScaleFactor()) else {
+            return false;
+        };
+        if measurement.checked_scale == Some(scale) {
             return false;
         }
         view.layoutSubtreeIfNeeded();
         let settled = self.fitting_size();
         self.measurement.set(Measurement {
-            checked: true,
+            checked_scale: Some(scale),
             // A wrong guess made by `measure` also lands here: it cannot match again, because the
             // view now reads `settled`.
             settled_from: if settled != measured {
@@ -334,15 +337,6 @@ impl AnyView {
             ..measurement
         });
         settled != measured
-    }
-
-    /// Makes the next [`Self::measurement_settled_differently`] compare again, for a change of
-    /// the window's backing scale.
-    pub(crate) fn recheck_measurement(&self) {
-        self.measurement.set(Measurement {
-            checked: false,
-            ..self.measurement.get()
-        });
     }
 
     /// Positions this native leaf via plain `NSView.setFrame` — called directly by `TreeHost`'s

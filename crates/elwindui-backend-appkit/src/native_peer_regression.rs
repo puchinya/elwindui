@@ -1561,6 +1561,7 @@ pub(crate) fn run_all() {
     tab_from_a_native_text_control_moves_core_focus();
     native_controls_settle_on_their_final_size();
     tab_pages_keep_settled_native_sizes();
+    hidden_native_controls_follow_a_backing_scale_change();
     collapsed_page_hides_its_native_editor_in_place();
     refused_focus_keeps_the_native_focus();
 }
@@ -3106,5 +3107,74 @@ fn tab_pages_keep_settled_native_sizes() {
     window.close();
     eprintln!(
         "native_peer_runtime: PASS tab_pages_keep_settled_native_sizes (3 pages, 7 visits, buttons, check box, radio button, dropdown)"
+    );
+}
+
+/// Issue #393 (PR #395 review): a control whose host is inactive (a deselected tab page) while the
+/// window's backing scale changes is measured for the new scale once the page is shown again.
+fn hidden_native_controls_follow_a_backing_scale_change() {
+    use crate::host::TreeHost;
+    use objc2::{DefinedClass, MainThreadOnly, define_class};
+    use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    define_class!(
+        /// A window whose backing scale the test chooses, as if it moved between displays.
+        #[unsafe(super(NSWindow))]
+        #[thread_kind = objc2::MainThreadOnly]
+        #[ivars = Cell<f64>]
+        struct ScaledWindow;
+
+        impl ScaledWindow {
+            #[unsafe(method(backingScaleFactor))]
+            fn backing_scale_factor(&self) -> f64 {
+                self.ivars().get()
+            }
+        }
+    );
+
+    let this = ScaledWindow::alloc(crate::ffi::mtm()).set_ivars(Cell::new(2.0));
+    let window: Retained<ScaledWindow> = unsafe {
+        msg_send![
+            super(this),
+            initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 120.0)),
+            styleMask: NSWindowStyleMask::Titled,
+            backing: NSBackingStoreType::Buffered,
+            defer: false,
+        ]
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let button = Button::new();
+    button.set_text("Display");
+    let row = HorizontalLayout::new();
+    row.children().add(button.clone() as Rc<dyn UIElementExt>);
+    let view: Retained<NSView> = native(&button);
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    host.set_tree(row as Rc<dyn UIElementExt>);
+    host.layoutSubtreeIfNeeded();
+    let widths = || {
+        view.layoutSubtreeIfNeeded();
+        let core = button.measured_size().expect("the button is measured");
+        (core.width as f64, view.fittingSize().width)
+    };
+    let before = widths();
+    assert_eq!(before.0, before.1, "settled at 2x");
+
+    host.set_active(false);
+    window.ivars().set(1.0);
+    host.viewDidChangeBackingProperties();
+    host.set_active(true);
+    host.layoutSubtreeIfNeeded();
+    let after = widths();
+    assert_eq!(
+        after.0, after.1,
+        "settled at 1x after the page is shown again"
+    );
+    assert_ne!(before.0, after.0, "the two scales give different sizes");
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS hidden_native_controls_follow_a_backing_scale_change ({} -> {})",
+        before.0, after.0
     );
 }

@@ -134,7 +134,9 @@ Invalidation:
   `layout` has run in that window, and a content change makes it provisional again. Before and
   after each pass `TreeHost` therefore lays out the native controls measured since their last
   check and invalidates each owner whose size changed; a change found after the pass runs a second
-  one before anything is drawn. A backing-scale change checks every hosted control.
+  one before anything is drawn. The check is remembered
+  per backing scale, so a control is checked again after a scale change, or once its page is shown
+  again if it was hidden then.
 - While an element measures itself (template application and `measure_override`), an
   invalidation of that element is ignored, and dirty-path propagation stops at it (WinUI
   `GetIsMeasuringSelf`): the Measure in progress produces the current result. A dirty-path flag with no dirty child

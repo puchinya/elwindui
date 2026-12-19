@@ -568,10 +568,7 @@ define_class!(
                 .borrow_mut()
                 .vector_raster_cache
                 .clear();
-            // Native controls round their fitting size for the backing scale (Issue #393).
-            for (_, view) in self.hosted_native_views() {
-                view.recheck_measurement();
-            }
+            // The next pass also compares the native controls' sizes at the new scale (Issue #393).
             self.setNeedsLayout(true);
         }
 

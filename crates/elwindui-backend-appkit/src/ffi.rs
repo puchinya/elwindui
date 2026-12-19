@@ -226,6 +226,8 @@ pub struct AnyView {
 #[derive(Clone, Copy, Default)]
 struct Measurement {
     size: Option<elwindui_core::base::Size>,
+    /// The fitting size read for `size`; they differ when `settled_from` supplied `size`.
+    reading: elwindui_core::base::Size,
     /// The window backing scale at which `size` was compared with the view's size after its own
     /// AppKit layout. A view outside the host while the scale changes (a deselected tab page) is
     /// thereby compared again once it is back.
@@ -234,6 +236,17 @@ struct Measurement {
     /// when the view leaves its window (a deselected tab page), where it cannot settle; reporting
     /// the settled size then avoids measuring every control twice when the page comes back.
     settled_from: Option<(elwindui_core::base::Size, elwindui_core::base::Size)>,
+}
+
+#[cfg(feature = "native-peer-regression")]
+thread_local! {
+    static FITTING_SIZE_QUERIES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// How many native fitting sizes were read since the last call (native peer regression).
+#[cfg(feature = "native-peer-regression")]
+pub(crate) fn take_fitting_size_queries() -> u32 {
+    FITTING_SIZE_QUERIES.take()
 }
 
 impl AnyView {
@@ -287,6 +300,7 @@ impl AnyView {
         };
         self.measurement.set(Measurement {
             size: Some(size),
+            reading,
             checked_scale: None,
             ..previous
         });
@@ -294,6 +308,8 @@ impl AnyView {
     }
 
     fn fitting_size(&self) -> elwindui_core::base::Size {
+        #[cfg(feature = "native-peer-regression")]
+        FITTING_SIZE_QUERIES.with(|count| count.set(count.get() + 1));
         let fitting = self.as_nsview().fittingSize();
         elwindui_core::base::Size {
             width: fitting.width as f32,
@@ -306,8 +322,9 @@ impl AnyView {
     /// AppKit rounds a control's fitting size for the window's backing scale only once the
     /// control's own `layout` has run in that window, and a content change makes the value
     /// provisional again. This runs that layout and compares. Each measurement is checked once per
-    /// backing scale; one made outside a window stays unchecked until there is a window. Only an `NSControl` has a
-    /// content-driven size; laying out a native container here could run a nested `TreeHost`.
+    /// backing scale; one made outside a window stays unchecked until there is a window. Only an
+    /// `NSControl` has a content-driven size; laying out a native container here could run a nested
+    /// `TreeHost`.
     pub(crate) fn measurement_settled_differently(&self) -> bool {
         let measurement = self.measurement.get();
         let Some(measured) = measurement.size else {
@@ -327,10 +344,9 @@ impl AnyView {
         let settled = self.fitting_size();
         self.measurement.set(Measurement {
             checked_scale: Some(scale),
-            // A wrong guess made by `measure` also lands here: it cannot match again, because the
-            // view now reads `settled`.
+            // Keyed by the actual reading, so a wrong guess made by `measure` is replaced too.
             settled_from: if settled != measured {
-                Some((measured, settled))
+                Some((measurement.reading, settled))
             } else {
                 measurement.settled_from
             },

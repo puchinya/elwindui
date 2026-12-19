@@ -1021,6 +1021,43 @@ fn tab_view_item_belongs_to_one_tab_view() {
     clear_native_peer_factory();
 }
 
+/// Issue #393: the widest item decides the native fitting size, so a list change is measured again.
+#[test]
+fn dropdown_item_changes_invalidate_measure() {
+    let _factory = install_mock();
+    let dropdown = Dropdown::new();
+    let root = HorizontalLayout::new();
+    root.children().add(dropdown.clone());
+    let root: Rc<dyn UIElementExt> = root;
+    let measured = || {
+        crate::ui::layout_root(
+            &root,
+            Size {
+                width: 300.0,
+                height: 100.0,
+            },
+        );
+        crate::ui::layout_override_counts().measure
+    };
+    measured();
+    assert_eq!(measured(), 0, "an unchanged pass reuses the result");
+    let item = dropdown_item("Small");
+    let changes: [(&str, &dyn Fn()); 5] = [
+        ("add", &|| dropdown.add(item.clone())),
+        ("insert", &|| {
+            ListExt::insert(&*dropdown, 0, dropdown_item("Large"))
+        }),
+        ("remove", &|| assert!(ListExt::remove(&*dropdown, &item))),
+        ("remove_at", &|| drop(ListExt::remove_at(&*dropdown, 0))),
+        ("clear", &|| ListExt::clear(&*dropdown)),
+    ];
+    for (name, change) in changes {
+        change();
+        assert_ne!(measured(), 0, "{name}");
+    }
+    clear_native_peer_factory();
+}
+
 #[test]
 fn dropdown_item_may_be_shared_by_several_dropdowns() {
     let _factory = install_mock();

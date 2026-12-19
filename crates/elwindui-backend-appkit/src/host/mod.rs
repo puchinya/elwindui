@@ -46,6 +46,11 @@ use accessibility::AppKitAccessibilityHost;
 use event::*;
 use replay::*;
 
+/// How often one `relayout` measures again for native sizes that turned out to be provisional
+/// (Issue #393). One is enough for a control that settles; the others cover a size that changes
+/// again meanwhile.
+const MAX_NATIVE_CORRECTION_PASSES: usize = 3;
+
 /// The single reusable "reflect an `Rc<dyn elwindui_core::ui::UIElement>` into real `NSView`
 /// subviews/`CAShapeLayer`/`CATextLayer` sublayers" host — `InnerWindow`'s content view and
 /// `InnerTabView`'s per-tab content area both are one of these.
@@ -66,6 +71,8 @@ pub struct TreeHostIvars {
     /// hosted tree but no longer rendered (it or an ancestor is collapsed) stays attached and
     /// hidden in place, like a hidden `NSView` elsewhere, instead of being removed (#350).
     pub(crate) native_owner_elements: RefCell<HashMap<usize, std::rc::Weak<dyn UIElementExt>>>,
+    /// Whether the last update gave up on a native size that kept changing (Issue #393).
+    pub(crate) native_measurements_unsettled: Cell<bool>,
     /// Stable synthetic AX objects keyed by Core semantic identity. The cache contains no native
     /// widget state; each object reads the current immutable Core snapshot on demand.
     pub(crate) accessibility_elements: RefCell<
@@ -966,6 +973,7 @@ impl TreeHost {
             native_containers: RefCell::new(HashMap::new()),
             native_owner_ids: RefCell::new(HashMap::new()),
             native_owner_elements: RefCell::new(HashMap::new()),
+            native_measurements_unsettled: Cell::new(false),
             accessibility_elements: RefCell::new(HashMap::new()),
             accessibility_runtime: elwindui_core::accessibility::AccessibilityRuntime::new(),
             hosted_owner: RefCell::new(None),
@@ -1556,12 +1564,26 @@ impl TreeHost {
         // settled by now; this pass must not reuse it.
         self.settle_native_measurements();
         self.relayout_inner();
-        if self.settle_native_measurements() {
-            // Measure the settled sizes now. A follow-up requested through `setNeedsLayout` would
-            // show the provisional sizes first, and AppKit drops one made inside `layout`. This
-            // pass also serves every request the first one deferred.
+        // Measure the settled sizes now. A follow-up requested through `setNeedsLayout` would show
+        // the provisional sizes first, and AppKit drops one made inside `layout`. Such a pass also
+        // serves every request the one before it deferred, and its own measurements are checked in
+        // turn: Measure may push a new text style, which makes a size provisional again.
+        let mut unsettled = self.settle_native_measurements();
+        for _ in 0..MAX_NATIVE_CORRECTION_PASSES {
+            if !unsettled {
+                break;
+            }
             self.relayout_inner();
+            unsettled = self.settle_native_measurements();
         }
+        // Not retried on its own, which could repeat forever: the owners stay measure-invalid, so
+        // the next update for any reason measures them again.
+        if unsettled && !self.ivars().native_measurements_unsettled.get() {
+            eprintln!(
+                "[elwindui-backend-appkit] a native control's size still changes after {MAX_NATIVE_CORRECTION_PASSES} correction passes; its layout may be stale until the next update"
+            );
+        }
+        self.ivars().native_measurements_unsettled.set(unsettled);
         self.ivars().relaying_out.set(false);
         self.finish_relayout();
     }
@@ -1587,7 +1609,7 @@ impl TreeHost {
     /// Issue #393): a control's natural size is final only after its own AppKit layout in this
     /// window, which Core's Measure runs before. Invalidates every owner whose measured size
     /// turned out to be provisional and returns whether there was one; the caller then runs
-    /// `relayout_inner`, so nothing is left deferred. Runs outside `relayout_inner`, with no host
+    /// `relayout_inner` while its pass limit allows. Runs outside `relayout_inner`, with no host
     /// borrow held and `relaying_out` set.
     fn settle_native_measurements(&self) -> bool {
         let mut changed = false;
@@ -1602,6 +1624,12 @@ impl TreeHost {
             self.apply_pending_dirty_marks();
         }
         changed
+    }
+
+    /// Whether the last update gave up on a native size (native peer regression).
+    #[cfg(feature = "native-peer-regression")]
+    pub(crate) fn native_measurements_unsettled(&self) -> bool {
+        self.ivars().native_measurements_unsettled.get()
     }
 
     /// The native leaves with an island in this host, with their Core owners.

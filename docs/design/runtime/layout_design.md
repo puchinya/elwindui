@@ -133,10 +133,12 @@ Invalidation:
   a control's `fittingSize` is rounded for the window's backing scale only once the control's own
   `layout` has run in that window, and a content change makes it provisional again. Before and
   after each pass `TreeHost` therefore lays out the native controls measured since their last
-  check and invalidates each owner whose size changed; a change found after the pass runs a second
-  one before anything is drawn. The check is remembered
-  per backing scale, so a control is checked again after a scale change, or once its page is shown
-  again if it was hidden then.
+  check and invalidates each owner whose size changed. A change found after the pass runs another
+  one before anything is drawn, whose measurements are checked the same way, so an update ends with
+  every measurement checked and the next unchanged pass reads no native size. A size that still
+  changes after a fixed number of passes is reported once, and its owner stays measure-invalid for
+  the next update. The check is remembered per backing scale, so a control is checked again after a
+  scale change, or once its page is shown again if it was hidden then.
 - While an element measures itself (template application and `measure_override`), an
   invalidation of that element is ignored, and dirty-path propagation stops at it (WinUI
   `GetIsMeasuringSelf`): the Measure in progress produces the current result. A dirty-path flag with no dirty child

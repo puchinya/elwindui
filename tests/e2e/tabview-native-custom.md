@@ -38,7 +38,10 @@ selected the same area shows its text. It judges color differences in that edito
 exposed after each close. What a PASS does not cover is reported as `NOT RUN` on every run:
 paint-over on custom-controls-demo pages (judge the per-selection images by eye), clicks on those
 pages (they hold no clickable content), and the native part of G-2 (NSView identity, `setHidden`,
-detach, caret/scroll, first-responder move). The runner builds both
+detach, caret/scroll, first-responder move). That native part is checked separately, outside this
+runner, by `collapsed_page_hides_its_native_editor_in_place` in the AppKit main-thread regression
+(`cargo run -p elwindui-backend-appkit --features native-peer-regression --example
+native_peer_runtime`); this runner still reports `G-2-native` as `NOT RUN`. The runner builds both
 fixtures, refuses a dirty worktree, and exits 0 only when every requested row passed with its
 image. `python3 -m unittest discover -s tests/e2e/tabview-native-custom` checks its judgements
 against simulated apps.

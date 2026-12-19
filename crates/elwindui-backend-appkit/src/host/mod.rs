@@ -1136,27 +1136,67 @@ impl TreeHost {
     }
 
     fn dispatch_key(&self, event: &NSEvent, is_down: bool) {
-        let tree = self.ivars().tree.borrow().clone();
-        let Some(tree) = tree else { return };
         let Some(key) = nsevent_key(event) else {
             return;
         };
-        let focused_before = self.ivars().keyboard.focus.focused();
-        self.ivars().keyboard.handle_key(
-            &tree,
-            RawKeyEvent {
-                kind: if is_down {
-                    RawKeyEventKind::Down {
-                        is_repeat: event.isARepeat(),
-                    }
-                } else {
-                    RawKeyEventKind::Up
-                },
-                key,
-                modifiers: nsevent_modifiers(event),
-                timestamp_ms: event.timestamp() * 1000.0,
+        self.dispatch_raw_key(RawKeyEvent {
+            kind: if is_down {
+                RawKeyEventKind::Down {
+                    is_repeat: event.isARepeat(),
+                }
+            } else {
+                RawKeyEventKind::Up
             },
-        );
+            key,
+            modifiers: nsevent_modifiers(event),
+            timestamp_ms: event.timestamp() * 1000.0,
+        });
+    }
+
+    /// Tab (`backward`: Shift+Tab) that a native text control's field editor or text view turned
+    /// into `insertTab:`/`insertBacktab:` instead of letting it reach this view's `keyDown:`
+    /// (Issue #381). Runs the same Core path as a Tab typed on this view: `on_key_down` on the
+    /// focused element first, then `move_focus` if unhandled, then the first responder follows.
+    /// The nearest enclosing `TreeHost` of `view` takes it, since that host's tree holds the
+    /// control and its `KeyboardDispatcher` owns that control's focus. Returns `false` when `view`
+    /// has no enclosing host, so the caller leaves the command to AppKit.
+    pub(crate) fn dispatch_tab_from_native(view: &NSView, backward: bool) -> bool {
+        let mut current: Option<Retained<NSView>> = unsafe { view.superview() };
+        let host = loop {
+            let Some(candidate) = current else {
+                return false;
+            };
+            match candidate.downcast::<TreeHost>() {
+                Ok(host) => break host,
+                Err(candidate) => current = unsafe { candidate.superview() },
+            }
+        };
+        // The key event in flight (the Tab that produced the command) supplies modifiers, repeat
+        // and timestamp; the command itself decides the direction.
+        let event = objc2_app_kit::NSApplication::sharedApplication(mtm()).currentEvent();
+        let key_event = event.as_ref().filter(|event| {
+            event.r#type() == objc2_app_kit::NSEventType::KeyDown && event.keyCode() == 48
+        });
+        let mut modifiers = key_event
+            .map(|event| nsevent_modifiers(event))
+            .unwrap_or_default();
+        modifiers.shift = backward;
+        host.dispatch_raw_key(RawKeyEvent {
+            kind: RawKeyEventKind::Down {
+                is_repeat: key_event.is_some_and(|event| event.isARepeat()),
+            },
+            key: Key::Tab,
+            modifiers,
+            timestamp_ms: key_event.map_or(0.0, |event| event.timestamp() * 1000.0),
+        });
+        true
+    }
+
+    fn dispatch_raw_key(&self, raw: RawKeyEvent) {
+        let tree = self.ivars().tree.borrow().clone();
+        let Some(tree) = tree else { return };
+        let focused_before = self.ivars().keyboard.focus.focused();
+        self.ivars().keyboard.handle_key(&tree, raw);
         // Tab traversal moves Core focus without a `FocusHost` request; make the first responder
         // follow the element focused now, as `request_focus` does (Issue #383).
         let focused_after = self.ivars().keyboard.focus.focused();

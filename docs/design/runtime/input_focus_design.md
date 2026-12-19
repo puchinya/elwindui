@@ -46,9 +46,13 @@ On AppKit, a Core focus request for a native control also makes its native view 
 (a self-drawn target takes first responder back to its host), and the bridge reports that gain as
 `Programmatic`. Tab and Shift+Tab traversal handled by a host does the same for the element it
 focused: Core moves focus first (`Keyboard`), then the first responder follows, and the bridge's
-re-entry is a same-target no-op ([#383](https://github.com/puchinya/elwindui/issues/383)). Tab typed
-while a native text field is first responder is consumed by its field editor and does not reach
-Core yet ([#381](https://github.com/puchinya/elwindui/issues/381)). A native control that does not consume a navigation key in `keyDown:` (an
+re-entry is a same-target no-op ([#383](https://github.com/puchinya/elwindui/issues/383)). Tab and
+Shift+Tab typed while a native text control (`TextBox`, `PasswordBox`, `TextArea`) is first
+responder arrive as the editor's `insertTab:`/`insertBacktab:` command instead of a key event. The
+control's delegate hands them to the nearest enclosing host, which runs the same path as a Tab on
+the host (`on_key_down` first, `move_focus` if unhandled, then the first responder follows). AppKit's
+own key-view loop and tab insertion do not run
+([#381](https://github.com/puchinya/elwindui/issues/381)). A native control that does not consume a navigation key in `keyDown:` (an
 `NSSlider` with an arrow) lets it bubble to the host: Core still sees it, and then arrows,
 Home/End and Page Up/Down go straight to the window, which turns them into the control's command
 (`moveRight:` and so on); they skip any ancestor host, whose Core focus must not see them again. Tab stays with Core's focus navigation and Return with

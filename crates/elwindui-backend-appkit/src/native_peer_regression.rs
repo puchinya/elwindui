@@ -1558,6 +1558,7 @@ pub(crate) fn run_all() {
     set_tree_after_an_appearance_request_measures_the_new_root();
     ax_focus_reports_the_synthetic_owner();
     keyboard_traversal_moves_the_first_responder();
+    tab_from_a_native_text_control_moves_core_focus();
     collapsed_page_hides_its_native_editor_in_place();
     refused_focus_keeps_the_native_focus();
 }
@@ -1953,7 +1954,8 @@ fn keyboard_traversal_moves_the_first_responder() {
         );
 
         // Back onto the self-drawn stop: Core moves first, then the host takes first responder.
-        // The field editor consumes Tab itself (#381), so this goes through Core focus directly.
+        // Tab out of the field is covered by `tab_from_a_native_text_control_moves_core_focus`
+        // (#381); this goes through Core focus directly.
         let previous = host.focused_element();
         assert!(pad.focus(), "focus() back on the self-drawn tab stop");
         assert!(previous.is_some());
@@ -2524,6 +2526,342 @@ fn refused_focus_keeps_the_native_focus() {
     }
     eprintln!(
         "native_peer_runtime: PASS refused_focus_keeps_native_focus ({}: native B hidden in place; focus() and the registered AppKit FocusHost both refuse, Core focus, first responder object and A's field unchanged, no events; visible again -> focused)",
+        cases.join(", ")
+    );
+}
+
+/// Issue #381: Tab and Shift+Tab typed while a native text control (`TextBox`, `PasswordBox`,
+/// `TextArea`) is first responder move Core focus like Tab on the host. The editor's
+/// `insertTab:`/`insertBacktab:` goes to Core's traversal through the enclosing `TreeHost`, so a
+/// self-drawn tab stop is reached, the first responder follows, got/lost fire once, and no tab
+/// character is inserted. An `on_key_down` handler that marks Tab handled keeps focus, and Enter
+/// in a `TextBox` still submits.
+fn tab_from_a_native_text_control_moves_core_focus() {
+    use crate::host::TreeHost;
+    use elwindui_core::input::{FocusState, Key, KeyEventArgs, RoutedEventArgs};
+    use objc2_app_kit::{
+        NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSTextField, NSView,
+    };
+    use objc2_foundation::NSPoint;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        TextBox,
+        PasswordBox,
+        TextArea,
+    }
+    type Counts = Rc<Cell<(u32, u32)>>;
+    fn counted<T: UIElementExt>(element: &Rc<T>) -> Counts {
+        let counts: Counts = Rc::new(Cell::new((0, 0)));
+        let got = Rc::clone(&counts);
+        element.register_routed_handler::<()>(
+            "on_got_focus",
+            Box::new(move |_, _| got.set((got.get().0 + 1, got.get().1))),
+        );
+        let lost = Rc::clone(&counts);
+        element.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| lost.set((lost.get().0, lost.get().1 + 1))),
+        );
+        counts
+    }
+    let same = |a: &Rc<dyn UIElementExt>, b: &Rc<dyn UIElementExt>| {
+        std::ptr::eq(Rc::as_ptr(a).cast::<()>(), Rc::as_ptr(b).cast::<()>())
+    };
+
+    let mut cases = Vec::new();
+    for kind in [Kind::TextBox, Kind::PasswordBox, Kind::TextArea] {
+        let label = format!("{kind:?}");
+        let before = VerticalLayout::new();
+        before.set_tab_stop(true);
+        before.set_height(24.0);
+        let after = VerticalLayout::new();
+        after.set_tab_stop(true);
+        after.set_height(24.0);
+        let next_native = TextBox::new();
+        // (element, the view that edits it, its text, its key handler's Tab / Enter count)
+        let tab_handled = Rc::new(Cell::new(false));
+        let keys = Rc::new(Cell::new((0_u32, 0_u32)));
+        let on_key = {
+            let (tab_handled, keys) = (Rc::clone(&tab_handled), Rc::clone(&keys));
+            move |e: &KeyEventArgs, args: &RoutedEventArgs| {
+                let (tabs, enters) = keys.get();
+                match e.key {
+                    Key::Tab => {
+                        keys.set((tabs + 1, enters));
+                        if tab_handled.get() {
+                            args.handled.set(true);
+                        }
+                    }
+                    Key::Enter => keys.set((tabs, enters + 1)),
+                    _ => {}
+                }
+            }
+        };
+        let (control, editor, text, counts): (
+            Rc<dyn UIElementExt>,
+            Retained<NSView>,
+            Box<dyn Fn() -> String>,
+            Counts,
+        ) = match kind {
+            Kind::TextBox | Kind::PasswordBox => {
+                let (element, field, counts): (
+                    Rc<dyn UIElementExt>,
+                    Retained<NSTextField>,
+                    Counts,
+                ) = if let Kind::TextBox = kind {
+                    let control = TextBox::new();
+                    control.register_routed_handler::<KeyEventArgs>(
+                        "on_key_down",
+                        Box::new(on_key.clone()),
+                    );
+                    let counts = counted(&control);
+                    let field = native(&control);
+                    (control as Rc<dyn UIElementExt>, field, counts)
+                } else {
+                    let control = PasswordBox::new();
+                    control.register_routed_handler::<KeyEventArgs>(
+                        "on_key_down",
+                        Box::new(on_key.clone()),
+                    );
+                    let counts = counted(&control);
+                    let field = native(&control);
+                    (control as Rc<dyn UIElementExt>, field, counts)
+                };
+                let text_field = field.clone();
+                (
+                    element,
+                    Retained::into_super(Retained::into_super(field)),
+                    Box::new(move || text_field.stringValue().to_string()),
+                    counts,
+                )
+            }
+            Kind::TextArea => {
+                let control = TextArea::new();
+                control.register_routed_handler::<KeyEventArgs>("on_key_down", Box::new(on_key));
+                let counts = counted(&control);
+                let scroll: Retained<NSScrollView> = native(&control);
+                let text_view: Retained<NSTextView> = unsafe {
+                    Retained::cast_unchecked(scroll.documentView().expect("TextArea document view"))
+                };
+                let reader = text_view.clone();
+                (
+                    control as Rc<dyn UIElementExt>,
+                    Retained::into_super(Retained::into_super(text_view)),
+                    Box::new(move || reader.string().to_string()),
+                    counts,
+                )
+            }
+        };
+        let before_counts = counted(&before);
+        let after_counts = counted(&after);
+        let root = VerticalLayout::new();
+        root.children().add(before.clone() as Rc<dyn UIElementExt>);
+        root.children().add(Rc::clone(&control));
+        root.children().add(after.clone() as Rc<dyn UIElementExt>);
+        root.children()
+            .add(next_native.clone() as Rc<dyn UIElementExt>);
+        let window = Window::new();
+        window.set_content(root as Rc<dyn UIElementExt>);
+        window.__window_peer();
+        let host = {
+            let mut view: Option<Retained<NSView>> = unsafe { editor.superview() };
+            loop {
+                let current = view.expect("the control sits under a TreeHost");
+                match current.downcast::<TreeHost>() {
+                    Ok(host) => break host,
+                    Err(current) => view = unsafe { current.superview() },
+                }
+            }
+        };
+        let settle = || {
+            for _ in 0..3 {
+                host.setNeedsLayout(true);
+                host.layoutSubtreeIfNeeded();
+            }
+        };
+        settle();
+        let ns_window = editor
+            .window()
+            .expect("the control is in the Window's view tree");
+        ns_window.makeKeyAndOrderFront(None);
+        let send = |code: u16, chars: &str, flags: NSEventModifierFlags| {
+            let chars = NSString::from_str(chars);
+            ns_window.sendEvent(
+                &NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NSEventType::KeyDown,
+                    NSPoint::new(0.0, 0.0),
+                    flags,
+                    0.0,
+                    ns_window.windowNumber(),
+                    None,
+                    &chars,
+                    &chars,
+                    false,
+                    code,
+                )
+                .expect("synthetic key event"),
+            );
+        };
+        let tab = |shift: bool| {
+            if shift {
+                send(48, "\u{19}", NSEventModifierFlags::Shift);
+            } else {
+                send(48, "\t", NSEventModifierFlags::empty());
+            }
+        };
+        let within = |view: &NSView| -> bool {
+            let mut current: Option<Retained<NSView>> = ns_window
+                .firstResponder()
+                .and_then(|responder| responder.downcast::<NSView>().ok());
+            while let Some(candidate) = current {
+                if std::ptr::eq::<NSView>(&*candidate, view) {
+                    return true;
+                }
+                current = unsafe { candidate.superview() };
+            }
+            false
+        };
+        let host_is_first_responder = || {
+            ns_window
+                .firstResponder()
+                .is_some_and(|r| std::ptr::eq::<NSResponder>(&*r, &***host))
+        };
+        let focused_is = |element: &Rc<dyn UIElementExt>| {
+            host.focused_element().is_some_and(|f| same(&f, element))
+        };
+        // Focus the control and type into it, so its editor is really first responder.
+        let enter_control = |expect_counts: (u32, u32)| {
+            assert!(control.focus(), "{label}: focus() on the control");
+            assert!(
+                within(&editor),
+                "{label}: the control's editor is first responder"
+            );
+            assert_eq!(
+                counts.get(),
+                expect_counts,
+                "{label}: the control got focus"
+            );
+        };
+
+        // Tab: into the self-drawn stop after it.
+        enter_control((1, 0));
+        send(0, "a", NSEventModifierFlags::empty());
+        assert_eq!(text(), "a", "{label}: a typed key reaches the control");
+        tab(false);
+        assert!(
+            focused_is(&(after.clone() as Rc<dyn UIElementExt>)),
+            "{label}: Tab focuses the next (self-drawn) stop"
+        );
+        assert_eq!(
+            after.focus_state(),
+            FocusState::Keyboard,
+            "{label}: ... by keyboard"
+        );
+        assert!(
+            host_is_first_responder(),
+            "{label}: Tab makes the host first responder"
+        );
+        assert_eq!(
+            counts.get(),
+            (1, 1),
+            "{label}: the control loses focus once"
+        );
+        assert_eq!(
+            after_counts.get(),
+            (1, 0),
+            "{label}: the next stop gets focus once"
+        );
+        assert_eq!(text(), "a", "{label}: Tab inserts no tab character");
+        assert_eq!(keys.get().0, 1, "{label}: on_key_down saw the Tab first");
+
+        // Shift+Tab: into the self-drawn stop before it.
+        enter_control((2, 1));
+        tab(true);
+        assert!(
+            focused_is(&(before.clone() as Rc<dyn UIElementExt>)),
+            "{label}: Shift+Tab focuses the previous (self-drawn) stop"
+        );
+        assert!(
+            host_is_first_responder(),
+            "{label}: Shift+Tab makes the host first responder"
+        );
+        assert_eq!(
+            counts.get(),
+            (2, 2),
+            "{label}: the control loses focus once more"
+        );
+        assert_eq!(
+            before_counts.get(),
+            (1, 0),
+            "{label}: the previous stop gets focus once"
+        );
+        assert_eq!(text(), "a", "{label}: Shift+Tab inserts no tab character");
+
+        // Tab onto a native stop: the next native TextBox's field becomes first responder.
+        after.set_tab_stop(false);
+        enter_control((3, 2));
+        tab(false);
+        let next_field: Retained<NSTextField> = native(&next_native);
+        assert!(
+            focused_is(&(next_native.clone() as Rc<dyn UIElementExt>)),
+            "{label}: Tab focuses the next native stop"
+        );
+        assert!(
+            within(&next_field),
+            "{label}: its field becomes first responder"
+        );
+        send(6, "z", NSEventModifierFlags::empty());
+        assert_eq!(
+            next_field.stringValue().to_string(),
+            "z",
+            "{label}: the key typed after Tab reaches the next native stop"
+        );
+        assert_eq!(text(), "a", "{label}: the control's text is unchanged");
+        after.set_tab_stop(true);
+
+        // A handler that marks Tab handled keeps focus on the control.
+        tab_handled.set(true);
+        enter_control((4, 3));
+        let responder = ns_window
+            .firstResponder()
+            .map(|r| Retained::as_ptr(&r) as usize);
+        tab(false);
+        assert!(
+            focused_is(&control),
+            "{label}: a handled Tab leaves focus on the control"
+        );
+        assert_eq!(
+            ns_window
+                .firstResponder()
+                .map(|r| Retained::as_ptr(&r) as usize),
+            responder,
+            "{label}: ... and the first responder"
+        );
+        assert_eq!(
+            counts.get(),
+            (4, 3),
+            "{label}: no focus event for a handled Tab"
+        );
+        assert_eq!(
+            text(),
+            "a",
+            "{label}: a handled Tab inserts no tab character"
+        );
+        tab_handled.set(false);
+
+        // Enter in a TextBox still submits (on_key_down Enter) and keeps focus.
+        if let Kind::TextBox = kind {
+            let enters = keys.get().1;
+            send(36, "\r", NSEventModifierFlags::empty());
+            assert_eq!(keys.get().1, enters + 1, "{label}: Enter still submits");
+            assert!(focused_is(&control), "{label}: Enter does not move focus");
+        }
+        window.close();
+        cases.push(label);
+    }
+    eprintln!(
+        "native_peer_runtime: PASS tab_from_native_text_moves_core_focus ({}: Tab / Shift+Tab reach self-drawn and native stops, first responder follows, got/lost once, no tab inserted, handled Tab stays, Enter submits)",
         cases.join(", ")
     );
 }

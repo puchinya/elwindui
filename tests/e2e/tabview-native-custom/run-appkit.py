@@ -610,7 +610,7 @@ def row_np01(r, ctx: dict, notes: list[str]) -> bool:
     value = type_checked(r, d1, "DOC1-ORIGINAL")
     ok &= expect(value == "DOC1-ORIGINAL", f"doc 1 holds {value!r}", notes)
     r.click(button(r.nodes(), "New document"))
-    nodes = r.nodes()
+    nodes = settle(r, lambda nodes: len(tabs(nodes)) == 2 and selected(nodes) == [1])
     ok &= expect(len(tabs(nodes)) == 2, f"{len(tabs(nodes))} tabs after New document", notes)
     ok &= expect(selected(nodes) == [1], f"selection {selected(nodes)}", notes)
     doc2 = only_editor(nodes)
@@ -655,9 +655,29 @@ def exposed_ids(nodes: list[dict]) -> list[str]:
     return [str(e.get("identifier") or "") for e in editors(nodes)]
 
 
-def close_tab(r, index: int) -> list[dict]:
+def settle(r, done: Callable[[list[dict]], bool] | None) -> list[dict]:
+    """The AX tree after an add or close, which notepad applies a moment after the click (as with
+    a header click, see `select_tab`). Reads until `done` holds, up to SELECT_READS times, and
+    returns the last read; with `done` None every read is taken, for a click that must change
+    nothing."""
+    nodes: list[dict] = []
+    for attempt in range(SELECT_READS):
+        if attempt:
+            time.sleep(SELECT_POLL)
+        nodes = r.nodes()
+        if done is not None and done(nodes):
+            break
+    return nodes
+
+
+def close_tab(r, index: int, remaining: int | None) -> list[dict]:
+    """Clicks tab `index`'s close button; waits for `remaining` tabs with one selected document
+    and one exposed editor (None: the close must change nothing, so every read is taken)."""
     r.click(close_button(r.nodes(), index))
-    return r.nodes()
+    if remaining is None:
+        return settle(r, None)
+    return settle(r, lambda nodes: len(tabs(nodes)) == remaining
+                  and len(selected(nodes)) == 1 and len(exposed_ids(nodes)) == 1)
 
 
 def row_np02(r, ctx: dict, notes: list[str]) -> bool:
@@ -668,18 +688,19 @@ def row_np02(r, ctx: dict, notes: list[str]) -> bool:
     if len(tabs(nodes)) != 2:
         raise Blocked(f"NP-02 starts from NP-01's two documents ({len(tabs(nodes))} tabs)")
     r.click(button(nodes, "New document"))
-    nodes = r.nodes()
+    nodes = settle(r, lambda nodes: len(tabs(nodes)) == 3 and selected(nodes) == [2])
     ok = expect(len(tabs(nodes)) == 3 and selected(nodes) == [2],
                 f"three documents, the new one selected ({len(tabs(nodes))} tabs, "
                 f"selection {selected(nodes)})", notes)
-    d3 = only_editor(nodes)["identifier"]
-    ok &= expect(d3 not in (d1, d2), f"document 3 has its own editor ({d3})", notes)
+    ids = exposed_ids(nodes)
+    d3 = ids[0] if len(ids) == 1 else ""
+    ok &= expect(d3 not in ("", d1, d2), f"document 3 has its own editor (exposed {ids})", notes)
     nodes = select_tab(r, 1)
     ok &= expect(exposed_ids(nodes) == [d2], f"middle selected: exposed {exposed_ids(nodes)}",
                  notes)
     capture_step(r, "NP-02-three", notes)
 
-    nodes = close_tab(r, 0)
+    nodes = close_tab(r, 0, 2)
     ok &= expect(len(tabs(nodes)) == 2, f"{len(tabs(nodes))} tabs after closing the first", notes)
     ok &= expect(selected(nodes) == [0], f"selection {selected(nodes)} (the same document, now "
                  "first)", notes)
@@ -687,13 +708,16 @@ def row_np02(r, ctx: dict, notes: list[str]) -> bool:
                  f"closed {d1} gone)", notes)
     capture_step(r, "NP-02-closed-first", notes)
 
-    nodes = close_tab(r, 0)
+    nodes = close_tab(r, 0, 1)
     ok &= expect(len(tabs(nodes)) == 1, f"{len(tabs(nodes))} tab after closing the selected one",
                  notes)
     ok &= expect(selected(nodes) == [0], f"selection {selected(nodes)}", notes)
     ok &= expect(exposed_ids(nodes) == [d3], f"exposed {exposed_ids(nodes)} (document 3, now at "
                  "the closed one's index)", notes)
-    ok &= expect(only_editor(nodes).get("value") == "", "document 3 is still empty", notes)
+    # From the exposed editors, not `only_editor`: an empty or doubled exposure is already a
+    # MISMATCH above and must stay FAIL, not turn BLOCKED.
+    values = [e.get("value") for e in editors(nodes)]
+    ok &= expect(values == [""], f"document 3 is still empty ({values})", notes)
     ctx["last_doc"] = d3
     return ok
 
@@ -704,7 +728,7 @@ def row_np03(r, ctx: dict, notes: list[str]) -> bool:
     nodes = r.nodes()
     if len(tabs(nodes)) != 1:
         raise Blocked(f"NP-03 starts from one document ({len(tabs(nodes))} tabs)")
-    nodes = close_tab(r, 0)
+    nodes = close_tab(r, 0, None)
     ok = expect(len(tabs(nodes)) == 1 and selected(nodes) == [0],
                 f"one document, selected ({len(tabs(nodes))} tabs, selection {selected(nodes)})",
                 notes)

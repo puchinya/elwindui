@@ -48,6 +48,8 @@ class FakeApp:
         self.next_id = 63
         self.focus = GROUP
         self.closed: list[dict] = []
+        # `click_lag`: an add or close is applied only after the next tree read.
+        self.pending = None
 
     def _f(self, fault: str) -> bool:
         return fault in self.faults or f"{fault}:{self.row}" in self.faults
@@ -120,10 +122,15 @@ class FakeApp:
         out.append({"role": "AXButton", "description": "New document", "identifier": "b-new"})
         shown = self.docs if "hidden_editor_exposed" in self.faults else [self.docs[self.sel]]
         shown = shown + [d for d in self.closed if "closed_editor_exposed" in self.faults]
+        if self.closed and "close_hides_all" in self.faults:
+            shown = []
         for doc in shown:
             out.append({"role": "AXTextField", "identifier": doc["id"], "value": doc["value"],
                         "focused": self.focus == ("editor", doc["id"]) and not unknown,
                         "position": EDITOR_POS, "size": EDITOR_SIZE})
+        if self.pending is not None:
+            self.pending, apply = None, self.pending
+            apply()
         return out
 
     # --- input --------------------------------------------------------------------------------
@@ -150,19 +157,28 @@ class FakeApp:
         if identifier.startswith("tab"):
             self._select(int(identifier[3:]))
         elif identifier.startswith("close"):
-            self._close(int(identifier[5:]))
+            if "click_lag" in self.faults:
+                self.pending = lambda: self._close(int(identifier[5:]))
+            else:
+                self._close(int(identifier[5:]))
         elif identifier == "b-new":
             if "new_doc_noop" in self.faults:
                 return
-            self.docs.append({"id": str(self.next_id), "value": ""})
-            self.next_id += 1
-            self._select(len(self.docs) - 1)
+            if "click_lag" in self.faults:
+                self.pending = self._new
+                return
+            self._new()
         else:
             others = [d["id"] for d in self.docs if d["id"] != identifier]
             if "click_hits_hidden" in self.faults and others:
                 self.focus = ("editor", others[0])
             else:
                 self.focus = ("editor", identifier)
+
+    def _new(self) -> None:
+        self.docs.append({"id": str(self.next_id), "value": ""})
+        self.next_id += 1
+        self._select(len(self.docs) - 1)
 
     def _close(self, i: int) -> None:
         # notepad's close_tab: the last document is kept; a surviving selected document stays
@@ -286,6 +302,13 @@ class CleanRun(unittest.TestCase):
         self.assertEqual({k: status_of(results, k) for k in ra.UNCOVERED},
                          {k: "NOT RUN" for k in ra.UNCOVERED})
 
+    def test_add_and_close_applied_a_moment_after_the_click_are_accepted(self):
+        # notepad updates the tabs a moment after the click, as with a header click.
+        code, results = run({"click_lag"})
+        self.assertEqual({k: status_of(results, k) for k in ("NP-01", "NP-02", "NP-03")},
+                         {"NP-01": "PASS", "NP-02": "PASS", "NP-03": "PASS"}, results)
+        self.assertEqual(code, 0)
+
     def test_tab_moving_focus_into_the_visible_editor_is_accepted(self):
         # Markers then land in document 2, which is correct.
         code, results = run({"tab_into_doc2"})
@@ -342,6 +365,11 @@ class InjectedDefects(unittest.TestCase):
 
     def test_closed_document_still_exposed_fails_np02(self):
         self.assert_not_pass("closed_editor_exposed", "NP-02")
+
+    def test_no_editor_exposed_after_a_close_is_a_fail_not_blocked(self):
+        results = self.assert_not_pass("close_hides_all", "NP-02", "FAIL")
+        notes = next(r["notes"] for r in results if r["row"] == "NP-02")
+        self.assertTrue(any(n.startswith("MISMATCH: exposed []") for n in notes), notes)
 
     def test_closing_the_last_document_fails_np03(self):
         self.assert_not_pass("last_doc_closed", "NP-03", "FAIL")

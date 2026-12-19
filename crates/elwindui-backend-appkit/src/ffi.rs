@@ -228,6 +228,10 @@ struct Measurement {
     size: Option<elwindui_core::base::Size>,
     /// Whether `size` was compared with the view's size after its own AppKit layout.
     checked: bool,
+    /// The latest provisional reading and the size it settled to. AppKit returns to that reading
+    /// when the view leaves its window (a deselected tab page), where it cannot settle; reporting
+    /// the settled size then avoids measuring every control twice when the page comes back.
+    settled_from: Option<(elwindui_core::base::Size, elwindui_core::base::Size)>,
 }
 
 impl AnyView {
@@ -273,10 +277,16 @@ impl AnyView {
         &self,
         _available: elwindui_core::base::Size,
     ) -> elwindui_core::base::Size {
-        let size = self.fitting_size();
+        let reading = self.fitting_size();
+        let previous = self.measurement.get();
+        let size = match previous.settled_from {
+            Some((provisional, settled)) if provisional == reading => settled,
+            _ => reading,
+        };
         self.measurement.set(Measurement {
             size: Some(size),
             checked: false,
+            ..previous
         });
         size
     }
@@ -297,10 +307,12 @@ impl AnyView {
     /// made outside a window stays unchecked until there is a window. Only an `NSControl` has a
     /// content-driven size; laying out a native container here could run a nested `TreeHost`.
     pub(crate) fn measurement_settled_differently(&self) -> bool {
+        let measurement = self.measurement.get();
         let Measurement {
             size: Some(measured),
             checked: false,
-        } = self.measurement.get()
+            ..
+        } = measurement
         else {
             return false;
         };
@@ -309,20 +321,27 @@ impl AnyView {
             return false;
         }
         view.layoutSubtreeIfNeeded();
+        let settled = self.fitting_size();
         self.measurement.set(Measurement {
-            size: Some(measured),
             checked: true,
+            // A wrong guess made by `measure` also lands here: it cannot match again, because the
+            // view now reads `settled`.
+            settled_from: if settled != measured {
+                Some((measured, settled))
+            } else {
+                measurement.settled_from
+            },
+            ..measurement
         });
-        self.fitting_size() != measured
+        settled != measured
     }
 
     /// Makes the next [`Self::measurement_settled_differently`] compare again, for a change of
     /// the window's backing scale.
     pub(crate) fn recheck_measurement(&self) {
-        let Measurement { size, .. } = self.measurement.get();
         self.measurement.set(Measurement {
-            size,
             checked: false,
+            ..self.measurement.get()
         });
     }
 

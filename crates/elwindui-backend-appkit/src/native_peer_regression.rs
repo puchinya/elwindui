@@ -2982,6 +2982,21 @@ fn native_controls_settle_on_their_final_size() {
     host.viewDidChangeBackingProperties();
     settle("backing change");
 
+    // Leaving the window, as a deselected tab page does, makes AppKit report provisional sizes
+    // again. They do not replace the settled ones where the content is the one that settled
+    // (buttons 1 and 2), and every control ends up settled on coming back.
+    let settled = sizes();
+    window.setContentView(None);
+    for button in &buttons {
+        button.invalidate_measure();
+    }
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    assert_eq!(sizes()[1..3], settled[1..3], "detached sizes");
+    window.setContentView(Some(&host));
+    settle("reattach");
+    assert_eq!(sizes(), settled, "reattached sizes");
+
     let scale = window.backingScaleFactor();
     window.close();
     eprintln!(

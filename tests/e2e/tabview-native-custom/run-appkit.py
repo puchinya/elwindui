@@ -89,7 +89,10 @@ UNCOVERED = {
                        "receives no clicks' is only exercised in notepad (CT-05-np)",
     "G-2-native": "NSView identity, setHidden, detach on close, caret and scroll position, and the "
                   "first-responder move before hiding are not observable through AX; G-AX checks "
-                  "only the Core logical identifier",
+                  "only the Core logical identifier. They are checked separately, outside this "
+                  "runner, by collapsed_page_hides_its_native_editor_in_place in the AppKit "
+                  "main-thread regression (cargo run -p elwindui-backend-appkit --features "
+                  "native-peer-regression --example native_peer_runtime)",
 }
 CCD_PAGES = {"Overview": "CustomTabView", "Inspector": "CustomTabViewItem",
              "Activity": "CustomGridSplitter"}

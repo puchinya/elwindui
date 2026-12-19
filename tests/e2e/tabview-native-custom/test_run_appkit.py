@@ -50,6 +50,7 @@ class FakeApp:
         self.closed: list[dict] = []
         # `click_lag`: an add or close is applied only after the next tree read.
         self.pending = None
+        self.stale = None
 
     def _f(self, fault: str) -> bool:
         return fault in self.faults or f"{fault}:{self.row}" in self.faults
@@ -116,11 +117,22 @@ class FakeApp:
                         "identifier": f"tab{i}", "description": f"Untitled {i + 1}",
                         "value": "1" if i == self.sel else "0",
                         "position": {"x": 204 + 240 * i, "y": 256}, "size": TAB_SIZE})
-            out.append({"role": "AXButton", "description": f"Close Untitled {i + 1}",
-                        "identifier": f"close{i}",
-                        "position": {"x": 411 + 240 * i, "y": 260}, "size": CLOSE_SIZE})
+            if self._f("close_outside_tab"):
+                # Same x as the tab, but below it: not this tab's close button.
+                out.append({"role": "AXButton", "description": "Close unrelated",
+                            "identifier": f"close{i}",
+                            "position": {"x": 411 + 240 * i, "y": 600}, "size": CLOSE_SIZE})
+            else:
+                out.append({"role": "AXButton", "description": f"Close Untitled {i + 1}",
+                            "identifier": f"close{i}",
+                            "position": {"x": 411 + 240 * i, "y": 260}, "size": CLOSE_SIZE})
         out.append({"role": "AXButton", "description": "New document", "identifier": "b-new"})
         shown = self.docs if "hidden_editor_exposed" in self.faults else [self.docs[self.sel]]
+        if self.stale is not None:
+            # `staged_editor`: the tabs and selection are already new, the editor subtree is not.
+            shown = self.stale
+            if "staged_editor_stuck" not in self.faults:
+                self.stale = None
         shown = shown + [d for d in self.closed if "closed_editor_exposed" in self.faults]
         if self.closed and "close_hides_all" in self.faults:
             shown = []
@@ -156,7 +168,13 @@ class FakeApp:
             return
         if identifier.startswith("tab"):
             self._select(int(identifier[3:]))
+        elif identifier.startswith(("close", "b-new")) and self.faults & {
+                "staged_editor", "staged_editor_stuck"} and self.stale is None:
+            self.stale = [self.docs[self.sel]]
+            self.click(identifier)
         elif identifier.startswith("close"):
+            if self._f("close_outside_tab"):
+                return
             if "click_lag" in self.faults:
                 self.pending = lambda: self._close(int(identifier[5:]))
             else:
@@ -196,10 +214,18 @@ class FakeApp:
         elif self.sel >= len(self.docs):
             self.sel = len(self.docs) - 1
 
-    def ink(self, name: str, area: dict, window: dict) -> tuple[int, int]:
+    def background(self, name: str, area: dict, window: dict) -> bytes:
         self._check()
         if not self.capture(name):
             raise ra.Blocked(f"capture {name}.png failed")
+        return b"\x1f\x1f\x1f"
+
+    def ink(self, name: str, area: dict, window: dict, background: bytes) -> tuple[int, int]:
+        self._check()
+        if not self.capture(name):
+            raise ra.Blocked(f"capture {name}.png failed")
+        if "paint_overlay" in self.faults:
+            return 1000, 1000  # a uniform surface over the whole area, against the reference
         if "paint_blind" in self.faults:
             return 0, 1000
         ink = 500 if self.docs[self.sel]["value"] else 0
@@ -309,6 +335,13 @@ class CleanRun(unittest.TestCase):
                          {"NP-01": "PASS", "NP-02": "PASS", "NP-03": "PASS"}, results)
         self.assertEqual(code, 0)
 
+    def test_tabs_updated_before_the_editor_are_waited_for(self):
+        # One read with the new tabs and selection but the previous editor, then the final state.
+        code, results = run({"staged_editor"})
+        self.assertEqual({k: status_of(results, k) for k in ("NP-01", "NP-02", "NP-03")},
+                         {"NP-01": "PASS", "NP-02": "PASS", "NP-03": "PASS"}, results)
+        self.assertEqual(code, 0)
+
     def test_tab_moving_focus_into_the_visible_editor_is_accepted(self):
         # Markers then land in document 2, which is correct.
         code, results = run({"tab_into_doc2"})
@@ -370,6 +403,21 @@ class InjectedDefects(unittest.TestCase):
         results = self.assert_not_pass("close_hides_all", "NP-02", "FAIL")
         notes = next(r["notes"] for r in results if r["row"] == "NP-02")
         self.assertTrue(any(n.startswith("MISMATCH: exposed []") for n in notes), notes)
+
+    def test_a_uniform_overlay_fails_ct05_paint(self):
+        self.assert_not_pass("paint_overlay", "CT-05-paint", "FAIL")
+
+    def test_paint_without_the_empty_editor_reference_is_blocked(self):
+        self.assert_not_pass("capture_fail:NP-01-empty", "NP-01", "BLOCKED")
+
+    def test_a_close_button_outside_the_tab_is_not_clicked(self):
+        # Clicking it would change nothing, which is NP-03's expected outcome.
+        results = self.assert_not_pass("close_outside_tab:NP-03", "NP-03", "BLOCKED")
+        notes = next(r["notes"] for r in results if r["row"] == "NP-03")
+        self.assertTrue(any("0 close buttons" in n for n in notes), notes)
+
+    def test_an_editor_that_never_catches_up_after_new_document_fails(self):
+        self.assert_not_pass("staged_editor_stuck", "NP-01", "FAIL")
 
     def test_closing_the_last_document_fails_np03(self):
         self.assert_not_pass("last_doc_closed", "NP-03", "FAIL")
@@ -707,9 +755,20 @@ class PaintMeasurement(unittest.TestCase):
 
     def test_ink_counts_only_pixels_away_from_the_background(self):
         image = self.decode(self.picture(ink_at=[(10, 10), (11, 10), (30, 20)]))
-        self.assertEqual(ra.ink_in(image, (0, 0, 40, 30)), (3, 1200))
-        self.assertEqual(ra.ink_in(image, (20, 0, 40, 30)), (1, 600))
-        self.assertEqual(ra.ink_in(self.decode(self.picture()), (0, 0, 40, 30)), (0, 1200))
+        bg = bytes((31, 31, 31))
+        self.assertEqual(ra.dominant(image, (0, 0, 40, 30)), bg)
+        self.assertEqual(ra.ink_in(image, (0, 0, 40, 30), bg), (3, 1200))
+        self.assertEqual(ra.ink_in(image, (20, 0, 40, 30), bg), (1, 600))
+        self.assertEqual(ra.ink_in(self.decode(self.picture()), (0, 0, 40, 30), bg), (0, 1200))
+
+    def test_a_uniform_surface_over_the_whole_area_is_ink(self):
+        # Another page's opaque surface, one color, covering the empty editor completely: its own
+        # most common color would hide it, the known empty-editor background does not.
+        overlay = [[(220, 220, 220)] * 40 for _ in range(30)]
+        image = self.decode(overlay)
+        self.assertEqual(ra.ink_in(image, (0, 0, 40, 30), bytes((31, 31, 31))), (1200, 1200))
+        self.assertEqual(ra.ink_in(image, (0, 0, 40, 30), ra.dominant(image, (0, 0, 40, 30))),
+                         (0, 1200))
 
     def test_area_maps_points_to_capture_pixels_without_the_caret_strip(self):
         window = {"position": {"x": 200, "y": 200}, "size": {"width": 640, "height": 480}}

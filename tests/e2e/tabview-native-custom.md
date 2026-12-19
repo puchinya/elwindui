@@ -31,9 +31,10 @@ On AppKit, [`tabview-native-custom/run-appkit.py`](tabview-native-custom/run-app
 `macos-ui-driver`, judging them from the AX tree (tabs are `AXRadioButton`/`AXTabButton`, Issue
 #359). Its `G-AX` row covers the AX part of #316 G: only the selected document's editor is exposed,
 and it keeps its Core logical identifier across switches. `CT-05-paint` measures notepad
-paint-over in window captures: with empty document 2 selected, its editor area holds no pixel away
-from the background (a caret strip at the left edge is left out), and with document 1 selected the
-same area shows its text. NP-02 and NP-03 also require that only the selected document's editor is
+paint-over in window captures: with empty document 2 selected, no pixel of its editor area differs
+in color from the empty editor NP-01 captures before any other document exists (a caret strip at
+the left edge is left out), so a uniform surface over the whole area counts too; with document 1
+selected the same area shows its text. It judges color differences in that editor area only. NP-02 and NP-03 also require that only the selected document's editor is
 exposed after each close. What a PASS does not cover is reported as `NOT RUN` on every run:
 paint-over on custom-controls-demo pages (judge the per-selection images by eye), clicks on those
 pages (they hold no clickable content), and the native part of G-2 (NSView identity, `setHidden`,

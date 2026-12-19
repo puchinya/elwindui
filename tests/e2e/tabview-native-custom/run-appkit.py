@@ -26,8 +26,10 @@ What a PASS covers, and what it does not:
   every key; an unknown focus is BLOCKED, and a marker must land in document 2 whenever its editor
   holds the focus.
 - `CT-05-paint` measures notepad paint-over in window captures: with empty document 2 selected,
-  its editor area (less a caret strip) holds no ink pixels; with document 1 selected, the same
-  area shows its text (positive control).
+  no pixel of its editor area (less a caret strip) differs in color from the empty editor NP-01
+  captured before any other document existed, so a uniform surface over the whole area counts
+  too; with document 1 selected, the same area shows its text (positive control). It judges color
+  differences in that editor area only.
 - `NP-02` and `NP-03` close documents (the G-1 close part): after closing a non-selected and then
   the selected document, the selection follows the case, and only the selected document's editor
   is exposed; the last document is kept.
@@ -93,9 +95,9 @@ CCD_PAGES = {"Overview": "CustomTabView", "Inspector": "CustomTabViewItem",
              "Activity": "CustomGridSplitter"}
 EDITOR_ROLES = ("AXTextField", "AXTextArea")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-# CT-05-paint: a pixel is ink when one channel differs from the area's background by more than
-# this; the caret strip at the editor's left edge (points) is left out; a visible document must
-# show at least INK_MIN ink pixels in the same area (the positive control).
+# CT-05-paint: a pixel is ink when one channel differs from the empty-editor background NP-01
+# captured by more than this; the caret strip at the editor's left edge (points) is left out; a
+# visible document must show at least INK_MIN ink pixels in the same area (the positive control).
 INK_THRESHOLD, CARET_STRIP, INSET, INK_MIN = 48, 8.0, 2.0, 40
 # A header click may update the selection a moment later; read it up to this many times.
 SELECT_READS, SELECT_POLL = 5, 0.2
@@ -232,16 +234,25 @@ class Runner:
                        "--out", str(path), check=False)
         return out["success"] is True and valid_png(path)
 
-    def ink(self, name: str, area: dict, window: dict) -> tuple[int, int]:
-        """Captures the window as `name`.png and counts ink pixels in `area` (screen points, as the
-        AX tree gives them; `window` is the AXWindow node the capture covers). BLOCKED when the
-        capture or the mapping fails."""
+    def _area(self, name: str, area: dict, window: dict):
+        """Captures the window as `name`.png; the decoded image and `area` (screen points, as the
+        AX tree gives them; `window` is the AXWindow node the capture covers) in its pixels.
+        BLOCKED when the capture or the mapping fails."""
         if not self.capture(name):
             raise Blocked(f"capture {name}.png failed")
         image = decode_png(self.run_dir / f"{name}.png")
         if image is None:
             raise Blocked(f"{name}.png is not an 8-bit RGB/RGBA PNG")
-        return ink_in(image, area_pixels(area, window, image[0], image[1]))
+        return image, area_pixels(area, window, image[0], image[1])
+
+    def background(self, name: str, area: dict, window: dict) -> bytes:
+        """The most common color of `area` in a fresh capture: the empty editor's background."""
+        return dominant(*self._area(name, area, window))
+
+    def ink(self, name: str, area: dict, window: dict, background: bytes) -> tuple[int, int]:
+        """(ink pixels, all pixels) of `area` in a fresh capture, against `background`."""
+        image, box = self._area(name, area, window)
+        return ink_in(image, box, background)
 
 
 def driver_response(command: str, returncode: int, stdout: str, check: bool) -> dict:
@@ -409,10 +420,8 @@ def area_pixels(area: dict, window: dict, width: int, height: int) -> tuple[int,
     return x0, y0, x1, y1
 
 
-def ink_in(image: tuple[int, int, int, list[bytes]],
-           box: tuple[int, int, int, int]) -> tuple[int, int]:
-    """(ink pixels, all pixels) in `box`: ink differs from the box's most common color by more
-    than INK_THRESHOLD in some RGB channel."""
+def dominant(image: tuple[int, int, int, list[bytes]], box: tuple[int, int, int, int]) -> bytes:
+    """The most common RGB color in `box` (sampled every 4 pixels)."""
     _, _, channels, rows = image
     x0, y0, x1, y1 = box
     counts: dict[bytes, int] = {}
@@ -421,7 +430,16 @@ def ink_in(image: tuple[int, int, int, list[bytes]],
         for x in range(x0, x1, 4):
             px = row[x * channels:x * channels + 3]
             counts[px] = counts.get(px, 0) + 1
-    background = max(counts, key=counts.get)
+    return max(counts, key=counts.get)
+
+
+def ink_in(image: tuple[int, int, int, list[bytes]], box: tuple[int, int, int, int],
+           background: bytes) -> tuple[int, int]:
+    """(ink pixels, all pixels) in `box`: ink differs from `background` -- a known empty editor's
+    color, not this image's own -- by more than INK_THRESHOLD in some RGB channel, so a uniform
+    surface painted over the whole box counts too."""
+    _, _, channels, rows = image
+    x0, y0, x1, y1 = box
     ink = 0
     for y in range(y0, y1):
         row = rows[y]
@@ -472,25 +490,39 @@ def window_node(nodes: list[dict]) -> dict:
     return wins[0]
 
 
+def frame(node: dict) -> tuple[float, float, float, float] | None:
+    """(x, y, width, height) of a node, or None when missing, malformed or empty."""
+    try:
+        x, y = float(node["position"]["x"]), float(node["position"]["y"])
+        w, h = float(node["size"]["width"]), float(node["size"]["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (x, y, w, h) if w > 0 and h > 0 else None
+
+
 def close_button(nodes: list[dict], index: int) -> str:
-    """The close button inside tab `index`'s header (by frame: CustomTabView puts it in the tab).
-    Exactly one distinct identifier must match."""
+    """The close button inside tab `index`'s header: the one `Close` button whose center lies in
+    the tab's frame (CustomTabView puts it there). A missing or malformed frame, or no or several
+    matches, is BLOCKED -- clicking a button outside the tab would make NP-03's "nothing changes"
+    pass without closing anything."""
     ts = tabs(nodes)
     if index >= len(ts):
         raise Blocked(f"tab {index} not exposed ({len(ts)} tabs)")
-    try:
-        tx, tw = float(ts[index]["position"]["x"]), float(ts[index]["size"]["width"])
-    except (KeyError, TypeError, ValueError):
-        raise Blocked(f"tab {index} has no frame")
+    tab = frame(ts[index])
+    if tab is None:
+        raise Blocked(f"tab {index} has no valid frame")
+    tx, ty, tw, th = tab
     found = set()
     for n in nodes:
         if n.get("role") != "AXButton" or not str(n.get("description") or "").startswith("Close"):
             continue
-        try:
-            cx = float(n["position"]["x"]) + float(n["size"]["width"]) / 2
-        except (KeyError, TypeError, ValueError):
-            continue
-        if tx <= cx <= tx + tw and n.get("identifier"):
+        box = frame(n)
+        if box is None:
+            raise Blocked(f"close button {n.get('identifier')!r} has no valid frame")
+        cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
+        if tx <= cx <= tx + tw and ty <= cy <= ty + th:
+            if not n.get("identifier"):
+                raise Blocked(f"tab {index}: its close button has no identifier")
             found.add(n["identifier"])
     if len(found) != 1:
         raise Blocked(f"tab {index}: {len(found)} close buttons found ({sorted(found)})")
@@ -606,11 +638,17 @@ def row_np01(r, ctx: dict, notes: list[str]) -> bool:
     d1 = doc1["identifier"]
     if doc1.get("value"):
         raise Blocked(f"document 1 does not start empty ({doc1.get('value')!r})")
+    # CT-05-paint's reference: the only document, empty and not yet clicked (no caret), so nothing
+    # of another page can be over it.
+    ctx["empty_editor"] = {"frame": frame(doc1), "background": r.background(
+        "NP-01-empty", doc1, window_node(nodes))}
+    notes.append(f"image: NP-01-empty.png (empty editor background "
+                 f"{tuple(ctx['empty_editor']['background'])})")
     click_editor(r, d1, d1, "")
     value = type_checked(r, d1, "DOC1-ORIGINAL")
     ok &= expect(value == "DOC1-ORIGINAL", f"doc 1 holds {value!r}", notes)
     r.click(button(r.nodes(), "New document"))
-    nodes = settle(r, lambda nodes: len(tabs(nodes)) == 2 and selected(nodes) == [1])
+    nodes = settle(r, lambda nodes: new_document(nodes, 2, (d1,)))
     ok &= expect(len(tabs(nodes)) == 2, f"{len(tabs(nodes))} tabs after New document", notes)
     ok &= expect(selected(nodes) == [1], f"selection {selected(nodes)}", notes)
     doc2 = only_editor(nodes)
@@ -635,18 +673,26 @@ def row_ct05_paint(r, ctx: dict, notes: list[str]) -> bool:
         raise Failed(f"document 2's editor is {doc2['identifier']}, expected {d2}")
     if doc2.get("value"):
         raise Blocked(f"document 2 is not empty ({doc2.get('value')!r})")
-    hidden, total = r.ink("CT-05-paint-doc2", doc2, window_node(nodes))
+    base = ctx.get("empty_editor") or {}
+    if base.get("background") is None or base.get("frame") is None:
+        raise Blocked("no empty-editor reference from NP-01")
+    if frame(doc2) != base["frame"]:
+        raise Blocked(f"document 2's editor frame {frame(doc2)} differs from the empty-editor "
+                      f"reference {base['frame']}")
+    background = base["background"]
+    hidden, total = r.ink("CT-05-paint-doc2", doc2, window_node(nodes), background)
     nodes = select_tab(r, 0)
     doc1 = only_editor(nodes)
     if doc1["identifier"] != d1 or doc1.get("value") != ctx["doc1_text"]:
         raise Blocked(f"document 1 is {doc1['identifier']} holding {doc1.get('value')!r}")
     if doc1.get("position") != doc2.get("position") or doc1.get("size") != doc2.get("size"):
         raise Blocked("the two editors do not share one frame, so one area cannot judge both")
-    shown, _ = r.ink("CT-05-paint-doc1", doc1, window_node(nodes))
+    shown, _ = r.ink("CT-05-paint-doc1", doc1, window_node(nodes), background)
     ok = expect(shown >= INK_MIN, f"positive control: document 1's text shows {shown} ink "
                 f"pixels (>= {INK_MIN})", notes)
     ok &= expect(hidden == 0, f"document 2 selected: {hidden} ink pixels of {total} in its "
-                 "editor area (nothing of document 1 paints there)", notes)
+                 f"editor area against the empty-editor background {tuple(background)} (nothing "
+                 "of document 1 paints there)", notes)
     notes.append("image: CT-05-paint-doc2.png, CT-05-paint-doc1.png")
     return ok
 
@@ -670,14 +716,25 @@ def settle(r, done: Callable[[list[dict]], bool] | None) -> list[dict]:
     return nodes
 
 
-def close_tab(r, index: int, remaining: int | None) -> list[dict]:
-    """Clicks tab `index`'s close button; waits for `remaining` tabs with one selected document
-    and one exposed editor (None: the close must change nothing, so every read is taken)."""
+def shows(nodes: list[dict], count: int, sel: int, editor_ok: Callable[[dict], bool]) -> bool:
+    """The final state of an add or close: `count` tabs, tab `sel` the only selected one, and
+    exactly one exposed editor, for which `editor_ok` holds."""
+    eds = editors(nodes)
+    return (len(tabs(nodes)) == count and selected(nodes) == [sel] and len(eds) == 1
+            and editor_ok(eds[0]))
+
+
+def new_document(nodes: list[dict], count: int, old: tuple[str, ...]) -> bool:
+    """The new document is selected (last) and its own, empty editor is the one exposed."""
+    return shows(nodes, count, count - 1, lambda e: str(e.get("identifier") or "") not in
+                 ("",) + old and e.get("value") == "")
+
+
+def close_tab(r, index: int, done: Callable[[list[dict]], bool] | None) -> list[dict]:
+    """Clicks tab `index`'s close button and reads until `done` holds (the row's expected final
+    state; None: the close must change nothing, so every read is taken)."""
     r.click(close_button(r.nodes(), index))
-    if remaining is None:
-        return settle(r, None)
-    return settle(r, lambda nodes: len(tabs(nodes)) == remaining
-                  and len(selected(nodes)) == 1 and len(exposed_ids(nodes)) == 1)
+    return settle(r, done)
 
 
 def row_np02(r, ctx: dict, notes: list[str]) -> bool:
@@ -688,7 +745,7 @@ def row_np02(r, ctx: dict, notes: list[str]) -> bool:
     if len(tabs(nodes)) != 2:
         raise Blocked(f"NP-02 starts from NP-01's two documents ({len(tabs(nodes))} tabs)")
     r.click(button(nodes, "New document"))
-    nodes = settle(r, lambda nodes: len(tabs(nodes)) == 3 and selected(nodes) == [2])
+    nodes = settle(r, lambda nodes: new_document(nodes, 3, (d1, d2)))
     ok = expect(len(tabs(nodes)) == 3 and selected(nodes) == [2],
                 f"three documents, the new one selected ({len(tabs(nodes))} tabs, "
                 f"selection {selected(nodes)})", notes)
@@ -700,7 +757,8 @@ def row_np02(r, ctx: dict, notes: list[str]) -> bool:
                  notes)
     capture_step(r, "NP-02-three", notes)
 
-    nodes = close_tab(r, 0, 2)
+    nodes = close_tab(r, 0, lambda nodes: shows(nodes, 2, 0,
+                                                lambda e: e.get("identifier") == d2))
     ok &= expect(len(tabs(nodes)) == 2, f"{len(tabs(nodes))} tabs after closing the first", notes)
     ok &= expect(selected(nodes) == [0], f"selection {selected(nodes)} (the same document, now "
                  "first)", notes)
@@ -708,7 +766,8 @@ def row_np02(r, ctx: dict, notes: list[str]) -> bool:
                  f"closed {d1} gone)", notes)
     capture_step(r, "NP-02-closed-first", notes)
 
-    nodes = close_tab(r, 0, 1)
+    nodes = close_tab(r, 0, lambda nodes: shows(nodes, 1, 0,
+                                                lambda e: e.get("identifier") == d3))
     ok &= expect(len(tabs(nodes)) == 1, f"{len(tabs(nodes))} tab after closing the selected one",
                  notes)
     ok &= expect(selected(nodes) == [0], f"selection {selected(nodes)}", notes)

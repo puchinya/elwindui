@@ -355,6 +355,37 @@ impl AnyView {
         settled != measured
     }
 
+    /// Whether the size Core holds is the one this view has now, settled in its window. False for a
+    /// view whose content changed since it was measured.
+    pub(crate) fn holds_settled_size(&self) -> bool {
+        let Some(size) = self.measurement.get().size else {
+            return false;
+        };
+        let view = self.as_nsview();
+        if view.downcast_ref::<NSControl>().is_none() || view.window().is_none() {
+            return false;
+        }
+        view.layoutSubtreeIfNeeded();
+        self.fitting_size() == size
+    }
+
+    /// Records the provisional reading AppKit returns to outside a window for a view that held its
+    /// settled size until now. Without it, content that was read at its settled size at once (a
+    /// change made while shown) would be measured differently once it is detached.
+    pub(crate) fn remember_detached_reading(&self) {
+        let measurement = self.measurement.get();
+        let Some(size) = measurement.size else {
+            return;
+        };
+        if self.as_nsview().window().is_some() {
+            return;
+        }
+        self.measurement.set(Measurement {
+            settled_from: Some((self.fitting_size(), size)),
+            ..measurement
+        });
+    }
+
     /// Positions this native leaf via plain `NSView.setFrame` — called directly by `TreeHost`'s
     /// own render loop below, after `layout_root` and RenderTree reconciliation have produced its
     /// retained native command.

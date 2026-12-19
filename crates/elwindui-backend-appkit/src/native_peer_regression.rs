@@ -3018,16 +3018,16 @@ fn native_controls_settle_on_their_final_size() {
     idle("backing change");
 
     // Leaving the window, as a deselected tab page does, makes AppKit report provisional sizes
-    // again. They do not replace the settled ones where the content is the one that settled
-    // (button 2), and every control ends up settled on coming back.
+    // again. They do not replace the settled ones, also where a control is measured again.
     let settled = sizes();
     window.setContentView(None);
+    host.layout();
+    assert_eq!(sizes(), settled, "detached sizes");
     for (_, element, _) in &controls {
         element.invalidate_measure();
     }
-    host.setNeedsLayout(true);
-    host.layoutSubtreeIfNeeded();
-    assert_eq!(sizes()[2], settled[2], "detached sizes");
+    host.layout();
+    assert_eq!(sizes(), settled, "detached sizes, measured again");
     window.setContentView(Some(&host));
     settle("reattach");
     idle("reattach");
@@ -3119,13 +3119,20 @@ fn tab_pages_keep_settled_native_sizes() {
     window.setContentView(Some(&host));
     host.set_tree(tab_view.clone() as Rc<dyn UIElementExt>);
 
-    for (visit, index) in [0, 1, 2, 0, 1, 2, 0].into_iter().enumerate() {
+    let select = |index: usize| {
         tab_view.set_selected_index(index);
-        // A width change also relayouts the page, as resizing the window does.
-        window.setContentSize(NSSize::new(640.0 - visit as f64, 200.0));
         window.layoutIfNeeded();
+    };
+    let sizes = |index: usize| -> Vec<Option<Size>> {
+        pages[index]
+            .iter()
+            .map(|(element, _)| element.measured_size())
+            .collect()
+    };
+    // Every control of the shown page is at the size AppKit settles on.
+    let check_page = |step: &str, index: usize| {
         for (control, (element, view)) in pages[index].iter().enumerate() {
-            assert!(view.window().is_some(), "page {index} is shown");
+            assert!(view.window().is_some(), "{step}: page {index} is shown");
             view.layoutSubtreeIfNeeded();
             let fitting = view.fittingSize();
             assert_eq!(
@@ -3134,13 +3141,62 @@ fn tab_pages_keep_settled_native_sizes() {
                     width: fitting.width as f32,
                     height: fitting.height as f32,
                 }),
-                "visit {visit}: page {index} control {control}"
+                "{step}: page {index} control {control}"
             );
         }
+    };
+    for (visit, index) in [0, 1, 2, 0, 1, 2, 0].into_iter().enumerate() {
+        tab_view.set_selected_index(index);
+        // A width change also relayouts the page, as resizing the window does.
+        window.setContentSize(NSSize::new(640.0 - visit as f64, 200.0));
+        window.layoutIfNeeded();
+        check_page(&format!("visit {visit}"), index);
     }
+
+    // PR #395 review: content that changes while its page is shown can be read at its settled size
+    // at once, so no provisional reading of it was ever seen. Coming back at the same size reuses
+    // the result, and a full pass (`verify`) must agree although the page is measured before its
+    // controls are in the window again.
+    let changes: [(&str, usize, &dyn Fn()); 6] = [
+        ("button text", 0, &|| primary.set_text("Display")),
+        ("button font", 0, &|| {
+            TextStyleOwner::set_font_size(default.as_native_control(), 17.0)
+        }),
+        ("check box text", 1, &|| check.set_text("Another label")),
+        ("radio button text", 1, &|| radio.set_text("Mono")),
+        ("dropdown items", 2, &|| {
+            let item = DropdownItem::new();
+            item.set_text("A considerably wider item");
+            dropdown.set_items(vec![item]);
+        }),
+        ("button text again", 2, &|| toggle.set_text("Tools")),
+    ];
+    for (name, index, change) in changes {
+        let other = (index + 1) % pages.len();
+        select(index);
+        let before = sizes(index);
+        change();
+        window.layoutIfNeeded();
+        check_page(&format!("{name}, shown"), index);
+        let shown = sizes(index);
+        assert_ne!(before, shown, "{name}: changes a size");
+        for round in 0..2 {
+            select(other);
+            select(index);
+            assert_eq!(sizes(index), shown, "{name}: revisit {round}");
+            check_page(&format!("{name}, revisit {round}"), index);
+        }
+    }
+    // A change made while the page is hidden must not reuse the size of the old content.
+    select(1);
+    let hidden_before = sizes(0);
+    primary.set_text("A longer caption");
+    select(0);
+    assert_ne!(sizes(0), hidden_before, "changed while hidden");
+    check_page("changed while hidden", 0);
     window.close();
     eprintln!(
-        "native_peer_runtime: PASS tab_pages_keep_settled_native_sizes (3 pages, 7 visits, buttons, check box, radio button, dropdown)"
+        "native_peer_runtime: PASS tab_pages_keep_settled_native_sizes (3 pages, 7 visits, 6 changes while shown with 2 revisits each, 1 change while hidden)"
     );
 }
 
@@ -3148,27 +3204,49 @@ thread_local! {
     /// How `ScriptedFittingSize` answers: the width of the n-th `fittingSize` read.
     static SCRIPTED_WIDTH: RefCell<Box<dyn Fn(u32) -> f64>> = RefCell::new(Box::new(|_| 0.0));
     static SCRIPTED_READS: Cell<u32> = const { Cell::new(0) };
+    /// Runs once, when the scripted view gets a frame after this many reads (inside the replay).
+    static SCRIPTED_FRAME_HOOK: RefCell<Option<(u32, Box<dyn Fn()>)>> = const { RefCell::new(None) };
 }
 
 /// Makes `view` answer `fittingSize` from `SCRIPTED_WIDTH`, through a subclass without state.
 fn script_fitting_size(view: &objc2_app_kit::NSView) {
     use objc2::runtime::{AnyClass, ClassBuilder, Sel};
     use objc2::sel;
-    use objc2_foundation::NSSize;
+    use objc2_foundation::{NSRect, NSSize};
 
     extern "C-unwind" fn fitting_size(_this: &AnyObject, _cmd: Sel) -> NSSize {
         let read = SCRIPTED_READS.with(|reads| reads.replace(reads.get() + 1));
         NSSize::new(SCRIPTED_WIDTH.with(|width| width.borrow()(read)), 24.0)
     }
+    extern "C-unwind" fn set_frame(this: &AnyObject, _cmd: Sel, frame: NSRect) {
+        // SAFETY: `this` is an instance of the subclass registered below.
+        let _: () = unsafe { msg_send![super(this, scripted_superclass(this)), setFrame: frame] };
+        let hook = SCRIPTED_FRAME_HOOK.with(|hook| {
+            let due = hook
+                .borrow()
+                .as_ref()
+                .is_some_and(|(reads, _)| *reads == SCRIPTED_READS.get());
+            due.then(|| hook.borrow_mut().take()).flatten()
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+    fn scripted_superclass(this: &AnyObject) -> &'static AnyClass {
+        this.class()
+            .superclass()
+            .expect("a subclass of the control")
+    }
     let object: &AnyObject = view;
     let mut builder = ClassBuilder::new(c"ElwinduiScriptedFittingSize", object.class())
         .expect("the class is registered once");
-    // SAFETY: the signature is `-[NSView fittingSize]`'s.
+    // SAFETY: the signatures are those of `-[NSView fittingSize]` and `-[NSView setFrame:]`.
     unsafe {
         builder.add_method(
             sel!(fittingSize),
             fitting_size as extern "C-unwind" fn(_, _) -> _,
         );
+        builder.add_method(sel!(setFrame:), set_frame as extern "C-unwind" fn(_, _, _));
     }
     let class: &AnyClass = builder.register();
     // SAFETY: a direct subclass of the object's own class that adds no instance variable.
@@ -3182,6 +3260,7 @@ fn one_update_checks_its_corrected_native_sizes() {
     use crate::host::TreeHost;
     use objc2::MainThreadOnly;
     use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 120.0));
@@ -3208,6 +3287,11 @@ fn one_update_checks_its_corrected_native_sizes() {
     button.set_text("Display");
     let row = HorizontalLayout::new();
     row.children().add(button.clone() as Rc<dyn UIElementExt>);
+    let other = TextBlock::new();
+    other.set_text("a");
+    row.children().add(other.clone() as Rc<dyn UIElementExt>);
+    // An element whose new text no pass has measured yet has no measured size.
+    let other_width = || other.measured_size().map_or(0.0, |size| size.width);
     let width = || button.measured_size().expect("measured").width;
 
     // The real control: `set_tree` runs one update, which measures it first and attaches it to the
@@ -3260,9 +3344,60 @@ fn one_update_checks_its_corrected_native_sizes() {
     assert_eq!(width(), 77.0, "the next update measures the control again");
     assert!(!host.native_measurements_unsettled(), "settled again");
     assert_eq!(update(), 0, "settled again: an idle pass");
+
+    // The same through AppKit's own layout and event loop: no retry for the native size alone.
+    let drain = || {
+        for _ in 0..5 {
+            window.layoutIfNeeded();
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.02, false);
+        }
+    };
+    script(Box::new(|read| 100.0 + read as f64));
+    drain();
+    assert_eq!(
+        SCRIPTED_READS.get(),
+        8,
+        "an unstable size alone is not retried"
+    );
+
+    // Another element changes inside the last correction pass, while it presents the islands or
+    // while its sizes are checked. That request gets its own follow-up update.
+    for during_replay in [true, false] {
+        let before = other_width();
+        let change = {
+            let other = other.clone();
+            let text = if during_replay {
+                "longer"
+            } else {
+                "longer still"
+            };
+            move || other.set_text(text)
+        };
+        if during_replay {
+            script(Box::new(|read| 100.0 + read as f64));
+            SCRIPTED_FRAME_HOOK.set(Some((7, Box::new(change))));
+        } else {
+            script(Box::new(move |read| {
+                if read == 7 {
+                    change();
+                }
+                100.0 + read as f64
+            }));
+        }
+        drain();
+        assert!(
+            other_width() > before,
+            "during_replay {during_replay}: the other element's update is lost"
+        );
+        assert_eq!(
+            SCRIPTED_READS.get(),
+            16,
+            "during_replay {during_replay}: one follow-up update, then no retry"
+        );
+    }
     window.close();
     eprintln!(
-        "native_peer_runtime: PASS one_update_checks_its_corrected_native_sizes (first update, provisional again, wrong guess, never settles in {reads} reads, idle passes query 0)"
+        "native_peer_runtime: PASS one_update_checks_its_corrected_native_sizes (first update, provisional again, wrong guess, never settles in {reads} reads, another element's update during the last correction, idle passes query 0)"
     );
 }
 

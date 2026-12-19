@@ -1,12 +1,15 @@
 //! Reconciliation boundary between the value model and stable runtime item wrappers.
 
-use crate::core::base::{Point, Rect, Size};
+use crate::core::base::{Point, Rect, Size, Vector};
 use crate::core::graphics::{Color, FontWeight};
 use crate::core::input::PointerEventArgs;
-use crate::core::layout::{GridLength, GridTrackConstraint, VerticalAlignment, Visibility};
+use crate::core::layout::{
+    GridLength, GridTrackConstraint, HorizontalAlignment, VerticalAlignment, Visibility,
+};
 use crate::core::theme::BrushStyle;
 use crate::core::ui::{
     Grid, GridExt, LayoutExt, ShapeExt, TextBlock, TextBlockExt, TextStyleOwner, UIElementExt,
+    VisualTransform,
 };
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
 use crate::core::ui::{MenuExt, MenuItemExt};
@@ -36,7 +39,6 @@ use super::metrics::{
     CONTENT_HEADER_HEIGHT, SPLITTER_HIT_SIZE, TAB_INSERTION_MARKER_WIDTH, TITLE_BUTTON_SIZE,
 };
 use super::overlay::{group_target_rect, root_target_rect};
-use super::split_layout::DockSplitView;
 use super::split_view::SplitterSession;
 use super::surface_registry::SurfaceRegistry;
 use super::surface_view::{DockSurfaceView, SurfaceRuntime};
@@ -228,8 +230,6 @@ pub(crate) enum RuntimeNode {
     Split {
         children: Vec<RuntimeNode>,
         grid: Rc<Grid>,
-        splitters: Vec<Rc<CustomGridSplitter>>,
-        view: Rc<DockSplitView>,
         orientation: SnapshotOrientation,
     },
 }
@@ -257,7 +257,7 @@ impl RuntimeNode {
     fn element(&self) -> Rc<dyn UIElementExt> {
         match self {
             Self::Group { host, .. } => host.clone(),
-            Self::Split { view, .. } => view.clone(),
+            Self::Split { grid, .. } => grid.clone(),
         }
     }
 }
@@ -355,7 +355,6 @@ struct PlannedGroup {
 struct PlannedSplit {
     grid: Rc<Grid>,
     splitters: Vec<Rc<CustomGridSplitter>>,
-    view: Rc<DockSplitView>,
     orientation: SnapshotOrientation,
     weights: Vec<f32>,
 }
@@ -398,7 +397,7 @@ pub struct RuntimeRealization {
     owners: BTreeMap<DockItemId, RuntimePresentationOwner>,
     root: Option<RuntimeNode>,
     floating: Vec<FloatingRuntime>,
-    split_views: BTreeMap<SplitAddress, (Rc<Grid>, Vec<Rc<CustomGridSplitter>>, Rc<DockSplitView>)>,
+    splits_by_address: BTreeMap<SplitAddress, (Rc<Grid>, Vec<Rc<CustomGridSplitter>>)>,
     drag: Option<DragSession>,
     splitter: Option<SplitterSession>,
     floating_hosts: FloatingHostRegistry,
@@ -508,7 +507,7 @@ impl RuntimeRealization {
             owners: BTreeMap::new(),
             root: None,
             floating: Vec::new(),
-            split_views: BTreeMap::new(),
+            splits_by_address: BTreeMap::new(),
             drag: None,
             splitter: None,
             floating_hosts: FloatingHostRegistry::default(),
@@ -959,9 +958,9 @@ impl RuntimeRealization {
         self.floating = floating;
         self.main_surface_child = main_surface_child;
         self.surfaces = surfaces;
-        self.split_views = planned_splits
+        self.splits_by_address = planned_splits
             .into_iter()
-            .map(|(address, planned)| (address, (planned.grid, planned.splitters, planned.view)))
+            .map(|(address, planned)| (address, (planned.grid, planned.splitters)))
             .collect();
         #[cfg(test)]
         {
@@ -1549,6 +1548,14 @@ impl RuntimeRealization {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn first_split_grid_for_test(&self) -> Option<Rc<Grid>> {
+        self.splits_by_address
+            .values()
+            .next()
+            .map(|(grid, _)| grid.clone())
+    }
+
     pub(crate) fn begin_splitter(
         &mut self,
         model: &DockLayoutModel,
@@ -1906,7 +1913,7 @@ impl RuntimeRealization {
         self.owners.clear();
         self.root = None;
         self.floating.clear();
-        self.split_views.clear();
+        self.splits_by_address.clear();
         self.group_items.clear();
         self.group_roots.clear();
         self.group_selected.clear();
@@ -2088,11 +2095,11 @@ impl RuntimeRealization {
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let (grid, mut splitters, view) = self
-                    .split_views
+                let (grid, mut splitters) = self
+                    .splits_by_address
                     .get(&split_address)
                     .cloned()
-                    .unwrap_or_else(|| (Grid::new(), Vec::new(), DockSplitView::new_view()));
+                    .unwrap_or_else(|| (Grid::new(), Vec::new()));
                 while splitters.len() < children.len().saturating_sub(1) {
                     let index = splitters.len();
                     let splitter = CustomGridSplitter::new_splitter();
@@ -2104,8 +2111,7 @@ impl RuntimeRealization {
                     split_address,
                     PlannedSplit {
                         grid: grid.clone(),
-                        splitters: splitters.clone(),
-                        view: view.clone(),
+                        splitters,
                         orientation: *orientation,
                         weights,
                     },
@@ -2113,8 +2119,6 @@ impl RuntimeRealization {
                 Ok(RuntimeNode::Split {
                     children,
                     grid,
-                    splitters,
-                    view,
                     orientation: *orientation,
                 })
             }
@@ -2492,13 +2496,7 @@ impl RuntimeRealization {
     ) -> Rc<dyn UIElementExt> {
         match node {
             RuntimeNode::Group { host } => host.clone(),
-            RuntimeNode::Split {
-                children,
-                grid,
-                splitters,
-                view,
-                orientation,
-            } => {
+            RuntimeNode::Split { children, grid, .. } => {
                 let address = SplitAddress {
                     root: root_kind.clone(),
                     path: path.to_vec(),
@@ -2544,29 +2542,6 @@ impl RuntimeRealization {
                         }
                         grid.set_columns(columns);
                         grid.set_column_constraints(column_constraints);
-                        for index in 0..children.len().saturating_sub(1) {
-                            let splitter = planned.splitters[index].clone();
-                            if splitter.resize_direction() != GridResizeDirection::Columns {
-                                splitter.set_resize_direction(GridResizeDirection::Columns);
-                            }
-                            if splitter.resize_behavior() != GridResizeBehavior::PreviousAndCurrent
-                            {
-                                splitter
-                                    .set_resize_behavior(GridResizeBehavior::PreviousAndCurrent);
-                            }
-                            if splitter.width() != Some(SPLITTER_HIT_SIZE) {
-                                splitter.set_width(SPLITTER_HIT_SIZE);
-                            }
-                            let base = splitter.as_ui_element();
-                            if base.height.get().is_some()
-                                || base.presentation_height.get().is_some()
-                            {
-                                base.height.set(None);
-                                base.presentation_height.set(None);
-                                splitter.invalidate_measure();
-                            }
-                            self.wire_splitter(&splitter, grid.clone(), address.clone(), index);
-                        }
                     }
                     SnapshotOrientation::Vertical => {
                         grid.set_column_spacing(0.0);
@@ -2605,32 +2580,16 @@ impl RuntimeRealization {
                         }
                         grid.set_rows(rows);
                         grid.set_row_constraints(row_constraints);
-                        for index in 0..children.len().saturating_sub(1) {
-                            let splitter = planned.splitters[index].clone();
-                            if splitter.resize_direction() != GridResizeDirection::Rows {
-                                splitter.set_resize_direction(GridResizeDirection::Rows);
-                            }
-                            if splitter.resize_behavior() != GridResizeBehavior::PreviousAndCurrent
-                            {
-                                splitter
-                                    .set_resize_behavior(GridResizeBehavior::PreviousAndCurrent);
-                            }
-                            if splitter.height() != Some(SPLITTER_HIT_SIZE) {
-                                splitter.set_height(SPLITTER_HIT_SIZE);
-                            }
-                            let base = splitter.as_ui_element();
-                            if base.width.get().is_some() || base.presentation_width.get().is_some()
-                            {
-                                base.width.set(None);
-                                base.presentation_width.set(None);
-                                splitter.invalidate_measure();
-                            }
-                            self.wire_splitter(&splitter, grid.clone(), address.clone(), index);
-                        }
                     }
                 }
-                view.configure(grid.clone(), splitters.clone(), *orientation);
-                view.clone()
+                // The Grid that resolves the pane tracks also arranges the splitters, so a track
+                // change always moves them in the same pass. Added after the panes to stay on top.
+                for (index, splitter) in planned.splitters.iter().enumerate() {
+                    configure_splitter(splitter, planned.orientation, index);
+                    self.wire_splitter(splitter, grid.clone(), address.clone(), index);
+                    grid.children().add(splitter.clone());
+                }
+                grid.clone()
             }
         }
     }
@@ -3079,6 +3038,83 @@ fn detach_runtime_node(node: &RuntimeNode) {
             }
             grid.children().clear();
         }
+    }
+}
+
+/// Places a splitter at the start of the pane track after boundary `index`, shifted back into the
+/// spacing gap. Only changed values are written, so an unchanged splitter keeps its layout.
+fn configure_splitter(
+    splitter: &Rc<CustomGridSplitter>,
+    orientation: SnapshotOrientation,
+    index: usize,
+) {
+    let base = splitter.as_ui_element();
+    let following = (index + 1) as i32;
+    let (direction, row, column, horizontal_alignment, vertical_alignment, translation) =
+        match orientation {
+            SnapshotOrientation::Horizontal => (
+                GridResizeDirection::Columns,
+                0,
+                following,
+                HorizontalAlignment::Left,
+                VerticalAlignment::Stretch,
+                Vector {
+                    x: -SPLITTER_HIT_SIZE,
+                    y: 0.0,
+                },
+            ),
+            SnapshotOrientation::Vertical => (
+                GridResizeDirection::Rows,
+                following,
+                0,
+                HorizontalAlignment::Stretch,
+                VerticalAlignment::Top,
+                Vector {
+                    x: 0.0,
+                    y: -SPLITTER_HIT_SIZE,
+                },
+            ),
+        };
+    if splitter.resize_direction() != direction {
+        splitter.set_resize_direction(direction);
+    }
+    if splitter.resize_behavior() != GridResizeBehavior::PreviousAndCurrent {
+        splitter.set_resize_behavior(GridResizeBehavior::PreviousAndCurrent);
+    }
+    splitter.set_attached_if_changed("Grid", "row", row);
+    splitter.set_attached_if_changed("Grid", "column", column);
+    // A retained splitter may come from a split of the other orientation.
+    match orientation {
+        SnapshotOrientation::Horizontal => {
+            if splitter.width() != Some(SPLITTER_HIT_SIZE) {
+                splitter.set_width(SPLITTER_HIT_SIZE);
+            }
+            if base.height.get().is_some() || base.presentation_height.get().is_some() {
+                base.height.set(None);
+                base.presentation_height.set(None);
+                splitter.invalidate_measure();
+            }
+        }
+        SnapshotOrientation::Vertical => {
+            if splitter.height() != Some(SPLITTER_HIT_SIZE) {
+                splitter.set_height(SPLITTER_HIT_SIZE);
+            }
+            if base.width.get().is_some() || base.presentation_width.get().is_some() {
+                base.width.set(None);
+                base.presentation_width.set(None);
+                splitter.invalidate_measure();
+            }
+        }
+    }
+    if splitter.horizontal_alignment() != horizontal_alignment {
+        splitter.set_horizontal_alignment(horizontal_alignment);
+    }
+    if splitter.vertical_alignment() != vertical_alignment {
+        splitter.set_vertical_alignment(vertical_alignment);
+    }
+    let transform = VisualTransform::new(translation, 1.0, 0.0);
+    if splitter.visual_transform() != transform {
+        splitter.set_visual_transform(transform);
     }
 }
 

@@ -22,9 +22,9 @@ use super::model::{
 };
 use super::placement::{DockLayoutError, DockPlacement, DockSide};
 use super::runtime::{
-    AutoHideOverlay, DockSplitView, DockSurfaceView, DockTargetOverlay, DragSession,
-    DragSourceGeometry, DropPreview, FloatingHostFactory, FloatingHostRegistry, FloatingWindowHost,
-    LatestOnlyQueue, ResolvedDockTarget, SurfaceRegistry, resolve_local_target_for_test,
+    AutoHideOverlay, DockSurfaceView, DockTargetOverlay, DragSession, DragSourceGeometry,
+    DropPreview, FloatingHostFactory, FloatingHostRegistry, FloatingWindowHost, LatestOnlyQueue,
+    ResolvedDockTarget, SurfaceRegistry, resolve_local_target_for_test,
 };
 use super::snapshot::{
     DockLayoutSnapshot, SnapshotAutoHideEntry, SnapshotFloatingRoot, SnapshotGroupKey,
@@ -3848,23 +3848,16 @@ fn three_pane_runtime_split_realizes_two_splitters() {
 
     let splitters = find_all::<CustomGridSplitter>(docking.as_ref());
     assert_eq!(splitters.len(), 2);
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .next()
-        .expect("split runtime should include the full-span handle layer");
-    let split_view = split_view
-        .as_any()
-        .downcast_ref::<DockSplitView>()
-        .expect("split handle layer should retain its control type");
-    let split_grid = split_view
-        .track_grid_for_test()
-        .expect("split handle layer should retain its track Grid");
+    let split_grid = first_split_grid(&docking);
     assert_eq!(split_grid.columns.borrow().len(), 3);
     assert_eq!(split_grid.column_constraints.borrow().len(), 3);
     assert_eq!(split_grid.resolved_column_sizes().len(), 3);
 
+    // The Grid that owns the tracks hosts its splitters after the panes.
     let children = split_grid.visual_children();
-    assert_eq!(children.len(), 3);
+    assert_eq!(children.len(), 5);
+    assert!(Rc::ptr_eq(&children[3], &splitters[0]));
+    assert!(Rc::ptr_eq(&children[4], &splitters[1]));
     let panes = [&children[0], &children[1], &children[2]];
     for pair in panes.windows(2) {
         let previous_right =
@@ -4261,16 +4254,12 @@ fn sized_group(name: &str) -> Rc<DockGroup> {
 }
 
 fn first_split_grid(docking: &Rc<DockingControl>) -> Rc<Grid> {
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .next()
-        .expect("the split realizes a DockSplitView");
-    split_view
-        .as_any()
-        .downcast_ref::<DockSplitView>()
-        .expect("split view type")
-        .track_grid_for_test()
-        .expect("split view retains its track grid")
+    docking
+        .realization_for_test()
+        .expect("mounted docking has a realization")
+        .borrow()
+        .first_split_grid_for_test()
+        .expect("the split retains its pane Grid")
 }
 
 #[test]
@@ -4309,6 +4298,59 @@ fn authored_group_width_and_limits_become_fixed_constrained_tracks() {
         // The authored tool width holds while the star document column absorbs the change.
         assert_eq!(sizes[1], 200.0, "window width {width}");
         assert!((sizes[0] - (width - 200.0 - 12.0)).abs() < 0.5);
+    }
+}
+
+/// A track change that keeps the Grid's DesiredSize re-arranges only that Grid, so whatever places
+/// the splitter must run in the same pass (Issue #394).
+#[test]
+fn track_changes_move_the_splitter_in_the_same_layout_pass() {
+    for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+        let horizontal = orientation == Orientation::Horizontal;
+        let split = DockSplitPanel::new_panel();
+        split.set_orientation(orientation);
+        split.set_children(vec![
+            sized_group("first") as Rc<dyn UIElementExt>,
+            sized_group("second") as Rc<dyn UIElementExt>,
+        ]);
+        let docking = DockingControl::__new_unmounted();
+        docking.set_content(split);
+        docking.mount(application_environment());
+        assert!(docking.apply_template());
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        let viewport = Size {
+            width: 720.0,
+            height: 420.0,
+        };
+        layout_root(&root, viewport);
+
+        let grid = first_split_grid(&docking);
+        let splitter = find_all::<CustomGridSplitter>(docking.as_ref())
+            .into_iter()
+            .next()
+            .expect("two panes have one splitter");
+        let divider = || {
+            let offset = splitter.arranged_offset().expect("arranged splitter");
+            if horizontal { offset.x } else { offset.y }
+        };
+        let extent = if horizontal { 720.0 } else { 420.0 } - 12.0;
+        assert!((divider() - (extent / 2.0 + 12.0)).abs() < 0.01);
+
+        let desired = grid.measured_size();
+        let tracks = vec![GridLength::Star(2.0), GridLength::Star(1.0)];
+        if horizontal {
+            grid.set_columns(tracks);
+        } else {
+            grid.set_rows(tracks);
+        }
+        layout_root(&root, viewport);
+
+        assert_eq!(grid.measured_size(), desired);
+        assert!(
+            (divider() - (extent * 2.0 / 3.0 + 12.0)).abs() < 0.01,
+            "horizontal={horizontal}: splitter stayed at {}",
+            divider()
+        );
     }
 }
 
@@ -4429,17 +4471,7 @@ fn vertical_runtime_split_centers_row_grip_in_the_gutter() {
         },
     );
 
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .next()
-        .expect("vertical split should include the full-span handle layer");
-    let split_view = split_view
-        .as_any()
-        .downcast_ref::<DockSplitView>()
-        .expect("split handle layer should retain its control type");
-    let split_grid = split_view
-        .track_grid_for_test()
-        .expect("split handle layer should retain its track Grid");
+    let split_grid = first_split_grid(&docking);
     assert_eq!(split_grid.rows.borrow().len(), 2);
     let panes = split_grid.visual_children();
     let previous_bottom =
@@ -6631,15 +6663,8 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
     let translation = splitter.presentation_visual_transform().translation;
     bounds.x += translation.x;
     bounds.y += translation.y;
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .find_map(|view| {
-            view.as_any()
-                .downcast_ref::<DockSplitView>()
-                .and_then(DockSplitView::track_grid_for_test)
-        })
-        .expect("split runtime should retain its track Grid");
-    let grid = split_view.as_ref();
+    let split_grid = first_split_grid(&docking);
+    let grid = split_grid.as_ref();
     let original_tracks = grid.columns.borrow().clone();
     let start = Point {
         x: bounds.x + bounds.width * 0.5,
@@ -6751,14 +6776,7 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
         x: canceled_bounds.x + canceled_bounds.width * 0.5,
         y: canceled_bounds.y + canceled_bounds.height * 0.5,
     };
-    let canceled_grid = find_all::<DockSplitView>(canceled.as_ref())
-        .into_iter()
-        .find_map(|view| {
-            view.as_any()
-                .downcast_ref::<DockSplitView>()
-                .and_then(DockSplitView::track_grid_for_test)
-        })
-        .expect("canceled split should retain its track Grid");
+    let canceled_grid = first_split_grid(&canceled);
     let canceled_tracks = canceled_grid.columns.borrow().clone();
     let canceled_realization = canceled.realization_for_test().unwrap();
     let canceled_full_reconciles = canceled_realization
@@ -6822,14 +6840,7 @@ fn splitter_preview_remeasures_retained_children_for_live_layout() {
     let translation = splitter.presentation_visual_transform().translation;
     splitter_bounds.x += translation.x;
     splitter_bounds.y += translation.y;
-    let grid = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .find_map(|view| {
-            view.as_any()
-                .downcast_ref::<DockSplitView>()
-                .and_then(DockSplitView::track_grid_for_test)
-        })
-        .expect("split runtime should retain its track Grid");
+    let grid = first_split_grid(&docking);
     let original_tracks = grid.columns.borrow().clone();
     let arranged_width = grid.arranged_width().expect("split grid width");
     let arranged_height = grid.arranged_height().expect("split grid height");

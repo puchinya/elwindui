@@ -63,13 +63,13 @@ request equal-width headers.
 snapshot split with N children retains a pane Grid with N pane tracks and N-1 splitter controls.
 Horizontal splits use columns, one Star row, and `column_spacing = 12`; vertical splits use rows,
 one Star column, and `row_spacing = 12`. The 12-pixel Grid spacing separates adjacent pane bounds.
-`DockSplitView` retains the pane Grid and hosts the splitter controls in a full-size single-cell
-template Grid. After arranging the pane Grid, it arranges each splitter across the full orthogonal
-extent, beginning at the following pane track. Each 12-pixel hit target is translated -12 pixels on
-the split axis, so it occupies the spacing gap without adding a pane or splitter track. Each
-splitter holds a weak resize target to the pane Grid that owns the authoritative tracks. Every
-splitter records a private `SplitAddress` (main/floating root plus child path) and adjacent boundary
-index.
+The pane Grid also hosts the splitter controls, after the panes: each one starts at the following
+pane track, fills the orthogonal extent, and is translated -12 pixels on the split axis, so its
+12-pixel hit target occupies the spacing gap without adding a pane or splitter track. The Grid that
+resolves the tracks is therefore the element that arranges the splitters, so a track change moves
+them in the same layout pass even when the Grid's DesiredSize is unchanged and no ancestor is
+arranged again. A splitter resizes its Visual parent, this Grid. Every splitter records a private
+`SplitAddress` (main/floating root plus child path) and adjacent boundary index.
 
 Each realized splitter is a `CustomGridSplitter` with explicit `Columns`/`Rows` direction and
 `PreviousAndCurrent` behavior. Its attached row/column records the following-track placement used

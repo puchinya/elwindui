@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSControlTextEditingDelegate, NSFont, NSSecureTextField, NSTextDelegate, NSTextField,
-    NSTextFieldDelegate, NSTextView, NSTextViewDelegate,
+    NSTextFieldDelegate, NSTextView, NSTextViewDelegate, NSView,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSString};
 use std::cell::{Cell, RefCell};
@@ -161,8 +161,35 @@ define_class!(
         }
     }
 
-    unsafe impl NSTextViewDelegate for TextViewDelegate {}
+    unsafe impl NSTextViewDelegate for TextViewDelegate {
+        /// Tab / Shift+Tab move Core focus instead of inserting a tab character (Issue #381); every
+        /// other command stays with the text view.
+        #[unsafe(method(textView:doCommandBySelector:))]
+        unsafe fn text_view_do_command_by_selector(
+            &self,
+            _text_view: &NSTextView,
+            command_selector: objc2::runtime::Sel,
+        ) -> bool {
+            let _in_flight: Retained<Self> = self.retain();
+            let text_view = self.ivars().text_view.clone();
+            forward_tab_command(&text_view, command_selector)
+        }
+    }
 );
+
+/// `insertTab:` / `insertBacktab:` from a native text control's editor go to Core's Tab
+/// traversal through the enclosing `TreeHost` (Issue #381); `true` means handled. Any other
+/// command, or a control outside any host, returns `false` and stays with AppKit.
+fn forward_tab_command(view: &NSView, command_selector: objc2::runtime::Sel) -> bool {
+    let backward = if command_selector == sel!(insertTab:) {
+        false
+    } else if command_selector == sel!(insertBacktab:) {
+        true
+    } else {
+        return false;
+    };
+    crate::host::TreeHost::dispatch_tab_from_native(view, backward)
+}
 
 impl TextViewDelegate {
     fn new(mtm: MainThreadMarker, ivars: TextDelegateIvars) -> Retained<Self> {
@@ -290,14 +317,18 @@ define_class!(
             _text_view: &NSTextView,
             command_selector: objc2::runtime::Sel,
         ) -> bool {
+            let _in_flight: Retained<Self> = self.retain();
             if command_selector == sel!(insertNewline:) {
-                let _in_flight: Retained<Self> = self.retain();
                 let callback = self.ivars().on_submit.borrow().clone();
                 if let Some(callback) = callback {
                     callback();
                 }
+                false
+            } else {
+                // Tab / Shift+Tab: Core focus traversal, not AppKit's key-view loop (Issue #381).
+                let field = self.ivars().field.clone();
+                forward_tab_command(&field, command_selector)
             }
-            false
         }
     }
 

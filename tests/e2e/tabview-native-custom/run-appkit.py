@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """AppKit runner for the CustomTabView rows of tests/e2e/tabview-native-custom.md.
 
-Runs CT-05, CT-06 and NP-01 (and the AX part of #316 G) on `examples/custom-controls-demo` and
-`examples/notepad` with real mouse and keyboard input through the checked-in `macos-ui-driver`,
-judges each row from AX values, and writes evidence under
-`.agent-state/issues/<issue>/e2e/<head>/<run-id>/` (`session.json`, `results.json`, `summary.md`,
-`build.log`, `driver.log`, PNGs).
+Runs CT-05, CT-06 and NP-01..NP-03 (and the AX and paint parts of #316 G) on
+`examples/custom-controls-demo` and `examples/notepad` with real mouse and keyboard input through
+the checked-in `macos-ui-driver`, judges each row from AX values (CT-05-paint from pixels), and
+writes evidence under `.agent-state/issues/<issue>/e2e/<head>/<run-id>/` (`session.json`,
+`results.json`, `summary.md`, `build.log`, `driver.log`, PNGs).
 
 It relies on CustomTabView exposing its tabs (`AXRadioButton`/`AXTabButton`) and the selected
 page (Issue #359).
@@ -25,17 +25,26 @@ What a PASS covers, and what it does not:
 - `CT-06` observes the focus after the click into document 1, right after switching, and after
   every key; an unknown focus is BLOCKED, and a marker must land in document 2 whenever its editor
   holds the focus.
+- `CT-05-paint` measures notepad paint-over in window captures: with empty document 2 selected,
+  no pixel of its editor area (less a caret strip) differs in color from the empty editor NP-01
+  captured before any other document existed, so a uniform surface over the whole area counts
+  too; with document 1 selected, the same area shows its text (positive control). It judges color
+  differences in that editor area only.
+- `NP-02` and `NP-03` close documents (the G-1 close part): after closing a non-selected and then
+  the selected document, the selection follows the case, and only the selected document's editor
+  is exposed; the last document is kept.
 
-The conditions in `UNCOVERED` (paint-over, clicks on custom-controls-demo pages, G-1 after close,
+The conditions in `UNCOVERED` (paint-over on custom-controls-demo pages, clicks on those pages,
 the native part of G-2) are never judged here; every run reports them as `NOT RUN`. They do not
 change the exit code, which covers the automated rows only.
 
 Exit codes: 0 every requested row PASS (with its image); 1 a row is not PASS; 2 invalid arguments
 or dirty worktree; 3 the host is not usable (build, driver freshness, doctor).
 
-Rows that use NP-01's two documents (CT-05-np, G-AX, CT-06) pull NP-01 in and are BLOCKED unless it
-passed. macOS only lets the frontmost application yield activation, so when a demo window cannot
-be brought to the front the runner prints a prompt and waits for one click on it. Do not use the
+Rows that use NP-01's two documents (CT-05-paint, CT-05-np, G-AX, CT-06, NP-02, NP-03) pull NP-01
+in and are BLOCKED unless it passed. macOS only lets the frontmost application yield activation, so
+when a demo window cannot be brought to the front the runner prints a prompt and waits for one click
+on it. Do not use the
 mouse or keyboard while it runs.
 """
 
@@ -62,19 +71,22 @@ APPS = {
 }
 PACKAGES = {"ccd": "custom-controls-demo", "notepad": "notepad"}
 # Automated rows, in run order. Notepad rows share one process.
-ROW_ORDER = ["CT-05-ccd", "NP-01", "CT-05-np", "G-AX", "CT-06"]
-ROW_APP = {"CT-05-ccd": "ccd", "NP-01": "notepad", "CT-05-np": "notepad", "G-AX": "notepad",
-           "CT-06": "notepad"}
-# Rows that judge the two documents NP-01 creates.
-ROW_NEEDS = {"CT-05-np": "NP-01", "G-AX": "NP-01", "CT-06": "NP-01"}
+ROW_ORDER = ["CT-05-ccd", "NP-01", "CT-05-paint", "CT-05-np", "G-AX", "CT-06", "NP-02", "NP-03"]
+ROW_APP = {"CT-05-ccd": "ccd", "NP-01": "notepad", "CT-05-paint": "notepad",
+           "CT-05-np": "notepad", "G-AX": "notepad", "CT-06": "notepad", "NP-02": "notepad",
+           "NP-03": "notepad"}
+# Rows that judge the two documents NP-01 creates. NP-02 and NP-03 close documents, so they run
+# last; CT-05-paint needs document 2 still empty, so it runs right after NP-01.
+ROW_NEEDS = {"CT-05-paint": "NP-01", "CT-05-np": "NP-01", "G-AX": "NP-01", "CT-06": "NP-01",
+             "NP-02": "NP-01", "NP-03": "NP-02"}
 # Conditions of the case and of #316 G that this runner does not judge. Always reported NOT RUN.
 UNCOVERED = {
-    "CT-05-paint": "nothing of a non-selected page paints over the selected one: judge the "
-                   "per-selection images (CT-05-ccd-*.png, CT-05-np-*.png) by eye; no pixel "
-                   "check is automated",
+    "CT-05-ccd-paint": "custom-controls-demo pages have no empty area to measure, so 'nothing "
+                       "of a non-selected page paints over the selected one' is judged there "
+                       "from the per-selection images (CT-05-ccd-*.png) by eye; notepad is "
+                       "measured by CT-05-paint",
     "CT-05-ccd-click": "the custom-controls-demo pages hold no clickable content, so 'a hidden page "
                        "receives no clicks' is only exercised in notepad (CT-05-np)",
-    "G-1-close": "selection and exposure after closing a document are not exercised",
     "G-2-native": "NSView identity, setHidden, detach on close, caret and scroll position, and the "
                   "first-responder move before hiding are not observable through AX; G-AX checks "
                   "only the Core logical identifier",
@@ -83,6 +95,10 @@ CCD_PAGES = {"Overview": "CustomTabView", "Inspector": "CustomTabViewItem",
              "Activity": "CustomGridSplitter"}
 EDITOR_ROLES = ("AXTextField", "AXTextArea")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+# CT-05-paint: a pixel is ink when one channel differs from the empty-editor background NP-01
+# captured by more than this; the caret strip at the editor's left edge (points) is left out; a
+# visible document must show at least INK_MIN ink pixels in the same area (the positive control).
+INK_THRESHOLD, CARET_STRIP, INSET, INK_MIN = 48, 8.0, 2.0, 40
 # A header click may update the selection a moment later; read it up to this many times.
 SELECT_READS, SELECT_POLL = 5, 0.2
 
@@ -218,6 +234,26 @@ class Runner:
                        "--out", str(path), check=False)
         return out["success"] is True and valid_png(path)
 
+    def _area(self, name: str, area: dict, window: dict):
+        """Captures the window as `name`.png; the decoded image and `area` (screen points, as the
+        AX tree gives them; `window` is the AXWindow node the capture covers) in its pixels.
+        BLOCKED when the capture or the mapping fails."""
+        if not self.capture(name):
+            raise Blocked(f"capture {name}.png failed")
+        image = decode_png(self.run_dir / f"{name}.png")
+        if image is None:
+            raise Blocked(f"{name}.png is not an 8-bit RGB/RGBA PNG")
+        return image, area_pixels(area, window, image[0], image[1])
+
+    def background(self, name: str, area: dict, window: dict) -> bytes:
+        """The most common color of `area` in a fresh capture: the empty editor's background."""
+        return dominant(*self._area(name, area, window))
+
+    def ink(self, name: str, area: dict, window: dict, background: bytes) -> tuple[int, int]:
+        """(ink pixels, all pixels) of `area` in a fresh capture, against `background`."""
+        image, box = self._area(name, area, window)
+        return ink_in(image, box, background)
+
 
 def driver_response(command: str, returncode: int, stdout: str, check: bool) -> dict:
     try:
@@ -306,6 +342,116 @@ def valid_png(path: Path) -> bool:
     return len(raw) == height * (1 + (width * channels * depth + 7) // 8)
 
 
+def decode_png(path: Path) -> tuple[int, int, int, list[bytes]] | None:
+    """(width, height, channels, rows) of a non-interlaced 8-bit RGB/RGBA PNG, rows unfiltered;
+    None for anything else."""
+    if not valid_png(path):
+        return None
+    data = path.read_bytes()
+    pos, header, idat = 8, b"", b""
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            header = body
+        elif kind == b"IDAT":
+            idat += body
+        elif kind == b"IEND":
+            break
+        pos += 12 + length
+    width, height = int.from_bytes(header[0:4], "big"), int.from_bytes(header[4:8], "big")
+    depth, color, interlace = header[8], header[9], header[12]
+    channels = {2: 3, 6: 4}.get(color)
+    if depth != 8 or channels is None or interlace:
+        return None
+    raw = zlib.decompress(idat)
+    stride = width * channels
+    rows: list[bytes] = []
+    prev = bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        kind, line = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        if kind == 1:
+            for i in range(channels, stride):
+                line[i] = (line[i] + line[i - channels]) & 0xFF
+        elif kind == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif kind == 3:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif kind == 4:
+            for i in range(stride):
+                a = line[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                line[i] = (line[i] + pred) & 0xFF
+        elif kind != 0:
+            return None
+        rows.append(bytes(line))
+        prev = line
+    return width, height, channels, rows
+
+
+def area_pixels(area: dict, window: dict, width: int, height: int) -> tuple[int, int, int, int]:
+    """Maps an AX frame (screen points) into the window capture's pixels, inset by INSET points
+    and without the CARET_STRIP at its left edge. BLOCKED when a frame is missing or the result is
+    empty or outside the image."""
+    try:
+        wx, wy = float(window["position"]["x"]), float(window["position"]["y"])
+        ww = float(window["size"]["width"])
+        ax, ay = float(area["position"]["x"]), float(area["position"]["y"])
+        aw, ah = float(area["size"]["width"]), float(area["size"]["height"])
+    except (KeyError, TypeError, ValueError):
+        raise Blocked("a window or editor frame is missing from the AX tree")
+    if ww <= 0:
+        raise Blocked("the window has no width")
+    scale = width / ww
+    x0 = round((ax - wx + INSET + CARET_STRIP) * scale)
+    y0 = round((ay - wy + INSET) * scale)
+    x1 = round((ax - wx + aw - INSET) * scale)
+    y1 = round((ay - wy + ah - INSET) * scale)
+    if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+        raise Blocked(f"editor area {(x0, y0, x1, y1)} is not inside the {width}x{height} capture")
+    return x0, y0, x1, y1
+
+
+def dominant(image: tuple[int, int, int, list[bytes]], box: tuple[int, int, int, int]) -> bytes:
+    """The most common RGB color in `box` (sampled every 4 pixels)."""
+    _, _, channels, rows = image
+    x0, y0, x1, y1 = box
+    counts: dict[bytes, int] = {}
+    for y in range(y0, y1, 4):
+        row = rows[y]
+        for x in range(x0, x1, 4):
+            px = row[x * channels:x * channels + 3]
+            counts[px] = counts.get(px, 0) + 1
+    return max(counts, key=counts.get)
+
+
+def ink_in(image: tuple[int, int, int, list[bytes]], box: tuple[int, int, int, int],
+           background: bytes) -> tuple[int, int]:
+    """(ink pixels, all pixels) in `box`: ink differs from `background` -- a known empty editor's
+    color, not this image's own -- by more than INK_THRESHOLD in some RGB channel, so a uniform
+    surface painted over the whole box counts too."""
+    _, _, channels, rows = image
+    x0, y0, x1, y1 = box
+    ink = 0
+    for y in range(y0, y1):
+        row = rows[y]
+        for x in range(x0, x1):
+            i = x * channels
+            if (abs(row[i] - background[0]) > INK_THRESHOLD
+                    or abs(row[i + 1] - background[1]) > INK_THRESHOLD
+                    or abs(row[i + 2] - background[2]) > INK_THRESHOLD):
+                ink += 1
+    return ink, (x1 - x0) * (y1 - y0)
+
+
 # --- AX helpers ----------------------------------------------------------------------------------
 
 def expect(cond: bool, msg: str, notes: list[str]) -> bool:
@@ -335,6 +481,52 @@ def button(nodes: list[dict], description: str) -> str:
         if n.get("role") == "AXButton" and n.get("description") == description:
             return n["identifier"]
     raise Blocked(f"button {description!r} not found")
+
+
+def window_node(nodes: list[dict]) -> dict:
+    wins = [n for n in nodes if n.get("role") == "AXWindow"]
+    if not wins:
+        raise Blocked("no AXWindow in the AX tree")
+    return wins[0]
+
+
+def frame(node: dict) -> tuple[float, float, float, float] | None:
+    """(x, y, width, height) of a node, or None when missing, malformed or empty."""
+    try:
+        x, y = float(node["position"]["x"]), float(node["position"]["y"])
+        w, h = float(node["size"]["width"]), float(node["size"]["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (x, y, w, h) if w > 0 and h > 0 else None
+
+
+def close_button(nodes: list[dict], index: int) -> str:
+    """The close button inside tab `index`'s header: the one `Close` button whose center lies in
+    the tab's frame (CustomTabView puts it there). A missing or malformed frame, or no or several
+    matches, is BLOCKED -- clicking a button outside the tab would make NP-03's "nothing changes"
+    pass without closing anything."""
+    ts = tabs(nodes)
+    if index >= len(ts):
+        raise Blocked(f"tab {index} not exposed ({len(ts)} tabs)")
+    tab = frame(ts[index])
+    if tab is None:
+        raise Blocked(f"tab {index} has no valid frame")
+    tx, ty, tw, th = tab
+    found = set()
+    for n in nodes:
+        if n.get("role") != "AXButton" or not str(n.get("description") or "").startswith("Close"):
+            continue
+        box = frame(n)
+        if box is None:
+            raise Blocked(f"close button {n.get('identifier')!r} has no valid frame")
+        cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
+        if tx <= cx <= tx + tw and ty <= cy <= ty + th:
+            if not n.get("identifier"):
+                raise Blocked(f"tab {index}: its close button has no identifier")
+            found.add(n["identifier"])
+    if len(found) != 1:
+        raise Blocked(f"tab {index}: {len(found)} close buttons found ({sorted(found)})")
+    return found.pop()
 
 
 def only_editor(nodes: list[dict]) -> dict:
@@ -432,7 +624,7 @@ def row_ct05_ccd(r, ctx: dict, notes: list[str]) -> bool:
         others = [t for name, t in CCD_PAGES.items() if name != tab and t in shown]
         ok &= expect(not others, f"{tab}: other pages' titles absent (found {others})", notes)
         capture_step(r, f"CT-05-ccd-{tab}", notes)
-    notes.append("scope: AX exposure only; paint-over is CT-05-paint, clicks CT-05-ccd-click "
+    notes.append("scope: AX exposure only; paint-over is CT-05-ccd-paint, clicks CT-05-ccd-click "
                  "(both NOT RUN)")
     return ok
 
@@ -446,11 +638,17 @@ def row_np01(r, ctx: dict, notes: list[str]) -> bool:
     d1 = doc1["identifier"]
     if doc1.get("value"):
         raise Blocked(f"document 1 does not start empty ({doc1.get('value')!r})")
+    # CT-05-paint's reference: the only document, empty and not yet clicked (no caret), so nothing
+    # of another page can be over it.
+    ctx["empty_editor"] = {"frame": frame(doc1), "background": r.background(
+        "NP-01-empty", doc1, window_node(nodes))}
+    notes.append(f"image: NP-01-empty.png (empty editor background "
+                 f"{tuple(ctx['empty_editor']['background'])})")
     click_editor(r, d1, d1, "")
     value = type_checked(r, d1, "DOC1-ORIGINAL")
     ok &= expect(value == "DOC1-ORIGINAL", f"doc 1 holds {value!r}", notes)
     r.click(button(r.nodes(), "New document"))
-    nodes = r.nodes()
+    nodes = settle(r, lambda nodes: new_document(nodes, 2, (d1,)))
     ok &= expect(len(tabs(nodes)) == 2, f"{len(tabs(nodes))} tabs after New document", notes)
     ok &= expect(selected(nodes) == [1], f"selection {selected(nodes)}", notes)
     doc2 = only_editor(nodes)
@@ -461,6 +659,143 @@ def row_np01(r, ctx: dict, notes: list[str]) -> bool:
     ok &= expect(again.get("value") == "DOC1-ORIGINAL",
                  f"doc 1 after reselect holds {again.get('value')!r}", notes)
     ctx.update(doc1=d1, doc2=doc2["identifier"], doc1_text="DOC1-ORIGINAL")
+    return ok
+
+
+def row_ct05_paint(r, ctx: dict, notes: list[str]) -> bool:
+    """CT-05 paint-over, measured: with empty document 2 selected, its editor area holds no ink
+    (nothing of document 1 paints there); with document 1 selected, the same area shows its text
+    (the measurement sees text at all)."""
+    d1, d2 = ctx["doc1"], ctx["doc2"]
+    nodes = select_tab(r, 1)
+    doc2 = only_editor(nodes)
+    if doc2["identifier"] != d2:
+        raise Failed(f"document 2's editor is {doc2['identifier']}, expected {d2}")
+    if doc2.get("value"):
+        raise Blocked(f"document 2 is not empty ({doc2.get('value')!r})")
+    base = ctx.get("empty_editor") or {}
+    if base.get("background") is None or base.get("frame") is None:
+        raise Blocked("no empty-editor reference from NP-01")
+    if frame(doc2) != base["frame"]:
+        raise Blocked(f"document 2's editor frame {frame(doc2)} differs from the empty-editor "
+                      f"reference {base['frame']}")
+    background = base["background"]
+    hidden, total = r.ink("CT-05-paint-doc2", doc2, window_node(nodes), background)
+    nodes = select_tab(r, 0)
+    doc1 = only_editor(nodes)
+    if doc1["identifier"] != d1 or doc1.get("value") != ctx["doc1_text"]:
+        raise Blocked(f"document 1 is {doc1['identifier']} holding {doc1.get('value')!r}")
+    if doc1.get("position") != doc2.get("position") or doc1.get("size") != doc2.get("size"):
+        raise Blocked("the two editors do not share one frame, so one area cannot judge both")
+    shown, _ = r.ink("CT-05-paint-doc1", doc1, window_node(nodes), background)
+    ok = expect(shown >= INK_MIN, f"positive control: document 1's text shows {shown} ink "
+                f"pixels (>= {INK_MIN})", notes)
+    ok &= expect(hidden == 0, f"document 2 selected: {hidden} ink pixels of {total} in its "
+                 f"editor area against the empty-editor background {tuple(background)} (nothing "
+                 "of document 1 paints there)", notes)
+    notes.append("image: CT-05-paint-doc2.png, CT-05-paint-doc1.png")
+    return ok
+
+
+def exposed_ids(nodes: list[dict]) -> list[str]:
+    return [str(e.get("identifier") or "") for e in editors(nodes)]
+
+
+def settle(r, done: Callable[[list[dict]], bool] | None) -> list[dict]:
+    """The AX tree after an add or close, which notepad applies a moment after the click (as with
+    a header click, see `select_tab`). Reads until `done` holds, up to SELECT_READS times, and
+    returns the last read; with `done` None every read is taken, for a click that must change
+    nothing."""
+    nodes: list[dict] = []
+    for attempt in range(SELECT_READS):
+        if attempt:
+            time.sleep(SELECT_POLL)
+        nodes = r.nodes()
+        if done is not None and done(nodes):
+            break
+    return nodes
+
+
+def shows(nodes: list[dict], count: int, sel: int, editor_ok: Callable[[dict], bool]) -> bool:
+    """The final state of an add or close: `count` tabs, tab `sel` the only selected one, and
+    exactly one exposed editor, for which `editor_ok` holds."""
+    eds = editors(nodes)
+    return (len(tabs(nodes)) == count and selected(nodes) == [sel] and len(eds) == 1
+            and editor_ok(eds[0]))
+
+
+def new_document(nodes: list[dict], count: int, old: tuple[str, ...]) -> bool:
+    """The new document is selected (last) and its own, empty editor is the one exposed."""
+    return shows(nodes, count, count - 1, lambda e: str(e.get("identifier") or "") not in
+                 ("",) + old and e.get("value") == "")
+
+
+def close_tab(r, index: int, done: Callable[[list[dict]], bool] | None) -> list[dict]:
+    """Clicks tab `index`'s close button and reads until `done` holds (the row's expected final
+    state; None: the close must change nothing, so every read is taken)."""
+    r.click(close_button(r.nodes(), index))
+    return settle(r, done)
+
+
+def row_np02(r, ctx: dict, notes: list[str]) -> bool:
+    """NP-02 with the G-1 exposure checks: three documents, the middle one selected; close the
+    first, then the selected one. Only the selected document's editor is ever exposed."""
+    d1, d2 = ctx["doc1"], ctx["doc2"]
+    nodes = r.nodes()
+    if len(tabs(nodes)) != 2:
+        raise Blocked(f"NP-02 starts from NP-01's two documents ({len(tabs(nodes))} tabs)")
+    r.click(button(nodes, "New document"))
+    nodes = settle(r, lambda nodes: new_document(nodes, 3, (d1, d2)))
+    ok = expect(len(tabs(nodes)) == 3 and selected(nodes) == [2],
+                f"three documents, the new one selected ({len(tabs(nodes))} tabs, "
+                f"selection {selected(nodes)})", notes)
+    ids = exposed_ids(nodes)
+    d3 = ids[0] if len(ids) == 1 else ""
+    ok &= expect(d3 not in ("", d1, d2), f"document 3 has its own editor (exposed {ids})", notes)
+    nodes = select_tab(r, 1)
+    ok &= expect(exposed_ids(nodes) == [d2], f"middle selected: exposed {exposed_ids(nodes)}",
+                 notes)
+    capture_step(r, "NP-02-three", notes)
+
+    nodes = close_tab(r, 0, lambda nodes: shows(nodes, 2, 0,
+                                                lambda e: e.get("identifier") == d2))
+    ok &= expect(len(tabs(nodes)) == 2, f"{len(tabs(nodes))} tabs after closing the first", notes)
+    ok &= expect(selected(nodes) == [0], f"selection {selected(nodes)} (the same document, now "
+                 "first)", notes)
+    ok &= expect(exposed_ids(nodes) == [d2], f"exposed {exposed_ids(nodes)} (document 2 only; "
+                 f"closed {d1} gone)", notes)
+    capture_step(r, "NP-02-closed-first", notes)
+
+    nodes = close_tab(r, 0, lambda nodes: shows(nodes, 1, 0,
+                                                lambda e: e.get("identifier") == d3))
+    ok &= expect(len(tabs(nodes)) == 1, f"{len(tabs(nodes))} tab after closing the selected one",
+                 notes)
+    ok &= expect(selected(nodes) == [0], f"selection {selected(nodes)}", notes)
+    ok &= expect(exposed_ids(nodes) == [d3], f"exposed {exposed_ids(nodes)} (document 3, now at "
+                 "the closed one's index)", notes)
+    # From the exposed editors, not `only_editor`: an empty or doubled exposure is already a
+    # MISMATCH above and must stay FAIL, not turn BLOCKED.
+    values = [e.get("value") for e in editors(nodes)]
+    ok &= expect(values == [""], f"document 3 is still empty ({values})", notes)
+    ctx["last_doc"] = d3
+    return ok
+
+
+def row_np03(r, ctx: dict, notes: list[str]) -> bool:
+    """NP-03: closing the only document keeps it open and selected; the window stays."""
+    d3 = ctx["last_doc"]
+    nodes = r.nodes()
+    if len(tabs(nodes)) != 1:
+        raise Blocked(f"NP-03 starts from one document ({len(tabs(nodes))} tabs)")
+    nodes = close_tab(r, 0, None)
+    ok = expect(len(tabs(nodes)) == 1 and selected(nodes) == [0],
+                f"one document, selected ({len(tabs(nodes))} tabs, selection {selected(nodes)})",
+                notes)
+    ok &= expect(exposed_ids(nodes) == [d3], f"exposed {exposed_ids(nodes)} (the same document)",
+                 notes)
+    ok &= expect(r.alive(), "the app is still running", notes)
+    window_node(nodes)
+    notes.append("ok: the window is still exposed")
     return ok
 
 
@@ -483,8 +818,8 @@ def row_ct05_np(r, ctx: dict, notes: list[str]) -> bool:
     doc2 = only_editor(select_tab(r, 1))
     ok &= expect(doc2.get("value") == value, f"doc 2 unchanged: {doc2.get('value')!r}", notes)
     ctx["doc2_text"] = value
-    notes.append("scope: AX exposure, mouse hit test and typing; paint-over is CT-05-paint "
-                 "(NOT RUN)")
+    notes.append("scope: AX exposure, mouse hit test and typing; paint-over is measured by "
+                 "CT-05-paint")
     return ok
 
 
@@ -626,7 +961,9 @@ def row_ct06(r, ctx: dict, notes: list[str]) -> bool:
 
 
 ROWS: dict[str, Callable] = {"CT-05-ccd": row_ct05_ccd, "NP-01": row_np01,
-                             "CT-05-np": row_ct05_np, "G-AX": row_g_ax, "CT-06": row_ct06}
+                             "CT-05-paint": row_ct05_paint, "CT-05-np": row_ct05_np,
+                             "G-AX": row_g_ax, "CT-06": row_ct06, "NP-02": row_np02,
+                             "NP-03": row_np03}
 
 
 # --- orchestration -------------------------------------------------------------------------------
@@ -639,7 +976,11 @@ def select_rows(spec: str) -> list[str]:
     unknown = sorted(names - set(ROW_ORDER))
     if unknown:
         raise ValueError(f"unknown rows {unknown}; choose from {ROW_ORDER}")
-    names |= {ROW_NEEDS[n] for n in names if n in ROW_NEEDS}
+    while True:
+        needed = {ROW_NEEDS[n] for n in names if n in ROW_NEEDS} - names
+        if not needed:
+            break
+        names |= needed
     return [n for n in ROW_ORDER if n in names]
 
 

@@ -1559,6 +1559,10 @@ pub(crate) fn run_all() {
     ax_focus_reports_the_synthetic_owner();
     keyboard_traversal_moves_the_first_responder();
     tab_from_a_native_text_control_moves_core_focus();
+    native_controls_settle_on_their_final_size();
+    tab_pages_keep_settled_native_sizes();
+    hidden_native_controls_follow_a_backing_scale_change();
+    one_update_checks_its_corrected_native_sizes();
     collapsed_page_hides_its_native_editor_in_place();
     refused_focus_keeps_the_native_focus();
 }
@@ -2863,5 +2867,623 @@ fn tab_from_a_native_text_control_moves_core_focus() {
     eprintln!(
         "native_peer_runtime: PASS tab_from_native_text_moves_core_focus ({}: Tab / Shift+Tab reach self-drawn and native stops, first responder follows, got/lost once, no tab inserted, handled Tab stays, Enter submits)",
         cases.join(", ")
+    );
+}
+
+/// Issue #393: a control's `fittingSize` is provisional until its own AppKit layout has run in the
+/// window, so Core must end up with the settled size: at first layout (measured before the window
+/// exists), after content changes, and after a backing change, without endless passes.
+fn native_controls_settle_on_their_final_size() {
+    use crate::host::TreeHost;
+    use elwindui_core::base::Size;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let buttons: Vec<Rc<Button>> = ["Tools", "Display", "Mono"]
+        .into_iter()
+        .map(|text| {
+            let button = Button::new();
+            button.set_text(text);
+            button
+        })
+        .collect();
+    let check = CheckBox::new();
+    check.set_text("Check me");
+    let radio = RadioButton::new();
+    radio.set_text("Radio one");
+    let row = HorizontalLayout::new();
+    for button in &buttons {
+        row.children().add(button.clone() as Rc<dyn UIElementExt>);
+    }
+    row.children().add(check.clone() as Rc<dyn UIElementExt>);
+    row.children().add(radio.clone() as Rc<dyn UIElementExt>);
+    let dropdown = Dropdown::new();
+    let dropdown_items = |texts: &[&str]| -> Vec<Rc<DropdownItem>> {
+        texts
+            .iter()
+            .map(|text| {
+                let item = DropdownItem::new();
+                item.set_text(text);
+                item
+            })
+            .collect()
+    };
+    dropdown.set_items(dropdown_items(&["Small", "Medium"]));
+    row.children().add(dropdown.clone() as Rc<dyn UIElementExt>);
+
+    let mut controls: Vec<(String, Rc<dyn UIElementExt>, Retained<NSView>)> = buttons
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let element = b.clone() as Rc<dyn UIElementExt>;
+            (format!("button {i}"), element, native(b))
+        })
+        .collect();
+    controls.push(("check".into(), check.clone(), native(&check)));
+    controls.push(("radio".into(), radio.clone(), native(&radio)));
+    controls.push(("dropdown".into(), dropdown.clone(), native(&dropdown)));
+
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(crate::ffi::mtm()),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 120.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    host.setFrame(NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(640.0, 120.0),
+    ));
+    host.set_tree(row as Rc<dyn UIElementExt>);
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    let sizes = || -> Vec<Size> {
+        controls
+            .iter()
+            .map(|(name, element, _)| {
+                element
+                    .measured_size()
+                    .unwrap_or_else(|| panic!("{name} is not measured"))
+            })
+            .collect()
+    };
+    let detached = sizes();
+
+    window.setContentView(Some(&host));
+    // One host update must be enough. `layout()` is called directly because
+    // `layoutSubtreeIfNeeded` may run it several times and hide an update that left work behind.
+    let settle = |step: &str| {
+        host.layout();
+        for (name, element, view) in &controls {
+            view.layoutSubtreeIfNeeded();
+            let fitting = view.fittingSize();
+            let expected = Size {
+                width: fitting.width as f32,
+                height: fitting.height as f32,
+            };
+            assert_eq!(
+                element.measured_size(),
+                Some(expected),
+                "{step}: {name} keeps a provisional size"
+            );
+        }
+    };
+    // The update that settled the sizes also checked them: the next unchanged pass measures nothing
+    // and reads no native size.
+    let idle = |step: &str| {
+        crate::ffi::take_fitting_size_queries();
+        host.layout();
+        if std::env::var_os("ELWINDUI_LAYOUT_CACHE").is_none() {
+            // `verify` adds a full pass of its own to both counts.
+            assert_eq!(layout_override_counts().measure, 0, "{step}: an idle pass");
+            assert_eq!(
+                crate::ffi::take_fitting_size_queries(),
+                0,
+                "{step}: native size queries of an idle pass"
+            );
+        }
+    };
+    settle("first layout");
+    idle("first layout");
+    let first = sizes();
+
+    // A content change makes the size provisional again.
+    for text in ["System", "Mono", "Display", "Tools", "Reset layout"] {
+        buttons[0].set_text(text);
+        settle(text);
+        idle(text);
+    }
+    check.set_text("Another label");
+    settle("check box text");
+    idle("check box text");
+    TextStyleOwner::set_font_size(buttons[1].as_native_control(), 17.0);
+    settle("font size");
+    idle("font size");
+    let dropdown_width = dropdown.measured_size().expect("measured").width;
+    dropdown.set_items(dropdown_items(&["Small", "A considerably wider item"]));
+    settle("dropdown items");
+    idle("dropdown items");
+    assert!(
+        dropdown.measured_size().expect("measured").width > dropdown_width,
+        "the wider item widens the dropdown"
+    );
+
+    host.viewDidChangeBackingProperties();
+    settle("backing change");
+    idle("backing change");
+
+    // Leaving the window, as a deselected tab page does, makes AppKit report provisional sizes
+    // again. They do not replace the settled ones, also where a control is measured again.
+    let settled = sizes();
+    window.setContentView(None);
+    host.layout();
+    assert_eq!(sizes(), settled, "detached sizes");
+    for (_, element, _) in &controls {
+        element.invalidate_measure();
+    }
+    host.layout();
+    assert_eq!(sizes(), settled, "detached sizes, measured again");
+    window.setContentView(Some(&host));
+    settle("reattach");
+    idle("reattach");
+    assert_eq!(sizes(), settled, "reattached sizes");
+
+    let scale = window.backingScaleFactor();
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS native_controls_settle (scale {scale}, widths {:?} -> {:?}, text, font, items and backing changes settle, idle passes measure and query 0)",
+        detached.iter().map(|s| s.width).collect::<Vec<_>>(),
+        first.iter().map(|s| s.width).collect::<Vec<_>>(),
+    );
+}
+
+/// Issue #393: the native controls of every `TabView` page are at their settled size on the first
+/// visit and after leaving and coming back, when AppKit has detached and re-attached the page.
+/// Under `ELWINDUI_LAYOUT_CACHE=verify` a stale reused size panics here too.
+fn tab_pages_keep_settled_native_sizes() {
+    use crate::host::TreeHost;
+    use elwindui_core::base::Size;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let row = |controls: &[Rc<dyn UIElementExt>]| -> Rc<dyn UIElementExt> {
+        let row = HorizontalLayout::new();
+        for control in controls {
+            row.children().add(control.clone());
+        }
+        row
+    };
+    let button = |text: &str| {
+        let button = Button::new();
+        button.set_text(text);
+        button
+    };
+    let (primary, default) = (button("Primary"), button("Default (press Return)"));
+    default.set_is_default(true);
+    let check = CheckBox::new();
+    check.set_text("Check me");
+    let radio = RadioButton::new();
+    radio.set_text("Radio one");
+    let dropdown = Dropdown::new();
+    let items = ["Small", "Medium"].map(|text| {
+        let item = DropdownItem::new();
+        item.set_text(text);
+        item
+    });
+    dropdown.set_items(items.to_vec());
+    let toggle = button("Toggle range");
+    let pages: Vec<Vec<(Rc<dyn UIElementExt>, Retained<NSView>)>> = vec![
+        vec![
+            (primary.clone(), native(&primary)),
+            (default.clone(), native(&default)),
+        ],
+        vec![
+            (check.clone(), native(&check)),
+            (radio.clone(), native(&radio)),
+        ],
+        vec![
+            (dropdown.clone(), native(&dropdown)),
+            (toggle.clone(), native(&toggle)),
+        ],
+    ];
+
+    let tab_view = TabView::new();
+    let mut items = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        let item = TabViewItem::new();
+        item.set_header(&format!("Page {index}"));
+        let controls: Vec<_> = page.iter().map(|(element, _)| element.clone()).collect();
+        item.set_content(row(&controls));
+        items.push(item);
+    }
+    tab_view.set_children(items);
+    tab_view.set_selected_index(0);
+
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(crate::ffi::mtm()),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 200.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    host.set_tree(tab_view.clone() as Rc<dyn UIElementExt>);
+
+    let select = |index: usize| {
+        tab_view.set_selected_index(index);
+        window.layoutIfNeeded();
+    };
+    let sizes = |index: usize| -> Vec<Option<Size>> {
+        pages[index]
+            .iter()
+            .map(|(element, _)| element.measured_size())
+            .collect()
+    };
+    // Every control of the shown page is at the size AppKit settles on.
+    let check_page = |step: &str, index: usize| {
+        for (control, (element, view)) in pages[index].iter().enumerate() {
+            assert!(view.window().is_some(), "{step}: page {index} is shown");
+            view.layoutSubtreeIfNeeded();
+            let fitting = view.fittingSize();
+            assert_eq!(
+                element.measured_size(),
+                Some(Size {
+                    width: fitting.width as f32,
+                    height: fitting.height as f32,
+                }),
+                "{step}: page {index} control {control}"
+            );
+        }
+    };
+    for (visit, index) in [0, 1, 2, 0, 1, 2, 0].into_iter().enumerate() {
+        tab_view.set_selected_index(index);
+        // A width change also relayouts the page, as resizing the window does.
+        window.setContentSize(NSSize::new(640.0 - visit as f64, 200.0));
+        window.layoutIfNeeded();
+        check_page(&format!("visit {visit}"), index);
+    }
+
+    // PR #395 review: content that changes while its page is shown can be read at its settled size
+    // at once, so no provisional reading of it was ever seen. Coming back at the same size reuses
+    // the result, and a full pass (`verify`) must agree although the page is measured before its
+    // controls are in the window again.
+    let changes: [(&str, usize, &dyn Fn()); 6] = [
+        ("button text", 0, &|| primary.set_text("Display")),
+        ("button font", 0, &|| {
+            TextStyleOwner::set_font_size(default.as_native_control(), 17.0)
+        }),
+        ("check box text", 1, &|| check.set_text("Another label")),
+        ("radio button text", 1, &|| radio.set_text("Mono")),
+        ("dropdown items", 2, &|| {
+            let item = DropdownItem::new();
+            item.set_text("A considerably wider item");
+            dropdown.set_items(vec![item]);
+        }),
+        ("button text again", 2, &|| toggle.set_text("Tools")),
+    ];
+    for (name, index, change) in changes {
+        let other = (index + 1) % pages.len();
+        select(index);
+        let before = sizes(index);
+        change();
+        window.layoutIfNeeded();
+        check_page(&format!("{name}, shown"), index);
+        let shown = sizes(index);
+        assert_ne!(before, shown, "{name}: changes a size");
+        for round in 0..2 {
+            select(other);
+            select(index);
+            assert_eq!(sizes(index), shown, "{name}: revisit {round}");
+            check_page(&format!("{name}, revisit {round}"), index);
+        }
+    }
+    // A change made while the page is hidden must not reuse the size of the old content.
+    select(1);
+    let hidden_before = sizes(0);
+    primary.set_text("A longer caption");
+    select(0);
+    assert_ne!(sizes(0), hidden_before, "changed while hidden");
+    check_page("changed while hidden", 0);
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS tab_pages_keep_settled_native_sizes (3 pages, 7 visits, 6 changes while shown with 2 revisits each, 1 change while hidden)"
+    );
+}
+
+thread_local! {
+    /// How `ScriptedFittingSize` answers: the width of the n-th `fittingSize` read.
+    static SCRIPTED_WIDTH: RefCell<Box<dyn Fn(u32) -> f64>> = RefCell::new(Box::new(|_| 0.0));
+    static SCRIPTED_READS: Cell<u32> = const { Cell::new(0) };
+    /// Runs once, when the scripted view gets a frame after this many reads (inside the replay).
+    static SCRIPTED_FRAME_HOOK: RefCell<Option<(u32, Box<dyn Fn()>)>> = const { RefCell::new(None) };
+}
+
+/// Makes `view` answer `fittingSize` from `SCRIPTED_WIDTH`, through a subclass without state.
+fn script_fitting_size(view: &objc2_app_kit::NSView) {
+    use objc2::runtime::{AnyClass, ClassBuilder, Sel};
+    use objc2::sel;
+    use objc2_foundation::{NSRect, NSSize};
+
+    extern "C-unwind" fn fitting_size(_this: &AnyObject, _cmd: Sel) -> NSSize {
+        let read = SCRIPTED_READS.with(|reads| reads.replace(reads.get() + 1));
+        NSSize::new(SCRIPTED_WIDTH.with(|width| width.borrow()(read)), 24.0)
+    }
+    extern "C-unwind" fn set_frame(this: &AnyObject, _cmd: Sel, frame: NSRect) {
+        // SAFETY: `this` is an instance of the subclass registered below.
+        let _: () = unsafe { msg_send![super(this, scripted_superclass(this)), setFrame: frame] };
+        let hook = SCRIPTED_FRAME_HOOK.with(|hook| {
+            let due = hook
+                .borrow()
+                .as_ref()
+                .is_some_and(|(reads, _)| *reads == SCRIPTED_READS.get());
+            due.then(|| hook.borrow_mut().take()).flatten()
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+    fn scripted_superclass(this: &AnyObject) -> &'static AnyClass {
+        this.class()
+            .superclass()
+            .expect("a subclass of the control")
+    }
+    let object: &AnyObject = view;
+    let mut builder = ClassBuilder::new(c"ElwinduiScriptedFittingSize", object.class())
+        .expect("the class is registered once");
+    // SAFETY: the signatures are those of `-[NSView fittingSize]` and `-[NSView setFrame:]`.
+    unsafe {
+        builder.add_method(
+            sel!(fittingSize),
+            fitting_size as extern "C-unwind" fn(_, _) -> _,
+        );
+        builder.add_method(sel!(setFrame:), set_frame as extern "C-unwind" fn(_, _, _));
+    }
+    let class: &AnyClass = builder.register();
+    // SAFETY: a direct subclass of the object's own class that adds no instance variable.
+    unsafe { AnyObject::set_class(object, class) };
+}
+
+/// Issue #393 (PR #395 review): the update that corrects a provisional size also checks the
+/// corrected one, so the next unchanged pass reads no native size. A size that never settles ends
+/// the update after a fixed number of passes and stays invalid for the next one.
+fn one_update_checks_its_corrected_native_sizes() {
+    use crate::host::TreeHost;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 120.0));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(crate::ffi::mtm()),
+            frame,
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    let verify = std::env::var_os("ELWINDUI_LAYOUT_CACHE").is_some();
+    // The native size reads of one host update.
+    let update = || {
+        crate::ffi::take_fitting_size_queries();
+        host.layout();
+        crate::ffi::take_fitting_size_queries()
+    };
+    let button = Button::new();
+    button.set_text("Display");
+    let row = HorizontalLayout::new();
+    row.children().add(button.clone() as Rc<dyn UIElementExt>);
+    let other = TextBlock::new();
+    other.set_text("a");
+    row.children().add(other.clone() as Rc<dyn UIElementExt>);
+    // An element whose new text no pass has measured yet has no measured size.
+    let other_width = || other.measured_size().map_or(0.0, |size| size.width);
+    let width = || button.measured_size().expect("measured").width;
+
+    // The real control: `set_tree` runs one update, which measures it first and attaches it to the
+    // window later in the same pass.
+    host.set_tree(row as Rc<dyn UIElementExt>);
+    let view: Retained<NSView> = native(&button);
+    assert_eq!(width() as f64, view.fittingSize().width, "first update");
+    if !verify {
+        assert_eq!(update(), 0, "the first update left a size unchecked");
+    }
+
+    // The scripted sizes change between reads, which the full pass of `verify` rejects by design.
+    if verify {
+        window.close();
+        eprintln!(
+            "native_peer_runtime: PASS one_update_checks_its_corrected_native_sizes (first update; scripted sizes skipped under ELWINDUI_LAYOUT_CACHE)"
+        );
+        return;
+    }
+
+    // From here on, reads alternate between Measure and the check.
+    script_fitting_size(&view);
+    let script = |answer: Box<dyn Fn(u32) -> f64>| {
+        SCRIPTED_READS.set(0);
+        SCRIPTED_WIDTH.with(|width| *width.borrow_mut() = answer);
+        button.invalidate_measure();
+    };
+    // Every Measure makes the control provisional again, as reapplying its text style may.
+    script(Box::new(|read| if read % 2 == 0 { 100.0 } else { 99.5 }));
+    assert_eq!(update(), 4, "measure, check, measure, check");
+    assert_eq!(width(), 99.5);
+    assert_eq!(update(), 0, "provisional again: an idle pass");
+
+    // The same provisional reading now settles elsewhere: the remembered size is wrong.
+    script(Box::new(|read| if read % 2 == 0 { 100.0 } else { 98.5 }));
+    assert_eq!(update(), 4, "a wrong guess is corrected in one more pass");
+    assert_eq!(width(), 98.5);
+    assert_eq!(update(), 0, "wrong guess: an idle pass");
+
+    // Never settles: the update ends, says so, and the owner stays invalid.
+    script(Box::new(|read| 100.0 + read as f64));
+    let reads = update();
+    assert_eq!(reads, 8, "one pass and three corrections, each checked");
+    assert!(
+        host.native_measurements_unsettled(),
+        "reported as unsettled"
+    );
+    SCRIPTED_WIDTH.with(|width| *width.borrow_mut() = Box::new(|_| 77.0));
+    update();
+    assert_eq!(width(), 77.0, "the next update measures the control again");
+    assert!(!host.native_measurements_unsettled(), "settled again");
+    assert_eq!(update(), 0, "settled again: an idle pass");
+
+    // The same through AppKit's own layout and event loop: no retry for the native size alone.
+    let drain = || {
+        for _ in 0..5 {
+            window.layoutIfNeeded();
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.02, false);
+        }
+    };
+    script(Box::new(|read| 100.0 + read as f64));
+    drain();
+    assert_eq!(
+        SCRIPTED_READS.get(),
+        8,
+        "an unstable size alone is not retried"
+    );
+
+    // Another element changes inside the last correction pass, while it presents the islands or
+    // while its sizes are checked. That request gets its own follow-up update.
+    for during_replay in [true, false] {
+        let before = other_width();
+        let change = {
+            let other = other.clone();
+            let text = if during_replay {
+                "longer"
+            } else {
+                "longer still"
+            };
+            move || other.set_text(text)
+        };
+        if during_replay {
+            script(Box::new(|read| 100.0 + read as f64));
+            SCRIPTED_FRAME_HOOK.set(Some((7, Box::new(change))));
+        } else {
+            script(Box::new(move |read| {
+                if read == 7 {
+                    change();
+                }
+                100.0 + read as f64
+            }));
+        }
+        drain();
+        assert!(
+            other_width() > before,
+            "during_replay {during_replay}: the other element's update is lost"
+        );
+        assert_eq!(
+            SCRIPTED_READS.get(),
+            16,
+            "during_replay {during_replay}: one follow-up update, then no retry"
+        );
+    }
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS one_update_checks_its_corrected_native_sizes (first update, provisional again, wrong guess, never settles in {reads} reads, another element's update during the last correction, idle passes query 0)"
+    );
+}
+
+/// Issue #393 (PR #395 review): a control whose host is inactive (a deselected tab page) while the
+/// window's backing scale changes is measured for the new scale once the page is shown again.
+fn hidden_native_controls_follow_a_backing_scale_change() {
+    use crate::host::TreeHost;
+    use objc2::{DefinedClass, MainThreadOnly, define_class};
+    use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    define_class!(
+        /// A window whose backing scale the test chooses, as if it moved between displays.
+        #[unsafe(super(NSWindow))]
+        #[thread_kind = objc2::MainThreadOnly]
+        #[ivars = Cell<f64>]
+        struct ScaledWindow;
+
+        impl ScaledWindow {
+            #[unsafe(method(backingScaleFactor))]
+            fn backing_scale_factor(&self) -> f64 {
+                self.ivars().get()
+            }
+        }
+    );
+
+    let this = ScaledWindow::alloc(crate::ffi::mtm()).set_ivars(Cell::new(2.0));
+    let window: Retained<ScaledWindow> = unsafe {
+        msg_send![
+            super(this),
+            initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 120.0)),
+            styleMask: NSWindowStyleMask::Titled,
+            backing: NSBackingStoreType::Buffered,
+            defer: false,
+        ]
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let button = Button::new();
+    button.set_text("Display");
+    let row = HorizontalLayout::new();
+    row.children().add(button.clone() as Rc<dyn UIElementExt>);
+    let view: Retained<NSView> = native(&button);
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    host.set_tree(row as Rc<dyn UIElementExt>);
+    host.layoutSubtreeIfNeeded();
+    let widths = || {
+        view.layoutSubtreeIfNeeded();
+        let core = button.measured_size().expect("the button is measured");
+        (core.width as f64, view.fittingSize().width)
+    };
+    let before = widths();
+    assert_eq!(before.0, before.1, "settled at 2x");
+    // The sizes of one update, and the native reads of the unchanged pass after it.
+    let update = |step: &str| {
+        host.layout();
+        let sizes = widths();
+        assert_eq!(sizes.0, sizes.1, "{step}");
+        crate::ffi::take_fitting_size_queries();
+        host.layout();
+        if std::env::var_os("ELWINDUI_LAYOUT_CACHE").is_none() {
+            assert_eq!(
+                crate::ffi::take_fitting_size_queries(),
+                0,
+                "{step}: native size queries of an idle pass"
+            );
+        }
+        sizes
+    };
+    // Shown during the change.
+    window.ivars().set(1.0);
+    host.viewDidChangeBackingProperties();
+    assert_ne!(update("shown, 2x to 1x"), before);
+    window.ivars().set(2.0);
+    host.viewDidChangeBackingProperties();
+    assert_eq!(update("shown, back to 2x"), before);
+
+    host.set_active(false);
+    window.ivars().set(1.0);
+    host.viewDidChangeBackingProperties();
+    host.set_active(true);
+    let after = update("settled at 1x after the page is shown again");
+    assert_ne!(before.0, after.0, "the two scales give different sizes");
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS hidden_native_controls_follow_a_backing_scale_change ({} -> {})",
+        before.0, after.0
     );
 }

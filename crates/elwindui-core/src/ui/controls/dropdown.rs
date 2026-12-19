@@ -132,6 +132,8 @@ impl Dropdown {
             peer.set_selected_index(self.selected_index.get());
         }
         self.sync_value_semantics();
+        // The widest item decides the fitting size.
+        self.base.invalidate_measure();
     }
 
     /// A user selection reported by the peer (§5 two-way rule).

@@ -46,6 +46,11 @@ use accessibility::AppKitAccessibilityHost;
 use event::*;
 use replay::*;
 
+/// How often one `relayout` measures again for native sizes that turned out to be provisional
+/// (Issue #393). One is enough for a control that settles; the others cover a size that changes
+/// again meanwhile.
+const MAX_NATIVE_CORRECTION_PASSES: usize = 3;
+
 /// The single reusable "reflect an `Rc<dyn elwindui_core::ui::UIElement>` into real `NSView`
 /// subviews/`CAShapeLayer`/`CATextLayer` sublayers" host — `InnerWindow`'s content view and
 /// `InnerTabView`'s per-tab content area both are one of these.
@@ -66,6 +71,11 @@ pub struct TreeHostIvars {
     /// hosted tree but no longer rendered (it or an ancestor is collapsed) stays attached and
     /// hidden in place, like a hidden `NSView` elsewhere, instead of being removed (#350).
     pub(crate) native_owner_elements: RefCell<HashMap<usize, std::rc::Weak<dyn UIElementExt>>>,
+    /// Whether the last update gave up on a native size that kept changing (Issue #393).
+    pub(crate) native_measurements_unsettled: Cell<bool>,
+    /// The settled native leaves of a host that is leaving its window, from
+    /// `viewWillMoveToWindow:` until `viewDidMoveToWindow` (Issue #393).
+    pub(crate) leaving_native_views: RefCell<Vec<AnyView>>,
     /// Stable synthetic AX objects keyed by Core semantic identity. The cache contains no native
     /// widget state; each object reads the current immutable Core snapshot on demand.
     pub(crate) accessibility_elements: RefCell<
@@ -140,6 +150,8 @@ pub struct TreeHostIvars {
     /// called mid-pass is not guaranteed to still be honored once AppKit's own layout pass (which
     /// is what got this `relayout()` running in the first place) completes.
     pub(crate) needs_another_pass: Cell<bool>,
+    /// A follow-up pass was requested and no update has started since.
+    pub(crate) follow_up_due: Cell<bool>,
     /// The strongest `InvalidationKind` any `request_relayout` call has asked for since the last
     /// `relayout_inner` pass consumed it — `None` means no explicit request arrived (a `layout`
     /// callback can still fire for other reasons, e.g. a window resize; see `relayout_inner`'s own
@@ -568,6 +580,7 @@ define_class!(
                 .borrow_mut()
                 .vector_raster_cache
                 .clear();
+            // The next pass also compares the native controls' sizes at the new scale (Issue #393).
             self.setNeedsLayout(true);
         }
 
@@ -594,9 +607,22 @@ define_class!(
                 .is_some_and(|current| new_window.is_none_or(|new| !std::ptr::eq(current, new)))
             {
                 self.ivars().pointer.cancel();
+                if new_window.is_none() {
+                    *self.ivars().leaving_native_views.borrow_mut() = self.settled_native_views();
+                }
             }
             unsafe {
                 let _: () = msg_send![super(self), viewWillMoveToWindow: new_window];
+            }
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidMoveToWindow];
+            }
+            for view in self.ivars().leaving_native_views.take() {
+                view.remember_detached_reading();
             }
         }
 
@@ -965,6 +991,8 @@ impl TreeHost {
             native_containers: RefCell::new(HashMap::new()),
             native_owner_ids: RefCell::new(HashMap::new()),
             native_owner_elements: RefCell::new(HashMap::new()),
+            native_measurements_unsettled: Cell::new(false),
+            leaving_native_views: RefCell::new(Vec::new()),
             accessibility_elements: RefCell::new(HashMap::new()),
             accessibility_runtime: elwindui_core::accessibility::AccessibilityRuntime::new(),
             hosted_owner: RefCell::new(None),
@@ -979,6 +1007,7 @@ impl TreeHost {
             relaying_out: Cell::new(false),
             pending_dirty_ids: RefCell::new(Vec::new()),
             needs_another_pass: Cell::new(false),
+            follow_up_due: Cell::new(false),
             pending_invalidation: Cell::new(None),
             last_layout_size: Cell::new(objc2_foundation::NSSize::new(-1.0, -1.0)),
             active: Cell::new(true),
@@ -1507,6 +1536,7 @@ impl TreeHost {
             for identity in identities {
                 let _ = self.clear_native_focus_if_needed(identity);
             }
+            let leaving = self.settled_native_views();
             // Detach outside the borrow: AppKit may call back into the host (Issue #361).
             let detached: Vec<_> = self
                 .ivars()
@@ -1517,6 +1547,9 @@ impl TreeHost {
                 .collect();
             for container in detached {
                 container.removeFromSuperview();
+            }
+            for view in leaving {
+                view.remember_detached_reading();
             }
             // Moving the first responder to the host reports the native loss synchronously, but
             // AppKit may refuse that move, or the move to nil is reported on a later turn
@@ -1551,16 +1584,46 @@ impl TreeHost {
     /// that deferred work once `relayout_inner` returns.
     fn relayout(&self) {
         self.ivars().relaying_out.set(true);
+        self.ivars().follow_up_due.set(false);
+        // A measurement made before the window was attached, or before its scale changed, can be
+        // settled by now; this pass must not reuse it.
+        self.settle_native_measurements();
+        self.take_deferred_requests();
         self.relayout_inner();
+        // Measure the settled sizes now. A follow-up requested through `setNeedsLayout` would show
+        // the provisional sizes first, and AppKit drops one made inside `layout`. Such a pass also
+        // serves every request deferred before it, and its own measurements are checked in
+        // turn: Measure may push a new text style, which makes a size provisional again.
+        let mut unsettled = self.settle_native_measurements();
+        for _ in 0..MAX_NATIVE_CORRECTION_PASSES {
+            if !unsettled {
+                break;
+            }
+            self.take_deferred_requests();
+            self.relayout_inner();
+            unsettled = self.settle_native_measurements();
+        }
+        // An unstable native size is not retried on its own, which could repeat forever: the owners
+        // stay measure-invalid, so the next update for any reason measures them again. Other
+        // requests deferred by the last pass still get their follow-up from `finish_relayout`.
+        if unsettled && !self.ivars().native_measurements_unsettled.get() {
+            eprintln!(
+                "[elwindui-backend-appkit] a native control's size still changes after {MAX_NATIVE_CORRECTION_PASSES} correction passes; its layout may be stale until the next update"
+            );
+        }
+        self.ivars().native_measurements_unsettled.set(unsettled);
         self.ivars().relaying_out.set(false);
         self.finish_relayout();
     }
 
-    /// The tail of `relayout()` after `relaying_out` is cleared: applies dirty marks and the
-    /// follow-up pass that reentrant requests deferred while the pass held `render_tree`.
-    pub(crate) fn finish_relayout(&self) {
-        self.rebuild_accessibility();
+    /// Hands the requests deferred so far to the `relayout_inner` that the caller runs next.
+    fn take_deferred_requests(&self) {
+        self.ivars().needs_another_pass.set(false);
+        self.apply_pending_dirty_marks();
+    }
 
+    /// Marks the groups whose reentrant requests arrived while a pass held `render_tree`.
+    fn apply_pending_dirty_marks(&self) {
         let pending: Vec<u64> = self
             .ivars()
             .pending_dirty_ids
@@ -1574,9 +1637,98 @@ impl TreeHost {
                 }
             }
         }
+    }
+
+    /// The readiness check for native measurements (`layout_design.md` "Layout result reuse",
+    /// Issue #393): a control's natural size is final only after its own AppKit layout in this
+    /// window, which Core's Measure runs before. Invalidates every owner whose measured size
+    /// turned out to be provisional and returns whether there was one; the caller then runs
+    /// `relayout_inner` while its pass limit allows. Runs outside `relayout_inner`, with no host
+    /// borrow held and `relaying_out` set.
+    fn settle_native_measurements(&self) -> bool {
+        let mut changed = false;
+        for (owner, view) in self.hosted_native_views() {
+            if view.measurement_settled_differently() {
+                // Whether this gets another pass is the caller's decision; a request that anything
+                // else deferred must survive it.
+                let deferred = self.ivars().needs_another_pass.get();
+                owner.invalidate_measure();
+                self.ivars().needs_another_pass.set(deferred);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The hosted native leaves whose current AppKit size is the one Core holds. Taken just before
+    /// they leave the window, so that `remember_detached_reading` just after pairs both readings
+    /// of the same content.
+    fn settled_native_views(&self) -> Vec<AnyView> {
+        self.hosted_native_views()
+            .into_iter()
+            .map(|(_, view)| view)
+            .filter(AnyView::holds_settled_size)
+            .collect()
+    }
+
+    /// Whether the last update gave up on a native size (native peer regression).
+    #[cfg(feature = "native-peer-regression")]
+    pub(crate) fn native_measurements_unsettled(&self) -> bool {
+        self.ivars().native_measurements_unsettled.get()
+    }
+
+    /// The native leaves with an island in this host, with their Core owners.
+    fn hosted_native_views(&self) -> Vec<(Rc<dyn UIElementExt>, AnyView)> {
+        let owners: Vec<_> = self
+            .ivars()
+            .native_owner_elements
+            .borrow()
+            .values()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect();
+        owners
+            .into_iter()
+            .filter_map(|owner| {
+                let view = owner
+                    .try_as_native_control()?
+                    .downcast_ref::<AnyView>()?
+                    .clone();
+                Some((owner, view))
+            })
+            .collect()
+    }
+
+    /// The tail of `relayout()` after `relaying_out` is cleared: applies dirty marks and the
+    /// follow-up pass that reentrant requests deferred while the pass held `render_tree`.
+    pub(crate) fn finish_relayout(&self) {
+        self.rebuild_accessibility();
+
+        self.apply_pending_dirty_marks();
         if self.ivars().needs_another_pass.take() {
             self.setNeedsLayout(true);
+            self.request_follow_up_on_next_turn();
         }
+    }
+
+    /// AppKit drops a `setNeedsLayout` made inside `layout`, which is where `finish_relayout`
+    /// usually runs. Repeats the request on the next main-loop turn unless an update has run by
+    /// then.
+    fn request_follow_up_on_next_turn(&self) {
+        if self.ivars().follow_up_due.replace(true) {
+            return;
+        }
+        // Retained for the one turn, as for the display link: the block must be `Send`.
+        let retained = Retained::into_raw(self.retain()) as usize;
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            // SAFETY: the pointer comes from `into_raw` above, and this runs once on the main thread.
+            let Some(host) = (unsafe { Retained::<TreeHost>::from_raw(retained as *mut TreeHost) })
+            else {
+                return;
+            };
+            if host.ivars().follow_up_due.take() {
+                host.setNeedsLayout(true);
+            }
+        });
     }
 
     fn relayout_inner(&self) {

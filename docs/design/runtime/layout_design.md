@@ -129,7 +129,20 @@ Invalidation:
   exit transition marks the element measure-invalid without clearing its retained arrangement.
 - A native measurement that becomes available only after a backend readiness event must
   invalidate the owning element when that event fires. The WinUI 3 Loaded barrier invalidates
-  every loaded native owner, whose pre-Loaded measurement was zero, not only the root.
+  every loaded native owner, whose pre-Loaded measurement was zero, not only the root. On AppKit
+  a control's `fittingSize` is rounded for the window's backing scale only once the control's own
+  `layout` has run in that window, and a content change makes it provisional again. Before and
+  after each pass `TreeHost` therefore lays out the native controls measured since their last
+  check and invalidates each owner whose size changed. A change found after the pass runs another
+  one before anything is drawn, whose measurements are checked the same way, so an update ends with
+  every measurement checked and the next unchanged pass reads no native size. A size that still
+  changes after a fixed number of passes is reported once, and its owner stays measure-invalid for
+  the next update; requests that other elements deferred meanwhile still get their own follow-up
+  update. The check is remembered per backing scale, so a control is checked again after a scale
+  change, or once its page is shown again if it was hidden then. Outside a window AppKit returns to
+  the provisional size. A host therefore pairs that reading with the settled size at the moment its
+  controls leave the window, only for controls whose content Core has measured, and Measure reports
+  the settled size for it: a page measured before it is back in the window agrees with a full pass.
 - While an element measures itself (template application and `measure_override`), an
   invalidation of that element is ignored, and dirty-path propagation stops at it (WinUI
   `GetIsMeasuringSelf`): the Measure in progress produces the current result. A dirty-path flag with no dirty child

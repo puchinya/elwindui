@@ -9,10 +9,11 @@ use elwindui_core::graphics::{Brush, CascadedTextStyle, Color, ComputedTextStyle
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSButton, NSPopUpButton, NSScrollView, NSSecureTextField, NSSlider, NSStackView, NSSwitch,
-    NSTextField, NSTextView, NSView,
+    NSButton, NSControl, NSPopUpButton, NSScrollView, NSSecureTextField, NSSlider, NSStackView,
+    NSSwitch, NSTextField, NSTextView, NSView,
 };
 use objc2_foundation::{NSRect, NSString};
+use std::cell::Cell;
 use std::rc::Rc;
 
 pub(crate) fn mtm() -> MainThreadMarker {
@@ -215,33 +216,64 @@ impl AppKitHandle for Retained<NSSecureTextField> {
 /// `AppKitHandle`'s own doc comment. Re-exported at the crate root (`lib.rs`) since
 /// `elwindui-codegen`'s generated code references `elwindui::backend::AnyView` directly.
 #[derive(Clone)]
-pub struct AnyView(Rc<dyn AppKitHandle>);
+pub struct AnyView {
+    handle: Rc<dyn AppKitHandle>,
+    /// Shared by every clone, so the host checks the same measurement the owner's peer made.
+    measurement: Rc<Cell<Measurement>>,
+}
+
+/// The last natural size this view reported to Core (Issue #393).
+#[derive(Clone, Copy, Default)]
+struct Measurement {
+    size: Option<elwindui_core::base::Size>,
+    /// The fitting size read for `size`; they differ when `settled_from` supplied `size`.
+    reading: elwindui_core::base::Size,
+    /// The window backing scale at which `size` was compared with the view's size after its own
+    /// AppKit layout. A view outside the host while the scale changes (a deselected tab page) is
+    /// thereby compared again once it is back.
+    checked_scale: Option<f64>,
+    /// The latest provisional reading and the size it settled to. AppKit returns to that reading
+    /// when the view leaves its window (a deselected tab page), where it cannot settle; reporting
+    /// the settled size then avoids measuring every control twice when the page comes back.
+    settled_from: Option<(elwindui_core::base::Size, elwindui_core::base::Size)>,
+}
+
+#[cfg(feature = "native-peer-regression")]
+thread_local! {
+    static FITTING_SIZE_QUERIES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// How many native fitting sizes were read since the last call (native peer regression).
+#[cfg(feature = "native-peer-regression")]
+pub(crate) fn take_fitting_size_queries() -> u32 {
+    FITTING_SIZE_QUERIES.take()
+}
 
 impl AnyView {
     /// Stable identity of the retained native handle. Reusing its container across relayouts is
     /// essential: AppKit resigns a control that is temporarily removed from its superview.
     pub(crate) fn identity(&self) -> usize {
-        Rc::as_ptr(&self.0) as *const () as usize
+        Rc::as_ptr(&self.handle) as *const () as usize
     }
 
     pub(crate) fn as_nsview(&self) -> Retained<NSView> {
-        self.0.as_nsview()
+        self.handle.as_nsview()
     }
 
     /// Forwards to the wrapped handle's own `AppKitHandle::apply_text_style` — called by
     /// `NativeControl::sync_text_style` (`native_ui/control.rs`).
     pub(crate) fn apply_text_style(&self, style: &CascadedTextStyle) {
-        self.0.apply_text_style(style);
+        self.handle.apply_text_style(style);
     }
 
     /// Forwards to the wrapped handle's own `AppKitHandle::supports_text_style`.
     pub(crate) fn supports_text_style(&self) -> bool {
-        self.0.supports_text_style()
+        self.handle.supports_text_style()
     }
 
     /// Applies an explicit background or restores the native toolkit default.
     pub(crate) fn apply_background(&self, background: Option<&Brush>) {
-        self.0.apply_background(background);
+        self.handle.apply_background(background);
     }
 
     /// Sets (or, with `None`, removes) this control's hover tooltip.
@@ -260,11 +292,98 @@ impl AnyView {
         &self,
         _available: elwindui_core::base::Size,
     ) -> elwindui_core::base::Size {
+        let reading = self.fitting_size();
+        let previous = self.measurement.get();
+        let size = match previous.settled_from {
+            Some((provisional, settled)) if provisional == reading => settled,
+            _ => reading,
+        };
+        self.measurement.set(Measurement {
+            size: Some(size),
+            reading,
+            checked_scale: None,
+            ..previous
+        });
+        size
+    }
+
+    fn fitting_size(&self) -> elwindui_core::base::Size {
+        #[cfg(feature = "native-peer-regression")]
+        FITTING_SIZE_QUERIES.with(|count| count.set(count.get() + 1));
         let fitting = self.as_nsview().fittingSize();
         elwindui_core::base::Size {
             width: fitting.width as f32,
             height: fitting.height as f32,
         }
+    }
+
+    /// Whether the size last reported to Core turned out to be provisional (Issue #393).
+    ///
+    /// AppKit rounds a control's fitting size for the window's backing scale only once the
+    /// control's own `layout` has run in that window, and a content change makes the value
+    /// provisional again. This runs that layout and compares. Each measurement is checked once per
+    /// backing scale; one made outside a window stays unchecked until there is a window. Only an
+    /// `NSControl` has a content-driven size; laying out a native container here could run a nested
+    /// `TreeHost`.
+    pub(crate) fn measurement_settled_differently(&self) -> bool {
+        let measurement = self.measurement.get();
+        let Some(measured) = measurement.size else {
+            return false;
+        };
+        let view = self.as_nsview();
+        if view.downcast_ref::<NSControl>().is_none() {
+            return false;
+        }
+        let Some(scale) = view.window().map(|window| window.backingScaleFactor()) else {
+            return false;
+        };
+        if measurement.checked_scale == Some(scale) {
+            return false;
+        }
+        view.layoutSubtreeIfNeeded();
+        let settled = self.fitting_size();
+        self.measurement.set(Measurement {
+            checked_scale: Some(scale),
+            // Keyed by the actual reading, so a wrong guess made by `measure` is replaced too.
+            settled_from: if settled != measured {
+                Some((measurement.reading, settled))
+            } else {
+                measurement.settled_from
+            },
+            ..measurement
+        });
+        settled != measured
+    }
+
+    /// Whether the size Core holds is the one this view has now, settled in its window. False for a
+    /// view whose content changed since it was measured.
+    pub(crate) fn holds_settled_size(&self) -> bool {
+        let Some(size) = self.measurement.get().size else {
+            return false;
+        };
+        let view = self.as_nsview();
+        if view.downcast_ref::<NSControl>().is_none() || view.window().is_none() {
+            return false;
+        }
+        view.layoutSubtreeIfNeeded();
+        self.fitting_size() == size
+    }
+
+    /// Records the provisional reading AppKit returns to outside a window for a view that held its
+    /// settled size until now. Without it, content that was read at its settled size at once (a
+    /// change made while shown) would be measured differently once it is detached.
+    pub(crate) fn remember_detached_reading(&self) {
+        let measurement = self.measurement.get();
+        let Some(size) = measurement.size else {
+            return;
+        };
+        if self.as_nsview().window().is_some() {
+            return;
+        }
+        self.measurement.set(Measurement {
+            settled_from: Some((self.fitting_size(), size)),
+            ..measurement
+        });
     }
 
     /// Positions this native leaf via plain `NSView.setFrame` — called directly by `TreeHost`'s
@@ -280,6 +399,9 @@ impl AnyView {
 
 impl<T: AppKitHandle + 'static> From<T> for AnyView {
     fn from(v: T) -> Self {
-        AnyView(Rc::new(v))
+        AnyView {
+            handle: Rc::new(v),
+            measurement: Rc::default(),
+        }
     }
 }

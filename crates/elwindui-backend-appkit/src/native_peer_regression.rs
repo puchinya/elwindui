@@ -1559,6 +1559,7 @@ pub(crate) fn run_all() {
     ax_focus_reports_the_synthetic_owner();
     keyboard_traversal_moves_the_first_responder();
     collapsed_page_hides_its_native_editor_in_place();
+    refused_focus_keeps_the_native_focus();
 }
 
 /// The sRGB foreground of every unset-or-set `CATextLayer` this host's replay produced.
@@ -2271,5 +2272,258 @@ fn collapsed_page_hides_its_native_editor_in_place() {
     eprintln!(
         "native_peer_runtime: PASS collapsed_page_native_hide_in_place (same island/NSScrollView/NSTextView mounted in host and window while hidden and shown, setHidden, host first responder while still shown at focus loss, text/caret {}/scroll {scrolled} kept, frame kept, detached on close while hidden and while shown)",
         caret.location
+    );
+}
+
+/// #316 R9 (Issue #350 / PR #354): `focus()` on an element under a `Collapsed` ancestor is refused
+/// and changes nothing. With a visible A focused, `B.focus()` returns `false`, A keeps the Core
+/// focus and the window keeps the same first responder, and no focus event fires; once B's
+/// ancestor is visible again, `B.focus()` succeeds. Checked for every pairing of a self-drawn tab
+/// stop and a native control (TextBox) as A and B. B was shown before it collapsed, so a native B
+/// has an island hidden in place. The refusal is checked through `focus()` (Core refuses first)
+/// and again straight through the AppKit `FocusHost` registered on the tree, so the host's own
+/// guard is exercised as well.
+fn refused_focus_keeps_the_native_focus() {
+    use crate::host::TreeHost;
+    use elwindui_core::layout::Visibility;
+    use objc2_app_kit::{NSResponder, NSTextField, NSView};
+
+    let same = |a: &Rc<dyn UIElementExt>, b: &Rc<dyn UIElementExt>| {
+        std::ptr::eq(Rc::as_ptr(a) as *const (), Rc::as_ptr(b) as *const ())
+    };
+    fn counter<T: UIElementExt>(element: &Rc<T>, event: &'static str) -> Rc<Cell<u32>> {
+        let count = Rc::new(Cell::new(0_u32));
+        let cb = Rc::clone(&count);
+        element.register_routed_handler::<()>(event, Box::new(move |_, _| cb.set(cb.get() + 1)));
+        count
+    }
+    type Made = (
+        Rc<dyn UIElementExt>,
+        Option<Rc<TextBox>>,
+        Rc<Cell<u32>>,
+        Rc<Cell<u32>>,
+    );
+    // (element, its TextBox if native, got-focus count, lost-focus count)
+    fn make(native: bool) -> Made {
+        if native {
+            let field = TextBox::new();
+            let (got, lost) = (
+                counter(&field, "on_got_focus"),
+                counter(&field, "on_lost_focus"),
+            );
+            (
+                field.clone() as Rc<dyn UIElementExt>,
+                Some(field),
+                got,
+                lost,
+            )
+        } else {
+            let pad = VerticalLayout::new();
+            pad.set_tab_stop(true);
+            pad.set_height(24.0);
+            let (got, lost) = (
+                counter(&pad, "on_got_focus"),
+                counter(&pad, "on_lost_focus"),
+            );
+            (pad as Rc<dyn UIElementExt>, None, got, lost)
+        }
+    }
+    let mut cases = Vec::new();
+    for (a_native, b_native) in [(false, false), (false, true), (true, false), (true, true)] {
+        let kind = |native: bool| if native { "native" } else { "self-drawn" };
+        let (a, a_field, a_got, a_lost) = make(a_native);
+        let (b, b_field, b_got, b_lost) = make(b_native);
+        // A native field only locates the host and window; it never takes focus here.
+        let anchor = TextBox::new();
+        let wrapper = VerticalLayout::new();
+        wrapper.children().add(b.clone());
+        let root = VerticalLayout::new();
+        root.children().add(anchor.clone() as Rc<dyn UIElementExt>);
+        root.children().add(a.clone());
+        root.children().add(wrapper.clone() as Rc<dyn UIElementExt>);
+        let window = Window::new();
+        window.set_content(root.clone() as Rc<dyn UIElementExt>);
+        window.__window_peer();
+        let anchor_ns: Retained<NSTextField> = native(&anchor);
+        let host = {
+            let mut view: Option<Retained<NSView>> = unsafe { anchor_ns.superview() };
+            loop {
+                let current = view.expect("the anchor sits under a TreeHost");
+                match current.downcast::<TreeHost>() {
+                    Ok(host) => break host,
+                    Err(current) => view = unsafe { current.superview() },
+                }
+            }
+        };
+        let settle = || {
+            for _ in 0..3 {
+                host.setNeedsLayout(true);
+                host.layoutSubtreeIfNeeded();
+            }
+        };
+        settle();
+        let ns_window = anchor_ns.window().expect("the anchor is in the window");
+        ns_window.makeKeyAndOrderFront(None);
+        let first_responder = || -> usize {
+            ns_window
+                .firstResponder()
+                .map(|r| Retained::as_ptr(&r) as *const NSResponder as usize)
+                .unwrap_or(0)
+        };
+        let first_responder_within = |view: &NSView| -> bool {
+            let mut current: Option<Retained<NSView>> = ns_window
+                .firstResponder()
+                .and_then(|responder| responder.downcast::<NSView>().ok());
+            while let Some(candidate) = current {
+                if std::ptr::eq::<NSView>(&*candidate, view) {
+                    return true;
+                }
+                current = unsafe { candidate.superview() };
+            }
+            false
+        };
+        let host_is_first_responder = || {
+            ns_window
+                .firstResponder()
+                .is_some_and(|r| std::ptr::eq::<NSResponder>(&*r, &***host))
+        };
+        let label = format!("A {} / B {}", kind(a_native), kind(b_native));
+
+        // (under this host, in this window, some ancestor up to the host hidden)
+        let placement = |view: &NSView| -> (bool, bool, bool) {
+            let mut current: Option<Retained<NSView>> = unsafe { view.superview() };
+            let (mut under_host, mut hidden) = (false, view.isHidden());
+            while let Some(candidate) = current {
+                if std::ptr::eq::<NSView>(&*candidate, &**host) {
+                    under_host = true;
+                    break;
+                }
+                hidden |= candidate.isHidden();
+                current = unsafe { candidate.superview() };
+            }
+            let in_window = view
+                .window()
+                .is_some_and(|w| std::ptr::eq::<objc2_app_kit::NSWindow>(&*w, &*ns_window));
+            (under_host, in_window, hidden)
+        };
+        let a_view: Option<Retained<NSTextField>> = a_field.as_ref().map(|field| native(field));
+        let b_view: Option<Retained<NSTextField>> = b_field.as_ref().map(|field| native(field));
+
+        // B was shown, then its ancestor collapses: a native B stays mounted, hidden in place.
+        if let Some(b_view) = &b_view {
+            assert_eq!(
+                placement(b_view),
+                (true, true, false),
+                "{label}: native B is shown under this host and window before collapsing (under host, in window, hidden)"
+            );
+        }
+        wrapper.set_visibility(Visibility::Collapsed);
+        settle();
+        if let Some(b_view) = &b_view {
+            assert_eq!(
+                placement(b_view),
+                (true, true, true),
+                "{label}: the collapsed native B is hidden in place under the same host and window (under host, in window, hidden)"
+            );
+        }
+
+        // A focused.
+        assert!(a.focus(), "{label}: focus() on visible A");
+        assert!(
+            host.focused_element().is_some_and(|f| same(&f, &a)),
+            "{label}: A holds the Core focus"
+        );
+        // A's native field (through the window's shared field editor, which sits inside the
+        // field while it edits), or the host for a self-drawn A.
+        let a_holds_first_responder = || match &a_view {
+            Some(a_view) => first_responder_within(a_view),
+            None => host_is_first_responder(),
+        };
+        assert!(
+            a_holds_first_responder(),
+            "{label}: A's field (native) or the host (self-drawn) is first responder"
+        );
+        let responder_before = first_responder();
+        let counts = || (a_got.get(), a_lost.get(), b_got.get(), b_lost.get());
+        let before = counts();
+        assert_eq!(before, (1, 0, 0, 0), "{label}: A got focus once");
+        let assert_unchanged = |path: &str| {
+            assert!(
+                host.focused_element().is_some_and(|f| same(&f, &a)),
+                "{label} ({path}): A keeps the Core focus"
+            );
+            assert_eq!(
+                first_responder(),
+                responder_before,
+                "{label} ({path}): the window's first responder is the same object"
+            );
+            assert!(
+                a_holds_first_responder(),
+                "{label} ({path}): it is still A's field (native) or the host (self-drawn)"
+            );
+            if let Some(b_view) = &b_view {
+                assert!(
+                    !first_responder_within(b_view),
+                    "{label} ({path}): the hidden native B is not first responder"
+                );
+            }
+            assert_eq!(counts(), before, "{label} ({path}): no focus event fires");
+        };
+
+        // B under the collapsed ancestor, through the public focus(): Core refuses first.
+        assert!(!b.focus(), "{label}: focus() on collapsed B returns false");
+        assert_unchanged("focus()");
+        // The same request straight to the FocusHost the AppKit host registered on this tree,
+        // past Core's guard: the host itself must refuse before it touches the first responder.
+        // Found as Core's `request_focus` finds it (the outermost `focus_host` on B's visual
+        // ancestry), each `RefCell` borrow released before the call.
+        let focus_host: Rc<dyn FocusHost> = {
+            let mut found: Option<Rc<dyn FocusHost>> = None;
+            let mut current = Some(Rc::clone(&b));
+            while let Some(element) = current {
+                let own = element.as_ui_element().focus_host.borrow().clone();
+                found = own.or(found);
+                current = element.visual_parent();
+            }
+            found.expect("the AppKit host registered a FocusHost on the tree")
+        };
+        assert!(
+            !focus_host.request_focus(&b),
+            "{label}: the registered AppKit focus host refuses collapsed B"
+        );
+        assert_unchanged("FocusHost::request_focus");
+
+        // B visible again: focus() succeeds.
+        wrapper.set_visibility(Visibility::Visible);
+        settle();
+        assert!(
+            b.focus(),
+            "{label}: focus() on B succeeds once it is visible"
+        );
+        assert!(
+            host.focused_element().is_some_and(|f| same(&f, &b)),
+            "{label}: B holds the Core focus"
+        );
+        match &b_view {
+            Some(b_view) => assert!(
+                first_responder_within(b_view),
+                "{label}: B's native field is first responder"
+            ),
+            None => assert!(
+                host_is_first_responder(),
+                "{label}: the host is first responder for self-drawn B"
+            ),
+        }
+        assert_eq!(
+            counts(),
+            (1, 1, 1, 0),
+            "{label}: A loses focus once, B gets it once"
+        );
+        window.close();
+        cases.push(label);
+    }
+    eprintln!(
+        "native_peer_runtime: PASS refused_focus_keeps_native_focus ({}: native B hidden in place; focus() and the registered AppKit FocusHost both refuse, Core focus, first responder object and A's field unchanged, no events; visible again -> focused)",
+        cases.join(", ")
     );
 }

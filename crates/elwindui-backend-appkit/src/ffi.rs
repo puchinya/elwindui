@@ -9,10 +9,11 @@ use elwindui_core::graphics::{Brush, CascadedTextStyle, Color, ComputedTextStyle
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSButton, NSPopUpButton, NSScrollView, NSSecureTextField, NSSlider, NSStackView, NSSwitch,
-    NSTextField, NSTextView, NSView,
+    NSButton, NSControl, NSPopUpButton, NSScrollView, NSSecureTextField, NSSlider, NSStackView,
+    NSSwitch, NSTextField, NSTextView, NSView,
 };
 use objc2_foundation::{NSRect, NSString};
+use std::cell::Cell;
 use std::rc::Rc;
 
 pub(crate) fn mtm() -> MainThreadMarker {
@@ -215,33 +216,45 @@ impl AppKitHandle for Retained<NSSecureTextField> {
 /// `AppKitHandle`'s own doc comment. Re-exported at the crate root (`lib.rs`) since
 /// `elwindui-codegen`'s generated code references `elwindui::backend::AnyView` directly.
 #[derive(Clone)]
-pub struct AnyView(Rc<dyn AppKitHandle>);
+pub struct AnyView {
+    handle: Rc<dyn AppKitHandle>,
+    /// Shared by every clone, so the host checks the same measurement the owner's peer made.
+    measurement: Rc<Cell<Measurement>>,
+}
+
+/// The last natural size this view reported to Core (Issue #393).
+#[derive(Clone, Copy, Default)]
+struct Measurement {
+    size: Option<elwindui_core::base::Size>,
+    /// Whether `size` was compared with the view's size after its own AppKit layout.
+    checked: bool,
+}
 
 impl AnyView {
     /// Stable identity of the retained native handle. Reusing its container across relayouts is
     /// essential: AppKit resigns a control that is temporarily removed from its superview.
     pub(crate) fn identity(&self) -> usize {
-        Rc::as_ptr(&self.0) as *const () as usize
+        Rc::as_ptr(&self.handle) as *const () as usize
     }
 
     pub(crate) fn as_nsview(&self) -> Retained<NSView> {
-        self.0.as_nsview()
+        self.handle.as_nsview()
     }
 
     /// Forwards to the wrapped handle's own `AppKitHandle::apply_text_style` — called by
     /// `NativeControl::sync_text_style` (`native_ui/control.rs`).
     pub(crate) fn apply_text_style(&self, style: &CascadedTextStyle) {
-        self.0.apply_text_style(style);
+        self.handle.apply_text_style(style);
     }
 
     /// Forwards to the wrapped handle's own `AppKitHandle::supports_text_style`.
     pub(crate) fn supports_text_style(&self) -> bool {
-        self.0.supports_text_style()
+        self.handle.supports_text_style()
     }
 
     /// Applies an explicit background or restores the native toolkit default.
     pub(crate) fn apply_background(&self, background: Option<&Brush>) {
-        self.0.apply_background(background);
+        self.handle.apply_background(background);
     }
 
     /// Sets (or, with `None`, removes) this control's hover tooltip.
@@ -260,11 +273,57 @@ impl AnyView {
         &self,
         _available: elwindui_core::base::Size,
     ) -> elwindui_core::base::Size {
+        let size = self.fitting_size();
+        self.measurement.set(Measurement {
+            size: Some(size),
+            checked: false,
+        });
+        size
+    }
+
+    fn fitting_size(&self) -> elwindui_core::base::Size {
         let fitting = self.as_nsview().fittingSize();
         elwindui_core::base::Size {
             width: fitting.width as f32,
             height: fitting.height as f32,
         }
+    }
+
+    /// Whether the size last reported to Core turned out to be provisional (Issue #393).
+    ///
+    /// AppKit rounds a control's fitting size for the window's backing scale only once the
+    /// control's own `layout` has run in that window, and a content change makes the value
+    /// provisional again. This runs that layout and compares. Each measurement is checked once; one
+    /// made outside a window stays unchecked until there is a window. Only an `NSControl` has a
+    /// content-driven size; laying out a native container here could run a nested `TreeHost`.
+    pub(crate) fn measurement_settled_differently(&self) -> bool {
+        let Measurement {
+            size: Some(measured),
+            checked: false,
+        } = self.measurement.get()
+        else {
+            return false;
+        };
+        let view = self.as_nsview();
+        if view.downcast_ref::<NSControl>().is_none() || view.window().is_none() {
+            return false;
+        }
+        view.layoutSubtreeIfNeeded();
+        self.measurement.set(Measurement {
+            size: Some(measured),
+            checked: true,
+        });
+        self.fitting_size() != measured
+    }
+
+    /// Makes the next [`Self::measurement_settled_differently`] compare again, for a change of
+    /// the window's backing scale.
+    pub(crate) fn recheck_measurement(&self) {
+        let Measurement { size, .. } = self.measurement.get();
+        self.measurement.set(Measurement {
+            size,
+            checked: false,
+        });
     }
 
     /// Positions this native leaf via plain `NSView.setFrame` — called directly by `TreeHost`'s
@@ -280,6 +339,9 @@ impl AnyView {
 
 impl<T: AppKitHandle + 'static> From<T> for AnyView {
     fn from(v: T) -> Self {
-        AnyView(Rc::new(v))
+        AnyView {
+            handle: Rc::new(v),
+            measurement: Rc::default(),
+        }
     }
 }

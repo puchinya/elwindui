@@ -129,7 +129,12 @@ Invalidation:
   exit transition marks the element measure-invalid without clearing its retained arrangement.
 - A native measurement that becomes available only after a backend readiness event must
   invalidate the owning element when that event fires. The WinUI 3 Loaded barrier invalidates
-  every loaded native owner, whose pre-Loaded measurement was zero, not only the root.
+  every loaded native owner, whose pre-Loaded measurement was zero, not only the root. On AppKit
+  a control's `fittingSize` is rounded for the window's backing scale only once the control's own
+  `layout` has run in that window, and a content change makes it provisional again. Before and
+  after each pass `TreeHost` therefore lays out the native controls measured since their last
+  check and invalidates each owner whose size changed; a change found after the pass runs a second
+  one before anything is drawn. A backing-scale change checks every hosted control.
 - While an element measures itself (template application and `measure_override`), an
   invalidation of that element is ignored, and dirty-path propagation stops at it (WinUI
   `GetIsMeasuringSelf`): the Measure in progress produces the current result. A dirty-path flag with no dirty child

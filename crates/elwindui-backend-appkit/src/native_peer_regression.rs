@@ -1559,6 +1559,7 @@ pub(crate) fn run_all() {
     ax_focus_reports_the_synthetic_owner();
     keyboard_traversal_moves_the_first_responder();
     tab_from_a_native_text_control_moves_core_focus();
+    native_controls_settle_on_their_final_size();
     collapsed_page_hides_its_native_editor_in_place();
     refused_focus_keeps_the_native_focus();
 }
@@ -2863,5 +2864,129 @@ fn tab_from_a_native_text_control_moves_core_focus() {
     eprintln!(
         "native_peer_runtime: PASS tab_from_native_text_moves_core_focus ({}: Tab / Shift+Tab reach self-drawn and native stops, first responder follows, got/lost once, no tab inserted, handled Tab stays, Enter submits)",
         cases.join(", ")
+    );
+}
+
+/// Issue #393: a control's `fittingSize` is provisional until its own AppKit layout has run in the
+/// window, so Core must end up with the settled size: at first layout (measured before the window
+/// exists), after content changes, and after a backing change, without endless passes.
+fn native_controls_settle_on_their_final_size() {
+    use crate::host::TreeHost;
+    use elwindui_core::base::Size;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let buttons: Vec<Rc<Button>> = ["Tools", "Display", "Mono"]
+        .into_iter()
+        .map(|text| {
+            let button = Button::new();
+            button.set_text(text);
+            button
+        })
+        .collect();
+    let check = CheckBox::new();
+    check.set_text("Check me");
+    let radio = RadioButton::new();
+    radio.set_text("Radio one");
+    let row = HorizontalLayout::new();
+    for button in &buttons {
+        row.children().add(button.clone() as Rc<dyn UIElementExt>);
+    }
+    row.children().add(check.clone() as Rc<dyn UIElementExt>);
+    row.children().add(radio.clone() as Rc<dyn UIElementExt>);
+
+    let mut controls: Vec<(String, Rc<dyn UIElementExt>, Retained<NSView>)> = buttons
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let element = b.clone() as Rc<dyn UIElementExt>;
+            (format!("button {i}"), element, native(b))
+        })
+        .collect();
+    controls.push(("check".into(), check.clone(), native(&check)));
+    controls.push(("radio".into(), radio.clone(), native(&radio)));
+
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(crate::ffi::mtm()),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 120.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    host.setFrame(NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(640.0, 120.0),
+    ));
+    host.set_tree(row as Rc<dyn UIElementExt>);
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    let sizes = || -> Vec<Size> {
+        controls
+            .iter()
+            .map(|(name, element, _)| {
+                element
+                    .measured_size()
+                    .unwrap_or_else(|| panic!("{name} is not measured"))
+            })
+            .collect()
+    };
+    let detached = sizes();
+
+    window.setContentView(Some(&host));
+    let settle = |step: &str| {
+        let mut passes = 0;
+        while host.needsLayout() {
+            passes += 1;
+            assert!(passes <= 4, "{step}: the follow-up passes do not converge");
+            host.layoutSubtreeIfNeeded();
+        }
+        for (name, element, view) in &controls {
+            view.layoutSubtreeIfNeeded();
+            let fitting = view.fittingSize();
+            let expected = Size {
+                width: fitting.width as f32,
+                height: fitting.height as f32,
+            };
+            assert_eq!(
+                element.measured_size(),
+                Some(expected),
+                "{step}: {name} keeps a provisional size"
+            );
+        }
+    };
+    settle("first layout");
+    let first = sizes();
+
+    // With every size settled, another pass measures nothing.
+    host.setNeedsLayout(true);
+    host.layoutSubtreeIfNeeded();
+    if std::env::var_os("ELWINDUI_LAYOUT_CACHE").is_none() {
+        // `verify` adds a full pass of its own to the count.
+        assert_eq!(layout_override_counts().measure, 0, "a settled pass");
+    }
+    assert!(!host.needsLayout(), "a settled pass requests no other");
+
+    // A content change makes the size provisional again.
+    for text in ["System", "Mono", "Display", "Tools", "Reset layout"] {
+        buttons[0].set_text(text);
+        settle(text);
+    }
+    check.set_text("Another label");
+    settle("check box text");
+
+    host.viewDidChangeBackingProperties();
+    settle("backing change");
+
+    let scale = window.backingScaleFactor();
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS native_controls_settle (scale {scale}, widths {:?} -> {:?}, text and backing changes settle, idle pass measures 0)",
+        detached.iter().map(|s| s.width).collect::<Vec<_>>(),
+        first.iter().map(|s| s.width).collect::<Vec<_>>(),
     );
 }

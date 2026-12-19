@@ -568,6 +568,10 @@ define_class!(
                 .borrow_mut()
                 .vector_raster_cache
                 .clear();
+            // Native controls round their fitting size for the backing scale (Issue #393).
+            for (_, view) in self.hosted_native_views() {
+                view.recheck_measurement();
+            }
             self.setNeedsLayout(true);
         }
 
@@ -1551,16 +1555,22 @@ impl TreeHost {
     /// that deferred work once `relayout_inner` returns.
     fn relayout(&self) {
         self.ivars().relaying_out.set(true);
+        // A measurement made before the window was attached, or before its scale changed, can be
+        // settled by now; this pass must not reuse it.
+        self.settle_native_measurements();
         self.relayout_inner();
+        if self.settle_native_measurements() {
+            // Measure the settled sizes now. A follow-up requested through `setNeedsLayout` would
+            // show the provisional sizes first, and AppKit drops one made inside `layout`. This
+            // pass also serves every request the first one deferred.
+            self.relayout_inner();
+        }
         self.ivars().relaying_out.set(false);
         self.finish_relayout();
     }
 
-    /// The tail of `relayout()` after `relaying_out` is cleared: applies dirty marks and the
-    /// follow-up pass that reentrant requests deferred while the pass held `render_tree`.
-    pub(crate) fn finish_relayout(&self) {
-        self.rebuild_accessibility();
-
+    /// Marks the groups whose reentrant requests arrived while a pass held `render_tree`.
+    fn apply_pending_dirty_marks(&self) {
         let pending: Vec<u64> = self
             .ivars()
             .pending_dirty_ids
@@ -1574,6 +1584,56 @@ impl TreeHost {
                 }
             }
         }
+    }
+
+    /// The readiness check for native measurements (`layout_design.md` "Layout result reuse",
+    /// Issue #393): a control's natural size is final only after its own AppKit layout in this
+    /// window, which Core's Measure runs before. Invalidates every owner whose measured size
+    /// turned out to be provisional and returns whether there was one; the caller then runs
+    /// `relayout_inner`, so nothing is left deferred. Runs outside `relayout_inner`, with no host
+    /// borrow held and `relaying_out` set.
+    fn settle_native_measurements(&self) -> bool {
+        let mut changed = false;
+        for (owner, view) in self.hosted_native_views() {
+            if view.measurement_settled_differently() {
+                owner.invalidate_measure();
+                changed = true;
+            }
+        }
+        if changed {
+            self.ivars().needs_another_pass.set(false);
+            self.apply_pending_dirty_marks();
+        }
+        changed
+    }
+
+    /// The native leaves with an island in this host, with their Core owners.
+    fn hosted_native_views(&self) -> Vec<(Rc<dyn UIElementExt>, AnyView)> {
+        let owners: Vec<_> = self
+            .ivars()
+            .native_owner_elements
+            .borrow()
+            .values()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect();
+        owners
+            .into_iter()
+            .filter_map(|owner| {
+                let view = owner
+                    .try_as_native_control()?
+                    .downcast_ref::<AnyView>()?
+                    .clone();
+                Some((owner, view))
+            })
+            .collect()
+    }
+
+    /// The tail of `relayout()` after `relaying_out` is cleared: applies dirty marks and the
+    /// follow-up pass that reentrant requests deferred while the pass held `render_tree`.
+    pub(crate) fn finish_relayout(&self) {
+        self.rebuild_accessibility();
+
+        self.apply_pending_dirty_marks();
         if self.ivars().needs_another_pass.take() {
             self.setNeedsLayout(true);
         }

@@ -1558,6 +1558,7 @@ pub(crate) fn run_all() {
     set_tree_after_an_appearance_request_measures_the_new_root();
     ax_focus_reports_the_synthetic_owner();
     keyboard_traversal_moves_the_first_responder();
+    collapsed_page_hides_its_native_editor_in_place();
 }
 
 /// The sRGB foreground of every unset-or-set `CATextLayer` this host's replay produced.
@@ -1970,5 +1971,227 @@ fn keyboard_traversal_moves_the_first_responder() {
     }
     eprintln!(
         "native_peer_runtime: PASS keyboard_traversal_first_responder (Tab and Shift+Tab: Keyboard, field first responder, typed text, events (1,0)->(1,1))"
+    );
+}
+
+/// #316 G-2 (Issue #350 / PR #354): a native editor under a page wrapper that becomes `Collapsed`
+/// (how `CustomTabView` hides a non-selected page) is hidden in place, not recreated. Its island
+/// is `setHidden`; the first responder leaves it for the host while it is still shown; text,
+/// caret and scroll position survive; reselecting shows the same views at the same frame; and
+/// removing the page from the tree (closing the document) detaches the island.
+fn collapsed_page_hides_its_native_editor_in_place() {
+    use crate::host::TreeHost;
+    use elwindui_core::layout::Visibility;
+    use objc2::DefinedClass;
+    use objc2_app_kit::{NSResponder, NSView};
+    use objc2_foundation::{NSPoint, NSRange};
+
+    let page = |area: &Rc<TextArea>| {
+        let wrapper = VerticalLayout::new();
+        area.set_height(120.0);
+        wrapper.children().add(area.clone() as Rc<dyn UIElementExt>);
+        wrapper
+    };
+    let (area1, area2) = (TextArea::new(), TextArea::new());
+    let text: String = (1..=60).map(|line| format!("line {line}\n")).collect();
+    area1.set_text(&text);
+    area2.set_text("second document");
+    let (page1, page2) = (page(&area1), page(&area2));
+    page2.set_visibility(Visibility::Collapsed);
+    let root = VerticalLayout::new();
+    root.children().add(page1.clone() as Rc<dyn UIElementExt>);
+    root.children().add(page2.clone() as Rc<dyn UIElementExt>);
+    let window = Window::new();
+    window.set_content(root.clone() as Rc<dyn UIElementExt>);
+    window.__window_peer();
+
+    let scroll: Retained<NSScrollView> = native(&area1);
+    let text_view: Retained<NSTextView> =
+        unsafe { Retained::cast_unchecked(scroll.documentView().expect("TextArea document view")) };
+    let host = {
+        let mut view: Option<Retained<NSView>> = unsafe { scroll.superview() };
+        loop {
+            let current = view.expect("the editor sits under a TreeHost");
+            match current.downcast::<TreeHost>() {
+                Ok(host) => break host,
+                Err(current) => view = unsafe { current.superview() },
+            }
+        }
+    };
+    let settle = || {
+        for _ in 0..3 {
+            host.setNeedsLayout(true);
+            host.layoutSubtreeIfNeeded();
+        }
+    };
+    settle();
+    let ns_window = scroll
+        .window()
+        .expect("the editor is in the Window's view tree");
+    ns_window.makeKeyAndOrderFront(None);
+    // The island: the editor's ancestor that is a direct subview of the host.
+    let island = {
+        let mut current: Retained<NSView> = Retained::into_super(scroll.clone());
+        loop {
+            let parent = unsafe { current.superview() }.expect("the island is under the host");
+            if std::ptr::eq::<NSView>(&*parent, &**host) {
+                break current;
+            }
+            current = parent;
+        }
+    };
+    let islands = || host.ivars().native_containers.borrow().len();
+    let island_registered = || {
+        host.ivars()
+            .native_containers
+            .borrow()
+            .values()
+            .any(|c| std::ptr::eq::<NSView>(&***c, &*island))
+    };
+    let first_responder_within = |view: &NSView| -> bool {
+        let mut current: Option<Retained<NSView>> = ns_window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<NSView>().ok());
+        while let Some(candidate) = current {
+            if std::ptr::eq::<NSView>(&*candidate, view) {
+                return true;
+            }
+            current = unsafe { candidate.superview() };
+        }
+        false
+    };
+    assert_eq!(
+        islands(),
+        1,
+        "only the shown editor has an island (a page collapsed from the start is never rendered)"
+    );
+
+    // Document 1 focused, caret placed, scrolled down.
+    assert!(area1.focus(), "focus() on document 1's editor");
+    assert!(
+        first_responder_within(&island),
+        "document 1's editor is first responder"
+    );
+    let caret = NSRange::new(42, 0);
+    text_view.setSelectedRange(caret);
+    let clip = scroll.contentView();
+    clip.scrollToPoint(NSPoint::new(0.0, 300.0));
+    scroll.reflectScrolledClipView(&clip);
+    let scrolled = clip.bounds().origin.y;
+    assert!(scrolled > 0.0, "document 1 is scrolled ({scrolled})");
+    let frame = island.frame();
+    // Whether the island was still shown when the editor lost focus.
+    let shown_at_loss: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+    let probe = Rc::clone(&shown_at_loss);
+    let probe_island = island.clone();
+    area1.register_routed_handler::<()>(
+        "on_lost_focus",
+        Box::new(move |_, _| {
+            if probe.get().is_none() {
+                probe.set(Some(!probe_island.isHidden()));
+            }
+        }),
+    );
+
+    // Select document 2: page 1's wrapper collapses.
+    page1.set_visibility(Visibility::Collapsed);
+    page2.set_visibility(Visibility::Visible);
+    settle();
+    assert!(
+        island_registered(),
+        "document 1's island is kept, not recreated"
+    );
+    assert_eq!(
+        islands(),
+        2,
+        "document 2's editor gets its own island; none is dropped"
+    );
+    assert!(island.isHidden(), "document 1's island is setHidden");
+    assert!(
+        unsafe { island.superview() }.is_some(),
+        "a hidden island stays attached to the host"
+    );
+    assert!(
+        !first_responder_within(&island),
+        "document 1's editor is no longer first responder"
+    );
+    assert!(
+        ns_window
+            .firstResponder()
+            .is_some_and(|r| std::ptr::eq::<NSResponder>(&*r, &***host)),
+        "the first responder moved to the host"
+    );
+    assert_eq!(
+        shown_at_loss.get(),
+        Some(true),
+        "the editor lost focus while its island was still shown"
+    );
+    let same_scroll: Retained<NSScrollView> = native(&area1);
+    assert!(
+        std::ptr::eq::<NSScrollView>(&*same_scroll, &*scroll),
+        "document 1's NSScrollView is the same object"
+    );
+
+    // Reselect document 1.
+    page2.set_visibility(Visibility::Collapsed);
+    page1.set_visibility(Visibility::Visible);
+    settle();
+    assert!(island_registered(), "the same island is used again");
+    assert_eq!(
+        islands(),
+        2,
+        "document 2's island is kept hidden, not dropped"
+    );
+    assert!(!island.isHidden(), "document 1's island is shown again");
+    let frame_again = island.frame();
+    assert!(
+        frame_again.origin.x == frame.origin.x
+            && frame_again.origin.y == frame.origin.y
+            && frame_again.size.width == frame.size.width
+            && frame_again.size.height == frame.size.height,
+        "shown again in place ({frame:?} -> {frame_again:?})"
+    );
+    let again: Retained<NSScrollView> = native(&area1);
+    assert!(
+        std::ptr::eq::<NSScrollView>(&*again, &*scroll),
+        "the same NSScrollView is shown again"
+    );
+    let doc_again = scroll.documentView().expect("document view");
+    assert!(
+        std::ptr::eq::<NSView>(&*doc_again, &***text_view),
+        "the same NSTextView is shown again"
+    );
+    assert_eq!(text_view.string().to_string(), text, "the text is kept");
+    let selection = text_view.selectedRange();
+    assert_eq!(
+        (selection.location, selection.length),
+        (caret.location, caret.length),
+        "the caret is kept"
+    );
+    let scrolled_again = scroll.contentView().bounds().origin.y;
+    assert_eq!(scrolled_again, scrolled, "the scroll position is kept");
+
+    // Close document 1: its page leaves the tree.
+    root.children()
+        .remove(&(page1.clone() as Rc<dyn UIElementExt>));
+    page2.set_visibility(Visibility::Visible);
+    settle();
+    assert!(
+        !island_registered(),
+        "the closed document's island is dropped"
+    );
+    assert_eq!(islands(), 1, "only document 2's island remains");
+    assert!(
+        unsafe { island.superview() }.is_none(),
+        "the closed document's island is detached from the host"
+    );
+    assert!(
+        scroll.window().is_none(),
+        "its editor is no longer in the window"
+    );
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS collapsed_page_native_hide_in_place (same island/NSScrollView/NSTextView, setHidden, first responder to host while shown, text/caret {}/scroll {scrolled} kept, frame kept, detached on close)",
+        caret.location
     );
 }

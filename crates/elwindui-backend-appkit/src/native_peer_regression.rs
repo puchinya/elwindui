@@ -1560,6 +1560,7 @@ pub(crate) fn run_all() {
     keyboard_traversal_moves_the_first_responder();
     tab_from_a_native_text_control_moves_core_focus();
     native_controls_settle_on_their_final_size();
+    tab_pages_keep_settled_native_sizes();
     collapsed_page_hides_its_native_editor_in_place();
     refused_focus_keeps_the_native_focus();
 }
@@ -3003,5 +3004,107 @@ fn native_controls_settle_on_their_final_size() {
         "native_peer_runtime: PASS native_controls_settle (scale {scale}, widths {:?} -> {:?}, text and backing changes settle, idle pass measures 0)",
         detached.iter().map(|s| s.width).collect::<Vec<_>>(),
         first.iter().map(|s| s.width).collect::<Vec<_>>(),
+    );
+}
+
+/// Issue #393: the native controls of every `TabView` page are at their settled size on the first
+/// visit and after leaving and coming back, when AppKit has detached and re-attached the page.
+/// Under `ELWINDUI_LAYOUT_CACHE=verify` a stale reused size panics here too.
+fn tab_pages_keep_settled_native_sizes() {
+    use crate::host::TreeHost;
+    use elwindui_core::base::Size;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let row = |controls: &[Rc<dyn UIElementExt>]| -> Rc<dyn UIElementExt> {
+        let row = HorizontalLayout::new();
+        for control in controls {
+            row.children().add(control.clone());
+        }
+        row
+    };
+    let button = |text: &str| {
+        let button = Button::new();
+        button.set_text(text);
+        button
+    };
+    let (primary, default) = (button("Primary"), button("Default (press Return)"));
+    default.set_is_default(true);
+    let check = CheckBox::new();
+    check.set_text("Check me");
+    let radio = RadioButton::new();
+    radio.set_text("Radio one");
+    let dropdown = Dropdown::new();
+    let items = ["Small", "Medium"].map(|text| {
+        let item = DropdownItem::new();
+        item.set_text(text);
+        item
+    });
+    dropdown.set_items(items.to_vec());
+    let toggle = button("Toggle range");
+    let pages: Vec<Vec<(Rc<dyn UIElementExt>, Retained<NSView>)>> = vec![
+        vec![
+            (primary.clone(), native(&primary)),
+            (default.clone(), native(&default)),
+        ],
+        vec![
+            (check.clone(), native(&check)),
+            (radio.clone(), native(&radio)),
+        ],
+        vec![
+            (dropdown.clone(), native(&dropdown)),
+            (toggle.clone(), native(&toggle)),
+        ],
+    ];
+
+    let tab_view = TabView::new();
+    let mut items = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        let item = TabViewItem::new();
+        item.set_header(&format!("Page {index}"));
+        let controls: Vec<_> = page.iter().map(|(element, _)| element.clone()).collect();
+        item.set_content(row(&controls));
+        items.push(item);
+    }
+    tab_view.set_children(items);
+    tab_view.set_selected_index(0);
+
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(crate::ffi::mtm()),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 200.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    host.set_tree(tab_view.clone() as Rc<dyn UIElementExt>);
+
+    for (visit, index) in [0, 1, 2, 0, 1, 2, 0].into_iter().enumerate() {
+        tab_view.set_selected_index(index);
+        // A width change also relayouts the page, as resizing the window does.
+        window.setContentSize(NSSize::new(640.0 - visit as f64, 200.0));
+        window.layoutIfNeeded();
+        for (control, (element, view)) in pages[index].iter().enumerate() {
+            assert!(view.window().is_some(), "page {index} is shown");
+            view.layoutSubtreeIfNeeded();
+            let fitting = view.fittingSize();
+            assert_eq!(
+                element.measured_size(),
+                Some(Size {
+                    width: fitting.width as f32,
+                    height: fitting.height as f32,
+                }),
+                "visit {visit}: page {index} control {control}"
+            );
+        }
+    }
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS tab_pages_keep_settled_native_sizes (3 pages, 7 visits, buttons, check box, radio button, dropdown)"
     );
 }

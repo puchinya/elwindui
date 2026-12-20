@@ -126,27 +126,34 @@ mode when the owner approves an OS switch.
 
 ## NAT-11 — OS changes are observed under System only
 
-Fixture: the `appearance_follow` example of `crates/elwindui-custom-controls` (an unthemed window
-with a `CustomTabView`, a `CustomGridSplitter` and one button per `appearance` value). It prints
-every `observe_platform_appearance` call with the effective value; with `ELWINDUI_PERF_TRACE=1` the
-chrome's appearance refreshes are in the same output. This row changes the OS setting; approval and
-restoration apply as in NAT-08.
+Fixture: the `appearance_follow` example of `examples/docking-demo`, an unthemed window with a
+`CustomTabView`, a `CustomGridSplitter`, a `DockingControl` and one button per `appearance` value. It
+prints every `observe_platform_appearance` call; its **Sample** button prints the `appearance`
+setting, `platform_prefers_dark()` and the chrome fills read at that moment. With
+`ELWINDUI_PERF_TRACE=1` the repaint requests are in the same output. This row changes the OS setting;
+approval and restoration apply as in NAT-08.
 
 1. Under **System**, switch the OS mode light → dark → light.
 2. Press **Light**; switch the OS mode dark → light → dark; press **System**.
 3. Press **Dark**; switch the OS mode light → dark → light; press **System**.
 4. Under **System**, switch the OS mode dark → light again.
 
-PASS requires:
-- every switch under **System** to be observed exactly once, with `platform_prefers_dark()`
-  returning the new mode, and to refresh the chrome;
+After each step, and outside the measured part, press **Sample**: the effective value is judged only
+from a sample taken after that step. PASS requires:
+- every switch under **System** to be observed exactly once, with the new mode as the effective
+  value, and to repaint the tab view, the splitter and the docking runtime's own chrome, each
+  identified by its render groups;
 - every switch under a forced appearance to be observed zero times, with the effective value
-  unchanged and no chrome refresh;
+  unchanged and no `[perf]` line at all, from any caller;
 - each return to **System** to be observed once with the current OS mode, which shows that the OS
-  mode did change under the forced appearance.
+  mode did change under the forced appearance;
+- the splitter grip and the docking content header to have the fill of the effective value after
+  every step;
+- a complete capture of every step, a clean exit of the fixture and the original OS mode restored.
 
-On AppKit, [`run-appkit.py`](native-appearance-theme-switch/run-appkit.py) performs and judges this
-row.
+On AppKit, [`run-appkit.py`](native-appearance-theme-switch/run-appkit.py) builds the fixture,
+performs the row and judges it. Its negative controls are in
+[`test_run_appkit.py`](native-appearance-theme-switch/test_run_appkit.py).
 
 ## NAT-04 — unthemed default is unchanged
 

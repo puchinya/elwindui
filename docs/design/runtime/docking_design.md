@@ -71,7 +71,8 @@ therefore the element that arranges the hosts, so a track change moves the split
 layout pass even when the Grid's DesiredSize is unchanged and no ancestor is arranged again. A Grid
 cell limits its child to the track size, so the host, not the splitter, takes that limit: the
 splitter keeps its 12 pixels even when the following pane is closed to 0, and the host requests no
-size on the split axis. The splitter resizes the pane Grid through `parent_level = 1`, with the host
+size on the split axis. Because the gap lies outside its cell, the host sets `clip_to_bounds` to
+false instead of inheriting it; a clipping ancestor still clips to its own bounds. The splitter resizes the pane Grid through `parent_level = 1`, with the host
 as its target. Every splitter records a private
 `SplitAddress` (main/floating root plus child path) and adjacent boundary index.
 

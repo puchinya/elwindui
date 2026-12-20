@@ -4,6 +4,7 @@ use super::Orientation;
 use super::core::base::{Point, Size};
 use super::core::environment::application_environment;
 use super::core::focus::FocusTracker;
+use super::core::graphics::{RenderGroup, RenderTree};
 use super::core::input::{
     KeyModifiers, MouseButton, PointerDispatcher, PointerEventArgs, RawPointerEvent,
     RawPointerEventKind, RoutedEventArgs,
@@ -4356,11 +4357,13 @@ fn track_changes_move_the_splitter_in_the_same_layout_pass() {
 }
 
 /// Dragging a splitter until the following pane is closed must leave its 12 px hit target in the
-/// gap, so the same pointer can open the pane again (Issue #394).
+/// gap, so the same pointer can open the pane again (Issue #394). The gap is outside the cell that
+/// holds the splitter, so this must also work below a clipping ancestor such as a tab page.
 #[test]
 fn collapsed_following_pane_keeps_the_splitter_hit_target() {
-    for (fixed, horizontal) in [(true, true), (true, false), (false, true), (false, false)] {
-        let case = format!("fixed={fixed} horizontal={horizontal}");
+    for bits in 0..8 {
+        let (fixed, horizontal, clipped) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        let case = format!("fixed={fixed} horizontal={horizontal} clipped={clipped}");
         let tools = sized_group("tools");
         if fixed {
             tools.set_dock_size(if horizontal {
@@ -4386,7 +4389,12 @@ fn collapsed_following_pane_keeps_the_splitter_hit_target() {
         docking.set_content(split);
         docking.mount(application_environment());
         assert!(docking.apply_template());
-        let root: Rc<dyn UIElementExt> = docking.clone();
+        let page = Grid::new();
+        page.set_rows(vec![GridLength::Star(1.0)]);
+        page.set_columns(vec![GridLength::Star(1.0)]);
+        page.set_clip_to_bounds(Some(clipped));
+        page.children().add(docking.clone());
+        let root: Rc<dyn UIElementExt> = page.clone();
         let viewport = Size {
             width: 720.0,
             height: 420.0,
@@ -4445,6 +4453,31 @@ fn collapsed_following_pane_keeps_the_splitter_hit_target() {
             );
             layout_root(&root, viewport);
         };
+
+        if clipped {
+            fn find(group: &RenderGroup, id: u64) -> Option<&RenderGroup> {
+                (group.id == id)
+                    .then_some(group)
+                    .or_else(|| group.children.iter().find_map(|child| find(child, id)))
+            }
+            let tree = RenderTree::new::<()>(&root);
+            let host = first_split_grid(&docking).visual_children()[2].render_group_id();
+            let host = find(&tree.root, host).expect("rendered splitter host");
+            assert_eq!(host.clip, None, "{case}");
+            let ancestor = find(&tree.root, docking.render_group_id()).expect("rendered docking");
+            assert!(
+                tree.root.clip.is_some() && ancestor.clip.is_some(),
+                "{case}"
+            );
+        }
+
+        let before = following();
+        drag(-60.0);
+        assert!(
+            (following() - before - 60.0).abs() < 1.0,
+            "{case}: pane resized from {before} to {}",
+            following()
+        );
 
         drag(600.0);
         assert!(following().abs() < 0.01, "{case}: pane did not close");

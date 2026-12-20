@@ -77,6 +77,9 @@ impl SplitterHost {
 impl SplitterHost {
     pub(crate) fn new_host() -> Rc<Self> {
         let host = Self::new();
+        // The splitter is drawn and hit in the gap, outside this cell. An inherited clip would hide
+        // it there, so only this host opts out; a clipping ancestor still applies its own clip.
+        host.set_clip_to_bounds(Some(false));
         // Reconciliation wires the splitter before the first layout pass.
         host.apply_template();
         host

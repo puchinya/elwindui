@@ -17,9 +17,8 @@ use crate::{
     DockSplitPanel,
 };
 use elwindui_custom_controls::{
-    CloseButtonPresentation, CustomGridSplitter, CustomGridSplitterExt, CustomTabView,
-    CustomTabViewExt, CustomTabViewItem, CustomTabViewItemExt, GridResizeBehavior,
-    GridResizeDirection, GridSplitterResizeCompletedEventArgs, GridSplitterResizeStartedEventArgs,
+    CloseButtonPresentation, CustomTabView, CustomTabViewExt, CustomTabViewItem,
+    CustomTabViewItemExt, GridSplitterResizeCompletedEventArgs, GridSplitterResizeStartedEventArgs,
     TabItemPointerEvent, TabStripPosition,
 };
 use std::cell::Cell;
@@ -36,8 +35,8 @@ use super::metrics::{
     CONTENT_HEADER_HEIGHT, SPLITTER_HIT_SIZE, TAB_INSERTION_MARKER_WIDTH, TITLE_BUTTON_SIZE,
 };
 use super::overlay::{group_target_rect, root_target_rect};
-use super::split_layout::DockSplitView;
 use super::split_view::SplitterSession;
+use super::splitter_host::SplitterHost;
 use super::surface_registry::SurfaceRegistry;
 use super::surface_view::{DockSurfaceView, SurfaceRuntime};
 use super::themed_brush;
@@ -228,8 +227,6 @@ pub(crate) enum RuntimeNode {
     Split {
         children: Vec<RuntimeNode>,
         grid: Rc<Grid>,
-        splitters: Vec<Rc<CustomGridSplitter>>,
-        view: Rc<DockSplitView>,
         orientation: SnapshotOrientation,
     },
 }
@@ -257,7 +254,7 @@ impl RuntimeNode {
     fn element(&self) -> Rc<dyn UIElementExt> {
         match self {
             Self::Group { host, .. } => host.clone(),
-            Self::Split { view, .. } => view.clone(),
+            Self::Split { grid, .. } => grid.clone(),
         }
     }
 }
@@ -354,8 +351,7 @@ struct PlannedGroup {
 
 struct PlannedSplit {
     grid: Rc<Grid>,
-    splitters: Vec<Rc<CustomGridSplitter>>,
-    view: Rc<DockSplitView>,
+    splitters: Vec<Rc<SplitterHost>>,
     orientation: SnapshotOrientation,
     weights: Vec<f32>,
 }
@@ -398,7 +394,7 @@ pub struct RuntimeRealization {
     owners: BTreeMap<DockItemId, RuntimePresentationOwner>,
     root: Option<RuntimeNode>,
     floating: Vec<FloatingRuntime>,
-    split_views: BTreeMap<SplitAddress, (Rc<Grid>, Vec<Rc<CustomGridSplitter>>, Rc<DockSplitView>)>,
+    splits_by_address: BTreeMap<SplitAddress, (Rc<Grid>, Vec<Rc<SplitterHost>>)>,
     drag: Option<DragSession>,
     splitter: Option<SplitterSession>,
     floating_hosts: FloatingHostRegistry,
@@ -508,7 +504,7 @@ impl RuntimeRealization {
             owners: BTreeMap::new(),
             root: None,
             floating: Vec::new(),
-            split_views: BTreeMap::new(),
+            splits_by_address: BTreeMap::new(),
             drag: None,
             splitter: None,
             floating_hosts: FloatingHostRegistry::default(),
@@ -959,9 +955,9 @@ impl RuntimeRealization {
         self.floating = floating;
         self.main_surface_child = main_surface_child;
         self.surfaces = surfaces;
-        self.split_views = planned_splits
+        self.splits_by_address = planned_splits
             .into_iter()
-            .map(|(address, planned)| (address, (planned.grid, planned.splitters, planned.view)))
+            .map(|(address, planned)| (address, (planned.grid, planned.splitters)))
             .collect();
         #[cfg(test)]
         {
@@ -1549,6 +1545,14 @@ impl RuntimeRealization {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn first_split_grid_for_test(&self) -> Option<Rc<Grid>> {
+        self.splits_by_address
+            .values()
+            .next()
+            .map(|(grid, _)| grid.clone())
+    }
+
     pub(crate) fn begin_splitter(
         &mut self,
         model: &DockLayoutModel,
@@ -1906,7 +1910,7 @@ impl RuntimeRealization {
         self.owners.clear();
         self.root = None;
         self.floating.clear();
-        self.split_views.clear();
+        self.splits_by_address.clear();
         self.group_items.clear();
         self.group_roots.clear();
         self.group_selected.clear();
@@ -2088,14 +2092,14 @@ impl RuntimeRealization {
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let (grid, mut splitters, view) = self
-                    .split_views
+                let (grid, mut splitters) = self
+                    .splits_by_address
                     .get(&split_address)
                     .cloned()
-                    .unwrap_or_else(|| (Grid::new(), Vec::new(), DockSplitView::new_view()));
+                    .unwrap_or_else(|| (Grid::new(), Vec::new()));
                 while splitters.len() < children.len().saturating_sub(1) {
                     let index = splitters.len();
-                    let splitter = CustomGridSplitter::new_splitter();
+                    let splitter = SplitterHost::new_host();
                     self.wire_splitter(&splitter, grid.clone(), split_address.clone(), index);
                     splitters.push(splitter);
                 }
@@ -2104,8 +2108,7 @@ impl RuntimeRealization {
                     split_address,
                     PlannedSplit {
                         grid: grid.clone(),
-                        splitters: splitters.clone(),
-                        view: view.clone(),
+                        splitters,
                         orientation: *orientation,
                         weights,
                     },
@@ -2113,8 +2116,6 @@ impl RuntimeRealization {
                 Ok(RuntimeNode::Split {
                     children,
                     grid,
-                    splitters,
-                    view,
                     orientation: *orientation,
                 })
             }
@@ -2492,13 +2493,7 @@ impl RuntimeRealization {
     ) -> Rc<dyn UIElementExt> {
         match node {
             RuntimeNode::Group { host } => host.clone(),
-            RuntimeNode::Split {
-                children,
-                grid,
-                splitters,
-                view,
-                orientation,
-            } => {
+            RuntimeNode::Split { children, grid, .. } => {
                 let address = SplitAddress {
                     root: root_kind.clone(),
                     path: path.to_vec(),
@@ -2544,29 +2539,6 @@ impl RuntimeRealization {
                         }
                         grid.set_columns(columns);
                         grid.set_column_constraints(column_constraints);
-                        for index in 0..children.len().saturating_sub(1) {
-                            let splitter = planned.splitters[index].clone();
-                            if splitter.resize_direction() != GridResizeDirection::Columns {
-                                splitter.set_resize_direction(GridResizeDirection::Columns);
-                            }
-                            if splitter.resize_behavior() != GridResizeBehavior::PreviousAndCurrent
-                            {
-                                splitter
-                                    .set_resize_behavior(GridResizeBehavior::PreviousAndCurrent);
-                            }
-                            if splitter.width() != Some(SPLITTER_HIT_SIZE) {
-                                splitter.set_width(SPLITTER_HIT_SIZE);
-                            }
-                            let base = splitter.as_ui_element();
-                            if base.height.get().is_some()
-                                || base.presentation_height.get().is_some()
-                            {
-                                base.height.set(None);
-                                base.presentation_height.set(None);
-                                splitter.invalidate_measure();
-                            }
-                            self.wire_splitter(&splitter, grid.clone(), address.clone(), index);
-                        }
                     }
                     SnapshotOrientation::Vertical => {
                         grid.set_column_spacing(0.0);
@@ -2605,32 +2577,16 @@ impl RuntimeRealization {
                         }
                         grid.set_rows(rows);
                         grid.set_row_constraints(row_constraints);
-                        for index in 0..children.len().saturating_sub(1) {
-                            let splitter = planned.splitters[index].clone();
-                            if splitter.resize_direction() != GridResizeDirection::Rows {
-                                splitter.set_resize_direction(GridResizeDirection::Rows);
-                            }
-                            if splitter.resize_behavior() != GridResizeBehavior::PreviousAndCurrent
-                            {
-                                splitter
-                                    .set_resize_behavior(GridResizeBehavior::PreviousAndCurrent);
-                            }
-                            if splitter.height() != Some(SPLITTER_HIT_SIZE) {
-                                splitter.set_height(SPLITTER_HIT_SIZE);
-                            }
-                            let base = splitter.as_ui_element();
-                            if base.width.get().is_some() || base.presentation_width.get().is_some()
-                            {
-                                base.width.set(None);
-                                base.presentation_width.set(None);
-                                splitter.invalidate_measure();
-                            }
-                            self.wire_splitter(&splitter, grid.clone(), address.clone(), index);
-                        }
                     }
                 }
-                view.configure(grid.clone(), splitters.clone(), *orientation);
-                view.clone()
+                // The Grid that resolves the pane tracks also arranges the splitters, so a track
+                // change always moves them in the same pass. Added after the panes to stay on top.
+                for (index, splitter) in planned.splitters.iter().enumerate() {
+                    splitter.configure(planned.orientation, index);
+                    self.wire_splitter(splitter, grid.clone(), address.clone(), index);
+                    grid.children().add(splitter.clone());
+                }
+                grid.clone()
             }
         }
     }
@@ -2718,7 +2674,7 @@ impl RuntimeRealization {
 
     fn wire_splitter(
         &self,
-        splitter: &Rc<CustomGridSplitter>,
+        host: &SplitterHost,
         grid: Rc<Grid>,
         address: SplitAddress,
         boundary: usize,
@@ -2727,37 +2683,37 @@ impl RuntimeRealization {
         let reconciling = self.reconciling.clone();
         let start_grid: Weak<Grid> = Rc::downgrade(&grid);
         let start_address = address.clone();
-        splitter.set_on_resize_started(Box::new(
-            move |args: GridSplitterResizeStartedEventArgs| {
-                if reconciling.get() {
-                    return;
-                }
-                let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
-                let start_grid: Option<Rc<Grid>> = start_grid.upgrade();
-                if let (Some(owner), Some(start_grid)) = (owner, start_grid) {
-                    owner.handle_splitter_started(
-                        start_address.clone(),
-                        boundary,
-                        start_grid.clone(),
-                        args,
-                    );
-                }
-            },
-        ));
+        let on_started = Box::new(move |args: GridSplitterResizeStartedEventArgs| {
+            if reconciling.get() {
+                return;
+            }
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            let start_grid: Option<Rc<Grid>> = start_grid.upgrade();
+            if let (Some(owner), Some(start_grid)) = (owner, start_grid) {
+                owner.handle_splitter_started(
+                    start_address.clone(),
+                    boundary,
+                    start_grid.clone(),
+                    args,
+                );
+            }
+        });
 
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let reconciling = self.reconciling.clone();
-        splitter.set_on_resize_completed(Box::new(
-            move |args: GridSplitterResizeCompletedEventArgs| {
-                if reconciling.get() {
-                    return;
-                }
-                let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
-                if let Some(owner) = owner {
-                    owner.handle_splitter_completed(args);
-                }
-            },
-        ));
+        let on_completed = Box::new(move |args: GridSplitterResizeCompletedEventArgs| {
+            if reconciling.get() {
+                return;
+            }
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_splitter_completed(args);
+            }
+        });
+        host.with_splitter(|splitter| {
+            splitter.set_on_resize_started(on_started);
+            splitter.set_on_resize_completed(on_completed);
+        });
     }
 
     pub(crate) fn group_item(&self, group: &SnapshotGroupKey, index: usize) -> Option<DockItemId> {

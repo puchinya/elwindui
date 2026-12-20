@@ -194,8 +194,6 @@ pub struct CustomGridSplitter {
     #[state(default = None)]
     resize_completed_callback: Option<Rc<dyn Fn(GridSplitterResizeCompletedEventArgs)>>,
     #[state(default = None)]
-    resize_target_grid: Option<Weak<Grid>>,
-    #[state(default = None)]
     resize_session: Option<ResizeSession>,
     #[state(default = false)]
     pointer_over: bool,
@@ -284,14 +282,6 @@ impl CustomGridSplitter {
         callback: Box<dyn Fn(GridSplitterResizeCompletedEventArgs)>,
     ) {
         self.set_resize_completed_callback(Some(Rc::from(callback)));
-    }
-
-    /// Routes this splitter's resize session to a retained grid when its visual parent is an
-    /// overlay layer. The grid remains weakly held so the overlay cannot extend the split tree's
-    /// lifetime.
-    #[doc(hidden)]
-    pub fn set_resize_grid_owner(&self, grid: Option<&Rc<Grid>>) {
-        self.set_resize_target_grid(grid.map(Rc::downgrade));
     }
 
     /// Background and grip colors of the WinUI 3 CommunityToolkit Sizers `GridSplitter`: a
@@ -429,11 +419,7 @@ impl CustomGridSplitter {
         screen_position: Option<Point>,
     ) -> Option<ResizeSession> {
         let target = self.target_control()?;
-        let grid = self
-            .resize_target_grid()
-            .and_then(|grid| grid.upgrade())
-            .map(|grid| grid as Rc<dyn UIElementExt>)
-            .or_else(|| target.visual_parent())?;
+        let grid = target.visual_parent()?;
         grid.as_any().downcast_ref::<Grid>()?;
         let direction = self.resolve_direction(&target)?;
         let placement = match direction {

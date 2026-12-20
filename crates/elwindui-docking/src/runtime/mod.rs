@@ -8,8 +8,8 @@ mod group_view;
 pub(crate) mod metrics;
 mod overlay;
 mod reconcile;
-mod split_layout;
 mod split_view;
+mod splitter_host;
 mod support;
 mod surface_registry;
 mod surface_view;
@@ -28,8 +28,6 @@ pub(crate) use overlay::{DockTargetOverlay, DropPreview};
 pub(crate) use reconcile::RuntimeRealization;
 #[cfg(test)]
 pub(crate) use reconcile::{LatestOnlyQueue, resolve_local_target_for_test};
-#[cfg(test)]
-pub(crate) use split_layout::DockSplitView;
 pub(crate) use support::{
     accent_brush, dock_fill_brush, popup_base_brush, themed_brush, weak_self_from_visual_owner,
 };

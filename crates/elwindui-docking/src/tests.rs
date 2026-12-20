@@ -4,6 +4,7 @@ use super::Orientation;
 use super::core::base::{Point, Size};
 use super::core::environment::application_environment;
 use super::core::focus::FocusTracker;
+use super::core::graphics::{RenderGroup, RenderTree};
 use super::core::input::{
     KeyModifiers, MouseButton, PointerDispatcher, PointerEventArgs, RawPointerEvent,
     RawPointerEventKind, RoutedEventArgs,
@@ -22,9 +23,9 @@ use super::model::{
 };
 use super::placement::{DockLayoutError, DockPlacement, DockSide};
 use super::runtime::{
-    AutoHideOverlay, DockSplitView, DockSurfaceView, DockTargetOverlay, DragSession,
-    DragSourceGeometry, DropPreview, FloatingHostFactory, FloatingHostRegistry, FloatingWindowHost,
-    LatestOnlyQueue, ResolvedDockTarget, SurfaceRegistry, resolve_local_target_for_test,
+    AutoHideOverlay, DockSurfaceView, DockTargetOverlay, DragSession, DragSourceGeometry,
+    DropPreview, FloatingHostFactory, FloatingHostRegistry, FloatingWindowHost, LatestOnlyQueue,
+    ResolvedDockTarget, SurfaceRegistry, resolve_local_target_for_test,
 };
 use super::snapshot::{
     DockLayoutSnapshot, SnapshotAutoHideEntry, SnapshotFloatingRoot, SnapshotGroupKey,
@@ -3848,23 +3849,17 @@ fn three_pane_runtime_split_realizes_two_splitters() {
 
     let splitters = find_all::<CustomGridSplitter>(docking.as_ref());
     assert_eq!(splitters.len(), 2);
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .next()
-        .expect("split runtime should include the full-span handle layer");
-    let split_view = split_view
-        .as_any()
-        .downcast_ref::<DockSplitView>()
-        .expect("split handle layer should retain its control type");
-    let split_grid = split_view
-        .track_grid_for_test()
-        .expect("split handle layer should retain its track Grid");
+    let split_grid = first_split_grid(&docking);
     assert_eq!(split_grid.columns.borrow().len(), 3);
     assert_eq!(split_grid.column_constraints.borrow().len(), 3);
     assert_eq!(split_grid.resolved_column_sizes().len(), 3);
 
+    // The Grid that owns the tracks hosts its splitters after the panes.
     let children = split_grid.visual_children();
-    assert_eq!(children.len(), 3);
+    assert_eq!(children.len(), 5);
+    for (host, splitter) in children[3..].iter().zip(&splitters) {
+        assert!(Rc::ptr_eq(&host.visual_children()[0], splitter));
+    }
     let panes = [&children[0], &children[1], &children[2]];
     for pair in panes.windows(2) {
         let previous_right =
@@ -3886,17 +3881,16 @@ fn three_pane_runtime_split_realizes_two_splitters() {
             splitter.resize_behavior(),
             GridResizeBehavior::PreviousAndCurrent
         );
-        assert_eq!(splitter.width(), Some(12.0));
+        let host = &children[3 + index];
+        assert_eq!(splitter.parent_level(), 1);
         assert_eq!(
-            splitter
-                .as_ui_element()
+            host.as_ui_element()
                 .get_attached::<i32>("Grid", "column", -1),
             (index + 1) as i32
         );
         assert_eq!(
-            splitter
-                .arranged_offset()
-                .expect("splitter should be arranged")
+            host.arranged_offset()
+                .expect("splitter host should be arranged")
                 .x,
             track_sizes.iter().take(index + 1).sum::<f32>() + (index + 1) as f32 * 12.0
         );
@@ -4261,16 +4255,12 @@ fn sized_group(name: &str) -> Rc<DockGroup> {
 }
 
 fn first_split_grid(docking: &Rc<DockingControl>) -> Rc<Grid> {
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .next()
-        .expect("the split realizes a DockSplitView");
-    split_view
-        .as_any()
-        .downcast_ref::<DockSplitView>()
-        .expect("split view type")
-        .track_grid_for_test()
-        .expect("split view retains its track grid")
+    docking
+        .realization_for_test()
+        .expect("mounted docking has a realization")
+        .borrow()
+        .first_split_grid_for_test()
+        .expect("the split retains its pane Grid")
 }
 
 #[test]
@@ -4309,6 +4299,218 @@ fn authored_group_width_and_limits_become_fixed_constrained_tracks() {
         // The authored tool width holds while the star document column absorbs the change.
         assert_eq!(sizes[1], 200.0, "window width {width}");
         assert!((sizes[0] - (width - 200.0 - 12.0)).abs() < 0.5);
+    }
+}
+
+/// A track change that keeps the Grid's DesiredSize re-arranges only that Grid, so whatever places
+/// the splitter must run in the same pass (Issue #394).
+#[test]
+fn track_changes_move_the_splitter_in_the_same_layout_pass() {
+    for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+        let horizontal = orientation == Orientation::Horizontal;
+        let split = DockSplitPanel::new_panel();
+        split.set_orientation(orientation);
+        split.set_children(vec![
+            sized_group("first") as Rc<dyn UIElementExt>,
+            sized_group("second") as Rc<dyn UIElementExt>,
+        ]);
+        let docking = DockingControl::__new_unmounted();
+        docking.set_content(split);
+        docking.mount(application_environment());
+        assert!(docking.apply_template());
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        let viewport = Size {
+            width: 720.0,
+            height: 420.0,
+        };
+        layout_root(&root, viewport);
+
+        let grid = first_split_grid(&docking);
+        let splitter = find_all::<CustomGridSplitter>(docking.as_ref())
+            .into_iter()
+            .next()
+            .expect("two panes have one splitter");
+        let divider = || {
+            let bounds =
+                SurfaceRegistry::bounds_in_host_root(&splitter).expect("arranged splitter");
+            if horizontal { bounds.x } else { bounds.y }
+        };
+        let extent = if horizontal { 720.0 } else { 420.0 } - 12.0;
+        assert!((divider() - (extent / 2.0 + 12.0)).abs() < 0.01);
+
+        let desired = grid.measured_size();
+        let tracks = vec![GridLength::Star(2.0), GridLength::Star(1.0)];
+        if horizontal {
+            grid.set_columns(tracks);
+        } else {
+            grid.set_rows(tracks);
+        }
+        layout_root(&root, viewport);
+
+        assert_eq!(grid.measured_size(), desired);
+        assert!(
+            (divider() - (extent * 2.0 / 3.0 + 12.0)).abs() < 0.01,
+            "horizontal={horizontal}: splitter stayed at {}",
+            divider()
+        );
+    }
+}
+
+/// Dragging a splitter until the following pane is closed must leave its 12 px hit target in the
+/// gap, so the same pointer can open the pane again (Issue #394). The gap is outside the cell that
+/// holds the splitter, so this must also work below a clipping ancestor such as a tab page.
+#[test]
+fn collapsed_following_pane_keeps_the_splitter_hit_target() {
+    for bits in 0..8 {
+        let (fixed, horizontal, clipped) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        let case = format!("fixed={fixed} horizontal={horizontal} clipped={clipped}");
+        let tools = sized_group("tools");
+        if fixed {
+            tools.set_dock_size(if horizontal {
+                DockSize::width(200.0)
+            } else {
+                DockSize {
+                    height: Some(200.0),
+                    ..DockSize::default()
+                }
+            });
+        }
+        let split = DockSplitPanel::new_panel();
+        split.set_orientation(if horizontal {
+            Orientation::Horizontal
+        } else {
+            Orientation::Vertical
+        });
+        split.set_children(vec![
+            sized_group("documents") as Rc<dyn UIElementExt>,
+            tools as Rc<dyn UIElementExt>,
+        ]);
+        let docking = DockingControl::__new_unmounted();
+        docking.set_content(split);
+        docking.mount(application_environment());
+        assert!(docking.apply_template());
+        let page = Grid::new();
+        page.set_rows(vec![GridLength::Star(1.0)]);
+        page.set_columns(vec![GridLength::Star(1.0)]);
+        page.set_clip_to_bounds(Some(clipped));
+        page.children().add(docking.clone());
+        let root: Rc<dyn UIElementExt> = page.clone();
+        let viewport = Size {
+            width: 720.0,
+            height: 420.0,
+        };
+        layout_root(&root, viewport);
+        let dispatcher = PointerDispatcher::new();
+        let focus = FocusTracker::new();
+        let hit_target = || {
+            let splitter = find_all::<CustomGridSplitter>(docking.as_ref())
+                .into_iter()
+                .next()
+                .expect("two panes have one splitter");
+            let mut bounds =
+                SurfaceRegistry::bounds_in_host_root(&splitter).expect("arranged splitter");
+            let translation = splitter.presentation_visual_transform().translation;
+            bounds.x += translation.x;
+            bounds.y += translation.y;
+            bounds
+        };
+        let following = || {
+            let grid = first_split_grid(&docking);
+            if horizontal {
+                grid.resolved_column_sizes()[1]
+            } else {
+                grid.resolved_row_sizes()[1]
+            }
+        };
+        let drag = |delta: f32| {
+            let bounds = hit_target();
+            let from = Point {
+                x: bounds.x + bounds.width / 2.0,
+                y: bounds.y + bounds.height / 2.0,
+            };
+            let to = if horizontal {
+                Point {
+                    x: from.x + delta,
+                    y: from.y,
+                }
+            } else {
+                Point {
+                    x: from.x,
+                    y: from.y + delta,
+                }
+            };
+            dispatcher.handle(
+                &root,
+                &focus,
+                pointer_event(RawPointerEventKind::Pressed(MouseButton::Left), from),
+            );
+            dispatcher.handle(&root, &focus, pointer_event(RawPointerEventKind::Moved, to));
+            layout_root(&root, viewport);
+            dispatcher.handle(
+                &root,
+                &focus,
+                pointer_event(RawPointerEventKind::Released(MouseButton::Left), to),
+            );
+            layout_root(&root, viewport);
+        };
+
+        if clipped {
+            fn find(group: &RenderGroup, id: u64) -> Option<&RenderGroup> {
+                (group.id == id)
+                    .then_some(group)
+                    .or_else(|| group.children.iter().find_map(|child| find(child, id)))
+            }
+            let tree = RenderTree::new::<()>(&root);
+            let host = first_split_grid(&docking).visual_children()[2].render_group_id();
+            let host = find(&tree.root, host).expect("rendered splitter host");
+            assert_eq!(host.clip, None, "{case}");
+            let ancestor = find(&tree.root, docking.render_group_id()).expect("rendered docking");
+            assert!(
+                tree.root.clip.is_some() && ancestor.clip.is_some(),
+                "{case}"
+            );
+        }
+
+        let before = following();
+        drag(-60.0);
+        assert!(
+            (following() - before - 60.0).abs() < 1.0,
+            "{case}: pane resized from {before} to {}",
+            following()
+        );
+
+        drag(600.0);
+        assert!(following().abs() < 0.01, "{case}: pane did not close");
+        let expected = if horizontal {
+            Rect {
+                x: 708.0,
+                y: 0.0,
+                width: 12.0,
+                height: 420.0,
+            }
+        } else {
+            Rect {
+                x: 0.0,
+                y: 408.0,
+                width: 720.0,
+                height: 12.0,
+            }
+        };
+        let actual = hit_target();
+        assert!(
+            (actual.x - expected.x).abs() < 0.01
+                && (actual.y - expected.y).abs() < 0.01
+                && actual.width == expected.width
+                && actual.height == expected.height,
+            "{case}: {actual:?}"
+        );
+
+        drag(-150.0);
+        assert!(
+            (following() - 150.0).abs() < 1.0,
+            "{case}: pane reopened to {}",
+            following()
+        );
     }
 }
 
@@ -4429,17 +4631,7 @@ fn vertical_runtime_split_centers_row_grip_in_the_gutter() {
         },
     );
 
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .next()
-        .expect("vertical split should include the full-span handle layer");
-    let split_view = split_view
-        .as_any()
-        .downcast_ref::<DockSplitView>()
-        .expect("split handle layer should retain its control type");
-    let split_grid = split_view
-        .track_grid_for_test()
-        .expect("split handle layer should retain its track Grid");
+    let split_grid = first_split_grid(&docking);
     assert_eq!(split_grid.rows.borrow().len(), 2);
     let panes = split_grid.visual_children();
     let previous_bottom =
@@ -4456,11 +4648,10 @@ fn vertical_runtime_split_centers_row_grip_in_the_gutter() {
         .downcast_ref::<CustomGridSplitter>()
         .expect("runtime splitter should retain its control type");
     assert_eq!(splitter.resize_direction(), GridResizeDirection::Rows);
-    assert_eq!(splitter.height(), Some(12.0));
     assert_eq!(splitter.arranged_width(), Some(720.0));
     assert_eq!(splitter.arranged_height(), Some(12.0));
     let row_sizes = split_grid.resolved_row_sizes();
-    assert!((row_sizes[0] + 12.0 - splitter.arranged_offset().unwrap().y).abs() < 0.01);
+    assert!((row_sizes[0] + 12.0 - panes[2].arranged_offset().unwrap().y).abs() < 0.01);
     assert_eq!(splitter.visual_transform().translation.y, -12.0);
 
     // The splitter template is a full-size state background followed by the grip.
@@ -6631,15 +6822,8 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
     let translation = splitter.presentation_visual_transform().translation;
     bounds.x += translation.x;
     bounds.y += translation.y;
-    let split_view = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .find_map(|view| {
-            view.as_any()
-                .downcast_ref::<DockSplitView>()
-                .and_then(DockSplitView::track_grid_for_test)
-        })
-        .expect("split runtime should retain its track Grid");
-    let grid = split_view.as_ref();
+    let split_grid = first_split_grid(&docking);
+    let grid = split_grid.as_ref();
     let original_tracks = grid.columns.borrow().clone();
     let start = Point {
         x: bounds.x + bounds.width * 0.5,
@@ -6751,14 +6935,7 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
         x: canceled_bounds.x + canceled_bounds.width * 0.5,
         y: canceled_bounds.y + canceled_bounds.height * 0.5,
     };
-    let canceled_grid = find_all::<DockSplitView>(canceled.as_ref())
-        .into_iter()
-        .find_map(|view| {
-            view.as_any()
-                .downcast_ref::<DockSplitView>()
-                .and_then(DockSplitView::track_grid_for_test)
-        })
-        .expect("canceled split should retain its track Grid");
+    let canceled_grid = first_split_grid(&canceled);
     let canceled_tracks = canceled_grid.columns.borrow().clone();
     let canceled_realization = canceled.realization_for_test().unwrap();
     let canceled_full_reconciles = canceled_realization
@@ -6822,14 +6999,7 @@ fn splitter_preview_remeasures_retained_children_for_live_layout() {
     let translation = splitter.presentation_visual_transform().translation;
     splitter_bounds.x += translation.x;
     splitter_bounds.y += translation.y;
-    let grid = find_all::<DockSplitView>(docking.as_ref())
-        .into_iter()
-        .find_map(|view| {
-            view.as_any()
-                .downcast_ref::<DockSplitView>()
-                .and_then(DockSplitView::track_grid_for_test)
-        })
-        .expect("split runtime should retain its track Grid");
+    let grid = first_split_grid(&docking);
     let original_tracks = grid.columns.borrow().clone();
     let arranged_width = grid.arranged_width().expect("split grid width");
     let arranged_height = grid.arranged_height().expect("split grid height");

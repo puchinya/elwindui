@@ -63,17 +63,22 @@ request equal-width headers.
 snapshot split with N children retains a pane Grid with N pane tracks and N-1 splitter controls.
 Horizontal splits use columns, one Star row, and `column_spacing = 12`; vertical splits use rows,
 one Star column, and `row_spacing = 12`. The 12-pixel Grid spacing separates adjacent pane bounds.
-`DockSplitView` retains the pane Grid and hosts the splitter controls in a full-size single-cell
-template Grid. After arranging the pane Grid, it arranges each splitter across the full orthogonal
-extent, beginning at the following pane track. Each 12-pixel hit target is translated -12 pixels on
-the split axis, so it occupies the spacing gap without adding a pane or splitter track. Each
-splitter holds a weak resize target to the pane Grid that owns the authoritative tracks. Every
-splitter records a private `SplitAddress` (main/floating root plus child path) and adjacent boundary
-index.
+The pane Grid also holds one private `SplitterHost` per splitter, after the panes. The host takes
+the following pane's cell and arranges its splitter at the start of that cell, filling the
+orthogonal extent and translated -12 pixels on the split axis, so the 12-pixel hit target occupies
+the spacing gap without adding a pane or splitter track. The Grid that resolves the tracks is
+therefore the element that arranges the hosts, so a track change moves the splitters in the same
+layout pass even when the Grid's DesiredSize is unchanged and no ancestor is arranged again. A Grid
+cell limits its child to the track size, so the host, not the splitter, takes that limit: the
+splitter keeps its 12 pixels even when the following pane is closed to 0, and the host requests no
+size on the split axis. Because the gap lies outside its cell, the host sets `clip_to_bounds` to
+false instead of inheriting it; a clipping ancestor still clips to its own bounds. The splitter resizes the pane Grid through `parent_level = 1`, with the host
+as its target. Every splitter records a private
+`SplitAddress` (main/floating root plus child path) and adjacent boundary index.
 
 Each realized splitter is a `CustomGridSplitter` with explicit `Columns`/`Rows` direction and
-`PreviousAndCurrent` behavior. Its attached row/column records the following-track placement used
-to resolve the preceding and following pane tracks in the pane Grid. Its 12-pixel hit target
+`PreviousAndCurrent` behavior. Its host's attached row/column records the following-track placement
+used to resolve the preceding and following pane tracks in the pane Grid. Its 12-pixel hit target
 occupies the spacing gap while the visible 4-by-24 or 24-by-4 grip stays centered. Realization
 copies Docking pane min/max rules into the pane Grid's indexed track constraints; spacing and
 splitter visuals do not become pane tracks or constraints. The splitter captures the authoritative

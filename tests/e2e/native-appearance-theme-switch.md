@@ -124,6 +124,30 @@ driver's `hover`, capturing each. PASS requires every hovered button to keep a v
 readable label (regression for the owner-reported vanishing buttons). Repeat once under each OS
 mode when the owner approves an OS switch.
 
+## NAT-11 — OS changes are observed under System only
+
+Fixture: the `appearance_follow` example of `crates/elwindui-custom-controls` (an unthemed window
+with a `CustomTabView`, a `CustomGridSplitter` and one button per `appearance` value). It prints
+every `observe_platform_appearance` call with the effective value; with `ELWINDUI_PERF_TRACE=1` the
+chrome's appearance refreshes are in the same output. This row changes the OS setting; approval and
+restoration apply as in NAT-08.
+
+1. Under **System**, switch the OS mode light → dark → light.
+2. Press **Light**; switch the OS mode dark → light → dark; press **System**.
+3. Press **Dark**; switch the OS mode light → dark → light; press **System**.
+4. Under **System**, switch the OS mode dark → light again.
+
+PASS requires:
+- every switch under **System** to be observed exactly once, with `platform_prefers_dark()`
+  returning the new mode, and to refresh the chrome;
+- every switch under a forced appearance to be observed zero times, with the effective value
+  unchanged and no chrome refresh;
+- each return to **System** to be observed once with the current OS mode, which shows that the OS
+  mode did change under the forced appearance.
+
+On AppKit, [`run-appkit.py`](native-appearance-theme-switch/run-appkit.py) performs and judges this
+row.
+
 ## NAT-04 — unthemed default is unchanged
 
 Covered by unit tests rather than GUI input: `Appearance::System` maps to

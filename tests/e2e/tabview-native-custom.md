@@ -103,8 +103,9 @@ evidence. A driver `success: true` alone is never PASS.
 - **CT-04 palette and layout (#349).** Capture the CustomTabView in the default Windows appearance.
   PASS: the demo's light theme foreground selects the dark tab palette on its dark backdrop, and the
   tab strip, selected/unselected tabs, close glyphs and page text are legible and unclipped. Notepad
-  and docking-demo CustomTabViews (platform default foreground) keep their existing palette. WinUI 3
-  has no appearance provider, so nothing follows a live system appearance switch.
+  and docking-demo CustomTabViews keep their existing palette. Chrome at the platform default
+  foreground follows a live system appearance switch on both backends (#370); that is checked by
+  [`native-appearance-theme-switch.md`](native-appearance-theme-switch.md), not here.
 - **CT-05 non-selected pages stay hidden.** In notepad with two documents holding different text,
   and in custom-controls-demo, PASS: only the selected page's content (text, native editors, status
   lines) is visible; nothing of a non-selected page paints over it or receives clicks, and after

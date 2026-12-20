@@ -214,8 +214,15 @@ class Processes(unittest.TestCase):
         run = self.launch("/bin/sleep", "60")
 
         def terminate(*_):
+            # Like the driver: the process counts as ended once its PID no longer exists.
             run.app.terminate()
-            return {"success": True, "terminated": True, "forced": False}
+            for _ in range(100):
+                try:
+                    ra.os.kill(run.app.pid, 0)
+                except ProcessLookupError:
+                    return {"success": True, "terminated": True, "forced": False}
+                ra.time.sleep(0.02)
+            return {"success": False, "terminated": False, "forced": True}
         with mock.patch.object(ra, "driver", terminate):
             self.assertIsNone(run.stop())
         self.assertFalse(run.alive())
@@ -223,7 +230,7 @@ class Processes(unittest.TestCase):
     def test_stop_kills_a_process_that_the_driver_left_running(self):
         run = self.launch("/bin/sleep", "60")
         real_wait, waits = run.app.wait, iter([0.1, 5])
-        run.app.wait = lambda _timeout: real_wait(next(waits))
+        run.app.wait = lambda timeout=None: real_wait(next(waits) if timeout else None)
         with mock.patch.object(ra, "driver", return_value={"success": False}):
             self.assertIn("killed", run.stop())
         self.assertFalse(run.alive())

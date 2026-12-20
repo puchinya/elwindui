@@ -25,6 +25,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -172,6 +173,8 @@ class Run:
             return None
         if not self.alive():
             return f"the fixture had already exited with {self.app.returncode}"
+        # Reaps the child as soon as it exits: the driver still sees an unreaped one as running.
+        threading.Thread(target=self.app.wait, daemon=True).start()
         result = driver("terminate", "--pid", self.app.pid, "--timeout", 5)
         try:
             self.app.wait(5)

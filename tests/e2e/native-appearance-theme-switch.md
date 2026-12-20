@@ -5,7 +5,7 @@ Issue [#370](https://github.com/puchinya/elwindui/issues/370) durable product E2
 `appearance` must switch the native light/dark appearance, so native control visual states
 (PointerOver, Pressed) stay readable after the switch, including on the button that triggered it.
 
-Required backend: WinUI3. AppKit can consume the same semantics; its pending verification is
+Required backend: WinUI3. AppKit can consume the same semantics; its macOS host results are
 recorded on [#316](https://github.com/puchinya/elwindui/issues/316).
 
 ## Fixture and scope

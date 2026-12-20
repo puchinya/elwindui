@@ -9,6 +9,7 @@ pub(crate) mod metrics;
 mod overlay;
 mod reconcile;
 mod split_view;
+mod splitter_host;
 mod support;
 mod surface_registry;
 mod surface_view;

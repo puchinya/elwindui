@@ -5149,6 +5149,105 @@ fn an_appearance_change_runs_only_the_appearance_refresh() {
     set_platform_appearance_provider(None);
 }
 
+/// Issue #398: the colors, not only the refresh, follow the platform appearance under the
+/// platform-default foreground: at first display and after a change, with the rule of the custom
+/// tabs. A concrete foreground, or a host without an appearance provider, keeps deciding itself.
+#[test]
+fn runtime_chrome_colors_follow_the_platform_appearance() {
+    use crate::core::graphics::{
+        Brush, Color, IconSource, ImageSource, VectorNode, VectorPaint, text_backend,
+    };
+    use crate::core::theme::{
+        BrushStyle, ForegroundBrushEnvironment, notify_platform_appearance_changed,
+        set_platform_appearance_provider,
+    };
+    use crate::core::ui::{IconSourceElement, IconSourceElementExt as _};
+
+    /// The base fills and the glyph strokes of the content headers and the auto-hide popup.
+    fn chrome(docking: &Rc<DockingControl>) -> (Vec<Option<Brush>>, Vec<Brush>) {
+        let realization = docking.realization_for_test().expect("realization");
+        let realization = realization.borrow();
+        let (popup, popup_header) = realization.auto_hide_chrome_for_test();
+        let mut fills = popup.to_vec();
+        let mut headers = vec![popup_header];
+        for id in ["documents", "tools"] {
+            let header = realization
+                .group_content_header_for_test(&SnapshotGroupKey::Authored(group(id)))
+                .expect("content header");
+            fills.push(header.background());
+            headers.push(header);
+        }
+        let mut strokes = Vec::new();
+        for header in &headers {
+            for node in crate::core::visual_tree::find_all::<IconSourceElement>(header.as_ref()) {
+                let icon = node.as_any().downcast_ref::<IconSourceElement>().unwrap();
+                let Some(IconSource::Image(ImageSource::Vector(image))) = icon.icon_source() else {
+                    panic!("chrome glyphs are vector images");
+                };
+                for child in image.root().children.iter() {
+                    if let VectorNode::Path(path) = child
+                        && let Some(stroke) = &path.stroke
+                        && let VectorPaint::Brush(brush) = &stroke.paint
+                    {
+                        strokes.push(brush.clone());
+                    }
+                }
+            }
+        }
+        assert!(strokes.len() >= 6, "pin and close in every header");
+        (fills, strokes)
+    }
+    let assert_chrome = |docking: &Rc<DockingControl>, dark: bool, glyph: Brush, what: &str| {
+        let (base, fill) = if dark {
+            (Color::rgb(0x20, 0x20, 0x20), Color::rgba(255, 255, 255, 15))
+        } else {
+            (
+                Color::rgb(0xF3, 0xF3, 0xF3),
+                Color::rgba(255, 255, 255, 179),
+            )
+        };
+        let (fills, strokes) = chrome(docking);
+        assert_eq!(fills[0], Some(Brush::Solid(base)), "{what}: popup base");
+        assert!(
+            fills[1..].iter().all(|f| *f == Some(Brush::Solid(fill))),
+            "{what}: {fills:?}"
+        );
+        assert!(strokes.iter().all(|s| *s == glyph), "{what}: {strokes:?}");
+    };
+    let light_glyph = Brush::Solid(Color::rgba(0, 0, 0, 228));
+    let dark_glyph = Brush::Solid(Color::rgba(255, 255, 255, 230));
+
+    let dark = Rc::new(std::cell::Cell::new(true));
+    let provider_dark = Rc::clone(&dark);
+    set_platform_appearance_provider(Some(Rc::new(move || Some(provider_dark.get()))));
+    let docking = mounted_default_docking();
+    assert_chrome(&docking, true, dark_glyph.clone(), "first display");
+    dark.set(false);
+    notify_platform_appearance_changed();
+    assert_chrome(&docking, false, light_glyph, "dark to light");
+    dark.set(true);
+    notify_platform_appearance_changed();
+    assert_chrome(&docking, true, dark_glyph, "light to dark");
+
+    let environment = crate::core::environment::application_environment();
+    let authored = Brush::Solid(Color::rgb(30, 30, 30));
+    environment.set::<ForegroundBrushEnvironment>(BrushStyle::Value(authored.clone()));
+    let docking = mounted_default_docking();
+    assert_chrome(
+        &docking,
+        false,
+        authored,
+        "dark foreground on a dark platform",
+    );
+    environment.clear::<ForegroundBrushEnvironment>();
+
+    set_platform_appearance_provider(None);
+    let docking = mounted_default_docking();
+    let fallback = text_backend().default_text_style().foreground;
+    assert_eq!(fallback, Brush::Solid(Color::BLACK));
+    assert_chrome(&docking, false, fallback, "no appearance provider");
+}
+
 #[test]
 fn runtime_theme_refresh_gate_is_idempotent() {
     let docking = mounted_default_docking();

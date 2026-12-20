@@ -37,6 +37,8 @@ pub(crate) use custom_tab_content_presenter::{
 pub(crate) use custom_tab_strip_presenter::{CustomTabStripPresenter, CustomTabStripPresenterExt};
 pub use custom_tab_view::{CustomTabView, CustomTabViewExt, TabItemPointerEvent};
 pub use custom_tab_view_item::{CustomTabViewItem, CustomTabViewItemExt};
+#[doc(hidden)]
+pub use support::chrome_palette_is_dark;
 pub(crate) use support::weak_self_from_visual_owner;
 pub use types::{
     CloseButtonPresentation, GridResizeBehavior, GridResizeDirection, GridSplitterInputKind,

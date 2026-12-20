@@ -668,6 +668,17 @@ impl AutoHideOverlay {
         self.pane.clone()
     }
 
+    /// The popup base fill, the pane and header backgrounds, and the header that hosts the glyphs.
+    #[cfg(test)]
+    pub(crate) fn chrome_for_test(&self) -> ([Option<crate::core::graphics::Brush>; 3], Rc<Grid>) {
+        let fills = [
+            self.backplate.fill(),
+            self.pane.background(),
+            self.header.background(),
+        ];
+        (fills, self.header.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn pane_for_test(&self) -> Rc<Grid> {
         self.pane.clone()

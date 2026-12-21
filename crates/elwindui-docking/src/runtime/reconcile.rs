@@ -1324,6 +1324,13 @@ impl RuntimeRealization {
     }
 
     #[cfg(test)]
+    pub(crate) fn auto_hide_chrome_for_test(
+        &self,
+    ) -> ([Option<crate::core::graphics::Brush>; 3], Rc<Grid>) {
+        self.main_surface.auto_hide.chrome_for_test()
+    }
+
+    #[cfg(test)]
     pub(crate) fn auto_hide_parts_for_test(&self, root: &RootKind) -> Option<(Rc<Grid>, Rc<Grid>)> {
         self.surface_runtime(root).map(|runtime| {
             (

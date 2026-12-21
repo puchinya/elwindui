@@ -69,7 +69,9 @@ application foreground decides the palette by its brightness; a platform-default
 foreground follows `core::theme::platform_prefers_dark()`, falling back to the
 text backend's default foreground only when no backend provides it. Close, add and
 pin glyphs are painted with the palette's concrete text color rather than the
-text backend's fixed default (Issue #347). An explicit `CustomTabView::refresh_theme` re-evaluates
+text backend's fixed default (Issue #347). The Docking runtime chrome shares both decisions: the
+light/dark rule through `chrome_palette_is_dark()`, and the glyph color through `chrome_icon` /
+`repaint_chrome_icon` without a foreground (Issue #398). An explicit `CustomTabView::refresh_theme` re-evaluates
 the view's own palette, every item and its close/pin buttons, and the add button,
 so a platform appearance change is picked up on refresh even when the foreground
 style is unchanged. Collapsed

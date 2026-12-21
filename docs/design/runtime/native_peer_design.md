@@ -8,8 +8,9 @@ Related designs: [`native_control_design.md`](native_control_design.md),
 [`component_lifecycle_design.md`](component_lifecycle_design.md) §4g/§4i/§4j,
 [`rendering_design.md`](rendering_design.md).
 Tracking: [#313](https://github.com/puchinya/elwindui/issues/313) (Core and WinUI3) and
-[#316](https://github.com/puchinya/elwindui/issues/316) (AppKit, see D5). Status: **approved target
-architecture, migration in progress**. Current-state progress is in `docs/status/`, not here.
+[#316](https://github.com/puchinya/elwindui/issues/316) (AppKit, see D5). Status: **approved
+architecture; the migration and its macOS host verification are complete**. Current state is in
+`docs/status/`, not here.
 
 ## 1. Problem and target
 
@@ -43,7 +44,7 @@ Invariants kept from the existing design:
 | D2 | The peer contract uses **typed per-control Rust traits**: a common `NativePeer` plus `ButtonPeer`, `TextBoxPeer`, etc. A generic property-key mapper is rejected. |
 | D3 | A missing factory, the wrong thread, or an unsupported backend/control causes a **diagnostic panic**. There is no silent fallback. Native backend init failure stays `elwindui::init() -> Result`. |
 | D4 | Delivery is **staged PRs under #313**, with no child Issues. Partial PRs use `Refs #313`; the final removal PR uses `Closes #313`. |
-| D5 | **Scope amendment (user decision 2026-11-20):** AppKit completion, macOS compilation, macOS host E2E and AppKit-specific safety fixes move to [#316](https://github.com/puchinya/elwindui/issues/316). #313 owns the Core contract, WinUI3 and the mode removal, and closes without a macOS run. #313 stages still keep the AppKit sources in line with each Core contract change, so the Core contract stays backend-independent, but those sources are unverified. AppKit results are recorded as **DEFERRED → #316**, never PASS. This overrides the earlier "both backends" wording in §9 and §10. |
+| D5 | **Scope amendment (user decision 2026-11-20):** AppKit completion, macOS compilation, macOS host E2E and AppKit-specific safety fixes move to [#316](https://github.com/puchinya/elwindui/issues/316). #313 owns the Core contract, WinUI3 and the mode removal, and closes without a macOS run. #313 stages still keep the AppKit sources in line with each Core contract change, so the Core contract stays backend-independent, but #313 itself did not verify them: it recorded AppKit results as **DEFERRED → #316**, never PASS. #316 has since verified them on a macOS host. This overrides the earlier "both backends" wording in §9 and §10. |
 
 ## 3. Module layout and dependency DAG
 
@@ -227,7 +228,7 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   and the native object that dispatches it alive for the duration of the call, even when `dispose()` runs
   reentrantly. WinUI3 already does this: `invoke_ui_event_callback` and the click dispatcher clone the
   `Rc` before calling it. On AppKit, `ButtonTarget::perform` retains the target for the duration of
-  its ivar callback (#316, D5; cross-compiled only, macOS run pending). A permanent strong cycle to the Core owner stays forbidden.
+  its ivar callback (verified on a macOS host in #316). A permanent strong cycle to the Core owner stays forbidden.
 - **Replaced native registrations** are released when they are replaced, not only at `dispose()`. For
   example, the WinUI3 Enter accelerator's callback entry is unregistered when `is_default` toggles, so
   repeated toggling keeps the callback registry at a constant size.
@@ -327,8 +328,8 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   never-shown close, native close through the `Weak` handler (accepted, released once, reentrant
   close), a handler whose owner is gone (`false`), popup teardown before handler clearing, `dispose`
   once, and the unsupported/no-backend panics. The WinUI3 hosted XAML regression covers retention, hide,
-  re-show and close on the real AppWindow. The AppKit peer is cross-checked only; its macOS run is
-  tracked by #316 (D5).
+  re-show and close on the real AppWindow. The AppKit peer was verified on a macOS
+  host in #316 (D5).
 
 ## 7b. Simple input controls (stage ③)
 
@@ -401,7 +402,7 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   the length), and content-free assertion messages.
 - AppKit differences stay in the peer: `CheckBox`/`RadioButton` (`NSButton`s) re-push the text style
   on every measure (`refresh_text_style_on_measure`), and `TextArea` measures through its
-  `NSScrollView`-hosted text view. Both are cross-checked only (#316, D5).
+  `NSScrollView`-hosted text view. Both were verified on a macOS host in #316 (D5).
 
 ## 7c. Containers and menus (stage ④)
 
@@ -501,7 +502,7 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   Only the declaring crate changes from backend to Core.
 - Removal order (one stage per PR, every stage keeps the full gate green):
   1. Peer infrastructure + `NativeControl` + `Button` (WinUI3, GTK4 unsupported factory, testsupport mock
-     factory, facade ctor from Core; AppKit sources updated but unverified, D5).
+     factory, facade ctor from Core; AppKit sources updated here and verified later in #316, D5).
   2. `Window`.
   3. `CheckBox`, `RadioButton`, `Slider`, `ToggleSwitch`, `TextBox`, `TextArea`, `PasswordBox`.
   4. `Dropdown`(+`Item`), `Menu`/`MenuBar`/`MenuItem`/`MenuBarItem`, `ScrollView`, `TabView`(+`Item`).

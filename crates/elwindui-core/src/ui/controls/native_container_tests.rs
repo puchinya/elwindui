@@ -1030,6 +1030,8 @@ fn dropdown_item_changes_invalidate_measure() {
     root.children().add(dropdown.clone());
     let root: Rc<dyn UIElementExt> = root;
     let measured = || {
+        // `verify` re-runs a full pass, which would be counted too.
+        crate::ui::layout_cache::set_layout_cache_verify_for_test(false);
         crate::ui::layout_root(
             &root,
             Size {

@@ -33,6 +33,12 @@ pub(crate) fn native_tab_dark(foreground_style: super::core::theme::BrushStyle) 
     }
 }
 
+/// The same decision for the application foreground, shared with the Docking runtime chrome.
+#[doc(hidden)]
+pub fn chrome_palette_is_dark() -> bool {
+    native_tab_dark(super::core::theme::BrushStyle::Foreground)
+}
+
 /// `native_tab_dark` for a platform-default foreground, given the platform appearance query.
 pub(crate) fn palette_dark_for_platform_default(prefers_dark: Option<bool>) -> bool {
     prefers_dark.unwrap_or_else(|| {

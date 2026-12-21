@@ -1562,6 +1562,7 @@ pub(crate) fn run_all() {
     native_controls_settle_on_their_final_size();
     tab_pages_keep_settled_native_sizes();
     hidden_native_controls_follow_a_backing_scale_change();
+    idle_relayout_measures_only_the_invalidated_path();
     one_update_checks_its_corrected_native_sizes();
     collapsed_page_hides_its_native_editor_in_place();
     refused_focus_keeps_the_native_focus();
@@ -3485,5 +3486,71 @@ fn hidden_native_controls_follow_a_backing_scale_change() {
     eprintln!(
         "native_peer_runtime: PASS hidden_native_controls_follow_a_backing_scale_change ({} -> {})",
         before.0, after.0
+    );
+}
+
+/// Issue #288 on a real host (Issue #316 I): a relayout that nothing asked for runs `layout_root`
+/// without measuring or arranging any element. After one leaf was invalidated it measures that leaf
+/// alone while the leaf keeps its DesiredSize, and the leaf with its ancestors when the size changes
+/// (`layout_design.md` "Layout result reuse"); no sibling is measured in either case.
+fn idle_relayout_measures_only_the_invalidated_path() {
+    use crate::host::TreeHost;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(crate::ffi::mtm()),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(480.0, 320.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    // root > outer > inner > deep, with sibling leaves at every level.
+    let leaf = |text: &str| {
+        let button = Button::new();
+        button.set_text(text);
+        button
+    };
+    let group = |children: Vec<Rc<dyn UIElementExt>>| {
+        let layout = VerticalLayout::new();
+        for child in children {
+            layout.children().add(child);
+        }
+        layout as Rc<dyn UIElementExt>
+    };
+    let deep = leaf("deep");
+    let inner = group(vec![leaf("inner sibling"), deep.clone()]);
+    let outer = group(vec![leaf("outer sibling"), inner]);
+    let root = group(vec![group(vec![leaf("a"), leaf("b")]), outer]);
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    host.set_tree(root);
+    host.layoutSubtreeIfNeeded();
+    // The native sizes are settled before anything is counted.
+    host.layout();
+    let pass = || {
+        host.layout();
+        let counts = layout_override_counts();
+        (counts.measure, counts.arrange)
+    };
+    let idle = pass();
+    deep.invalidate_measure();
+    let same_size = pass();
+    deep.set_text("a much longer text than any sibling shows");
+    let new_size = pass();
+    let idle_again = pass();
+    if std::env::var_os("ELWINDUI_LAYOUT_CACHE").is_none() {
+        assert_eq!(idle, (0, 0), "nothing invalidated");
+        assert_eq!(same_size, (1, 1), "the invalidated leaf only");
+        assert_eq!(new_size.0, 4, "root, outer, inner and the leaf");
+        assert_eq!(idle_again, (0, 0), "every result is valid again");
+    }
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS idle_relayout_measures_only_the_invalidated_path (measure, arrange: idle {idle:?}, leaf with the same size {same_size:?}, leaf with a new size {new_size:?}, idle {idle_again:?})"
     );
 }

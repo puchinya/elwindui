@@ -155,15 +155,20 @@ fn stroke_node(
     })
 }
 
-/// The 16x16 vector image of `kind` stroked with `foreground` (the text default when `None`).
+/// The 16x16 vector image of `kind` stroked with `foreground`. `None` is the platform
+/// default: the glyph color of the effective appearance, or the text default when no backend
+/// reports an appearance (Issue #398).
 fn chrome_icon_source(
     kind: ChromeIcon,
     foreground: Option<Brush>,
 ) -> super::core::graphics::IconSource {
-    let brush = foreground.unwrap_or_else(|| {
-        super::core::graphics::text_backend()
-            .default_text_style()
-            .foreground
+    let brush = foreground.unwrap_or_else(|| match super::core::theme::platform_prefers_dark() {
+        Some(_) => super::support::chrome_glyph_brush(super::chrome_palette_is_dark()),
+        None => {
+            super::core::graphics::text_backend()
+                .default_text_style()
+                .foreground
+        }
     });
     use super::core::base::AffineTransform;
     let tilted = matches!(kind, ChromeIcon::Pin | ChromeIcon::Pinned);

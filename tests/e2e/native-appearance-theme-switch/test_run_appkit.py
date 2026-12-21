@@ -27,7 +27,31 @@ def chunk(kind, data=b""):
     return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
 
-PNG = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", b"\0" * 13) + chunk(b"IEND")
+def png(*data, header=(2, 2, 8, 6, 0, 0, 0)):
+    """A 2x2 RGBA image whose chunks and CRCs are valid, with `data` as its IDAT chunks."""
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", *header))
+            + b"".join(chunk(b"IDAT", d) for d in data) + chunk(b"IEND"))
+
+
+ROWS = (b"\0" + b"\x10\x20\x30\xff" * 2) * 2
+IDAT = zlib.compress(ROWS)
+PNG = png(IDAT)
+UNDECODABLE = {
+    "no_image_data": png(),
+    "not_zlib": png(b"not zlib data"),
+    "incomplete_stream": png(IDAT[:-5]),
+    "missing_row": png(zlib.compress(ROWS[:9])),
+    "extra_row": png(zlib.compress(ROWS + ROWS[:9])),
+    "bad_row_filter": png(zlib.compress(b"\x05" + ROWS[1:])),
+    "other_size": png(IDAT, header=(2, 3, 8, 6, 0, 0, 0)),
+    "zero_size": png(zlib.compress(b""), header=(0, 0, 8, 6, 0, 0, 0)),
+    "huge_size": png(IDAT, header=(2**32 - 1, 2**32 - 1, 16, 6, 0, 0, 0)),
+    "bad_color_type": png(IDAT, header=(2, 2, 8, 5, 0, 0, 0)),
+    "interlaced": png(IDAT, header=(2, 2, 8, 6, 0, 0, 1)),
+    "no_header": b"\x89PNG\r\n\x1a\n" + chunk(b"IDAT", IDAT) + chunk(b"IEND"),
+    "short_header": b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", b"\0" * 4) + chunk(b"IDAT", IDAT)
+    + chunk(b"IEND"),
+}
 
 
 class FakeOs:
@@ -99,6 +123,8 @@ class FakeRun(ra.Run):
             return {"success": False}
         if "capture_truncated" in self.faults:
             path.write_bytes(PNG[:-4])
+        elif "capture_undecodable" in self.faults:
+            path.write_bytes(UNDECODABLE["no_image_data"])
         elif "capture_missing" not in self.faults:
             path.write_bytes(PNG)
         return {"success": True}
@@ -180,7 +206,8 @@ class Nat11(unittest.TestCase):
         self.assert_result("FAIL", "sample seq", "sample_stale")
 
     def test_capture_must_exist_and_be_complete(self):
-        for fault in ("capture_fails", "capture_missing", "capture_truncated"):
+        for fault in ("capture_fails", "capture_missing", "capture_truncated",
+                      "capture_undecodable"):
             with self.subTest(fault):
                 self.assert_result("BLOCKED", "no usable capture", fault)
 
@@ -193,6 +220,22 @@ class Nat11(unittest.TestCase):
 
     def test_failed_restore_is_not_a_pass(self):
         self.assert_result("BLOCKED", "NOT restored", "restore")
+
+
+class Captures(unittest.TestCase):
+    def is_png(self, data):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "capture.png"
+        path.write_bytes(data)
+        return ra.is_png(path)
+
+    def test_decodable_images_are_accepted(self):
+        self.assertTrue(self.is_png(PNG))
+        self.assertTrue(self.is_png(png(IDAT[:7], IDAT[7:])), "split into two IDAT chunks")
+
+    def test_valid_chunks_without_a_decodable_image_are_rejected(self):
+        for name, data in UNDECODABLE.items():
+            with self.subTest(name):
+                self.assertFalse(self.is_png(data))
 
 
 class Processes(unittest.TestCase):
@@ -234,6 +277,24 @@ class Processes(unittest.TestCase):
         with mock.patch.object(ra, "driver", return_value={"success": False}):
             self.assertIn("killed", run.stop())
         self.assertFalse(run.alive())
+
+    def test_a_raising_driver_still_ends_the_process(self):
+        run = self.launch("/bin/sleep", "60")
+        self.addCleanup(run.app.kill)
+        real_wait, waits = run.app.wait, iter([0.1, 5])
+        run.app.wait = lambda timeout=None: real_wait(next(waits) if timeout else None)
+        with mock.patch.object(ra, "driver", side_effect=OSError("driver crashed")), \
+                mock.patch.object(ra, "os_dark", FakeOs(())), \
+                mock.patch.object(run, "start"), mock.patch.object(ra, "scenario"):
+            status, problems = ra.execute(run, session := {})
+        self.assertEqual(status, "BLOCKED")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("had to be killed", problems[0])
+        self.assertIn("driver crashed", problems[0])
+        self.assertTrue(session["restored_dark_mode"])
+        self.assertEqual(run.app.returncode, -ra.signal.SIGKILL)
+        with self.assertRaises(ProcessLookupError):  # reaped: the PID no longer exists
+            ra.os.kill(run.app.pid, 0)
 
 
 class Prepare(unittest.TestCase):

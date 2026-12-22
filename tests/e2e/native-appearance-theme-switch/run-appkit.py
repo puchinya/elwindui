@@ -18,6 +18,7 @@ cleanup or restore, or an unusable host). Tests of the judgements: test_run_appk
 import argparse
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -84,12 +85,12 @@ def nodes(tree):
 
 
 def is_png(path):
-    """Whether `path` is a complete PNG: every chunk is present with a correct CRC, and the image
-    data decodes to the declared size."""
+    """Whether `path` is a complete PNG: every chunk is present, in order and with a correct
+    CRC, and the image data decodes to the declared size."""
     data = path.read_bytes() if path.is_file() else b""
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return False
-    at, kind, header, image = 8, b"", b"", b""
+    at, kind, kinds, header, image = 8, b"", [], b"", b""
     while at + 12 <= len(data) and kind != b"IEND":
         size = struct.unpack(">I", data[at:at + 4])[0]
         kind, end = data[at + 4:at + 8], at + 8 + size
@@ -99,8 +100,13 @@ def is_png(path):
             header = data[at + 8:end]
         elif kind == b"IDAT":
             image += data[at + 8:end]
+        kinds.append(kind)
         at = end + 4
-    return kind == b"IEND" and decodes(header, image)
+    if kind != b"IEND" or size or at != len(data):  # an empty IEND ends the file
+        return False
+    data_runs = [k for k, _ in itertools.groupby(kinds)].count(b"IDAT")
+    return (kinds[0] == b"IHDR" and kinds.count(b"IHDR") == 1 and data_runs == 1
+            and decodes(header, image))
 
 
 def decodes(header, image):

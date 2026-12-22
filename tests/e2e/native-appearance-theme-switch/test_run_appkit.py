@@ -27,15 +27,19 @@ def chunk(kind, data=b""):
     return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
 
+SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
 def png(*data, header=(2, 2, 8, 6, 0, 0, 0)):
     """A 2x2 RGBA image whose chunks and CRCs are valid, with `data` as its IDAT chunks."""
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", *header))
+    return (SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", *header))
             + b"".join(chunk(b"IDAT", d) for d in data) + chunk(b"IEND"))
 
 
 ROWS = (b"\0" + b"\x10\x20\x30\xff" * 2) * 2
 IDAT = zlib.compress(ROWS)
 PNG = png(IDAT)
+HEADER = PNG[8:33]
 UNDECODABLE = {
     "no_image_data": png(),
     "not_zlib": png(b"not zlib data"),
@@ -48,9 +52,16 @@ UNDECODABLE = {
     "huge_size": png(IDAT, header=(2**32 - 1, 2**32 - 1, 16, 6, 0, 0, 0)),
     "bad_color_type": png(IDAT, header=(2, 2, 8, 5, 0, 0, 0)),
     "interlaced": png(IDAT, header=(2, 2, 8, 6, 0, 0, 1)),
-    "no_header": b"\x89PNG\r\n\x1a\n" + chunk(b"IDAT", IDAT) + chunk(b"IEND"),
-    "short_header": b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", b"\0" * 4) + chunk(b"IDAT", IDAT)
-    + chunk(b"IEND"),
+    "no_header": SIGNATURE + chunk(b"IDAT", IDAT) + chunk(b"IEND"),
+    "short_header": SIGNATURE + chunk(b"IHDR", b"\0" * 4) + chunk(b"IDAT", IDAT) + chunk(b"IEND"),
+    # Everything is there and has a correct CRC, but not in the order that a decoder needs.
+    "header_after_data": SIGNATURE + chunk(b"IDAT", IDAT) + HEADER + chunk(b"IEND"),
+    "header_not_first": SIGNATURE + chunk(b"tEXt", b"a\0b") + PNG[8:],
+    "two_headers": SIGNATURE + HEADER + PNG[8:],
+    "split_data": SIGNATURE + HEADER + chunk(b"IDAT", IDAT[:7]) + chunk(b"tEXt", b"a\0b")
+    + chunk(b"IDAT", IDAT[7:]) + chunk(b"IEND"),
+    "end_with_data": PNG[:-12] + chunk(b"IEND", b"x"),
+    "data_after_end": PNG + chunk(b"tEXt", b"a\0b"),
 }
 
 
@@ -123,8 +134,8 @@ class FakeRun(ra.Run):
             return {"success": False}
         if "capture_truncated" in self.faults:
             path.write_bytes(PNG[:-4])
-        elif "capture_undecodable" in self.faults:
-            path.write_bytes(UNDECODABLE["no_image_data"])
+        elif bad := next((f for f in self.faults if f in UNDECODABLE), None):
+            path.write_bytes(UNDECODABLE[bad])
         elif "capture_missing" not in self.faults:
             path.write_bytes(PNG)
         return {"success": True}
@@ -207,7 +218,8 @@ class Nat11(unittest.TestCase):
 
     def test_capture_must_exist_and_be_complete(self):
         for fault in ("capture_fails", "capture_missing", "capture_truncated",
-                      "capture_undecodable"):
+                      "no_image_data",
+                      "header_after_data", "split_data"):
             with self.subTest(fault):
                 self.assert_result("BLOCKED", "no usable capture", fault)
 

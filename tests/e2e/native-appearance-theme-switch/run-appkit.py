@@ -18,6 +18,7 @@ cleanup or restore, or an unusable host). Tests of the judgements: test_run_appk
 import argparse
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -84,18 +85,46 @@ def nodes(tree):
 
 
 def is_png(path):
-    """Whether `path` is a complete PNG: every chunk is present with a correct CRC."""
+    """Whether `path` is a complete PNG: every chunk is present, in order and with a correct
+    CRC, and the image data decodes to the declared size."""
     data = path.read_bytes() if path.is_file() else b""
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return False
-    at, kind = 8, b""
+    at, kind, kinds, header, image = 8, b"", [], b"", b""
     while at + 12 <= len(data) and kind != b"IEND":
         size = struct.unpack(">I", data[at:at + 4])[0]
         kind, end = data[at + 4:at + 8], at + 8 + size
         if data[end:end + 4] != struct.pack(">I", zlib.crc32(data[at + 4:end])):
             return False
+        if kind == b"IHDR":
+            header = data[at + 8:end]
+        elif kind == b"IDAT":
+            image += data[at + 8:end]
+        kinds.append(kind)
         at = end + 4
-    return kind == b"IEND"
+    if kind != b"IEND" or size or at != len(data):  # an empty IEND ends the file
+        return False
+    data_runs = [k for k, _ in itertools.groupby(kinds)].count(b"IDAT")
+    return (kinds[0] == b"IHDR" and kinds.count(b"IHDR") == 1 and data_runs == 1
+            and decodes(header, image))
+
+
+def decodes(header, image):
+    """Whether the IDAT data `image` inflates to exactly the rows that the IHDR data `header`
+    declares. Only what the driver writes is supported: direct color, not interlaced."""
+    if len(header) != 13:
+        return False
+    width, height, depth, color, *methods = struct.unpack(">IIBBBBB", header)
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color)
+    if not width or not height or depth not in (8, 16) or not channels or any(methods):
+        return False
+    row = 1 + width * channels * depth // 8  # the filter type, then the pixels
+    stream = zlib.decompressobj()
+    try:
+        rows = stream.decompress(image, row * height + 1)
+    except (zlib.error, OverflowError):  # the latter: an absurd declared size
+        return False
+    return stream.eof and len(rows) == row * height and max(rows[::row]) <= 4
 
 
 def parse_samples(text):
@@ -175,7 +204,10 @@ class Run:
             return f"the fixture had already exited with {self.app.returncode}"
         # Reaps the child as soon as it exits: the driver still sees an unreaped one as running.
         threading.Thread(target=self.app.wait, daemon=True).start()
-        result = driver("terminate", "--pid", self.app.pid, "--timeout", 5)
+        try:
+            result = driver("terminate", "--pid", self.app.pid, "--timeout", 5)
+        except Exception as error:  # noqa: BLE001 -- the fixture must end even without the driver
+            result = {"success": False, "error": repr(error)}
         try:
             self.app.wait(5)
         except subprocess.TimeoutExpired:

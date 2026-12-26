@@ -29,7 +29,7 @@ pub use command::{Clip, RenderCommand, TextAlignment};
 pub use command_fingerprint::{CommandFingerprint, CommandKind};
 pub use context::{Fill, RenderContext, SaveGuard, Stroke};
 pub(crate) use icon::system_icon_vector;
-pub use icon::{IconSource, SystemIcon};
+pub use icon::{__system_icon_vector, IconSource, SystemIcon};
 pub use image::{
     AlphaMode, BackendImageHandle, BitmapImage, ImageData, ImageDrawOptions, ImageError, ImageFit,
     ImageFormat, ImageId, ImageSampling, fitted_image_rect,

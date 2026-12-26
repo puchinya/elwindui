@@ -5,6 +5,7 @@
 //! menus (works with zero visible XAML windows), and [`WinUI3TrayPopupHost`] for arbitrary
 //! declarative `popup: view! { .. }` and custom-rendered menus.
 
+use crate::bindings::Microsoft::Graphics::Canvas::{CanvasDevice, ICanvasResourceCreator};
 use crate::bindings::Microsoft::UI::Windowing::{DisplayArea, DisplayAreaFallback};
 use crate::inner::menu::InnerMenu;
 use crate::inner::tray_popup::{TrayToggleSuppressor, WinUI3TrayPopupHost};
@@ -37,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RETURNCMD, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU,
     WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{Interface, PCWSTR, w};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 0x201;
 const NIN_SELECT: u32 = 0x0400;
@@ -298,7 +299,7 @@ fn icon_source_to_hicon(icon: &IconSource, width: u32, height: u32) -> Option<HI
     let bgra = match icon {
         IconSource::System(system_icon) => {
             let fg = Color::rgb(240, 240, 240);
-            let vec_source = elwindui_core::graphics::system_icon_vector(*system_icon, fg.into());
+            let vec_source = elwindui_core::graphics::__system_icon_vector(*system_icon, fg.into());
             let ImageSource::Vector(vector) = vec_source else {
                 return None;
             };
@@ -319,11 +320,15 @@ fn rasterize_vector_to_bgra(
     width: u32,
     height: u32,
 ) -> Option<Vec<u8>> {
+    let device = CanvasDevice::GetSharedDevice().ok()?;
+    let creator: ICanvasResourceCreator = device.cast().ok()?;
     let target = crate::render::rasterize_vector_image_to_canvas_bitmap(
+        &creator,
         vector,
         width as f32,
         height as f32,
-    )?;
+    )
+    .ok()?;
     let bytes = target.GetPixelBytes().ok()?;
     // Win2D `CanvasRenderTarget` uses B8G8R8A8_UNORM (BGRA8) directly.
     if bytes.len() == (width * height * 4) as usize {
@@ -367,8 +372,10 @@ fn raster_bitmap_to_bgra(
             }
             Some(out)
         }
-        ImageData::Encoded(_) | ImageData::Backend(_) => {
-            let canvas_bitmap = crate::render::win2d_bitmap(bitmap)?;
+        ImageData::Encoded { .. } | ImageData::Backend(..) => {
+            let device = CanvasDevice::GetSharedDevice().ok()?;
+            let creator: ICanvasResourceCreator = device.cast().ok()?;
+            let canvas_bitmap = crate::render::win2d_bitmap(&creator, bitmap).ok()?;
             let bytes = canvas_bitmap.GetPixelBytes().ok()?;
             let size = canvas_bitmap.SizeInPixels().ok()?;
             if size.Width == 0 || size.Height == 0 {

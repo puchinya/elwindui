@@ -23,7 +23,7 @@ const TRAY_ICON_POINT_SIZE: f64 = 18.0;
 const TRAY_ICON_PIXEL_SIZE: usize = 36;
 
 struct TrayButtonTargetIvars {
-    click_cb: Rc<RefCell<Option<Box<dyn Fn(TrayClickEvent)>>>>,
+    click_cb: Rc<RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>>,
 }
 
 define_class!(
@@ -67,20 +67,9 @@ define_class!(
                 anchor,
                 work_area,
             };
-            // Clone/borrow safely: never hold the `RefCell` borrow across the user callback.
-            let has_cb = self.ivars().click_cb.borrow().is_some();
-            if !has_cb {
-                return;
-            }
-            let cb_slot = Rc::clone(&self.ivars().click_cb);
-            let taken = cb_slot.borrow_mut().take();
-            if let Some(cb) = taken {
+            let cb = self.ivars().click_cb.borrow().clone();
+            if let Some(cb) = cb {
                 cb(event);
-                // Restore only if the callback did not replace or clear it (e.g. via `close()`).
-                let mut slot = cb_slot.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(cb);
-                }
             }
         }
     }
@@ -155,7 +144,7 @@ pub(crate) struct InnerTrayIcon {
     target: RefCell<Option<Retained<TrayButtonTarget>>>,
     icon: RefCell<Option<IconSource>>,
     tooltip: RefCell<Option<String>>,
-    click_cb: Rc<RefCell<Option<Box<dyn Fn(TrayClickEvent)>>>>,
+    click_cb: Rc<RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>>,
     closed: Cell<bool>,
 }
 
@@ -251,7 +240,7 @@ impl InnerTrayIcon {
     }
 
     pub(crate) fn set_on_click_event(&self, callback: Option<Box<dyn Fn(TrayClickEvent)>>) {
-        *self.click_cb.borrow_mut() = callback;
+        *self.click_cb.borrow_mut() = callback.map(Rc::from);
     }
 
     pub(crate) fn show_native_menu(&self, menu: &NSMenu) {

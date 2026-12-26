@@ -1,13 +1,14 @@
-//! Interactive system tray demo showcasing `#[elwindui::component(inherits TrayIcon)]`.
+//! Pure tray-only system tray demo showcasing `#[elwindui::component(inherits TrayIcon)]`.
 //!
 //! Demonstrates:
+//! - Tray-only application with zero `Window`s and `ActivationPolicy::Accessory` (hidden from
+//!   the macOS Dock / app switcher and Windows taskbar).
 //! - Existing `IconSource` (`SystemIcon` and custom `VectorImage`) as the tray icon, dynamically
 //!   switched via reactive binding.
 //! - Both declarative `menu: Menu { MenuItem { .. } }` (`Native` and `Custom` presentation) and
 //!   declarative arbitrary `popup: view! { .. }` on the same `TrayIcon` (left click toggles popup,
 //!   right click opens menu).
-//! - Resident lifecycle: closing the main window keeps the application running in the tray;
-//!   selecting Quit calls `elwindui::application::exit()`.
+//! - Explicit clean exit via `elwindui::application::exit()`.
 
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
@@ -18,9 +19,9 @@ use elwindui::core::graphics::{
     VectorGroup, VectorImageBuilder, VectorNode, VectorPaint, VectorPaintOrder, VectorPathNode,
     VectorShapeRendering,
 };
+use elwindui::core::ui::TrayIconExt;
 use elwindui::core::ui::popup::{ContextMenuPresentation, PopupDismissAction};
-use elwindui::core::ui::{TrayIconExt, WindowExt};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::Arc;
 
 fn make_custom_vector_icon() -> IconSource {
@@ -102,7 +103,7 @@ mod tray_demo_view_model {
         #[observable(default = ContextMenuPresentation::Native)]
         menu_presentation: ContextMenuPresentation,
 
-        #[observable(default = ActivationPolicy::Regular)]
+        #[observable(default = ActivationPolicy::Accessory)]
         dock_policy: ActivationPolicy,
 
         #[computed(expr = format_tooltip(&icon_label, counter))]
@@ -115,8 +116,8 @@ mod tray_demo_view_model {
         presentation_label: String,
 
         #[computed(expr = match dock_policy {
-            ActivationPolicy::Regular => String::from("Dock/Taskbar: Regular (click -> Hide from Dock)"),
-            ActivationPolicy::Accessory => String::from("Dock/Taskbar: Accessory (click -> Show in Dock)"),
+            ActivationPolicy::Regular => String::from("Dock: Regular (click -> Hide from Dock)"),
+            ActivationPolicy::Accessory => String::from("Dock: Accessory / Hidden (click -> Show)"),
         })]
         dock_policy_label: String,
     }
@@ -176,99 +177,10 @@ struct TrayPopupDismissButton {
 #[elwindui::component]
 impl TrayPopupDismissButton {}
 
-#[elwindui::component(inherits Window)]
-struct TrayDemoWindow {
-    #[bindable]
-    vm: Rc<TrayDemoViewModel>,
-
-    #[state(default = Weak::new())]
-    window_ref: Weak<TrayDemoWindow>,
-
-    body: view! {
-        title: "ElwindUI Tray Demo"
-        width: 460.0
-        height: 280.0
-
-        content: VerticalLayout {
-            margin: 16.0
-            spacing: 10.0
-            TextBlock {
-                text: "System Tray Demo — Left click tray icon for DSL popup, right click for menu."
-            }
-            TextBlock {
-                text: vm.tooltip_text
-            }
-            HorizontalLayout {
-                spacing: 8.0
-                Button {
-                    text: "+1 Counter"
-                    on_click: vm.increment
-                }
-                Button {
-                    text: "Switch Tray Icon"
-                    on_click: vm.cycle_icon
-                }
-            }
-            Button {
-                text: vm.presentation_label
-                on_click: vm.toggle_menu_presentation
-            }
-            Button {
-                text: vm.dock_policy_label
-                on_click: vm.toggle_dock_policy
-            }
-            HorizontalLayout {
-                spacing: 8.0
-                Button {
-                    text: "Hide Window"
-                    on_click: || {
-                        if let Some(w) = window_ref.upgrade() {
-                            w.hide();
-                        }
-                    }
-                }
-                Button {
-                    text: "Close Window (Keep Tray)"
-                    on_click: || {
-                        if let Some(w) = window_ref.upgrade() {
-                            w.close();
-                        }
-                    }
-                }
-                Button {
-                    text: "Quit App"
-                    on_click: vm.quit
-                }
-            }
-        }
-    },
-}
-
-#[elwindui::component]
-impl TrayDemoWindow {}
-
-fn open_or_show_window(
-    vm: Rc<TrayDemoViewModel>,
-    slot: &Weak<TrayDemoWindow>,
-) -> Weak<TrayDemoWindow> {
-    if let Some(existing) = slot.upgrade() {
-        existing.show();
-        return slot.clone();
-    }
-    let window = elwindui::new!(TrayDemoWindow(vm: vm));
-    let weak = Rc::downgrade(&window);
-    window.set_window_ref(weak.clone());
-    window.show();
-    weak
-}
-
 #[elwindui::component(inherits TrayIcon)]
 struct DemoTray {
     #[bindable]
     vm: Rc<TrayDemoViewModel>,
-
-    #[state(default = Weak::new())]
-    main_window: Weak<TrayDemoWindow>,
 
     body: view! {
         icon: vm.tray_icon
@@ -276,13 +188,6 @@ struct DemoTray {
         menu_presentation: vm.menu_presentation
 
         menu: Menu {
-            MenuItem {
-                text: "Show Main Window"
-                icon: Some(IconSource::System(SystemIcon::Refresh))
-                on_select: || {
-                    main_window = open_or_show_window(vm.clone(), &main_window);
-                }
-            }
             MenuItem {
                 text: "Increment Counter (+1)"
                 icon: Some(IconSource::System(SystemIcon::Add))
@@ -292,6 +197,16 @@ struct DemoTray {
                 text: "Switch Tray Icon"
                 icon: Some(IconSource::System(SystemIcon::Settings))
                 on_select: vm.cycle_icon
+            }
+            MenuItem {
+                text: "Toggle Menu Presentation"
+                icon: Some(IconSource::System(SystemIcon::Refresh))
+                on_select: vm.toggle_menu_presentation
+            }
+            MenuItem {
+                text: "Toggle Dock Visibility"
+                icon: Some(IconSource::System(SystemIcon::Edit))
+                on_select: vm.toggle_dock_policy
             }
             MenuItem {
                 text: "Quit"
@@ -305,7 +220,7 @@ struct DemoTray {
                 margin: 12.0
                 spacing: 8.0
                 TextBlock {
-                    text: "ElwindUI Tray Popup (DSL)"
+                    text: "ElwindUI Tray-Only Popup (DSL)"
                 }
                 TextBlock {
                     text: vm.tooltip_text
@@ -331,17 +246,11 @@ struct DemoTray {
                 }
                 HorizontalLayout {
                     spacing: 8.0
-                    Button {
-                        text: "Show Window"
-                        on_click: || {
-                            main_window = open_or_show_window(vm.clone(), &main_window);
-                        }
-                    }
                     TrayPopupDismissButton {}
-                }
-                Button {
-                    text: "Quit App"
-                    on_click: vm.quit
+                    Button {
+                        text: "Quit App"
+                        on_click: vm.quit
+                    }
                 }
             }
         }
@@ -353,9 +262,8 @@ impl DemoTray {}
 
 #[elwindui::main]
 fn main() {
+    elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
     let vm = TrayDemoViewModel::new();
-    let tray = elwindui::new!(DemoTray(vm: Rc::clone(&vm)));
+    let tray = elwindui::new!(DemoTray(vm: vm));
     tray.show();
-    let weak = open_or_show_window(vm, &Weak::new());
-    tray.set_main_window(weak);
 }

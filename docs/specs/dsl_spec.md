@@ -292,7 +292,7 @@ impl Dashboard {}
 `#[elwindui::component(inherits Base)] struct Name { ... }` は `Base` を4通りに解決する(単なる構造的契約ではなく、WinUI3/C#の`Control → ContentControl → Button`と同じ実継承):
 
 1. **`Base`が`NativeControl`マーカー** — 純粋なカテゴリタグ(フィールド継承なし)。ネイティブ実装を持つ末端要素(`Button`等)であることを示すのみ。
-2. **`Base`が`view`を持たないプリミティブ形状ファミリー**(例:`Control`/`Rectangle`)、または**`Base`自身が既にシェイプ合成されているDSLコンポーネント**、または**`Base`が`view`を持たないネイティブ実装のホスト**(例:`Window`) — `Base`の`#[param]`/propフィールドを**再宣言なしに自動継承**し、さらに`Name`自身の`view`の中身は**常に暗黙に`Base`自身の属性・子要素**になる(ラッパー要素は書かない——`Base { ... }`という入れ子は書かず、`Base`の属性・子要素を`view`の`{}`直下にそのまま書く)。シェイプ合成/ホスト合成(`docs/specs/ui_spec.md`参照)。
+2. **`Base`が`view`を持たないプリミティブ形状ファミリー**(例:`Control`/`Rectangle`)、または**`Base`自身が既にシェイプ合成されているDSLコンポーネント**、または**`Base`が`view`を持たないネイティブ実装のホスト**(例:`Window`/`TrayIcon`) — `Base`の`#[param]`/propフィールドを**再宣言なしに自動継承**し、さらに`Name`自身の`view`の中身は**常に暗黙に`Base`自身の属性・子要素**になる(ラッパー要素は書かない——`Base { ... }`という入れ子は書かず、`Base`の属性・子要素を`view`の`{}`直下にそのまま書く)。シェイプ合成/ホスト合成(`docs/specs/ui_spec.md`参照)。
 3. **`Base`が自前の通常`body`を持つ論理コンポーネント**(builtinでもユーザー定義でも) — フィールドと通常のcomponent compositionを既存の継承規則に従って扱う。Control-derived componentの既定の視覚ツリーはこの暗黙継承では作らず、`template: template_view!(|alias: Self| { ... })`で型付き`ControlTemplate<Self>`を明示する。基底型のControlTemplateを派生型へ共変変換したり、基底型Environment slotを派生型へ自動適用したりしない。
 4. **`Base`がネイティブ実装のみの末端要素**(例:`Button`) — 継承不可。生成されるRustコードを持たないため、委譲先が存在しない。
 
@@ -845,7 +845,7 @@ VisualStateManagerは対象外である。
 
 ### `view! { .. }`を属性値とする糖衣構文(deferred view、Issue #162)
 
-`ViewFactory`または`Option<ViewFactory>`型のフィールド(現時点では`context_popup`のみ、`docs/specs/ui_spec.md`参照——実際にどちらの型で受けるかは宣言側が決め、代入側は宣言された型を`elwindui::core::ui::DeferredViewAssignmentTarget::from_view_factory`経由で型主導に変換する)には、通常の式の代わりに裸の`view! { .. }`ブロックを直接書ける。これは新しい構築時ではなく**評価が遅延される**View — 実際に構築されるのは、そのフィールドの用途が定める「開かれた」時点(`context_popup`ならpopupが開かれた瞬間)である。
+`ViewFactory`または`Option<ViewFactory>`型のフィールド(`UIElement.context_popup`や`TrayIcon.popup`等、`docs/specs/ui_spec.md`参照——実際にどちらの型で受けるかは宣言側が決め、代入側は宣言された型を`elwindui::core::ui::DeferredViewAssignmentTarget::from_view_factory`経由で型主導に変換する)には、通常の式の代わりに裸の`view! { .. }`ブロックを直接書ける。これは新しい構築時ではなく**評価が遅延される**View — 実際に構築されるのは、そのフィールドの用途が定める「開かれた」時点(`context_popup`や`TrayIcon.popup`ならpopupが開かれた瞬間)である。
 
 ```rust
 #[elwindui::component]
@@ -1541,7 +1541,7 @@ codegen はこの metadata を保持し、fake ordinary property に変換しな
 35. `EnvironmentScope { key: value .. }` の `key` が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、および`appearance`、同spec§6a——ルール34の読み取り専用集合とは別で、`popup_dismiss`を含まない。4章「`#[environment(name)]`」の書き込み側解決規則を参照)を持たない、または `value` の型がそのKeyの `Value` 型と一致しない → エラー(5章「`EnvironmentScope`」参照)。名前解決エラーの検出方式(コード生成時`compile_error!` vs 実コンパイル時`rustc`エラー)はルール34と同じ、bare/完全修飾の別で決まる。`value`の型不一致はどちらの形式でも常に通常の`rustc`型エラー。`popup_dismiss`を`EnvironmentScope`で上書きしようとした場合は、書き込み可能な集合に含まれないため、bare識別子の「未解決」と同じコード生成時`compile_error!`となる。
 36. `#[elwindui::theme] struct Name { #[theme(value = ..)] field: Type, .. }` の `field` の識別子が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みsemantic Key名を持たない → コード生成時エラー(`docs/specs/theme_environment_spec.md`§2/§3/§4/§7参照。ルール35の`EnvironmentScope`と同じ書き込み側解決規則——`#[environment(name)]`の読み取り側解決規則とは異なり、`popup_dismiss`は含まない)
  37. `view! { .. }`(deferred view、本章「`view! { .. }`を属性値とする糖衣構文」参照)が代入されるフィールドが`ViewFactory`/`Option<ViewFactory>`型でない、または`TwoWay`/`once!(..)`で代入されている → エラー(deferred viewはOneWayの一方向構築のみ許可する。書き戻し先が存在せず、`once!`のような構築時一回評価とも意味的に異なる——実際の評価は宣言時ではなく用途が定める時点まで遅延される)
-38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(`docs/design/runtime/component_lifecycle_design.md`§4i参照。この2つはWindowのバックエンド実装がフレームワーク内部のライフサイクルフックへ接続するために予約された名前であり、DSL作者向けのライフサイクルフックではない——同じ目的には`on_mount`/`on_unmount`を使う)
+38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(`docs/design/runtime/component_lifecycle_design.md`§4i参照。この2つは`Window`/`TrayIcon`等のホスト合成コンポーネントがフレームワーク内部のライフサイクルフックへ接続するために予約された名前であり、DSL作者向けのライフサイクルフックではない——同じ目的には`on_mount`/`on_unmount`を使う)
 39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱うが、診断対象のfield shapeを先に検証するため、重複fieldの検出はその式を評価する前に行う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
 40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよいので、生成コードの型境界でrustcが検出する。エラーは該当するフィールド名(`set_field`ならその`field`)または`#[id("…")]`の文字列を指す
 

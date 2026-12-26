@@ -6,6 +6,7 @@
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 pub mod accessibility;
+pub mod application;
 pub mod base;
 pub mod environment;
 pub mod focus;

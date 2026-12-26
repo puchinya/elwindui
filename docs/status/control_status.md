@@ -7,6 +7,7 @@ Snapshot: 2026-09-06. Public behavior is defined by [`../specs/ui_spec.md`](../s
 | Control | AppKit | WinUI 3 | GTK4 | Current state |
 |---|---|---|---|---|
 | Window | ✅ | ✅ | ⬜ | Lifecycle, transparent client surface, and normal/topmost ordering are implemented. |
+| TrayIcon | ✅ | 🚧 | ⬜ | Core-owned top-level host component (`inherits TrayIcon`) with `IconSource` icons, declarative `menu` (`Native`/`Custom`) and `popup: view! { .. }` (solo or combined), and tray-aware termination / `application::exit()` ([#401](https://github.com/puchinya/elwindui/issues/401)). AppKit implemented and verified on macOS; WinUI 3 implemented pending Windows host verification; GTK4 unimplemented. |
 | TextBlock / TextArea / TextBox / PasswordBox | ✅ | ✅ | ⬜ | Native text and secure-entry paths are implemented; PasswordBox preserves the AppKit system font cascade. |
 | ScrollView | ✅ | ✅ | ⬜ | Native viewport with ElwindUI content host. |
 | Button / CheckBox / RadioButton / ToggleSwitch | ✅ | ✅ | ⬜ | Roles, tri-state/group behavior, TwoWay state, and focus/default paths are implemented. |

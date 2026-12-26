@@ -32,6 +32,7 @@ impl elwindui_core::task::Dispatcher for WinUI3Dispatcher {
 /// that module's doc comment): it's the one well-defined place to install the task executor before
 /// any generated code runs.
 use crate::bindings;
+use elwindui_core::application::ActivationPolicy;
 use elwindui_core::task::LocalExecutor;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -43,8 +44,15 @@ thread_local! {
     static STARTUP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static WINDOWS: RefCell<Vec<RetainedWindow>> = const { RefCell::new(Vec::new()) };
     static NEXT_WINDOW_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TRAYS: RefCell<Vec<RetainedTrayIcon>> = const { RefCell::new(Vec::new()) };
+    static NEXT_TRAY_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ACTIVATION_POLICY: std::cell::Cell<ActivationPolicy> =
+        const { std::cell::Cell::new(ActivationPolicy::Regular) };
+    static EXITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     static RELEASE_WINDOW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static RELEASE_TRAY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) struct RetainedWindow {
@@ -55,7 +63,12 @@ pub(crate) struct RetainedWindow {
     /// matching `Weak`. Retaining this (rather than only the native XAML `Window`, as before)
     /// keeps the whole Rust-side component tree — including `TreeHost`'s callback registry —
     /// alive for as long as the native window is shown.
-    _owner: Rc<dyn elwindui_core::ui::WindowExt>,
+    owner: Rc<dyn elwindui_core::ui::WindowExt>,
+}
+
+pub(crate) struct RetainedTrayIcon {
+    id: u64,
+    owner: Rc<dyn elwindui_core::ui::TrayIconExt>,
 }
 
 // Hosting `Application` itself (composing it, registering `XamlControlsResources` into
@@ -135,11 +148,35 @@ pub(crate) fn retain_window(
     xaml.Closed(&closed)
         .expect("Window::Closed event registration");
     WINDOWS.with(|windows| {
-        windows
-            .borrow_mut()
-            .push(RetainedWindow { id, _owner: owner });
+        windows.borrow_mut().push(RetainedWindow { id, owner });
     });
     id
+}
+
+pub(crate) fn retain_tray_icon(owner: Rc<dyn elwindui_core::ui::TrayIconExt>) -> u64 {
+    let id = NEXT_TRAY_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    });
+    TRAYS.with(|trays| {
+        trays.borrow_mut().push(RetainedTrayIcon { id, owner });
+    });
+    id
+}
+
+fn exit_if_idle() {
+    if EXITING.with(std::cell::Cell::get) {
+        return;
+    }
+    let is_empty = WINDOWS.with(|windows| windows.borrow().is_empty())
+        && TRAYS.with(|trays| trays.borrow().is_empty());
+    if is_empty {
+        crate::appearance::uninstall();
+        if let Ok(app) = bindings::Microsoft::UI::Xaml::Application::Current() {
+            let _ = app.Exit();
+        }
+    }
 }
 
 /// Issue #254 §2.4/§2.7: the removed `RetainedWindow` (and the `Rc<dyn WindowExt>` owner it
@@ -157,14 +194,94 @@ pub(crate) fn release_window(id: u64) {
     });
     drop(removed);
 
-    let is_empty = WINDOWS.with(|windows| windows.borrow().is_empty());
-    if is_empty {
-        crate::appearance::uninstall();
-        bindings::Microsoft::UI::Xaml::Application::Current()
-            .expect("Microsoft.UI.Xaml.Application::Current")
-            .Exit()
-            .expect("Microsoft.UI.Xaml.Application::Exit");
+    exit_if_idle();
+}
+
+pub(crate) fn release_tray_icon(id: u64) {
+    #[cfg(test)]
+    RELEASE_TRAY_CALLS.with(|calls| calls.set(calls.get() + 1));
+
+    let removed = TRAYS.with(|trays| {
+        let mut trays = trays.borrow_mut();
+        let index = trays.iter().position(|entry| entry.id == id);
+        index.map(|index| trays.remove(index))
+    });
+    drop(removed);
+
+    exit_if_idle();
+}
+
+/// Cleanly closes every retained `TrayIcon` and `Window` (removing all `Shell_NotifyIconW`
+/// entries so no ghost icons remain) and exits the WinUI 3 application loop.
+pub fn exit() {
+    if EXITING.with(|flag| flag.replace(true)) {
+        return;
     }
+
+    loop {
+        let tray = TRAYS.with(|trays| trays.borrow().first().map(|entry| Rc::clone(&entry.owner)));
+        let Some(tray) = tray else {
+            break;
+        };
+        let before = TRAYS.with(|trays| trays.borrow().len());
+        tray.close();
+        let after = TRAYS.with(|trays| trays.borrow().len());
+        if after >= before {
+            let removed = TRAYS.with(|trays| {
+                let mut trays = trays.borrow_mut();
+                if trays.is_empty() {
+                    None
+                } else {
+                    Some(trays.remove(0))
+                }
+            });
+            drop(removed);
+        }
+    }
+
+    loop {
+        let window = WINDOWS.with(|windows| {
+            windows
+                .borrow()
+                .first()
+                .map(|entry| Rc::clone(&entry.owner))
+        });
+        let Some(window) = window else {
+            break;
+        };
+        let before = WINDOWS.with(|windows| windows.borrow().len());
+        window.close();
+        let after = WINDOWS.with(|windows| windows.borrow().len());
+        if after >= before {
+            let removed = WINDOWS.with(|windows| {
+                let mut windows = windows.borrow_mut();
+                if windows.is_empty() {
+                    None
+                } else {
+                    Some(windows.remove(0))
+                }
+            });
+            drop(removed);
+        }
+    }
+
+    crate::appearance::uninstall();
+    if let Ok(app) = bindings::Microsoft::UI::Xaml::Application::Current() {
+        let _ = app.Exit();
+    }
+    EXITING.with(|flag| flag.set(false));
+}
+
+/// Records the process-wide [`ActivationPolicy`]. On Windows, taskbar presence is per-window (zero
+/// open windows and `IsShownInSwitchers = false` tray popups already omit taskbar entries), so no
+/// OS call is required.
+pub fn set_activation_policy(policy: ActivationPolicy) {
+    ACTIVATION_POLICY.with(|slot| slot.set(policy));
+}
+
+/// Returns the last [`ActivationPolicy`] configured on this UI thread.
+pub fn activation_policy() -> ActivationPolicy {
+    ACTIVATION_POLICY.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

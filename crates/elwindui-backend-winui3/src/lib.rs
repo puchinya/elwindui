@@ -141,8 +141,9 @@ mod init_tests {
     }
 }
 
-/// Re-exported so `elwindui`'s own facade can expose `application::run` uniformly across
-/// backends. See `app`'s module doc.
+/// Re-exported so `elwindui`'s own facade can expose `application::{run, exit, ActivationPolicy,
+/// set_activation_policy, activation_policy}` uniformly across backends. See `app`'s module doc.
 pub mod application {
-    pub use crate::app::run;
+    pub use crate::app::{activation_policy, exit, run, set_activation_policy};
+    pub use elwindui_core::application::ActivationPolicy;
 }

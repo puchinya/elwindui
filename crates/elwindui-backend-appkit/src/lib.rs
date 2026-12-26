@@ -103,10 +103,11 @@ pub use native_ui::*;
 // though the rest of `inner` is private.
 pub use ffi::AnyView;
 
-/// Re-exported so `elwindui`'s own facade can expose `application::run` uniformly across
-/// backends. See `app`'s module doc.
+/// Re-exported so `elwindui`'s own facade can expose `application::{run, exit, ActivationPolicy,
+/// set_activation_policy, activation_policy}` uniformly across backends. See `app`'s module doc.
 pub mod application {
-    pub use crate::app::run;
+    pub use crate::app::{activation_policy, exit, run, set_activation_policy};
+    pub use elwindui_core::application::ActivationPolicy;
 }
 
 /// Runs the executable AppKit main-thread regression for the native menu-item ownership boundary.

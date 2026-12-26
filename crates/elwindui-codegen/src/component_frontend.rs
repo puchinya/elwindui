@@ -1868,6 +1868,83 @@ mod tests {
     }
 
     #[test]
+    fn tray_icon_host_composition_supports_menu_and_deferred_popup() {
+        let src = r#"
+            struct AppTray {
+                #[prop(default = String::from("Ready"))]
+                status: String,
+
+                body: view! {
+                    tooltip: status
+                    menu: Menu {
+                        MenuItem { text: "Quit" }
+                    }
+                    popup: view! {
+                        VerticalLayout {
+                            TextBlock { text: status }
+                        }
+                    }
+                }
+            }
+        "#;
+        let item_struct: syn::ItemStruct =
+            syn::parse_str(src).expect("struct should parse as valid Rust");
+        let (component_def, view_def) =
+            component_and_view_from_item_struct(Some("TrayIcon".to_string()), &item_struct)
+                .expect("should build a ComponentDef/ViewDef");
+        let mut module = crate::ast::Module {
+            path: Vec::new(),
+            uses: Vec::new(),
+            items: component_module_items(component_def, view_def),
+            allows_external_builtins: true,
+            ..Default::default()
+        };
+        let unlowered_modules = vec![module.clone()];
+        crate::validate::validate(&unlowered_modules).expect("should validate");
+        let unlowered_table = build_symbol_table(&unlowered_modules);
+        let schema = crate::codegen::implicit_owner_schema(&unlowered_table, &module, "AppTray");
+        crate::lower_deferred_views_in_module(&mut module, "AppTray", &schema);
+        let all_modules = vec![module.clone()];
+        let table = build_symbol_table(&all_modules);
+        let generated = generate_module(&module, &table);
+        syn::parse2::<syn::File>(generated.clone())
+            .unwrap_or_else(|e| panic!("generated code is not valid Rust: {e}\n---\n{generated}"));
+        let s = generated.to_string();
+        assert!(s.contains("# [overrides] fn show"), "{s}");
+        assert!(s.contains("# [overrides] fn hide"), "{s}");
+        assert!(s.contains("# [overrides] fn close"), "{s}");
+        assert!(
+            s.contains("TrayIconExt > :: mount_override"),
+            "TrayIcon host mount must invoke TrayIconExt::mount_override: {s}"
+        );
+        assert!(
+            s.contains("TrayIconExt > :: unmount_override"),
+            "TrayIcon host unmount must invoke TrayIconExt::unmount_override: {s}"
+        );
+        assert!(
+            !s.contains("WindowLifecycleHost"),
+            "TrayIcon must not emit WindowLifecycleHost close-request wiring: {s}"
+        );
+        assert!(
+            !s.contains("WindowExt"),
+            "TrayIcon must not reference WindowExt: {s}"
+        );
+        assert!(
+            s.contains("ViewFactory :: new"),
+            "popup: view! {{ .. }} must lower to ViewFactory::new: {s}"
+        );
+        assert!(
+            s.contains("__ElwinduiViewFactoryInstanceForAppTray_1"),
+            "popup: view! {{ .. }} must synthesize hidden view factory component: {s}"
+        );
+        assert_eq!(
+            s.matches("self . mount (").count(),
+            1,
+            "TrayIcon host must only mount from show(): {s}"
+        );
+    }
+
+    #[test]
     fn composed_component_generates_unmount_and_registers_hook() {
         let src = r#"
             struct CustomCard {

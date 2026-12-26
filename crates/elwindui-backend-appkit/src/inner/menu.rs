@@ -101,9 +101,30 @@ const MENU_ICON_POINT_SIZE: f64 = 16.0;
 const MENU_ICON_PIXEL_SIZE: usize = 32;
 
 fn icon_source_to_nsimage(icon: &IconSource) -> Option<Retained<NSImage>> {
+    icon_source_to_nsimage_sized(icon, MENU_ICON_POINT_SIZE, MENU_ICON_PIXEL_SIZE, false)
+}
+
+/// Converts an [`IconSource`] to an `NSImage` at the requested logical point / backing pixel size.
+///
+/// Reuses the crate's existing SF Symbol and raster/vector decode paths so menu items and
+/// `TrayIcon` share one icon conversion pipeline (`docs/design/runtime/tray_icon_design.md` §5).
+/// When `template_system_icon` is `true`, `IconSource::System` images are marked as AppKit template
+/// images so they automatically adapt to light/dark menu bars.
+pub(crate) fn icon_source_to_nsimage_sized(
+    icon: &IconSource,
+    point_size: f64,
+    pixel_size: usize,
+    template_system_icon: bool,
+) -> Option<Retained<NSImage>> {
     match icon {
-        IconSource::System(system_icon) => system_icon_nsimage(*system_icon),
-        IconSource::Image(source) => user_image_nsimage(source),
+        IconSource::System(system_icon) => {
+            let image = system_icon_nsimage(*system_icon)?;
+            if template_system_icon {
+                image.setTemplate(true);
+            }
+            Some(image)
+        }
+        IconSource::Image(source) => user_image_nsimage_sized(source, point_size, pixel_size),
     }
 }
 
@@ -188,7 +209,11 @@ fn system_icon_nsimage(icon: SystemIcon) -> Option<Retained<NSImage>> {
 /// otherwise unaffected" per §2.11. The cache each call builds is intentionally scoped to that one
 /// call: menu icons are set rarely (not once per frame), so there is nothing worth keeping an
 /// unbounded process-lifetime cache alive for (§6.11).
-fn user_image_nsimage(source: &ImageSource) -> Option<Retained<NSImage>> {
+fn user_image_nsimage_sized(
+    source: &ImageSource,
+    point_size: f64,
+    pixel_size: usize,
+) -> Option<Retained<NSImage>> {
     let cg_image = match source {
         ImageSource::Raster(bitmap) => {
             let mut cache = HashMap::new();
@@ -199,8 +224,8 @@ fn user_image_nsimage(source: &ImageSource) -> Option<Retained<NSImage>> {
             crate::render::rasterize_vector_image_to_cgimage(
                 vector,
                 vector.view_box(),
-                MENU_ICON_PIXEL_SIZE,
-                MENU_ICON_PIXEL_SIZE,
+                pixel_size,
+                pixel_size,
                 &mut cache,
             )?
         }
@@ -208,7 +233,7 @@ fn user_image_nsimage(source: &ImageSource) -> Option<Retained<NSImage>> {
     Some(NSImage::initWithCGImage_size(
         NSImage::alloc(),
         &cg_image,
-        NSSize::new(MENU_ICON_POINT_SIZE, MENU_ICON_POINT_SIZE),
+        NSSize::new(point_size, point_size),
     ))
 }
 

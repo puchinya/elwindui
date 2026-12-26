@@ -15,7 +15,10 @@
 use crate::base::{Rect, Size};
 use crate::graphics::IconSource;
 use crate::graphics::{Brush, CascadedTextStyle};
-use crate::ui::{ButtonRole, CheckState, TabViewItemExt, TextAlignment, UIElementExt, WindowExt};
+use crate::ui::popup::{PopupAnchor, PopupHost};
+use crate::ui::{
+    ButtonRole, CheckState, TabViewItemExt, TextAlignment, TrayIconExt, UIElementExt, WindowExt,
+};
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -383,6 +386,59 @@ pub trait WindowPeer {
     fn dispose(&self) {}
 }
 
+/// Platform-neutral mouse click kind reported by a [`TrayIconPeer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClickKind {
+    /// Primary (left) click on the tray icon.
+    Primary,
+    /// Secondary (right / context) click on the tray icon.
+    Secondary,
+}
+
+/// Platform-neutral click notification reported by a [`TrayIconPeer`] to Core.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayClickEvent {
+    /// Whether this was a primary or secondary click.
+    pub kind: TrayClickKind,
+    /// Screen-space anchor (tray icon rect or cursor point) in Core top-left logical coordinates.
+    pub anchor: PopupAnchor,
+    /// Work area of the monitor containing the anchor, in Core top-left logical coordinates.
+    pub work_area: Rect,
+}
+
+/// The native system-tray / menu-bar status item behind `elwindui::ui::TrayIcon`.
+///
+/// Not a [`NativePeer`]: a `TrayIcon` is a non-`UIElement` top-level host (like `Window`).
+/// Created lazily by Core `TrayIcon` on its first `show()` through
+/// [`NativePeerFactory::create_tray_icon`], pushed Core's stored logical state (`icon`, `tooltip`),
+/// then given its click handler last (`tray_icon_design.md` §1). Core never holds a `RefCell`
+/// borrow across a peer call.
+///
+/// The backend keeps its own retention registry (`TRAYS`): the `owner` given to `create_tray_icon`
+/// is upgraded on first `show()` and released on `close()` / `dispose()`.
+pub trait TrayIconPeer {
+    /// Displays the native tray icon. The first call retains the owner in the backend registry.
+    fn show(&self);
+    /// Hides the native tray icon without releasing retention.
+    fn hide(&self);
+    /// Permanently removes the native tray icon and releases the backend retention entry.
+    fn close(&self);
+    /// Updates or clears the displayed icon. Conversion failures must degrade gracefully without
+    /// panicking or removing the tray icon.
+    fn set_icon(&self, icon: Option<IconSource>);
+    /// Updates or clears (`None`) the hover tooltip.
+    fn set_tooltip(&self, tooltip: Option<&str>);
+    /// Installs or clears the platform-neutral click notification callback.
+    fn set_on_click_event(&self, callback: Option<Box<dyn Fn(TrayClickEvent)>>);
+    /// Displays `menu` natively anchored to the tray icon.
+    fn show_native_menu(&self, menu: Rc<dyn MenuPeer>, anchor: &PopupAnchor);
+    /// Returns a [`PopupHost`] suitable for hosting tray-anchored custom menus and arbitrary
+    /// popups even when no application `Window` is visible.
+    fn popup_host(&self) -> Rc<dyn PopupHost>;
+    /// Releases every native resource and callback registration this peer owns. Idempotent.
+    fn dispose(&self) {}
+}
+
 /// Creates the native peers for one backend.
 ///
 /// A backend registers exactly one factory per UI thread from its `init()` through
@@ -474,6 +530,14 @@ pub trait NativePeerFactory {
     fn create_window(&self, owner: Weak<dyn WindowExt>) -> Rc<dyn WindowPeer> {
         let _ = owner;
         unsupported_native_control(self.backend_name(), "Window")
+    }
+
+    /// Creates the peer for a `TrayIcon`. `owner` is the most-derived `TrayIcon` (a generated
+    /// host-composition component when there is one); the backend's retention registry upgrades
+    /// it on first show and never stores it strongly anywhere else.
+    fn create_tray_icon(&self, owner: Weak<dyn TrayIconExt>) -> Rc<dyn TrayIconPeer> {
+        let _ = owner;
+        unsupported_native_control(self.backend_name(), "TrayIcon")
     }
 }
 

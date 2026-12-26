@@ -333,6 +333,10 @@ impl PopupSurfaceHandle for WinUI3PopupHandle {
     fn close(&self) {
         self.surface.close();
     }
+
+    fn is_open(&self) -> bool {
+        *self.surface.is_open.borrow()
+    }
 }
 
 /// Default [`PopupHost`] implementation for WinUI 3.

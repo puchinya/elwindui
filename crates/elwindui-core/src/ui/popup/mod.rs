@@ -361,6 +361,48 @@ impl ContextMenuService {
         environment: EnvironmentContext,
         work_area: Rect,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        let owner_weak = Rc::downgrade(owner);
+        Self::open_custom_popup_with_builder(
+            host,
+            anchor,
+            environment,
+            work_area,
+            move |popup_environment| {
+                template.build(ViewBuildContext {
+                    owner: owner_weak.clone(),
+                    environment: popup_environment,
+                })
+            },
+        )
+    }
+
+    /// Opens a custom popup for a non-`UIElement` host owner (such as [`crate::ui::TrayIcon`]),
+    /// sharing the exact `PopupDismissAction`, placement, and failure-unmount semantics of
+    /// [`Self::open_custom_popup`].
+    pub fn open_custom_popup_for_host(
+        host: &dyn PopupHost,
+        owner: &Weak<dyn std::any::Any>,
+        template: &ViewFactory,
+        anchor: &PopupAnchor,
+        environment: EnvironmentContext,
+        work_area: Rect,
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        Self::open_custom_popup_with_builder(
+            host,
+            anchor,
+            environment,
+            work_area,
+            move |popup_environment| template.build_for_any_owner(owner, popup_environment),
+        )
+    }
+
+    fn open_custom_popup_with_builder(
+        host: &dyn PopupHost,
+        anchor: &PopupAnchor,
+        environment: EnvironmentContext,
+        work_area: Rect,
+        build: impl FnOnce(EnvironmentContext) -> Option<Rc<dyn UIElementExt>>,
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
         let popup_environment = environment.derive();
 
         // `PopupDismissState` distinguishes "not shown yet" from "shown" from "already dismissed",
@@ -385,10 +427,7 @@ impl ContextMenuService {
         });
         popup_environment.set::<PopupDismissActionKey>(Some(dismiss_action));
 
-        let content = template.build(ViewBuildContext {
-            owner: Rc::downgrade(owner),
-            environment: popup_environment.clone(),
-        })?;
+        let content = build(popup_environment.clone())?;
 
         if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
             // Dismissed synchronously during build/mount, before any native surface exists — the
@@ -535,6 +574,10 @@ impl PopupSurfaceHandle for CustomMenuPopupHandle {
             self.closed.set(true);
             self.inner.close();
         }
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed.get() && self.inner.is_open()
     }
 }
 
@@ -777,6 +820,15 @@ impl ContextMenuPresenter {
 pub trait PopupSurfaceHandle {
     /// Closes the popup surface and cleans up native resources.
     fn close(&self);
+
+    /// Whether the popup surface is still open (not yet dismissed or closed).
+    ///
+    /// Backends that support native light-dismiss should override this to report live state so
+    /// toggle-style hosts (such as [`crate::ui::TrayIcon`]) can distinguish an already-dismissed
+    /// handle from an open surface.
+    fn is_open(&self) -> bool {
+        true
+    }
 }
 
 /// Focus policy for newly opened popup surface.

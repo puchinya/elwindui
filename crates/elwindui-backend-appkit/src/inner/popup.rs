@@ -11,16 +11,32 @@ use elwindui_core::ui::popup::{
 };
 use elwindui_core::ui::{UIElementExt, unmount_subtree};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{MainThreadOnly, msg_send};
+use objc2::runtime::{AnyObject, Bool};
+use objc2::{MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSFloatingWindowLevel,
-    NSScreen, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSApplicationActivationOptions, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType,
+    NSFloatingWindowLevel, NSRunningApplication, NSScreen, NSWindow, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
+
+define_class!(
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    struct ElwinduiPopupWindow;
+
+    impl ElwinduiPopupWindow {
+        /// Borderless `NSWindow` returns `NO` by default; allow key focus so ownerless tray popups
+        /// can receive Escape dismissal and keyboard input in interactive controls.
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> Bool {
+            Bool::YES
+        }
+    }
+);
 
 /// Internal AppKit representation of a standalone popup surface.
 pub(crate) struct InnerPopupSurface {
@@ -39,8 +55,14 @@ pub(crate) struct InnerPopupSurface {
 }
 
 impl InnerPopupSurface {
-    /// Creates and immediately displays a new popup surface.
-    pub(crate) fn show(request: PopupRequest, owner_window: Option<&NSWindow>) -> Rc<Self> {
+    /// Creates and displays a popup surface while allowing clicks on `excluded_window_number`
+    /// (such as a `TrayIcon`'s `NSStatusBarButton` window) to pass through the local light-dismiss
+    /// monitor untouched so the tray icon can toggle the popup closed without reopening it.
+    pub(crate) fn show_with_exclusion(
+        request: PopupRequest,
+        owner_window: Option<&NSWindow>,
+        excluded_window_number: Option<isize>,
+    ) -> Rc<Self> {
         let m = mtm();
         let primary_screen_height = NSScreen::screens(m)
             .firstObject()
@@ -58,14 +80,15 @@ impl InnerPopupSurface {
         );
         let style = NSWindowStyleMask::Borderless;
         let window: Retained<NSWindow> = unsafe {
-            let alloc = NSWindow::alloc(m);
-            msg_send![
+            let alloc = ElwinduiPopupWindow::alloc(m);
+            let popup_win: Retained<ElwinduiPopupWindow> = msg_send![
                 alloc,
                 initWithContentRect: content_rect,
                 styleMask: style,
                 backing: NSBackingStoreType::Buffered,
                 defer: false,
-            ]
+            ];
+            Retained::into_super(popup_win)
         };
 
         // Floating level ensures popup sits above controls
@@ -98,6 +121,11 @@ impl InnerPopupSurface {
             global_monitor: RefCell::new(None),
         });
 
+        if owner_window.is_none() {
+            #[allow(deprecated)]
+            let _ = NSRunningApplication::currentApplication()
+                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        }
         surface.window.makeKeyAndOrderFront(None);
         surface.window.display();
 
@@ -126,11 +154,14 @@ impl InnerPopupSurface {
                             s.close();
                             return std::ptr::null_mut();
                         }
-                    } else if event.windowNumber() != popup_window_num {
-                        // Click outside the popup window within the app. `ui_spec.md` (Dismiss
-                        // and replacement, Issue #306): a secondary click closes the popup and
-                        // then reaches its target in the same click, so it can open that
-                        // target's menu; any other button only dismisses and is consumed.
+                    } else if excluded_window_number != Some(event.windowNumber())
+                        && event.windowNumber() != popup_window_num
+                    {
+                        // Click outside the popup window within the app (excluding the owning tray
+                        // icon's own status-item window so clicking the tray icon toggles the popup
+                        // closed cleanly). `ui_spec.md` (Dismiss and replacement, Issue #306): a
+                        // secondary click closes the popup and then reaches its target in the same
+                        // click; any other button only dismisses and is consumed.
                         s.close();
                         if !outside_click_passes_through(event.r#type()) {
                             return std::ptr::null_mut();
@@ -189,6 +220,10 @@ impl InnerPopupSurface {
     /// local `content` only needs to stay alive long enough for `unmount_subtree` to run; nothing
     /// after that point in `close()` touches the content root itself (the deferred `clear_tree()`
     /// below acts on `content_host`'s own independently-owned tree reference, not on this one).
+    pub(crate) fn is_open(&self) -> bool {
+        *self.is_open.borrow()
+    }
+
     pub(crate) fn close(&self) {
         if *self.is_open.borrow() {
             *self.is_open.borrow_mut() = false;
@@ -242,18 +277,37 @@ impl PopupSurfaceHandle for AppKitPopupHandle {
     fn close(&self) {
         self.surface.close();
     }
+
+    fn is_open(&self) -> bool {
+        self.surface.is_open()
+    }
 }
 
 /// Default [`PopupHost`] implementation for AppKit.
 #[derive(Default, Clone)]
 pub struct AppKitPopupHost {
     pub(crate) owner_window: Option<Retained<NSWindow>>,
+    pub(crate) excluded_window_number: Option<isize>,
 }
 
 impl AppKitPopupHost {
     /// Creates a popup host associated with an optional owner window.
     pub fn new(owner_window: Option<Retained<NSWindow>>) -> Self {
-        Self { owner_window }
+        Self {
+            owner_window,
+            excluded_window_number: None,
+        }
+    }
+
+    /// Creates a popup host that excludes `excluded_window_number` from local light-dismiss.
+    pub(crate) fn with_excluded_window(
+        owner_window: Option<Retained<NSWindow>>,
+        excluded_window_number: Option<isize>,
+    ) -> Self {
+        Self {
+            owner_window,
+            excluded_window_number,
+        }
     }
 }
 
@@ -261,7 +315,11 @@ impl PopupHost for AppKitPopupHost {
     fn show_popup(&self, request: PopupRequest) -> Option<Rc<dyn PopupSurfaceHandle>> {
         // `InnerPopupSurface::show` has no fallible step on this backend (unlike WinUI3's
         // coordinate-conversion/`Popup::new()` path) — always `Some`.
-        let surface = InnerPopupSurface::show(request, self.owner_window.as_deref());
+        let surface = InnerPopupSurface::show_with_exclusion(
+            request,
+            self.owner_window.as_deref(),
+            self.excluded_window_number,
+        );
         Some(Rc::new(AppKitPopupHandle { surface }))
     }
 }

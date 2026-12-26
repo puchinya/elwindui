@@ -506,7 +506,8 @@ fn control_target_knowledge(base: Option<&str>) -> ControlTargetKnowledge {
         | Some("Layout")
         | Some("Shape")
         | Some("NativeControl")
-        | Some("Window") => ControlTargetKnowledge::KnownNonControl,
+        | Some("Window")
+        | Some("TrayIcon") => ControlTargetKnowledge::KnownNonControl,
         Some(_) => ControlTargetKnowledge::NeedsSameCrateRegistry,
     }
 }
@@ -515,8 +516,9 @@ fn same_crate_control_target(name: &str) -> Option<bool> {
     fn visit(name: &str, visited: &mut HashSet<String>) -> Option<bool> {
         match name {
             "Control" | "ContentControl" => return Some(true),
-            "UIElement" | "Layout" | "Shape" | "NativeControl" | "Window" | "VerticalLayout"
-            | "HorizontalLayout" | "Grid" | "TextBlock" | "Rectangle" | "Ellipse" => {
+            "UIElement" | "Layout" | "Shape" | "NativeControl" | "Window" | "TrayIcon"
+            | "VerticalLayout" | "HorizontalLayout" | "Grid" | "TextBlock" | "Rectangle"
+            | "Ellipse" => {
                 return Some(false);
             }
             _ => {}

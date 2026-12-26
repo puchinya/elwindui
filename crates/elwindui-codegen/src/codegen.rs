@@ -4049,20 +4049,23 @@ fn resolve_composed_shape(
                 resolve_composed_shape(&base_key, component_meta, modules, table, memo)
             }
             // External (no local `TypeInfo`, e.g. a builtin declared entirely in `elwindui-core`)
-            // and not the one host-composition-eligible builtin (`resolve_host_composition_base`
-            // handles `Window` instead): assume shape composition, the same treatment a virtual
-            // builtin gets just above. Every real `#[elwindui::component(inherits ..)]` in this
-            // codebase composes over either `Window` or `ContentControl` — there is no actual
-            // "ordinary, single-root-element" usage to preserve a narrower default for — and a base
-            // that turns out not to implement `UIElement` fails to compile on `#[class]`'s own
-            // generated delegation (`self.base.as_ui_element()` etc.) instead of being caught here.
-            None if base != "Window" => Some(base.to_string()),
+            // and not one of the host-composition-eligible builtins (`resolve_host_composition_base`
+            // handles `Window`/`TrayIcon` instead): assume shape composition, the same treatment a
+            // virtual builtin gets just above. Every real `#[elwindui::component(inherits ..)]` in
+            // this codebase composes over `Window`/`TrayIcon` or a `UIElement` base — a base that
+            // turns out not to implement `UIElement` fails to compile on `#[class]`'s own generated
+            // delegation (`self.base.as_ui_element()` etc.) instead of being caught here.
+            None if !is_external_host_composition_base(base) => Some(base.to_string()),
             None => None,
         }
     })();
 
     memo.insert(key.clone(), result.clone());
     result
+}
+
+fn is_external_host_composition_base(name: &str) -> bool {
+    matches!(name, "Window" | "TrayIcon")
 }
 
 /// Resolves whether the component at `key` inherits a hand-written native host with no `UIElement`
@@ -4102,14 +4105,11 @@ fn resolve_host_composition_base(
                 None
             }
         }
-        // External (no local `TypeInfo`): `Window` is the one builtin this ever actually
-        // applies to (see this function's own doc comment — a hand-written native host with no
-        // `UIElement` of its own), matching `generate_view`'s own pre-existing
-        // `resolved_root.type_path == "Window"` fallback. The returned key is never a real
-        // lookup target — nothing in this crate dereferences the base-key half of this pairing
-        // (the now-removed `is_host_composition_base` field was the only reader, dead code even
-        // before this).
-        None if base == "Window" => Some((base.to_string(), (Vec::new(), "Window".to_string()))),
+        // External (no local `TypeInfo`): `Window` and `TrayIcon` are the hand-written native
+        // hosts with no `UIElement` of their own, matching `generate_view`'s own fallback.
+        None if is_external_host_composition_base(base) => {
+            Some((base.to_string(), (Vec::new(), base.to_string())))
+        }
         None => None,
     }
 }
@@ -8128,26 +8128,31 @@ fn generate_view(
                             #trait_use
                             let #binding: #type_ident = #type_ident::construct();
                         });
+                        let window_content_env_attach = (node.type_path == "Window").then(|| {
+                            quote! {
+                                // A host-composition Window is not itself a UIElement, so its
+                                // generated mount cannot use the ordinary component root
+                                // `set_environment_context` path. Attach the mounted Environment to
+                                // the Window's content root after the content setter has installed it;
+                                // descendants inherit the same live context through their visual tree.
+                                if let Some(content) =
+                                    <Self as elwindui::core::ui::WindowExt>::content_element(self)
+                                {
+                                    elwindui::core::ui::UIElementExt::set_environment_context(
+                                        &*content,
+                                        self.__mount_environment
+                                            .get()
+                                            .expect("host Window content environment: component is not yet mounted")
+                                            .clone(),
+                                    );
+                                }
+                            }
+                        });
                         child_construct_stmts.extend(quote! {
                             #trait_use
                             let #binding = &self.base;
                             #(#setters)*
-                            // A host-composition Window is not itself a UIElement, so its
-                            // generated mount cannot use the ordinary component root
-                            // `set_environment_context` path. Attach the mounted Environment to
-                            // the Window's content root after the content setter has installed it;
-                            // descendants inherit the same live context through their visual tree.
-                            if let Some(content) =
-                                <Self as elwindui::core::ui::WindowExt>::content_element(self)
-                            {
-                                elwindui::core::ui::UIElementExt::set_environment_context(
-                                    &*content,
-                                    self.__mount_environment
-                                        .get()
-                                        .expect("host Window content environment: component is not yet mounted")
-                                        .clone(),
-                                );
-                            }
+                            #window_content_env_attach
                         });
                     }
                     // External (no local `TypeInfo`) — same construction shape
@@ -8404,8 +8409,9 @@ fn generate_view(
     } else if is_host_composition {
         // `#[class(inherits = Window)]` generates the `WindowExt` forwarding, including `show`.
         TokenStream::new()
-    } else if resolved_root.type_path == "Window" {
-        // A top-level window must use `inherits Window` to receive the `WindowExt` API.
+    } else if is_external_host_composition_base(&resolved_root.type_path) {
+        // A top-level host (`Window` / `TrayIcon`) must use `inherits Window` / `inherits TrayIcon`
+        // to receive its host extension API.
         TokenStream::new()
     } else if root_is_native {
         let root_expr = into_any_view_if_needed(
@@ -8811,17 +8817,21 @@ fn generate_view(
     // host-composition (`inherits Window`) component — `mount_override` exists on `Window`
     // specifically, not on every composed component. UFCS (`<Self as WindowExt>::..`), matching
     // this same generated block's existing `content_element`/`show`/`hide`/`close` precedent.
+    let is_window_host_composition = host_composition_base.as_deref() == Some("Window");
+    let is_tray_host_composition = host_composition_base.as_deref() == Some("TrayIcon");
+    let host_ext_trait = if is_tray_host_composition {
+        quote! { elwindui::core::ui::TrayIconExt }
+    } else {
+        quote! { elwindui::core::ui::WindowExt }
+    };
     let mount_override_call = is_host_composition.then(|| {
         quote! {
-            <Self as elwindui::core::ui::WindowExt>::mount_override(self, environment.clone());
+            <Self as #host_ext_trait>::mount_override(self, environment.clone());
         }
     });
-    // Issue #162 §3.16: the `unmount()` counterpart, inserted into `window_lifecycle_overrides`'s
-    // own generated `unmount()` below (not here — that method, not this `mount`/`__build_view`
-    // pair, is where the fixed unmount algorithm lives for a host-composition component).
     let unmount_override_call = is_host_composition.then(|| {
         quote! {
-            <Self as elwindui::core::ui::WindowExt>::unmount_override(self);
+            <Self as #host_ext_trait>::unmount_override(self);
         }
     });
     let _unmount_override_call = unmount_override_call
@@ -8836,6 +8846,13 @@ fn generate_view(
     let call_on_unmount = on_unmount_method
         .is_some()
         .then(|| quote! { self.__run_on_unmount(); });
+    let unmount_host_content = is_window_host_composition.then(|| {
+        quote! {
+            if let Some(content) = <Self as elwindui::core::ui::WindowExt>::content_element(self) {
+                elwindui::core::ui::unmount_subtree(&content);
+            }
+        }
+    });
     let window_lifecycle_overrides = is_host_composition.then(|| {
         quote! {
             #[doc(hidden)]
@@ -8873,18 +8890,51 @@ fn generate_view(
                     }
                 }
                 #_unmount_override_call
-                if let Some(content) = <Self as elwindui::core::ui::WindowExt>::content_element(self) {
-                    elwindui::core::ui::unmount_subtree(&content);
-                }
+                #unmount_host_content
                 self.__unmount_local();
             }
         }
     });
-    // Issue #128: normal `#[overrides]` methods (not `mark_inherent`-wrapped — these must reach
-    // `#[class]`'s own `override_methods` collection, unlike `__unmount_local`/`unmount` above,
-    // which are framework-internal and never part of `WindowExt`) — `self.base.show()` reaches
-    // Core's own `Window` directly, exactly like any other ordinary ancestor call at this layer
-    // (see `docs/agents/class-model.md`); no UFCS is needed.
+    let host_mount_unmount_overrides = if is_window_host_composition {
+        quote! {
+            #[overrides]
+            fn mount_override(&self, environment: elwindui::core::environment::EnvironmentContext) {
+                self.base.mount_override(environment);
+                let __weak_self_erased = self.__self_weak.borrow().clone();
+                elwindui::core::ui::WindowLifecycleHost::set_close_request_handler(
+                    &self.base,
+                    Some(std::rc::Rc::new(move || {
+                        let Some(__this) = __weak_self_erased
+                            .upgrade()
+                            .and_then(|__rc| __rc.downcast::<#target>().ok())
+                        else {
+                            return false;
+                        };
+                        <#target as elwindui::core::ui::WindowExt>::close(&__this);
+                        true
+                    })),
+                );
+            }
+
+            #[overrides]
+            fn unmount_override(&self) {
+                elwindui::core::ui::WindowLifecycleHost::set_close_request_handler(&self.base, None);
+                self.base.unmount_override();
+            }
+        }
+    } else {
+        quote! {
+            #[overrides]
+            fn mount_override(&self, environment: elwindui::core::environment::EnvironmentContext) {
+                self.base.mount_override(environment);
+            }
+
+            #[overrides]
+            fn unmount_override(&self) {
+                self.base.unmount_override();
+            }
+        }
+    };
     let window_show_hide_close_overrides = is_host_composition.then(|| {
         quote! {
             #[overrides]
@@ -8906,9 +8956,6 @@ fn generate_view(
                 self.base.hide();
             }
 
-            // Cancels this component's own property-changed/on_update/Environment subscriptions,
-            // recursively cascades unmount to all descendant Components (Issue #126), and releases
-            // the native window exactly once.
             #[overrides]
             fn close(&self) {
                 if self.__closed.replace(true) {
@@ -8918,41 +8965,7 @@ fn generate_view(
                 self.base.close();
             }
 
-            // Issue #162 §3.19-§3.20: chains into the backend's own `mount_override` (installing
-            // the native close-request handler, e.g. AppKit's `windowShouldClose:`/WinUI3's
-            // `AppWindow.Closing`) first, then registers the common close callback every backend's
-            // native close affordance must route through — a weak, downcast-recovered `Rc<Self>`
-            // invoking this generated Window's own most-derived `WindowExt::close`, never the
-            // backend base directly (the former inherent/UFCS workaround #128 removed). Ownership
-            // stays acyclic: the closure captures only the type-erased `Weak<dyn Any>` this
-            // component's own `__self_weak` field already holds, never a strong `Rc`.
-            #[overrides]
-            fn mount_override(&self, environment: elwindui::core::environment::EnvironmentContext) {
-                self.base.mount_override(environment);
-                let __weak_self_erased = self.__self_weak.borrow().clone();
-                elwindui::core::ui::WindowLifecycleHost::set_close_request_handler(
-                    &self.base,
-                    Some(std::rc::Rc::new(move || {
-                        let Some(__this) = __weak_self_erased
-                            .upgrade()
-                            .and_then(|__rc| __rc.downcast::<#target>().ok())
-                        else {
-                            return false;
-                        };
-                        <#target as elwindui::core::ui::WindowExt>::close(&__this);
-                        true
-                    })),
-                );
-            }
-
-            // Clears the close-request handler *before* delegating to the backend's own
-            // `unmount_override` (Issue #162 §3.23) — the backend's native close-request storage
-            // must never keep pointing at a closure this component is about to tear down.
-            #[overrides]
-            fn unmount_override(&self) {
-                elwindui::core::ui::WindowLifecycleHost::set_close_request_handler(&self.base, None);
-                self.base.unmount_override();
-            }
+            #host_mount_unmount_overrides
         }
     });
     let composed_unmount_method = (!is_host_composition).then(|| {
@@ -10570,7 +10583,7 @@ fn generate_view(
         // context after the generated content has been built on every Window mount path; this is
         // required for dynamic children to observe later application-environment changes such as
         // ReduceMotionEnvironment during an exit transition.
-        let host_environment_attach = is_host_composition.then(|| {
+        let host_environment_attach = is_window_host_composition.then(|| {
             quote! {
                 if let Some(content) =
                     <Self as elwindui::core::ui::WindowExt>::content_element(self)

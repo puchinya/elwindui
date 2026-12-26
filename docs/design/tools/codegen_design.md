@@ -54,11 +54,14 @@ replacementだけを担当する。targetはRustのexpected typeから推論せ�
 許可し、standalone/reusable function formはconcrete targetをheaderに明記する。生成されたtemplate subtreeの
 component descendantsはfactoryへ渡されたEnvironmentを明示的にmountへ伝播する。
 
-Window host-composition components remain `Created` after `new()` and build
-their body only from the first `show()`. Consequently, generated `#[id]`
-accessors for body children are only valid after that mount; pre-mount content
-must flow through constructor Params or initial `content:` lowering so it is
-attached before the target component's own mount.
+Host-composition components (`inherits Window` and `inherits TrayIcon`) remain
+`Created` after `new()` and build their body only from the first `show()`.
+Consequently, generated `#[id]` accessors for body children are only valid after
+that mount; pre-mount content must flow through constructor Params or initial
+`content:` lowering (for `Window`) so it is attached before the target
+component's own mount. `TrayIcon` host composition uses `TrayIconExt::mount_override`
+/ `TrayIconExt::unmount_override` and omits `Window`-only `content_element` and
+`WindowLifecycleHost` wiring.
 
 Template propertyの`KEY`はfield-name literalから生成時に計算するcompile-time 64-bit FNV-1a-style token
 であり、runtime registryやstring lookupは持たない。衝突は同一targetへの重複trait impl/associated type
@@ -226,7 +229,7 @@ rust-analyzer
 
 Component struct halfとimpl halfは、runtime上「struct halfはmetadata登録のみ、impl halfが実型を生成する」という既存contractのまま変わらない。rust-analyzer shadowだけは例外で、struct half自身がown source fieldsから型・constructor・property shapeのshadowを出し(`build_component_struct_shadow`)、impl halfはregistry lookupより前のitem-local method parsingからmethod shadowを出す(`build_component_impl_shadow`)。両者が使うconstructor/getter/setter classificationは、real generatorとも共有する単一のsource-local helper(`component_public_shape`、`crates/elwindui-codegen/src/component_frontend.rs`)に集約し、別実装として複製しない。Themeはmarker型と`Theme` implの存在だけをIDEへ伝えれば十分なため、Environment Keyごとのreal `set::<K>()` bodyを再現しないno-op shadow(`build_theme_shadow`)を生成する。real側とshadow側のtop-level itemsは常に`cfg(not(rust_analyzer))`/`cfg(rust_analyzer)`で排他になるよう、`crates/elwindui-codegen/src/rust_analyzer_shadow.rs`の`gate_real_items_for_rustc`が一箇所でcfg付与を担う。
 
-Component shadowのclass surfaceも解析に必要な最小形状として含める。base field、`{Component}Ext`のancestor bound、同一crate/external baseが公開するinherit macroを組み合わせ、通常の`#[class]` expansionが提供するDeref・ancestor trait forwarding・generated constructor補助(`__new_unmounted`/`__mount`)・初期property setterの名前解決を`cfg(rust_analyzer)`側だけで再現する。bare `Window`をbaseにするhost componentだけは、backend concrete `Window`とcoreの`WindowExt`が別pathであるため、`WindowExt`のdispatch accessorを埋め込みbaseへforwardする。このshadowはtrait/method/type surfaceのためだけに存在し、実行時のclass dispatch、mount、subscription、lifecycleを実行しない。
+Component shadowのclass surfaceも解析に必要な最小形状として含める。base field、`{Component}Ext`のancestor bound、同一crate/external baseが公開するinherit macroを組み合わせ、通常の`#[class]` expansionが提供するDeref・ancestor trait forwarding・generated constructor補助(`__new_unmounted`/`__mount`)・初期property setterの名前解決を`cfg(rust_analyzer)`側だけで再現する。bare `Window`または`TrayIcon`をbaseにするhost componentだけは、backend concrete型とcoreの`WindowExt`/`TrayIconExt`が別pathであるため、対応する拡張トレイトのdispatch accessorを埋め込みbaseへforwardする。このshadowはtrait/method/type surfaceのためだけに存在し、実行時のclass dispatch、mount、subscription、lifecycleを実行しない。
 
 Environment Key/ViewModel/Store/DSL enumのdefining expansion(`#[elwindui::environment_key]`等)はそれ自身のdefinitionにprevious sibling registry lookupを必要としないため、shadow化の対象外とし、既存のself-contained expansionをそのまま維持する。
 

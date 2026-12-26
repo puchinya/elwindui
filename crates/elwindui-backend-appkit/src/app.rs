@@ -5,10 +5,11 @@
 //! that installs the task executor and the app delegate before any generated code runs.
 
 use crate::ffi::mtm;
+use elwindui_core::application::ActivationPolicy;
 use elwindui_core::task::LocalExecutor;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSApplication, NSApplicationDelegate};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate};
 use objc2_foundation::NSObjectProtocol;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -33,8 +34,14 @@ thread_local! {
     static APP_DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
     static WINDOWS: RefCell<Vec<RetainedWindow>> = const { RefCell::new(Vec::new()) };
     static NEXT_WINDOW_ID: Cell<u64> = const { Cell::new(0) };
+    static TRAYS: RefCell<Vec<RetainedTrayIcon>> = const { RefCell::new(Vec::new()) };
+    static NEXT_TRAY_ID: Cell<u64> = const { Cell::new(0) };
+    static ACTIVATION_POLICY: Cell<ActivationPolicy> = const { Cell::new(ActivationPolicy::Regular) };
+    static APP_LOOP_RUNNING: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static RELEASE_WINDOW_CALLS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static RELEASE_TRAY_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Issue #254: the application-layer registry that becomes the strong lifetime authority for the
@@ -45,7 +52,13 @@ thread_local! {
 /// `release_window` — never a strong native-callback capture.
 struct RetainedWindow {
     id: u64,
-    _owner: Rc<dyn elwindui_core::ui::WindowExt>,
+    owner: Rc<dyn elwindui_core::ui::WindowExt>,
+}
+
+/// Application-layer strong lifetime authority for a shown `TrayIcon` (`docs/design/runtime/tray_icon_design.md` §4).
+struct RetainedTrayIcon {
+    id: u64,
+    owner: Rc<dyn elwindui_core::ui::TrayIconExt>,
 }
 
 /// Allocates a retention id, registers `owner` as strongly retained until `release_window(id)` is
@@ -58,9 +71,21 @@ pub(crate) fn retain_window(owner: Rc<dyn elwindui_core::ui::WindowExt>) -> u64 
         id
     });
     WINDOWS.with(|windows| {
-        windows
-            .borrow_mut()
-            .push(RetainedWindow { id, _owner: owner });
+        windows.borrow_mut().push(RetainedWindow { id, owner });
+    });
+    id
+}
+
+/// Allocates a retention id and registers `owner` as strongly retained until
+/// [`release_tray_icon`] is called.
+pub(crate) fn retain_tray_icon(owner: Rc<dyn elwindui_core::ui::TrayIconExt>) -> u64 {
+    let id = NEXT_TRAY_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    });
+    TRAYS.with(|trays| {
+        trays.borrow_mut().push(RetainedTrayIcon { id, owner });
     });
     id
 }
@@ -82,6 +107,132 @@ pub(crate) fn release_window(id: u64) {
     drop(removed);
 }
 
+/// Releases a retained `TrayIcon` entry outside any `RefCell` borrow and terminates the running
+/// AppKit event loop once both `WINDOWS` and `TRAYS` are empty.
+pub(crate) fn release_tray_icon(id: u64) {
+    #[cfg(test)]
+    RELEASE_TRAY_CALLS.with(|calls| calls.set(calls.get() + 1));
+
+    let removed = TRAYS.with(|trays| {
+        let mut trays = trays.borrow_mut();
+        let index = trays.iter().position(|entry| entry.id == id);
+        index.map(|index| trays.remove(index))
+    });
+    drop(removed);
+
+    let should_terminate = WINDOWS.with(|windows| windows.borrow().is_empty())
+        && TRAYS.with(|trays| trays.borrow().is_empty())
+        && APP_LOOP_RUNNING.with(Cell::get);
+    if should_terminate {
+        APP_LOOP_RUNNING.with(|running| running.set(false));
+        NSApplication::sharedApplication(mtm()).terminate(None);
+    }
+}
+
+/// Cleanly closes every retained `TrayIcon` and `Window` (disposing all native status items so no
+/// ghost icons remain) and terminates the AppKit application loop.
+pub fn exit() {
+    // Prevent individual close callbacks from terminating mid-drain before every tray item and
+    // window has been torn down.
+    let was_running = APP_LOOP_RUNNING.with(|running| running.replace(false));
+
+    loop {
+        let tray = TRAYS.with(|trays| trays.borrow().first().map(|entry| Rc::clone(&entry.owner)));
+        let Some(tray) = tray else {
+            break;
+        };
+        let before = TRAYS.with(|trays| trays.borrow().len());
+        tray.close();
+        let after = TRAYS.with(|trays| trays.borrow().len());
+        if after >= before {
+            // Defensive guard against a custom override failing to release retention.
+            let removed = TRAYS.with(|trays| {
+                let mut trays = trays.borrow_mut();
+                if trays.is_empty() {
+                    None
+                } else {
+                    Some(trays.remove(0))
+                }
+            });
+            drop(removed);
+        }
+    }
+
+    loop {
+        let window = WINDOWS.with(|windows| {
+            windows
+                .borrow()
+                .first()
+                .map(|entry| Rc::clone(&entry.owner))
+        });
+        let Some(window) = window else {
+            break;
+        };
+        let before = WINDOWS.with(|windows| windows.borrow().len());
+        window.close();
+        let after = WINDOWS.with(|windows| windows.borrow().len());
+        if after >= before {
+            let removed = WINDOWS.with(|windows| {
+                let mut windows = windows.borrow_mut();
+                if windows.is_empty() {
+                    None
+                } else {
+                    Some(windows.remove(0))
+                }
+            });
+            drop(removed);
+        }
+    }
+
+    if was_running {
+        NSApplication::sharedApplication(mtm()).terminate(None);
+    }
+}
+
+/// Maps [`ActivationPolicy`] to AppKit's `NSApplicationActivationPolicy`.
+fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivationPolicy {
+    match policy {
+        ActivationPolicy::Regular => NSApplicationActivationPolicy::Regular,
+        ActivationPolicy::Accessory => NSApplicationActivationPolicy::Accessory,
+    }
+}
+
+/// Sets the process-wide activation policy (for example [`ActivationPolicy::Accessory`] to hide a
+/// tray-only app from the macOS Dock and Cmd+Tab switcher). Must be called on the UI thread.
+pub fn set_activation_policy(policy: ActivationPolicy) {
+    ACTIVATION_POLICY.with(|slot| slot.set(policy));
+    let app = NSApplication::sharedApplication(mtm());
+    let _ = app.setActivationPolicy(native_activation_policy(policy));
+}
+
+/// Returns the last [`ActivationPolicy`] configured on this UI thread (default [`ActivationPolicy::Regular`]).
+pub fn activation_policy() -> ActivationPolicy {
+    ACTIVATION_POLICY.with(Cell::get)
+}
+
+#[cfg(test)]
+mod activation_policy_tests {
+    use super::{ActivationPolicy, activation_policy, native_activation_policy};
+    use objc2_app_kit::NSApplicationActivationPolicy;
+
+    #[test]
+    fn activation_policy_defaults_to_regular_and_maps_to_appkit() {
+        assert_eq!(activation_policy(), ActivationPolicy::Regular);
+        assert_eq!(
+            native_activation_policy(ActivationPolicy::Regular),
+            NSApplicationActivationPolicy::Regular
+        );
+        assert_eq!(
+            native_activation_policy(ActivationPolicy::Accessory),
+            NSApplicationActivationPolicy::Accessory
+        );
+    }
+}
+
+pub(crate) fn should_terminate_after_last_window_closed_policy() -> bool {
+    TRAYS.with(|trays| trays.borrow().is_empty())
+}
+
 #[cfg(test)]
 pub(crate) fn reset_window_lifecycle_test_state() {
     WINDOWS.with(|windows| {
@@ -90,7 +241,14 @@ pub(crate) fn reset_window_lifecycle_test_state() {
             "window lifecycle test must start without retained windows"
         );
     });
+    TRAYS.with(|trays| {
+        assert!(
+            trays.borrow().is_empty(),
+            "lifecycle test must start without retained tray icons"
+        );
+    });
     RELEASE_WINDOW_CALLS.with(|calls| calls.set(0));
+    RELEASE_TRAY_CALLS.with(|calls| calls.set(0));
 }
 
 #[cfg(test)]
@@ -99,8 +257,18 @@ pub(crate) fn retained_window_count_for_test() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn retained_tray_count_for_test() -> usize {
+    TRAYS.with(|trays| trays.borrow().len())
+}
+
+#[cfg(test)]
 pub(crate) fn release_window_call_count_for_test() -> usize {
     RELEASE_WINDOW_CALLS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn release_tray_call_count_for_test() -> usize {
+    RELEASE_TRAY_CALLS.with(Cell::get)
 }
 
 define_class!(
@@ -111,11 +279,10 @@ define_class!(
     unsafe impl NSObjectProtocol for AppDelegate {}
 
     unsafe impl NSApplicationDelegate for AppDelegate {
-        /// Without this, AppKit's default behavior leaves the process running after the last
-        /// (only, for `notepad`) window is closed via its close button.
+        /// Terminate after the last window closes only when no `TrayIcon` is active.
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
-            true
+            should_terminate_after_last_window_closed_policy()
         }
     }
 );
@@ -149,8 +316,10 @@ where
     app.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*delegate)));
     APP_DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
 
+    APP_LOOP_RUNNING.with(|running| running.set(true));
     startup();
     #[cfg(feature = "render-stats")]
     crate::diagnostics::schedule_env_report();
     app.run();
+    APP_LOOP_RUNNING.with(|running| running.set(false));
 }

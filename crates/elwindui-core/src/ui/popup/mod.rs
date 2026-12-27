@@ -506,6 +506,14 @@ impl ContextMenuService {
             unmount_subtree(&content);
             return None;
         };
+        // If the backend took ownership of `content`, attached it, and then experienced a
+        // synchronous native close/deactivation during `show_popup`, it already ran the single
+        // `unmount_subtree` and returns a closed handle (`!handle.is_open()`). Finalize
+        // `dismiss_state` and return `None` WITHOUT running `unmount_subtree` a second time.
+        if !handle.is_open() {
+            *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
+            return None;
+        }
         // Single atomic transition out of `Building`: either publish the real handle (the common
         // case) or discover that `dismiss()` already ran *during* `show_popup` and fired against an
         // empty slot — in which case this freshly-created `handle` must still be closed (the
@@ -610,6 +618,11 @@ impl ContextMenuService {
             unmount_subtree(&content);
             return None;
         };
+
+        if !inner_handle.is_open() {
+            *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
+            return None;
+        }
 
         let wrapped_handle: Rc<dyn PopupSurfaceHandle> = Rc::new(CustomMenuPopupHandle {
             inner: inner_handle,

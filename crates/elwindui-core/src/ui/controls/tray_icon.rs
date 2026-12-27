@@ -72,6 +72,10 @@ pub struct TrayIcon {
     environment: RefCell<Option<EnvironmentContext>>,
     closed: Cell<bool>,
     visible: Cell<bool>,
+    popup_open_depth: Cell<usize>,
+    pending_close: Cell<bool>,
+    close_finalized: Cell<bool>,
+    pending_host_teardown: RefCell<Option<Box<dyn FnOnce()>>>,
     next_popup_session: Cell<u64>,
     active_popup: RefCell<Option<ActivePopup>>,
 }
@@ -188,20 +192,14 @@ impl TrayIcon {
     }
 
     /// Permanently closes the tray icon, marking terminal state first, closing/cancelling any
-    /// active popup, and releasing backend retention. Repeated calls and subsequent [`Self::show`]
-    /// calls are no-ops.
+    /// active popup, and releasing backend retention. When invoked synchronously while a tray popup
+    /// or custom menu is mid-build/mid-show, defers final peer disposal/retention release until the
+    /// in-flight popup unwinds and completes `unmount_subtree`, preserving
+    /// `popup:on_unmount -> tray:on_unmount -> peer:close`. Repeated calls and subsequent
+    /// [`Self::show`] calls are no-ops.
     #[overridable]
     fn close(&self) {
-        let this = self.as_ui_element();
-        if this.closed.replace(true) {
-            return;
-        }
-        this.visible.set(false);
-        self.close_popup();
-        let _ = this.liveness.borrow_mut().take();
-        if let Some(peer) = this.peer.get().cloned() {
-            peer.close();
-        }
+        self.as_ui_element().begin_close(None);
     }
 
     /// Framework-reserved mount hook mirroring [`Window::mount_override`]. Records this `TrayIcon`'s
@@ -233,6 +231,10 @@ impl TrayIcon {
             environment: RefCell::new(None),
             closed: Cell::new(false),
             visible: Cell::new(false),
+            popup_open_depth: Cell::new(0),
+            pending_close: Cell::new(false),
+            close_finalized: Cell::new(false),
+            pending_host_teardown: RefCell::new(None),
             next_popup_session: Cell::new(1),
             active_popup: RefCell::new(None),
         }
@@ -285,6 +287,71 @@ impl TrayIcon {
     #[doc(hidden)]
     pub fn __has_tray_icon_peer(&self) -> bool {
         self.peer.get().is_some()
+    }
+
+    /// Codegen hook for generated `#[elwindui::component(inherits TrayIcon)]::close()`. Runs or
+    /// defers `host_teardown` (`self.unmount()`) together with final peer close/retention release
+    /// so an in-flight popup always completes `popup:on_unmount` before `tray:on_unmount` and
+    /// `peer:close`.
+    #[doc(hidden)]
+    pub fn __close_with_host_teardown(&self, host_teardown: Box<dyn FnOnce()>) {
+        self.begin_close(Some(host_teardown));
+    }
+
+    /// Returns `true` while `close()` has been requested for this `TrayIcon` but final teardown
+    /// and peer retention release are intentionally deferred until an in-flight popup unwinds.
+    /// Used by backend `application::exit()` loops so they never force-remove or prematurely
+    /// terminate ahead of `popup:on_unmount -> tray:on_unmount -> peer:close`.
+    #[doc(hidden)]
+    pub fn __has_pending_close(&self) -> bool {
+        self.pending_close.get() && !self.close_finalized.get()
+    }
+
+    fn begin_close(&self, host_teardown: Option<Box<dyn FnOnce()>>) {
+        if self.closed.replace(true) {
+            return;
+        }
+        self.visible.set(false);
+        if let Some(teardown) = host_teardown {
+            *self.pending_host_teardown.borrow_mut() = Some(teardown);
+        }
+        self.close_popup();
+        if self.popup_open_depth.get() > 0 {
+            self.pending_close.set(true);
+            return;
+        }
+        self.finalize_close();
+    }
+
+    fn finalize_close(&self) {
+        if self.close_finalized.replace(true) {
+            return;
+        }
+        self.pending_close.set(false);
+        let host_teardown = self.pending_host_teardown.borrow_mut().take();
+        if let Some(teardown) = host_teardown {
+            teardown();
+        }
+        let _ = self.liveness.borrow_mut().take();
+        if let Some(peer) = self.peer.get().cloned() {
+            peer.close();
+        }
+    }
+
+    fn with_popup_open_depth<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.popup_open_depth.set(self.popup_open_depth.get() + 1);
+        struct DepthGuard<'a>(&'a TrayIcon);
+        impl Drop for DepthGuard<'_> {
+            fn drop(&mut self) {
+                let next = self.0.popup_open_depth.get().saturating_sub(1);
+                self.0.popup_open_depth.set(next);
+                if next == 0 && self.0.pending_close.get() {
+                    self.0.finalize_close();
+                }
+            }
+        }
+        let _guard = DepthGuard(self);
+        f()
     }
 
     /// Handles a platform-neutral tray click event according to the Core click-routing contract
@@ -398,14 +465,16 @@ impl TrayIcon {
             ContextMenuPresentation::Custom => {
                 let host = peer.popup_host();
                 let session_id = self.allocate_popup_session();
-                let handle = ContextMenuService::open_custom_menu_with_cancel(
-                    host.as_ref(),
-                    &**menu,
-                    anchor,
-                    work_area,
-                    |cancel| self.begin_popup_session(session_id, cancel),
-                );
-                self.finish_popup_session(session_id, handle);
+                self.with_popup_open_depth(|| {
+                    let handle = ContextMenuService::open_custom_menu_with_cancel(
+                        host.as_ref(),
+                        &**menu,
+                        anchor,
+                        work_area,
+                        |cancel| self.begin_popup_session(session_id, cancel),
+                    );
+                    self.finish_popup_session(session_id, handle);
+                });
             }
         }
     }
@@ -452,16 +521,18 @@ impl TrayIcon {
             let owner_weak = self.owner_any_weak();
             let environment = self.effective_environment();
             let session_id = self.allocate_popup_session();
-            let handle = ContextMenuService::open_custom_popup_for_host_with_cancel(
-                host.as_ref(),
-                &owner_weak,
-                &template,
-                &anchor,
-                environment,
-                work_area,
-                |cancel| self.begin_popup_session(session_id, cancel),
-            );
-            self.finish_popup_session(session_id, handle);
+            self.with_popup_open_depth(|| {
+                let handle = ContextMenuService::open_custom_popup_for_host_with_cancel(
+                    host.as_ref(),
+                    &owner_weak,
+                    &template,
+                    &anchor,
+                    environment,
+                    work_area,
+                    |cancel| self.begin_popup_session(session_id, cancel),
+                );
+                self.finish_popup_session(session_id, handle);
+            });
             return;
         }
 
@@ -580,6 +651,7 @@ mod tests {
     struct MockPopupHost {
         fail_show: Cell<bool>,
         dismiss_during_show: Cell<bool>,
+        sync_native_close_after_attach: Cell<bool>,
         on_show_hook: RefCell<Option<Rc<dyn Fn()>>>,
         show_calls: Cell<usize>,
         close_calls: Rc<Cell<usize>>,
@@ -591,6 +663,7 @@ mod tests {
             Rc::new(Self {
                 fail_show: Cell::new(false),
                 dismiss_during_show: Cell::new(false),
+                sync_native_close_after_attach: Cell::new(false),
                 on_show_hook: RefCell::new(None),
                 show_calls: Cell::new(0),
                 close_calls: Rc::new(Cell::new(0)),
@@ -621,6 +694,12 @@ mod tests {
                 content: RefCell::new(Some(request.content)),
                 close_calls: Rc::clone(&self.close_calls),
             });
+            if self.sync_native_close_after_attach.get() {
+                // Simulates WinUI `InnerTrayPopupSurface::show` attaching content, then receiving a
+                // synchronous native `Closed`/`Deactivated` during `set_tree`/`focus_element` that
+                // runs `teardown_content()` (single `unmount_subtree`) and returns `Some(closed)`.
+                handle.close();
+            }
             *self.last_handle.borrow_mut() = Some(Rc::clone(&handle));
             Some(handle)
         }
@@ -631,6 +710,7 @@ mod tests {
         icon: RefCell<Option<IconSource>>,
         tooltip: RefCell<Option<String>>,
         click_cb: RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>,
+        on_close_hook: RefCell<Option<Rc<dyn Fn()>>>,
         native_menu_shows: Cell<usize>,
         select_first_menu_item_synchronously: Cell<bool>,
         popup_host: Rc<MockPopupHost>,
@@ -644,6 +724,7 @@ mod tests {
                 icon: RefCell::new(None),
                 tooltip: RefCell::new(None),
                 click_cb: RefCell::new(None),
+                on_close_hook: RefCell::new(None),
                 native_menu_shows: Cell::new(0),
                 select_first_menu_item_synchronously: Cell::new(false),
                 popup_host: MockPopupHost::new(),
@@ -692,6 +773,10 @@ mod tests {
         }
         fn close(&self) {
             self.log.borrow_mut().push("close".into());
+            let hook = self.on_close_hook.borrow().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         fn set_icon(&self, icon: Option<IconSource>) {
             self.log.borrow_mut().push("set_icon".into());
@@ -1154,5 +1239,126 @@ mod tests {
         peer.fire_click_with_dismissal(TrayClickKind::Primary, true);
         assert_eq!(clicks.get(), 1);
         assert_eq!(peer.popup_host.show_calls.get(), 0);
+    }
+
+    #[test]
+    fn inflight_close_orders_popup_unmount_before_peer_close_and_retention_release() {
+        // Case A: `tray.close()` inside `ViewFactory`.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+            let events_for_close = Rc::clone(&events);
+            *peer.on_close_hook.borrow_mut() = Some(Rc::new(move || {
+                events_for_close.borrow_mut().push("peer:close");
+                events_for_close.borrow_mut().push("retention:release");
+            }));
+            let weak_tray = Rc::downgrade(&tray);
+            let events_for_factory = Rc::clone(&events);
+            let pending_seen = Rc::new(Cell::new(false));
+            let pending_flag = Rc::clone(&pending_seen);
+            tray.set_popup(Some(ViewFactory::new(move |_| {
+                let tb = TextBlock::new();
+                let e = Rc::clone(&events_for_factory);
+                tb.add_unmount_hook(Box::new(move || e.borrow_mut().push("popup:on_unmount")));
+                if let Some(t) = weak_tray.upgrade() {
+                    t.close();
+                    pending_flag.set(t.__has_pending_close());
+                }
+                Some(tb as Rc<dyn UIElementExt>)
+            })));
+            tray.show();
+            reset_unmount_subtree_call_count();
+            peer.fire_click(TrayClickKind::Primary);
+            assert!(pending_seen.get(), "close during build must defer finalize");
+            assert!(!tray.__has_pending_close());
+            assert_eq!(peer.popup_host.show_calls.get(), 0);
+            assert_eq!(unmount_subtree_call_count(), 1);
+            assert_eq!(
+                *events.borrow(),
+                vec!["popup:on_unmount", "peer:close", "retention:release"]
+            );
+        }
+
+        // Case B: `tray.close()` inside `show_popup`.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+            let events_for_close = Rc::clone(&events);
+            *peer.on_close_hook.borrow_mut() = Some(Rc::new(move || {
+                events_for_close.borrow_mut().push("peer:close");
+                events_for_close.borrow_mut().push("retention:release");
+            }));
+            let events_for_factory = Rc::clone(&events);
+            tray.set_popup(Some(ViewFactory::new(move |_| {
+                let tb = TextBlock::new();
+                let e = Rc::clone(&events_for_factory);
+                tb.add_unmount_hook(Box::new(move || e.borrow_mut().push("popup:on_unmount")));
+                Some(tb as Rc<dyn UIElementExt>)
+            })));
+            let weak_tray = Rc::downgrade(&tray);
+            let pending_seen = Rc::new(Cell::new(false));
+            let pending_flag = Rc::clone(&pending_seen);
+            *peer.popup_host.on_show_hook.borrow_mut() = Some(Rc::new(move || {
+                if let Some(t) = weak_tray.upgrade() {
+                    t.close();
+                    pending_flag.set(t.__has_pending_close());
+                }
+            }));
+            tray.show();
+            reset_unmount_subtree_call_count();
+            peer.fire_click(TrayClickKind::Primary);
+            assert!(
+                pending_seen.get(),
+                "close during show_popup must defer finalize"
+            );
+            assert!(!tray.__has_pending_close());
+            assert_eq!(peer.popup_host.show_calls.get(), 1);
+            assert_eq!(peer.popup_host.close_calls.get(), 1);
+            assert_eq!(unmount_subtree_call_count(), 1);
+            assert_eq!(
+                *events.borrow(),
+                vec!["popup:on_unmount", "peer:close", "retention:release"]
+            );
+        }
+    }
+
+    #[test]
+    fn backend_sync_close_before_and_after_attach_runs_unmount_subtree_exactly_once() {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let tray = TrayIcon::new();
+        tray.set_popup(Some(ViewFactory::new(|_| {
+            Some(TextBlock::new() as Rc<dyn UIElementExt>)
+        })));
+        tray.show();
+
+        // Case A: pre-attach failure / close during Activate() -> returns None, Core calls
+        // `unmount_subtree` exactly once.
+        peer.popup_host.fail_show.set(true);
+        reset_unmount_subtree_call_count();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(unmount_subtree_call_count(), 1);
+        assert!(tray.active_popup.borrow().is_none());
+        peer.popup_host.fail_show.set(false);
+
+        // Case B: post-attach synchronous native close during set_tree/focus_element -> backend
+        // already called `unmount_subtree` once and returned `Some(closed_handle)` with
+        // `is_open() == false`; Core must NOT call `unmount_subtree` a second time.
+        peer.popup_host.sync_native_close_after_attach.set(true);
+        reset_unmount_subtree_call_count();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(unmount_subtree_call_count(), 1);
+        assert!(tray.active_popup.borrow().is_none());
+        peer.popup_host.sync_native_close_after_attach.set(false);
+
+        // Case C: live handle cancelled during show_popup -> Core closes handle once -> single
+        // `unmount_subtree` traversal.
+        peer.popup_host.dismiss_during_show.set(true);
+        reset_unmount_subtree_call_count();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(unmount_subtree_call_count(), 1);
+        assert!(tray.active_popup.borrow().is_none());
+        peer.popup_host.dismiss_during_show.set(false);
     }
 }

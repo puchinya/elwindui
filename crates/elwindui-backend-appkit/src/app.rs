@@ -136,25 +136,35 @@ pub fn exit() {
     // window has been torn down.
     let was_running = APP_LOOP_RUNNING.with(|running| running.replace(false));
 
+    let mut deferred_tray_ids = Vec::new();
     loop {
-        let tray = TRAYS.with(|trays| trays.borrow().first().map(|entry| Rc::clone(&entry.owner)));
-        let Some(tray) = tray else {
+        let next = TRAYS.with(|trays| {
+            trays
+                .borrow()
+                .iter()
+                .find(|entry| !deferred_tray_ids.contains(&entry.id))
+                .map(|entry| (entry.id, Rc::clone(&entry.owner)))
+        });
+        let Some((id, tray)) = next else {
             break;
         };
         let before = TRAYS.with(|trays| trays.borrow().len());
         tray.close();
         let after = TRAYS.with(|trays| trays.borrow().len());
         if after >= before {
-            // Defensive guard against a custom override failing to release retention.
-            let removed = TRAYS.with(|trays| {
-                let mut trays = trays.borrow_mut();
-                if trays.is_empty() {
-                    None
-                } else {
-                    Some(trays.remove(0))
-                }
-            });
-            drop(removed);
+            if tray.as_ui_element().__has_pending_close() {
+                // In-flight popup unwind will finish `popup:on_unmount -> tray:on_unmount ->
+                // peer:close` and release this tray cleanly; do not force-remove or terminate yet.
+                deferred_tray_ids.push(id);
+            } else {
+                // Defensive guard against a custom override failing to release retention.
+                let removed = TRAYS.with(|trays| {
+                    let mut trays = trays.borrow_mut();
+                    let index = trays.iter().position(|entry| entry.id == id);
+                    index.map(|i| trays.remove(i))
+                });
+                drop(removed);
+            }
         }
     }
 
@@ -184,7 +194,14 @@ pub fn exit() {
         }
     }
 
-    if was_running {
+    let has_pending_trays = TRAYS.with(|trays| !trays.borrow().is_empty());
+    if has_pending_trays {
+        // Restore `APP_LOOP_RUNNING` so `release_tray_icon` terminates the app once the final
+        // deferred tray finishes unwinding its popup and releasing retention.
+        if was_running {
+            APP_LOOP_RUNNING.with(|running| running.set(true));
+        }
+    } else if was_running {
         NSApplication::sharedApplication(mtm()).terminate(None);
     }
 }

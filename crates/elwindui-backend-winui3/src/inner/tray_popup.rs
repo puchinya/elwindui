@@ -24,35 +24,124 @@ use elwindui_core::ui::popup::{
 use elwindui_core::ui::{UIElementExt, unmount_subtree};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::{PointInt32, RectInt32, SizeInt32};
 use windows::System::VirtualKey;
 use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_SWAPBUTTON};
 use windows::core::Interface;
 
-/// Records a light-dismiss caused by clicking the owning tray icon's own physical rect so the
-/// immediately following `Shell_NotifyIconW` click message toggles closed instead of reopening.
-#[derive(Default)]
-pub(crate) struct TrayToggleSuppressor {
-    suppressed_at: Cell<Option<Instant>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleState {
+    Idle,
+    /// Primary mouse press started on the owning tray icon while the popup was open (either
+    /// `WM_LBUTTONDOWN` arrived while `popup_open == true`, or `Deactivated` fired while the
+    /// primary mouse button was physically pressed inside the tray rect). Consumed deterministically
+    /// by the matching `NIN_SELECT` (regardless of hold duration), or reset to `Idle` if a new
+    /// `WM_LBUTTONDOWN` arrives after a drag-off cancel.
+    DismissedOnPress {
+        saw_button_down: bool,
+    },
 }
 
-impl TrayToggleSuppressor {
-    pub(crate) fn mark_suppressed(&self) {
-        self.suppressed_at.set(Some(Instant::now()));
+/// Deterministic state machine pairing a tray-popup deactivation caused by pressing the owning
+/// tray icon with the matching `NIN_SELECT` release (without wall-clock heuristics).
+pub(crate) struct TrayToggleTracker {
+    popup_open: Cell<bool>,
+    state: Cell<ToggleState>,
+}
+
+impl Default for TrayToggleTracker {
+    fn default() -> Self {
+        Self {
+            popup_open: Cell::new(false),
+            state: Cell::new(ToggleState::Idle),
+        }
+    }
+}
+
+impl TrayToggleTracker {
+    pub(crate) fn on_popup_opened(&self) {
+        self.popup_open.set(true);
+        self.state.set(ToggleState::Idle);
     }
 
-    pub(crate) fn clear(&self) {
-        self.suppressed_at.set(None);
+    pub(crate) fn on_popup_closed(&self) {
+        self.popup_open.set(false);
     }
 
-    pub(crate) fn take_if_recent(&self) -> bool {
-        let Some(when) = self.suppressed_at.take() else {
-            return false;
-        };
-        when.elapsed().as_millis() <= 400
+    /// Called when `tray_wnd_proc` receives `WM_LBUTTONDOWN`.
+    pub(crate) fn on_primary_button_down(&self) {
+        if self.popup_open.get() {
+            self.state.set(ToggleState::DismissedOnPress {
+                saw_button_down: true,
+            });
+            return;
+        }
+        match self.state.get() {
+            ToggleState::DismissedOnPress {
+                saw_button_down: false,
+            } => {
+                // Paired `WM_LBUTTONDOWN` arriving just after `Activated(Deactivated)` on the same
+                // press.
+                self.state.set(ToggleState::DismissedOnPress {
+                    saw_button_down: true,
+                });
+            }
+            ToggleState::DismissedOnPress {
+                saw_button_down: true,
+            } => {
+                // Previous press was abandoned (e.g. pointer dragged off the tray icon before
+                // release). This is a brand-new click, so clear the stale toggle-off mark.
+                self.state.set(ToggleState::Idle);
+            }
+            ToggleState::Idle => {}
+        }
+    }
+
+    /// Called when the tray popup receives `WindowActivationState::Deactivated`.
+    pub(crate) fn on_popup_deactivated(
+        &self,
+        primary_button_down: bool,
+        cursor_in_tray_rect: bool,
+    ) {
+        self.popup_open.set(false);
+        if primary_button_down && cursor_in_tray_rect {
+            if self.state.get() == ToggleState::Idle {
+                self.state.set(ToggleState::DismissedOnPress {
+                    saw_button_down: false,
+                });
+            }
+        }
+    }
+
+    /// Called when `tray_wnd_proc` receives `NIN_SELECT`. Returns `true` iff this release completes
+    /// the exact press that dismissed the open tray popup.
+    pub(crate) fn on_primary_select(&self) -> bool {
+        matches!(
+            self.state.replace(ToggleState::Idle),
+            ToggleState::DismissedOnPress { .. }
+        )
+    }
+
+    /// Called on keyboard `NIN_KEYSELECT`.
+    pub(crate) fn on_key_select(&self) -> bool {
+        self.state.set(ToggleState::Idle);
+        false
+    }
+
+    /// Called on secondary `WM_CONTEXTMENU`.
+    pub(crate) fn on_secondary_click(&self) {
+        self.state.set(ToggleState::Idle);
+    }
+}
+
+fn is_primary_mouse_button_down() -> bool {
+    unsafe {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        (GetAsyncKeyState(i32::from(vk.0)) as u16 & 0x8000) != 0
     }
 }
 
@@ -67,7 +156,7 @@ pub(crate) struct InnerTrayPopupSurface {
     scale: f64,
     placed_size: Cell<Size>,
     tray_physical_rect: Rc<dyn Fn() -> Option<RECT>>,
-    suppressor: Rc<TrayToggleSuppressor>,
+    toggle_tracker: Rc<TrayToggleTracker>,
 }
 
 impl InnerTrayPopupSurface {
@@ -75,9 +164,24 @@ impl InnerTrayPopupSurface {
         request: PopupRequest,
         scale: f64,
         tray_physical_rect: Rc<dyn Fn() -> Option<RECT>>,
-        suppressor: Rc<TrayToggleSuppressor>,
+        toggle_tracker: Rc<TrayToggleTracker>,
     ) -> Option<Rc<Self>> {
-        suppressor.clear();
+        struct OpenGuard<'a> {
+            tracker: &'a TrayToggleTracker,
+            armed: bool,
+        }
+        impl Drop for OpenGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.tracker.on_popup_closed();
+                }
+            }
+        }
+        toggle_tracker.on_popup_opened();
+        let mut open_guard = OpenGuard {
+            tracker: &toggle_tracker,
+            armed: true,
+        };
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -132,8 +236,9 @@ impl InnerTrayPopupSurface {
             scale,
             placed_size: Cell::new(request.size),
             tray_physical_rect,
-            suppressor,
+            toggle_tracker: Rc::clone(&toggle_tracker),
         });
+        open_guard.armed = false;
 
         // Closed event: ensures teardown if the OS closes the window externally.
         let weak_surface = Rc::downgrade(&surface);
@@ -216,23 +321,24 @@ impl InnerTrayPopupSurface {
         surface.xaml.Activate().ok()?;
 
         // Synchronous `Closed` / `Deactivated` may have fired during `Activate()`. Content is
-        // still unattached, so returning `None` hands single-unmount ownership cleanly to Core.
+        // still unattached (`surface.content == None`), so returning `None` hands single-unmount
+        // ownership cleanly to Core (`ContextMenuService`).
         if !surface.is_open.get() {
             return None;
         }
 
-        // Structural setup succeeded: attach and retain `request.content`.
+        // Structural setup succeeded: from this point on `surface` owns teardown of
+        // `request.content`. Attach and retain it before calling `set_tree`.
         *surface.content.borrow_mut() = Some(Rc::clone(&request.content));
         surface.content_host.set_tree(Rc::clone(&request.content));
-        if !surface.is_open.get() {
-            return None;
-        }
 
-        if request.focus_policy == PopupFocusPolicy::Root {
+        // If a synchronous native `Closed` / `Deactivated` fired during `set_tree` or
+        // `focus_element`, `surface.on_native_closed()` / `surface.close()` ALREADY ran the single
+        // `unmount_subtree` and cleared `content_host`. Returning `Some(surface)` with
+        // `surface.is_open() == false` tells Core that teardown already completed so Core does NOT
+        // run `unmount_subtree` a second time.
+        if surface.is_open.get() && request.focus_policy == PopupFocusPolicy::Root {
             surface.content_host.focus_element(&request.content);
-        }
-        if !surface.is_open.get() {
-            return None;
         }
 
         Some(surface)
@@ -242,18 +348,21 @@ impl InnerTrayPopupSurface {
         if !self.is_open.get() {
             return;
         }
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
-            if let Some(rect) = (self.tray_physical_rect)() {
-                if cursor.x >= rect.left
-                    && cursor.x <= rect.right
-                    && cursor.y >= rect.top
-                    && cursor.y <= rect.bottom
-                {
-                    self.suppressor.mark_suppressed();
+        let primary_button_down = is_primary_mouse_button_down();
+        let mut cursor_in_tray_rect = false;
+        if primary_button_down {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                if let Some(rect) = (self.tray_physical_rect)() {
+                    cursor_in_tray_rect = cursor.x >= rect.left
+                        && cursor.x <= rect.right
+                        && cursor.y >= rect.top
+                        && cursor.y <= rect.bottom;
                 }
             }
         }
+        self.toggle_tracker
+            .on_popup_deactivated(primary_button_down, cursor_in_tray_rect);
         self.close();
     }
 
@@ -309,6 +418,7 @@ impl InnerTrayPopupSurface {
         if !self.is_open.replace(false) {
             return;
         }
+        self.toggle_tracker.on_popup_closed();
         self.teardown_content();
     }
 
@@ -320,6 +430,7 @@ impl InnerTrayPopupSurface {
         if !self.is_open.replace(false) {
             return;
         }
+        self.toggle_tracker.on_popup_closed();
         self.teardown_content();
         let _ = self.xaml.Close();
     }
@@ -348,19 +459,19 @@ impl PopupSurfaceHandle for WinUI3TrayPopupHandle {
 pub(crate) struct WinUI3TrayPopupHost {
     scale: f64,
     tray_physical_rect: Rc<dyn Fn() -> Option<RECT>>,
-    suppressor: Rc<TrayToggleSuppressor>,
+    toggle_tracker: Rc<TrayToggleTracker>,
 }
 
 impl WinUI3TrayPopupHost {
     pub(crate) fn new(
         scale: f64,
         tray_physical_rect: Rc<dyn Fn() -> Option<RECT>>,
-        suppressor: Rc<TrayToggleSuppressor>,
+        toggle_tracker: Rc<TrayToggleTracker>,
     ) -> Self {
         Self {
             scale,
             tray_physical_rect,
-            suppressor,
+            toggle_tracker,
         }
     }
 }
@@ -371,8 +482,54 @@ impl PopupHost for WinUI3TrayPopupHost {
             request,
             self.scale,
             Rc::clone(&self.tray_physical_rect),
-            Rc::clone(&self.suppressor),
+            Rc::clone(&self.toggle_tracker),
         )?;
         Some(Rc::new(WinUI3TrayPopupHandle { surface }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrayToggleTracker;
+
+    #[test]
+    fn toggle_tracker_handles_normal_click_long_press_drag_off_keyboard_deactivation_and_consecutive()
+     {
+        let tracker = TrayToggleTracker::default();
+
+        // 1. Normal click (Deactivated before WM_LBUTTONDOWN, then NIN_SELECT — even after long hold).
+        tracker.on_popup_opened();
+        tracker.on_popup_deactivated(true, true);
+        tracker.on_primary_button_down();
+        assert!(tracker.on_primary_select());
+        // Consecutive click opens fresh popup.
+        assert!(!tracker.on_primary_select());
+
+        // 2. Alternate Win32 ordering (WM_LBUTTONDOWN before Deactivated, then NIN_SELECT).
+        tracker.on_popup_opened();
+        tracker.on_primary_button_down();
+        tracker.on_popup_deactivated(true, true);
+        assert!(tracker.on_primary_select());
+
+        // 3. Keyboard focus loss (Alt+Tab) while cursor sits over tray rect must NOT arm toggle.
+        tracker.on_popup_opened();
+        tracker.on_popup_deactivated(false, true);
+        tracker.on_primary_button_down();
+        assert!(!tracker.on_primary_select());
+
+        // 4. Drag-off abandon: press on tray dismisses popup, user releases elsewhere (no NIN_SELECT),
+        //    later new click starts with a fresh WM_LBUTTONDOWN and must NOT be falsely suppressed.
+        tracker.on_popup_opened();
+        tracker.on_popup_deactivated(true, true);
+        tracker.on_primary_button_down();
+        // Dragged off -> no NIN_SELECT. Later new click:
+        tracker.on_primary_button_down();
+        assert!(!tracker.on_primary_select());
+
+        // 5. Secondary click clears any stale toggle mark.
+        tracker.on_popup_opened();
+        tracker.on_popup_deactivated(true, true);
+        tracker.on_secondary_click();
+        assert!(!tracker.on_primary_select());
     }
 }

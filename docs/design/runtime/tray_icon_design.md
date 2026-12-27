@@ -31,7 +31,8 @@
 - 非 `UIElement` ホスト（`TrayIcon`）向けに `ViewFactory::build_for_any_owner(&self, owner: &Weak<dyn Any>, environment: EnvironmentContext)` を追加し、`owner.upgrade()?` による機械的な生存保証を維持する。宣言的 `popup: view! { .. }` は `context_popup: view! { .. }` と同一の `elwindui-codegen` lowering 経路を使い、`Weak<LexicalOwner>` を直接捕捉する。
 - `ContextMenuService::open_custom_popup_for_host_with_cancel` / `open_custom_menu_with_cancel` は `open_custom_popup` と同一の `PopupDismissState`（`Building` → `Open` / `Dismissed`）・`PopupDismissAction`・`calculate_popup_placement`・失敗時 `unmount_subtree` 経路を共有し、build 開始前に `TrayIcon` へ取消ハンドルを登録することで `hide()` / `close()` / `close_popup()` が生成中・表示中のポップアップを確実にキャンセルし、1 回のみ `unmount_subtree` して遅れた handle を閉じる。
 - `PopupSurfaceHandle::is_open(&self) -> bool` により、トレイアイコン再クリック時にネイティブ light-dismiss 済みか現在表示中かを正確に判定する。
-- `TrayIcon::close()` は最初に終端状態（`closed = true`）を確定し、`close()` 後の `show()` や peer 生成を禁止する。`TrayIcon::unmount_override()` と `TrayIcon::hide()` はアクティブまたは生成中のトレイポップアップを閉じる。`TrayIcon::close()` は終端確定 → `unmount_override()` → 生成コンポーネントの unmount → peer の `close()` / `dispose()` の順に実行する。
+- `TrayIcon::close()` は最初に終端状態（`closed = true`）を確定し、`close()` 後の `show()` や peer 生成を禁止する。`TrayIcon::unmount_override()` と `TrayIcon::hide()` はアクティブまたは生成中のトレイポップアップを閉じる。ポップアップの生成中・表示中に `TrayIcon::close()` または `application::exit()` が呼ばれた場合、終端・取消状態を即座に確定しつつ最終 teardown（`tray:on_unmount` → `peer.close()` / 保持解除 / 終了）はポップアップの unwind・`unmount_subtree` 完了後まで遅延し、常に `popup:on_unmount` → `tray:on_unmount` → `peer:close` の順序を維持する。
+- バックエンドが `content` をアタッチした後に同期ネイティブクローズが発生した場合は `is_open() == false` のハンドルを返すことで「バックエンド側で 1 回 `unmount_subtree` 済み」であることを Core へ伝達し、Core の失敗時 `unmount_subtree`（未アタッチ時のみ）との二重 traversal を防ぐ。
 
 ## 4. Application Retention & Termination
 
@@ -54,10 +55,10 @@
 ### WinUI 3 (`crates/elwindui-backend-winui3`)
 
 - UI スレッド上にメッセージ受信用隠し HWND を生成し、`Shell_NotifyIconW`（`NIM_ADD` / `NIM_SETVERSION` / `NIM_MODIFY` / `NIM_DELETE` / `NOTIFYICON_VERSION_4` + `NIF_SHOWTIP`）でトレイアイコンと標準 tooltip を管理する。`RegisterWindowMessageW("TaskbarCreated")` を監視し、Explorer 再起動時に可視トレイアイコンと tooltip を再登録する。
-- `IconSource` は既存 Win2D パイプライン（`IconSource::System` は Core の `__system_icon_vector` 経由）で DPI 対応サイズ（`Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi}` による `SM_CXSMICON`/`SM_CYSMICON`）の BGRA8 へラスタライズし、`CreateIconIndirect` で `HICON` を生成する（差し替え・破棄時に `DestroyIcon`）。
+- `IconSource` は既存 Win2D パイプライン（`IconSource::System` は Core の `__system_icon_vector` 経由）で DPI 対応サイズ（`Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi}` による `SM_CXSMICON`/`SM_CYSMICON`）の BGRA8 へラスタライズし、`CreateIconIndirect` で `HICON` を生成する（変換成功時のみ旧 `HICON` を差し替え `DestroyIcon` し、変換失敗時は既存の有効 `HICON` または初期既定 `HICON` を保持する。明示的な `None` 指定のみクリアする）。
 - アンカー矩形は `Shell_NotifyIconGetRect`（失敗時は `GetCursorPos` フォールバック）から Core Screen Logical 座標へ変換し、`DisplayArea::GetFromPoint` で作業領域を取得する。
 - Native メニューは可視 XAML ウィンドウ 0 個でも動作するよう Win32 `CreatePopupMenu` + `InsertMenuItemW`（`MENUITEMINFOW` でテキスト・ショートカット・有効状態・`MIIM_BITMAP` による premultiplied 32bpp `HBITMAP` アイコンを設定）+ `TrackPopupMenuEx`（`anchor` 変換座標と `TPMPARAMS.rcExclude` を使用）で構築・実行し、選択・キャンセル・失敗の全経路で RAII ガードにより `DestroyMenu` と全 `HBITMAP` を解放する。
-- `popup` / `Custom` メニュー用の `PopupHost`（`inner/tray_popup.rs`）は、親 `Window` の `XamlRoot` に依存しない枠なし独立 WinUI `Window`（`AppWindow` の `OverlappedPresenter` でタイトルバー/枠なし・`IsShownInSwitchers = false`・`IsAlwaysOnTop = true`）上に `TreeHost` を載せ、`Activate()` / `set_tree()` 後の open-state 再確認・`SizeChanged` 再配置・Escape / `Activated(Deactivated)` による light-dismiss・トレイ矩形内クリック時の `popup_dismissed_by_this_click` 通知（`on_click` を失わず再オープンのみ抑止）・1 回 `unmount_subtree` 契約を守る。
+- `popup` / `Custom` メニュー用の `PopupHost`（`inner/tray_popup.rs`）は、親 `Window` の `XamlRoot` に依存しない枠なし独立 WinUI `Window`（`AppWindow` の `OverlappedPresenter` でタイトルバー/枠なし・`IsShownInSwitchers = false`・`IsAlwaysOnTop = true`）上に `TreeHost` を載せ、`Activate()` 後の未アタッチ早期失敗返却と `set_tree()` 後の既クローズハンドル返却による 1 回 `unmount_subtree` 境界、`SizeChanged` 再配置、Escape / `Activated(Deactivated)` による light-dismiss、`WM_LBUTTONDOWN`・物理主ボタン押下状態・`NIN_SELECT` を用いた決定的トグル判定（`popup_dismissed_by_this_click` 通知により `on_click` を失わず再オープンのみ抑止）を守る。
 
 ### GTK4 (`crates/elwindui-backend-gtk4`)
 

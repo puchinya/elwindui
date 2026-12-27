@@ -8935,6 +8935,36 @@ fn generate_view(
             }
         }
     };
+    let host_close_override = if is_window_host_composition {
+        quote! {
+            #[overrides]
+            fn close(&self) {
+                if self.__closed.replace(true) {
+                    return;
+                }
+                self.unmount();
+                self.base.close();
+            }
+        }
+    } else {
+        quote! {
+            #[overrides]
+            fn close(&self) {
+                if self.__closed.replace(true) {
+                    return;
+                }
+                let __weak_self_erased = self.__self_weak.borrow().clone();
+                self.base.__close_with_host_teardown(Box::new(move || {
+                    if let Some(__this) = __weak_self_erased
+                        .upgrade()
+                        .and_then(|__rc| __rc.downcast::<#target>().ok())
+                    {
+                        __this.unmount();
+                    }
+                }));
+            }
+        }
+    };
     let window_show_hide_close_overrides = is_host_composition.then(|| {
         quote! {
             #[overrides]
@@ -8959,14 +8989,7 @@ fn generate_view(
                 self.base.hide();
             }
 
-            #[overrides]
-            fn close(&self) {
-                if self.__closed.replace(true) {
-                    return;
-                }
-                self.unmount();
-                self.base.close();
-            }
+            #host_close_override
 
             #host_mount_unmount_overrides
         }

@@ -2327,10 +2327,27 @@ pub enum VisualParticipation {
     Exiting,
 }
 
+#[cfg(test)]
+thread_local! {
+    static UNMOUNT_SUBTREE_CALL_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn unmount_subtree_call_count() -> usize {
+    UNMOUNT_SUBTREE_CALL_COUNT.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_unmount_subtree_call_count() {
+    UNMOUNT_SUBTREE_CALL_COUNT.with(|c| c.set(0));
+}
+
 /// Recursively unmounts every descendant in the Visual tree rooted at `node` in child-first order,
 /// invokes each node's unmount hooks (including generated Component lifecycle teardown, `on_unmount`,
 /// and subscription cancellations), and detaches visual collections.
 pub fn unmount_subtree(node: &Rc<dyn UIElementExt>) {
+    #[cfg(test)]
+    UNMOUNT_SUBTREE_CALL_COUNT.with(|c| c.set(c.get() + 1));
     if let Some(host) = pointer_gesture_host(node.as_ui_element()) {
         host.cancel_pointer_gesture_in_subtree(node);
     }

@@ -218,24 +218,34 @@ pub fn exit() {
         return;
     }
 
+    let mut deferred_tray_ids = Vec::new();
     loop {
-        let tray = TRAYS.with(|trays| trays.borrow().first().map(|entry| Rc::clone(&entry.owner)));
-        let Some(tray) = tray else {
+        let next = TRAYS.with(|trays| {
+            trays
+                .borrow()
+                .iter()
+                .find(|entry| !deferred_tray_ids.contains(&entry.id))
+                .map(|entry| (entry.id, Rc::clone(&entry.owner)))
+        });
+        let Some((id, tray)) = next else {
             break;
         };
         let before = TRAYS.with(|trays| trays.borrow().len());
         tray.close();
         let after = TRAYS.with(|trays| trays.borrow().len());
         if after >= before {
-            let removed = TRAYS.with(|trays| {
-                let mut trays = trays.borrow_mut();
-                if trays.is_empty() {
-                    None
-                } else {
-                    Some(trays.remove(0))
-                }
-            });
-            drop(removed);
+            if tray.as_ui_element().__has_pending_close() {
+                // In-flight popup unwind will finish `popup:on_unmount -> tray:on_unmount ->
+                // peer:close` and release this tray cleanly; do not force-remove or exit yet.
+                deferred_tray_ids.push(id);
+            } else {
+                let removed = TRAYS.with(|trays| {
+                    let mut trays = trays.borrow_mut();
+                    let index = trays.iter().position(|entry| entry.id == id);
+                    index.map(|i| trays.remove(i))
+                });
+                drop(removed);
+            }
         }
     }
 
@@ -265,11 +275,18 @@ pub fn exit() {
         }
     }
 
-    crate::appearance::uninstall();
-    if let Ok(app) = bindings::Microsoft::UI::Xaml::Application::Current() {
-        let _ = app.Exit();
+    let has_pending_trays = TRAYS.with(|trays| !trays.borrow().is_empty());
+    if has_pending_trays {
+        // Re-arm `exit_if_idle()` so `release_tray_icon` exits once the deferred tray finishes
+        // unwinding its popup and releasing retention.
+        EXITING.with(|flag| flag.set(false));
+    } else {
+        crate::appearance::uninstall();
+        if let Ok(app) = bindings::Microsoft::UI::Xaml::Application::Current() {
+            let _ = app.Exit();
+        }
+        EXITING.with(|flag| flag.set(false));
     }
-    EXITING.with(|flag| flag.set(false));
 }
 
 /// Records the process-wide [`ActivationPolicy`]. On Windows, taskbar presence is per-window (zero

@@ -8,7 +8,7 @@
 use crate::bindings::Microsoft::Graphics::Canvas::{CanvasDevice, ICanvasResourceCreator};
 use crate::bindings::Microsoft::UI::Windowing::{DisplayArea, DisplayAreaFallback};
 use crate::inner::menu::InnerMenu;
-use crate::inner::tray_popup::{TrayToggleSuppressor, WinUI3TrayPopupHost};
+use crate::inner::tray_popup::{TrayToggleTracker, WinUI3TrayPopupHost};
 use elwindui_core::base::{Point, Rect};
 use elwindui_core::graphics::{AlphaMode, Color, IconSource, ImageData, ImageSource};
 use elwindui_core::ui::TrayIconExt;
@@ -31,14 +31,14 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, HMENU, ICONINFO,
-    InsertMenuItemW, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFS_GRAYED, MFT_STRING, MIIM_BITMAP,
-    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TPMPARAMS,
-    TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW,
+    CopyIcon, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, HMENU,
+    ICONINFO, IDI_APPLICATION, InsertMenuItemW, LoadIconW, MENUITEMINFOW, MFS_DISABLED,
+    MFS_ENABLED, MFS_GRAYED, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
+    PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_TOPALIGN, TPMPARAMS, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_NULL, WNDCLASSW,
 };
 use windows::core::{Interface, PWSTR, w};
 
@@ -64,7 +64,7 @@ struct TraySharedState {
     icon: RefCell<Option<IconSource>>,
     tooltip: RefCell<Option<String>>,
     click_cb: RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>,
-    suppressor: Rc<TrayToggleSuppressor>,
+    toggle_tracker: Rc<TrayToggleTracker>,
 }
 
 impl TraySharedState {
@@ -158,16 +158,18 @@ impl TraySharedState {
     }
 
     fn rebuild_hicon(&self) {
-        let old = self.hicon.replace(HICON::default());
-        if !old.0.is_null() {
-            unsafe {
-                let _ = DestroyIcon(old);
-            }
-        }
         let icon = self.icon.borrow().clone();
         let Some(icon) = icon else {
+            // Explicit `None`: clear and destroy any previously owned `HICON`.
+            let old = self.hicon.replace(HICON::default());
+            if !old.0.is_null() {
+                unsafe {
+                    let _ = DestroyIcon(old);
+                }
+            }
             return;
         };
+
         let hwnd = self.hwnd.get();
         let dpi = if !hwnd.0.is_null() {
             unsafe { GetDpiForWindow(hwnd) }
@@ -176,8 +178,21 @@ impl TraySharedState {
         };
         let width = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16) as u32;
         let height = unsafe { GetSystemMetricsForDpi(SM_CYSMICON, dpi) }.max(16) as u32;
-        if let Some(hicon) = icon_source_to_hicon(&icon, width, height) {
-            self.hicon.set(hicon);
+
+        // Convert *before* discarding the previous handle: if conversion fails on a user-supplied
+        // invalid image, preserve any existing valid `HICON` across `NIM_MODIFY`, `hide()->show()`,
+        // and `TaskbarCreated`, or install a usable owned default `HICON` if none exists yet.
+        if let Some(new_hicon) = icon_source_to_hicon(&icon, width, height) {
+            let old = self.hicon.replace(new_hicon);
+            if !old.0.is_null() {
+                unsafe {
+                    let _ = DestroyIcon(old);
+                }
+            }
+        } else if self.hicon.get().0.is_null() {
+            if let Some(default_hicon) = create_default_hicon(width, height) {
+                self.hicon.set(default_hicon);
+            }
         }
     }
 
@@ -231,14 +246,7 @@ impl TraySharedState {
         (anchor, work_area)
     }
 
-    fn dispatch_click(&self, kind: TrayClickKind) {
-        let popup_dismissed_by_this_click = match kind {
-            TrayClickKind::Primary => self.suppressor.take_if_recent(),
-            TrayClickKind::Secondary => {
-                self.suppressor.clear();
-                false
-            }
-        };
+    fn dispatch_click(&self, kind: TrayClickKind, popup_dismissed_by_this_click: bool) {
         let cb = self.click_cb.borrow().clone();
         if let Some(cb) = cb {
             let (anchor, work_area) = self.anchor_and_work_area();
@@ -270,12 +278,26 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             let event_msg = (lparam.0 & 0xFFFF) as u32;
             match event_msg {
-                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => {
-                    state.dispatch_click(TrayClickKind::Primary);
+                // Under `NOTIFYICON_VERSION_4`, Shell delivers `WM_LBUTTONDOWN` on press followed
+                // by `NIN_SELECT` on release (or `NIN_KEYSELECT` on keyboard activation), and
+                // `WM_CONTEXTMENU` on right-click or keyboard context-menu invocation.
+                WM_LBUTTONDOWN => {
+                    state.toggle_tracker.on_primary_button_down();
                     return LRESULT(0);
                 }
-                WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    state.dispatch_click(TrayClickKind::Secondary);
+                NIN_SELECT => {
+                    let dismissed = state.toggle_tracker.on_primary_select();
+                    state.dispatch_click(TrayClickKind::Primary, dismissed);
+                    return LRESULT(0);
+                }
+                NIN_KEYSELECT => {
+                    let dismissed = state.toggle_tracker.on_key_select();
+                    state.dispatch_click(TrayClickKind::Primary, dismissed);
+                    return LRESULT(0);
+                }
+                WM_CONTEXTMENU => {
+                    state.toggle_tracker.on_secondary_click();
+                    state.dispatch_click(TrayClickKind::Secondary, false);
                     return LRESULT(0);
                 }
                 _ => {}
@@ -483,6 +505,24 @@ fn create_hbitmap_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HBIT
     }
 }
 
+fn create_default_hicon(width: u32, height: u32) -> Option<HICON> {
+    unsafe {
+        if let Ok(shared) = LoadIconW(None, IDI_APPLICATION) {
+            if let Ok(owned) = CopyIcon(shared) {
+                return Some(owned);
+            }
+        }
+    }
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px[0] = 220;
+        px[1] = 220;
+        px[2] = 220;
+        px[3] = 255;
+    }
+    create_hicon_from_bgra(&bgra, width, height)
+}
+
 fn create_hicon_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HICON> {
     let color_bmp = create_hbitmap_from_bgra(bgra, width, height)?;
     unsafe {
@@ -547,7 +587,7 @@ impl InnerTrayIcon {
                 icon: RefCell::new(None),
                 tooltip: RefCell::new(None),
                 click_cb: RefCell::new(None),
-                suppressor: Rc::new(TrayToggleSuppressor::default()),
+                toggle_tracker: Rc::new(TrayToggleTracker::default()),
             }),
         }
     }
@@ -782,7 +822,7 @@ impl InnerTrayIcon {
         Rc::new(WinUI3TrayPopupHost::new(
             self.state.dpi_scale(),
             Rc::new(move || state_for_rect.physical_icon_rect()),
-            Rc::clone(&self.state.suppressor),
+            Rc::clone(&self.state.toggle_tracker),
         ))
     }
 }
@@ -790,5 +830,50 @@ impl InnerTrayIcon {
 impl Drop for InnerTrayIcon {
     fn drop(&mut self) {
         self.dispose();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elwindui_core::graphics::{AlphaMode, BitmapImage};
+
+    #[test]
+    fn rebuild_hicon_preserves_previous_icon_and_installs_default_on_initial_invalid() {
+        let tray = elwindui_core::ui::TrayIcon::new();
+        let inner = InnerTrayIcon::new(Rc::downgrade(&tray) as Weak<dyn TrayIconExt>);
+
+        // 1. Initial invalid image installs usable default HICON (non-null) instead of empty.
+        let bad = BitmapImage::from_encoded(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        inner.set_icon(Some(IconSource::Image(ImageSource::Raster(bad.clone()))));
+        assert!(
+            !inner.state.hicon.get().0.is_null(),
+            "initial invalid image must fall back to a usable default HICON"
+        );
+
+        // 2. Valid raster icon replaces the default HICON cleanly.
+        let rgba = vec![255u8; 16 * 16 * 4];
+        let good = BitmapImage::from_rgba8(16, 16, 16 * 4, rgba, AlphaMode::Premultiplied)
+            .expect("valid rgba8");
+        inner.set_icon(Some(IconSource::Image(ImageSource::Raster(good))));
+        let valid_handle = inner.state.hicon.get();
+        assert!(!valid_handle.0.is_null());
+
+        // 3. Subsequent invalid image preserves the previous valid HICON (for NIM_MODIFY /
+        //    hide->show / TaskbarCreated re-registration).
+        inner.set_icon(Some(IconSource::Image(ImageSource::Raster(bad))));
+        assert_eq!(
+            inner.state.hicon.get(),
+            valid_handle,
+            "invalid update must preserve the previous valid HICON"
+        );
+        assert!(
+            inner.state.notify_icon_data().uFlags.0 & NIF_ICON.0 != 0,
+            "preserved HICON must still include NIF_ICON for re-registration"
+        );
+
+        // 4. Explicit `None` clears the icon handle distinctly from conversion failure.
+        inner.set_icon(None);
+        assert!(inner.state.hicon.get().0.is_null());
     }
 }

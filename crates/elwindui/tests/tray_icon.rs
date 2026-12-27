@@ -74,6 +74,7 @@ impl PopupSurfaceHandle for MockPopupHandle {
 struct MockPopupHost {
     show_calls: Cell<usize>,
     close_calls: Rc<Cell<usize>>,
+    on_show_hook: RefCell<Option<Rc<dyn Fn()>>>,
     last_content: RefCell<Option<Rc<dyn UIElementExt>>>,
 }
 
@@ -82,6 +83,7 @@ impl MockPopupHost {
         Rc::new(Self {
             show_calls: Cell::new(0),
             close_calls: Rc::new(Cell::new(0)),
+            on_show_hook: RefCell::new(None),
             last_content: RefCell::new(None),
         })
     }
@@ -90,6 +92,10 @@ impl MockPopupHost {
 impl PopupHost for MockPopupHost {
     fn show_popup(&self, request: PopupRequest) -> Option<Rc<dyn PopupSurfaceHandle>> {
         self.show_calls.set(self.show_calls.get() + 1);
+        let hook = self.on_show_hook.borrow().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         *self.last_content.borrow_mut() = Some(Rc::clone(&request.content));
         Some(Rc::new(MockPopupHandle {
             open: Cell::new(true),
@@ -107,6 +113,7 @@ struct MockTrayPeer {
     native_menu_shows: Cell<usize>,
     select_first_menu_item_synchronously: Cell<bool>,
     click_cb: RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>,
+    on_close_hook: RefCell<Option<Rc<dyn Fn()>>>,
     popup_host: Rc<MockPopupHost>,
 }
 
@@ -120,6 +127,7 @@ impl MockTrayPeer {
             native_menu_shows: Cell::new(0),
             select_first_menu_item_synchronously: Cell::new(false),
             click_cb: RefCell::new(None),
+            on_close_hook: RefCell::new(None),
             popup_host: MockPopupHost::new(),
         })
     }
@@ -158,6 +166,10 @@ impl TrayIconPeer for MockTrayPeer {
     fn close(&self) {
         self.shown.set(false);
         self.closed.set(true);
+        let hook = self.on_close_hook.borrow().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
     fn set_icon(&self, icon: Option<IconSource>) {
         *self.icon.borrow_mut() = icon;
@@ -610,5 +622,143 @@ fn dsl_native_menu_sync_on_select_can_mutate_menu_on_primary_and_secondary_click
         peer.fire_click(kind);
         assert_eq!(selections.get(), 1);
         assert!(tray.menu().is_none());
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OrderedPopupBody {
+    #[prop]
+    mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    #[prop]
+    log: Rc<RefCell<Vec<&'static str>>>,
+
+    body: view! {
+        on_mount {
+            let cb = mount_action_slot.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+        on_unmount {
+            log.borrow_mut().push("popup:on_unmount");
+        }
+        TextBlock { text: "ordered" }
+    },
+}
+
+#[elwindui::component]
+impl OrderedPopupBody {}
+
+#[elwindui::component(inherits TrayIcon)]
+struct OrderedCloseTray {
+    #[prop]
+    mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    #[prop]
+    log: Rc<RefCell<Vec<&'static str>>>,
+
+    body: view! {
+        on_unmount {
+            log.borrow_mut().push("tray:on_unmount");
+        }
+        popup: view! {
+            OrderedPopupBody {
+                mount_action_slot: mount_action_slot
+                log: log
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OrderedCloseTray {}
+
+#[test]
+fn declarative_inflight_close_orders_popup_unmount_tray_unmount_then_peer_close() {
+    // Case A: `tray.close()` inside popup's `on_mount`.
+    {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let log_for_peer = Rc::clone(&log);
+        *peer.on_close_hook.borrow_mut() = Some(Rc::new(move || {
+            log_for_peer.borrow_mut().push("peer:close");
+        }));
+        let tray = elwindui::new!(
+            OrderedCloseTray(
+                mount_action_slot: Rc::clone(&mount_action_slot),
+                log: Rc::clone(&log),
+            )
+        );
+        let weak_tray = Rc::downgrade(&tray);
+        *mount_action_slot.borrow_mut() = Some(Rc::new(move || {
+            if let Some(t) = weak_tray.upgrade() {
+                t.close();
+            }
+        }));
+        tray.show();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(peer.popup_host.show_calls.get(), 0);
+        assert_eq!(
+            *log.borrow(),
+            vec!["popup:on_unmount", "tray:on_unmount", "peer:close"]
+        );
+    }
+
+    // Case B: `tray.close()` inside `show_popup`.
+    {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let log_for_peer = Rc::clone(&log);
+        *peer.on_close_hook.borrow_mut() = Some(Rc::new(move || {
+            log_for_peer.borrow_mut().push("peer:close");
+        }));
+        let tray = elwindui::new!(
+            OrderedCloseTray(
+                mount_action_slot: Rc::clone(&mount_action_slot),
+                log: Rc::clone(&log),
+            )
+        );
+        let weak_tray = Rc::downgrade(&tray);
+        *peer.popup_host.on_show_hook.borrow_mut() = Some(Rc::new(move || {
+            if let Some(t) = weak_tray.upgrade() {
+                t.close();
+            }
+        }));
+        tray.show();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(peer.popup_host.show_calls.get(), 1);
+        assert_eq!(peer.popup_host.close_calls.get(), 1);
+        assert_eq!(
+            *log.borrow(),
+            vec!["popup:on_unmount", "tray:on_unmount", "peer:close"]
+        );
+    }
+
+    // Case C: normal `tray.close()` while popup is open.
+    {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let log_for_peer = Rc::clone(&log);
+        *peer.on_close_hook.borrow_mut() = Some(Rc::new(move || {
+            log_for_peer.borrow_mut().push("peer:close");
+        }));
+        let tray = elwindui::new!(
+            OrderedCloseTray(
+                mount_action_slot: Rc::clone(&mount_action_slot),
+                log: Rc::clone(&log),
+            )
+        );
+        tray.show();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(peer.popup_host.show_calls.get(), 1);
+        tray.close();
+        assert_eq!(
+            *log.borrow(),
+            vec!["popup:on_unmount", "tray:on_unmount", "peer:close"]
+        );
     }
 }

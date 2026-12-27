@@ -8,6 +8,7 @@ use crate::host::TreeHost;
 use block2::RcBlock;
 use elwindui_core::ui::popup::{
     PopupDismissPolicy, PopupFocusPolicy, PopupHost, PopupRequest, PopupSurfaceHandle,
+    PopupTeardownScope,
 };
 use elwindui_core::ui::{UIElementExt, unmount_subtree};
 use objc2::rc::Retained;
@@ -65,6 +66,7 @@ pub(crate) struct InnerPopupSurface {
     // doesn't exist or would be redundant with the local `content_host` tree it was built from.
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
     is_open: RefCell<bool>,
+    teardown_scope: Option<PopupTeardownScope>,
     local_monitor: RefCell<Option<Retained<AnyObject>>>,
     global_monitor: RefCell<Option<Retained<AnyObject>>>,
 }
@@ -170,6 +172,7 @@ impl InnerPopupSurface {
             content_host,
             content: RefCell::new(Some(Rc::clone(&request.content))),
             is_open: RefCell::new(true),
+            teardown_scope: request.teardown_scope.clone(),
             local_monitor: RefCell::new(None),
             global_monitor: RefCell::new(None),
         });
@@ -291,6 +294,7 @@ impl InnerPopupSurface {
     pub(crate) fn close(&self) {
         if *self.is_open.borrow() {
             *self.is_open.borrow_mut() = false;
+            let _teardown_guard = self.teardown_scope.as_ref().map(PopupTeardownScope::enter);
             if let Some(panel) = &self.tray_panel {
                 *panel.ivars().on_escape.borrow_mut() = None;
             }

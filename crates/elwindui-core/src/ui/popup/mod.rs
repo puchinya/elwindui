@@ -367,6 +367,7 @@ impl ContextMenuService {
             anchor,
             environment,
             work_area,
+            None,
             |_| {},
             move |popup_environment| {
                 template.build(ViewBuildContext {
@@ -395,14 +396,17 @@ impl ContextMenuService {
             anchor,
             environment,
             work_area,
+            None,
             |_| {},
         )
     }
 
     /// Host-internal variant of [`Self::open_custom_popup_for_host`] that hands the caller a
-    /// [`PopupDismissAction`] *before* `template` builds or `host.show_popup` runs, so host
-    /// lifecycle operations (`TrayIcon::hide` / `close` / `close_popup`) can cancel an in-flight
-    /// build or show synchronously through the same [`PopupDismissState`] state machine.
+    /// [`PopupDismissAction`] *before* `template` builds or `host.show_popup` runs, and attaches an
+    /// optional [`PopupTeardownScope`] so host lifecycle operations (`TrayIcon::hide` / `close` /
+    /// `close_popup`) both cancel in-flight opens and defer final host teardown until any popup
+    /// dismiss/detach (Core-driven or backend-originated) completes.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_custom_popup_for_host_with_cancel(
         host: &dyn PopupHost,
         owner: &Weak<dyn std::any::Any>,
@@ -410,6 +414,7 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         environment: EnvironmentContext,
         work_area: Rect,
+        teardown_scope: Option<PopupTeardownScope>,
         on_opening: impl FnOnce(PopupDismissAction),
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
         Self::open_custom_popup_with_builder(
@@ -417,6 +422,7 @@ impl ContextMenuService {
             anchor,
             environment,
             work_area,
+            teardown_scope,
             on_opening,
             move |popup_environment| template.build_for_any_owner(owner, popup_environment),
         )
@@ -427,6 +433,7 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         environment: EnvironmentContext,
         work_area: Rect,
+        teardown_scope: Option<PopupTeardownScope>,
         on_opening: impl FnOnce(PopupDismissAction),
         build: impl FnOnce(EnvironmentContext) -> Option<Rc<dyn UIElementExt>>,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
@@ -496,6 +503,7 @@ impl ContextMenuService {
             work_area,
             focus_policy: PopupFocusPolicy::None,
             dismiss_policy: PopupDismissPolicy::LightDismiss,
+            teardown_scope,
         }) else {
             // Backend show failed (e.g. WinUI3 coordinate conversion / Popup construction) — the
             // content above may already carry mounted Component state; tear it down rather than
@@ -552,17 +560,19 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         work_area: Rect,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
-        Self::open_custom_menu_with_cancel(host, menu, anchor, work_area, |_| {})
+        Self::open_custom_menu_with_cancel(host, menu, anchor, work_area, None, |_| {})
     }
 
     /// Host-internal variant of [`Self::open_custom_menu`] exposing a [`PopupDismissAction`] before
-    /// `build_menu_view` / `host.show_popup` so host `hide`/`close`/`close_popup` can cancel an
-    /// in-flight custom menu open cleanly.
+    /// `build_menu_view` / `host.show_popup` and an optional [`PopupTeardownScope`] so host
+    /// `hide`/`close`/`close_popup` can cancel an in-flight custom menu open cleanly and defer final
+    /// host teardown until custom menu teardown completes.
     pub(crate) fn open_custom_menu_with_cancel(
         host: &dyn PopupHost,
         menu: &dyn MenuExt,
         anchor: &PopupAnchor,
         work_area: Rect,
+        teardown_scope: Option<PopupTeardownScope>,
         on_opening: impl FnOnce(PopupDismissAction),
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
         let dismiss_state = Rc::new(RefCell::new(PopupDismissState::Building));
@@ -613,6 +623,7 @@ impl ContextMenuService {
             work_area,
             focus_policy: PopupFocusPolicy::Root,
             dismiss_policy: PopupDismissPolicy::LightDismiss,
+            teardown_scope,
         }) else {
             *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
             unmount_subtree(&content);
@@ -942,6 +953,47 @@ pub enum PopupDismissPolicy {
     Explicit,
 }
 
+/// RAII guard returned by [`PopupTeardownScope::enter`]. Backends hold this guard across the
+/// entire popup teardown (`unmount_subtree` of all descendants plus native window/host detach) so
+/// any reentrant host `close()` defers final host/peer teardown until popup teardown completes.
+pub struct PopupTeardownGuard {
+    on_end: Option<Box<dyn FnOnce()>>,
+}
+
+impl PopupTeardownGuard {
+    /// Creates a guard whose `on_end` callback runs once when dropped.
+    pub fn new(on_end: Box<dyn FnOnce()>) -> Self {
+        Self {
+            on_end: Some(on_end),
+        }
+    }
+}
+
+impl Drop for PopupTeardownGuard {
+    fn drop(&mut self) {
+        if let Some(on_end) = self.on_end.take() {
+            on_end();
+        }
+    }
+}
+
+/// Cloneable teardown-scope factory attached to [`PopupRequest::teardown_scope`] by a host owner
+/// (such as [`crate::ui::TrayIcon`]).
+#[derive(Clone)]
+pub struct PopupTeardownScope(Rc<dyn Fn() -> PopupTeardownGuard>);
+
+impl PopupTeardownScope {
+    /// Creates a new teardown scope from an enter callback returning a [`PopupTeardownGuard`].
+    pub fn new(enter: impl Fn() -> PopupTeardownGuard + 'static) -> Self {
+        Self(Rc::new(enter))
+    }
+
+    /// Enters the popup teardown scope until the returned guard is dropped.
+    pub fn enter(&self) -> PopupTeardownGuard {
+        (self.0)()
+    }
+}
+
 /// A request to display a popup surface.
 #[derive(Clone)]
 pub struct PopupRequest {
@@ -958,6 +1010,10 @@ pub struct PopupRequest {
     pub work_area: Rect,
     pub focus_policy: PopupFocusPolicy,
     pub dismiss_policy: PopupDismissPolicy,
+    /// Optional host teardown scope entered by the backend around popup close (`unmount_subtree` +
+    /// native surface detach) so reentrant host `close()` / `application::exit()` defers until
+    /// popup teardown completes.
+    pub teardown_scope: Option<PopupTeardownScope>,
 }
 
 /// Capability trait implemented by backend window hosts to display standalone popup surfaces.

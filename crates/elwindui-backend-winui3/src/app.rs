@@ -50,9 +50,26 @@ thread_local! {
         const { std::cell::Cell::new(ActivationPolicy::Regular) };
     static EXITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
+    static TERMINATE_HOOK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    #[cfg(test)]
     static RELEASE_WINDOW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static RELEASE_TRAY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn trigger_exit() {
+    #[cfg(test)]
+    {
+        let hook = TERMINATE_HOOK.with(|slot| slot.borrow().clone());
+        if let Some(hook) = hook {
+            hook();
+            return;
+        }
+    }
+    crate::appearance::uninstall();
+    if let Ok(app) = bindings::Microsoft::UI::Xaml::Application::Current() {
+        let _ = app.Exit();
+    }
 }
 
 pub(crate) struct RetainedWindow {
@@ -172,10 +189,7 @@ fn exit_if_idle() {
     let is_empty = WINDOWS.with(|windows| windows.borrow().is_empty())
         && TRAYS.with(|trays| trays.borrow().is_empty());
     if is_empty {
-        crate::appearance::uninstall();
-        if let Ok(app) = bindings::Microsoft::UI::Xaml::Application::Current() {
-            let _ = app.Exit();
-        }
+        trigger_exit();
     }
 }
 
@@ -234,9 +248,10 @@ pub fn exit() {
         tray.close();
         let after = TRAYS.with(|trays| trays.borrow().len());
         if after >= before {
-            if tray.as_ui_element().__has_pending_close() {
-                // In-flight popup unwind will finish `popup:on_unmount -> tray:on_unmount ->
-                // peer:close` and release this tray cleanly; do not force-remove or exit yet.
+            if tray.as_ui_element().__is_close_in_progress() {
+                // Close teardown (popup dismiss/unwind, `tray:on_unmount`, or `peer.close()`) is
+                // actively in progress on the call stack; leave this tray retained so its own
+                // `release_tray_icon` exits strictly after teardown completes.
                 deferred_tray_ids.push(id);
             } else {
                 let removed = TRAYS.with(|trays| {
@@ -277,14 +292,11 @@ pub fn exit() {
 
     let has_pending_trays = TRAYS.with(|trays| !trays.borrow().is_empty());
     if has_pending_trays {
-        // Re-arm `exit_if_idle()` so `release_tray_icon` exits once the deferred tray finishes
-        // unwinding its popup and releasing retention.
+        // Re-arm `exit_if_idle()` so `release_tray_icon` exits once the closing tray finishes
+        // unwinding its popup, host teardown, and native disposal.
         EXITING.with(|flag| flag.set(false));
     } else {
-        crate::appearance::uninstall();
-        if let Ok(app) = bindings::Microsoft::UI::Xaml::Application::Current() {
-            let _ = app.Exit();
-        }
+        trigger_exit();
         EXITING.with(|flag| flag.set(false));
     }
 }
@@ -309,7 +321,16 @@ pub(crate) fn reset_window_lifecycle_test_state() {
             "window lifecycle test must start without retained windows"
         );
     });
+    TRAYS.with(|trays| {
+        assert!(
+            trays.borrow().is_empty(),
+            "lifecycle test must start without retained tray icons"
+        );
+    });
     RELEASE_WINDOW_CALLS.with(|calls| calls.set(0));
+    RELEASE_TRAY_CALLS.with(|calls| calls.set(0));
+    EXITING.with(|flag| flag.set(false));
+    TERMINATE_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
 
 #[cfg(test)]
@@ -344,5 +365,284 @@ where
     unsafe {
         elwindui_winui3_native_abi_v3();
         elwindui_winui3_run(startup_trampoline);
+    }
+}
+
+#[cfg(test)]
+mod tray_exit_drain_tests {
+    use elwindui_core::base::Rect;
+    use elwindui_core::graphics::IconSource;
+    use elwindui_core::ui::native::{
+        MenuItemPeer, MenuPeer, NativePeerFactory, TrayClickEvent, TrayClickKind, TrayIconPeer,
+        clear_native_peer_factory, register_native_peer_factory,
+    };
+    use elwindui_core::ui::popup::{
+        PopupAnchor, PopupHost, PopupRequest, PopupSurfaceHandle, PopupTeardownScope,
+    };
+    use elwindui_core::ui::{
+        LayoutExt, TextBlock, TrayIcon, TrayIconExt, UIElementExt, VerticalLayout, ViewFactory,
+        unmount_subtree,
+    };
+    use std::any::Any;
+    use std::cell::{Cell, RefCell};
+    use std::rc::{Rc, Weak};
+
+    struct DummyMenuItem;
+    impl MenuItemPeer for DummyMenuItem {
+        fn set_text(&self, _: &str) {}
+        fn set_icon(&self, _: Option<IconSource>) {}
+        fn set_shortcut(&self, _: &str) {}
+        fn set_enabled(&self, _: bool) {}
+        fn set_on_select(&self, _: Option<Box<dyn Fn()>>) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    struct DummyMenu;
+    impl MenuPeer for DummyMenu {
+        fn set_items(&self, _: &[Rc<dyn MenuItemPeer>]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    struct RecordingPopupHandle {
+        open: Cell<bool>,
+        content: RefCell<Option<Rc<dyn UIElementExt>>>,
+        teardown_scope: Option<PopupTeardownScope>,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+    impl PopupSurfaceHandle for RecordingPopupHandle {
+        fn close(&self) {
+            if self.open.replace(false) {
+                let _guard = self.teardown_scope.as_ref().map(PopupTeardownScope::enter);
+                if let Some(content) = self.content.borrow_mut().take() {
+                    unmount_subtree(&content);
+                }
+                self.log.borrow_mut().push("popup:native_detach".into());
+            }
+        }
+        fn is_open(&self) -> bool {
+            self.open.get()
+        }
+    }
+    struct RecordingPopupHost {
+        log: Rc<RefCell<Vec<String>>>,
+    }
+    impl PopupHost for RecordingPopupHost {
+        fn show_popup(&self, request: PopupRequest) -> Option<Rc<dyn PopupSurfaceHandle>> {
+            Some(Rc::new(RecordingPopupHandle {
+                open: Cell::new(true),
+                content: RefCell::new(Some(request.content)),
+                teardown_scope: request.teardown_scope,
+                log: Rc::clone(&self.log),
+            }))
+        }
+    }
+    struct RetainingMockTrayPeer {
+        name: &'static str,
+        owner: Weak<dyn TrayIconExt>,
+        retention_id: Cell<Option<u64>>,
+        click_cb: RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+    impl RetainingMockTrayPeer {
+        fn fire_primary(&self) {
+            let cb = self.click_cb.borrow().clone();
+            if let Some(cb) = cb {
+                cb(TrayClickEvent {
+                    kind: TrayClickKind::Primary,
+                    anchor: PopupAnchor::Rect(Rect {
+                        x: 10.0,
+                        y: 0.0,
+                        width: 20.0,
+                        height: 20.0,
+                    }),
+                    work_area: Rect {
+                        x: 0.0,
+                        y: 20.0,
+                        width: 1000.0,
+                        height: 700.0,
+                    },
+                    popup_dismissed_by_this_click: false,
+                });
+            }
+        }
+    }
+    impl TrayIconPeer for RetainingMockTrayPeer {
+        fn show(&self) {
+            if self.retention_id.get().is_none() {
+                if let Some(owner) = self.owner.upgrade() {
+                    self.retention_id.set(Some(super::retain_tray_icon(owner)));
+                }
+            }
+        }
+        fn hide(&self) {}
+        fn close(&self) {
+            self.log
+                .borrow_mut()
+                .push(format!("{}:peer_close", self.name));
+            if let Some(id) = self.retention_id.take() {
+                self.log
+                    .borrow_mut()
+                    .push(format!("{}:retention_release", self.name));
+                super::release_tray_icon(id);
+            }
+        }
+        fn set_icon(&self, _: Option<IconSource>) {}
+        fn set_tooltip(&self, _: Option<&str>) {}
+        fn set_on_click_event(&self, cb: Option<Box<dyn Fn(TrayClickEvent)>>) {
+            *self.click_cb.borrow_mut() = cb.map(Rc::from);
+        }
+        fn show_native_menu(&self, _: Rc<dyn MenuPeer>, _: &PopupAnchor) {}
+        fn popup_host(&self) -> Rc<dyn PopupHost> {
+            Rc::new(RecordingPopupHost {
+                log: Rc::clone(&self.log),
+            })
+        }
+    }
+    struct RetainingFactory {
+        names: RefCell<Vec<&'static str>>,
+        peers: RefCell<Vec<Rc<RetainingMockTrayPeer>>>,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+    impl NativePeerFactory for RetainingFactory {
+        fn backend_name(&self) -> &'static str {
+            "winui3-exit-drain-test"
+        }
+        fn create_menu_item(&self) -> Rc<dyn MenuItemPeer> {
+            Rc::new(DummyMenuItem)
+        }
+        fn create_menu(&self) -> Rc<dyn MenuPeer> {
+            Rc::new(DummyMenu)
+        }
+        fn create_tray_icon(&self, owner: Weak<dyn TrayIconExt>) -> Rc<dyn TrayIconPeer> {
+            let name = self.names.borrow_mut().remove(0);
+            let peer = Rc::new(RetainingMockTrayPeer {
+                name,
+                owner,
+                retention_id: Cell::new(None),
+                click_cb: RefCell::new(None),
+                log: Rc::clone(&self.log),
+            });
+            self.peers.borrow_mut().push(Rc::clone(&peer));
+            peer
+        }
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            clear_native_peer_factory();
+            super::reset_window_lifecycle_test_state();
+        }
+    }
+
+    #[test]
+    fn reentrant_exit_during_popup_unmount_and_tray_unmount_preserves_full_teardown_order() {
+        // Path (b): `tray1.close()` -> popup child `on_unmount` -> `app::exit()` with 2 retained trays.
+        {
+            super::reset_window_lifecycle_test_state();
+            let _guard = Guard;
+            let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let log_term = Rc::clone(&log);
+            super::TERMINATE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Rc::new(move || {
+                    log_term.borrow_mut().push("app:terminate".into());
+                }));
+            });
+
+            let factory = Rc::new(RetainingFactory {
+                names: RefCell::new(vec!["tray1", "tray2"]),
+                peers: RefCell::new(Vec::new()),
+                log: Rc::clone(&log),
+            });
+            register_native_peer_factory(Rc::clone(&factory) as Rc<dyn NativePeerFactory>);
+
+            let tray1 = TrayIcon::new();
+            let tray2 = TrayIcon::new();
+            let log_popup = Rc::clone(&log);
+            tray1.set_popup(Some(ViewFactory::new(move |_| {
+                let root = VerticalLayout::new();
+                let child = TextBlock::new();
+                let l_child = Rc::clone(&log_popup);
+                child.add_unmount_hook(Box::new(move || {
+                    l_child.borrow_mut().push("popup:child_unmount".into());
+                    super::exit();
+                }));
+                let l_root = Rc::clone(&log_popup);
+                root.add_unmount_hook(Box::new(move || {
+                    l_root.borrow_mut().push("popup:root_unmount".into());
+                }));
+                root.children().add(child as Rc<dyn UIElementExt>);
+                Some(root as Rc<dyn UIElementExt>)
+            })));
+            tray1.show();
+            tray2.show();
+
+            factory.peers.borrow()[0].fire_primary();
+            let log_host = Rc::clone(&log);
+            tray1.__close_with_host_teardown(Box::new(move || {
+                log_host.borrow_mut().push("tray1:on_unmount".into());
+            }));
+
+            assert_eq!(
+                *log.borrow(),
+                vec![
+                    "popup:child_unmount",
+                    "tray2:peer_close",
+                    "tray2:retention_release",
+                    "popup:root_unmount",
+                    "popup:native_detach",
+                    "tray1:on_unmount",
+                    "tray1:peer_close",
+                    "tray1:retention_release",
+                    "app:terminate",
+                ]
+            );
+        }
+
+        // Path (c): `tray1.close()` -> `tray1:on_unmount` -> `app::exit()` with 2 retained trays.
+        {
+            super::reset_window_lifecycle_test_state();
+            let _guard = Guard;
+            let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let log_term = Rc::clone(&log);
+            super::TERMINATE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Rc::new(move || {
+                    log_term.borrow_mut().push("app:terminate".into());
+                }));
+            });
+
+            let factory = Rc::new(RetainingFactory {
+                names: RefCell::new(vec!["tray1", "tray2"]),
+                peers: RefCell::new(Vec::new()),
+                log: Rc::clone(&log),
+            });
+            register_native_peer_factory(Rc::clone(&factory) as Rc<dyn NativePeerFactory>);
+
+            let tray1 = TrayIcon::new();
+            let tray2 = TrayIcon::new();
+            tray1.show();
+            tray2.show();
+
+            let log_host = Rc::clone(&log);
+            tray1.__close_with_host_teardown(Box::new(move || {
+                log_host.borrow_mut().push("tray1:on_unmount_begin".into());
+                super::exit();
+                log_host.borrow_mut().push("tray1:on_unmount_end".into());
+            }));
+
+            assert_eq!(
+                *log.borrow(),
+                vec![
+                    "tray1:on_unmount_begin",
+                    "tray2:peer_close",
+                    "tray2:retention_release",
+                    "tray1:on_unmount_end",
+                    "tray1:peer_close",
+                    "tray1:retention_release",
+                    "app:terminate",
+                ]
+            );
+        }
     }
 }

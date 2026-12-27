@@ -19,7 +19,7 @@ use crate::host::{TreeHost, TreeHostViewport};
 use elwindui_core::base::{Rect, Size};
 use elwindui_core::ui::popup::{
     PopupAnchor, PopupDismissPolicy, PopupFocusPolicy, PopupHost, PopupPlacement, PopupRequest,
-    PopupSurfaceHandle, calculate_popup_placement,
+    PopupSurfaceHandle, PopupTeardownScope, calculate_popup_placement,
 };
 use elwindui_core::ui::{UIElementExt, unmount_subtree};
 use std::cell::{Cell, RefCell};
@@ -150,6 +150,7 @@ pub(crate) struct InnerTrayPopupSurface {
     content_host: TreeHost,
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
     is_open: Cell<bool>,
+    teardown_scope: Option<PopupTeardownScope>,
     callback_owner: UiCallbackRegistryOwner,
     anchor: PopupAnchor,
     work_area: Rect,
@@ -230,6 +231,7 @@ impl InnerTrayPopupSurface {
             content_host,
             content: RefCell::new(None),
             is_open: Cell::new(true),
+            teardown_scope: request.teardown_scope.clone(),
             callback_owner: UiCallbackRegistryOwner::default(),
             anchor: request.anchor.clone(),
             work_area: request.work_area,
@@ -418,6 +420,7 @@ impl InnerTrayPopupSurface {
         if !self.is_open.replace(false) {
             return;
         }
+        let _teardown_guard = self.teardown_scope.as_ref().map(PopupTeardownScope::enter);
         self.toggle_tracker.on_popup_closed();
         self.teardown_content();
     }
@@ -430,6 +433,7 @@ impl InnerTrayPopupSurface {
         if !self.is_open.replace(false) {
             return;
         }
+        let _teardown_guard = self.teardown_scope.as_ref().map(PopupTeardownScope::enter);
         self.toggle_tracker.on_popup_closed();
         self.teardown_content();
         let _ = self.xaml.Close();

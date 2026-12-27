@@ -11,7 +11,7 @@ use elwindui::core::ui::native::{
 };
 use elwindui::core::ui::popup::{
     ContextMenuPresentation, PopupAnchor, PopupDismissAction, PopupHost, PopupRequest,
-    PopupSurfaceHandle,
+    PopupSurfaceHandle, PopupTeardownScope,
 };
 use elwindui::core::ui::{TrayIconExt, UIElementExt, unmount_subtree};
 use std::any::Any;
@@ -53,15 +53,21 @@ impl MenuPeer for MockMenuPeer {
 struct MockPopupHandle {
     open: Cell<bool>,
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
+    teardown_scope: Option<PopupTeardownScope>,
+    on_detach: Option<Rc<dyn Fn()>>,
     close_calls: Rc<Cell<usize>>,
 }
 
 impl PopupSurfaceHandle for MockPopupHandle {
     fn close(&self) {
         if self.open.replace(false) {
+            let _teardown_guard = self.teardown_scope.as_ref().map(PopupTeardownScope::enter);
             self.close_calls.set(self.close_calls.get() + 1);
             if let Some(content) = self.content.borrow_mut().take() {
                 unmount_subtree(&content);
+            }
+            if let Some(on_detach) = &self.on_detach {
+                on_detach();
             }
         }
     }
@@ -75,6 +81,8 @@ struct MockPopupHost {
     show_calls: Cell<usize>,
     close_calls: Rc<Cell<usize>>,
     on_show_hook: RefCell<Option<Rc<dyn Fn()>>>,
+    on_detach_hook: RefCell<Option<Rc<dyn Fn()>>>,
+    last_handle: RefCell<Option<Rc<MockPopupHandle>>>,
     last_content: RefCell<Option<Rc<dyn UIElementExt>>>,
 }
 
@@ -84,6 +92,8 @@ impl MockPopupHost {
             show_calls: Cell::new(0),
             close_calls: Rc::new(Cell::new(0)),
             on_show_hook: RefCell::new(None),
+            on_detach_hook: RefCell::new(None),
+            last_handle: RefCell::new(None),
             last_content: RefCell::new(None),
         })
     }
@@ -97,11 +107,15 @@ impl PopupHost for MockPopupHost {
             hook();
         }
         *self.last_content.borrow_mut() = Some(Rc::clone(&request.content));
-        Some(Rc::new(MockPopupHandle {
+        let handle = Rc::new(MockPopupHandle {
             open: Cell::new(true),
             content: RefCell::new(Some(request.content)),
+            teardown_scope: request.teardown_scope,
+            on_detach: self.on_detach_hook.borrow().clone(),
             close_calls: Rc::clone(&self.close_calls),
-        }))
+        });
+        *self.last_handle.borrow_mut() = Some(Rc::clone(&handle));
+        Some(handle)
     }
 }
 
@@ -759,6 +773,137 @@ fn declarative_inflight_close_orders_popup_unmount_tray_unmount_then_peer_close(
         assert_eq!(
             *log.borrow(),
             vec!["popup:on_unmount", "tray:on_unmount", "peer:close"]
+        );
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct NestedPopupChild {
+    #[prop]
+    unmount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    #[prop]
+    log: Rc<RefCell<Vec<&'static str>>>,
+
+    body: view! {
+        on_unmount {
+            log.borrow_mut().push("popup:child_unmount");
+            let cb = unmount_action_slot.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+        TextBlock { text: "child" }
+    },
+}
+
+#[elwindui::component]
+impl NestedPopupChild {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct NestedPopupRoot {
+    #[prop]
+    unmount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    #[prop]
+    log: Rc<RefCell<Vec<&'static str>>>,
+
+    body: view! {
+        on_unmount {
+            log.borrow_mut().push("popup:root_unmount");
+        }
+        NestedPopupChild {
+            unmount_action_slot: unmount_action_slot
+            log: log
+        }
+    },
+}
+
+#[elwindui::component]
+impl NestedPopupRoot {}
+
+#[elwindui::component(inherits TrayIcon)]
+struct NestedDismissClosingTray {
+    #[prop]
+    unmount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    #[prop]
+    log: Rc<RefCell<Vec<&'static str>>>,
+
+    body: view! {
+        on_unmount {
+            log.borrow_mut().push("tray:on_unmount");
+        }
+        popup: view! {
+            NestedPopupRoot {
+                unmount_action_slot: unmount_action_slot
+                log: log
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl NestedDismissClosingTray {}
+
+#[test]
+fn declarative_popup_dismiss_child_unmount_calling_tray_close_preserves_full_order() {
+    for dismiss_kind in ["backend_light_dismiss", "close_popup", "toggle_click"] {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let unmount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+
+        let log_detach = Rc::clone(&log);
+        *peer.popup_host.on_detach_hook.borrow_mut() = Some(Rc::new(move || {
+            log_detach.borrow_mut().push("popup:native_detach");
+        }));
+        let log_peer = Rc::clone(&log);
+        *peer.on_close_hook.borrow_mut() = Some(Rc::new(move || {
+            log_peer.borrow_mut().push("peer:close");
+        }));
+
+        let tray = elwindui::new!(
+            NestedDismissClosingTray(
+                unmount_action_slot: Rc::clone(&unmount_action_slot),
+                log: Rc::clone(&log),
+            )
+        );
+        let weak_tray = Rc::downgrade(&tray);
+        *unmount_action_slot.borrow_mut() = Some(Rc::new(move || {
+            if let Some(t) = weak_tray.upgrade() {
+                t.close();
+            }
+        }));
+
+        tray.show();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(peer.popup_host.show_calls.get(), 1);
+
+        match dismiss_kind {
+            "backend_light_dismiss" => {
+                let handle = peer
+                    .popup_host
+                    .last_handle
+                    .borrow()
+                    .clone()
+                    .expect("open handle");
+                handle.close();
+            }
+            "close_popup" => tray.close_popup(),
+            "toggle_click" => peer.fire_click(TrayClickKind::Primary),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "popup:child_unmount",
+                "popup:root_unmount",
+                "popup:native_detach",
+                "tray:on_unmount",
+                "peer:close",
+            ],
+            "unexpected full teardown order for {dismiss_kind}"
         );
     }
 }

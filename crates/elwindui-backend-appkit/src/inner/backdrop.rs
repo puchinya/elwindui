@@ -14,17 +14,66 @@ use crate::ffi::mtm;
 use crate::host::TreeHost;
 use elwindui_core::ui::SurfaceBackdrop;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{MainThreadOnly, Message, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSResponder, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSColor, NSResponder, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow,
 };
 use objc2_foundation::{NSPoint, NSProcessInfo, NSRect};
 use std::cell::{Cell, RefCell};
 
-/// Corner radius (points) applied to translucent/glass borderless popup surfaces on macOS.
+/// Corner radius (points) applied to borderless popup surfaces on macOS (`System`, `Glass`,
+/// `Translucent`, and `Solid`).
 pub(crate) const POPUP_CORNER_RADIUS: f64 = 12.0;
+
+define_class!(
+    /// Layer-backed rounded container for opaque `SurfaceBackdrop::Solid` borderless popups.
+    ///
+    /// Uses `wantsUpdateLayer = YES` so AppKit refreshes `layer.backgroundColor` from
+    /// `NSColor::windowBackgroundColor()` under the view's current `effectiveAppearance` whenever
+    /// system or forced Light/Dark appearance changes.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    pub(crate) struct SolidPopupContainerView;
+
+    impl SolidPopupContainerView {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            if let Some(layer) = self.layer() {
+                let appearance = self.effectiveAppearance();
+                let block = block2::StackBlock::new(|| {
+                    let cg_color = NSColor::windowBackgroundColor().CGColor();
+                    layer.setBackgroundColor(Some(&cg_color));
+                });
+                appearance.performAsCurrentDrawingAppearance(&block);
+                layer.setCornerRadius(POPUP_CORNER_RADIUS);
+                layer.setMasksToBounds(true);
+            }
+        }
+    }
+);
+
+fn make_solid_popup_container(frame: NSRect) -> Retained<SolidPopupContainerView> {
+    let view: Retained<SolidPopupContainerView> = unsafe {
+        let alloc = SolidPopupContainerView::alloc(mtm()).set_ivars(());
+        msg_send![super(alloc), initWithFrame: frame]
+    };
+    view.setWantsLayer(true);
+    view.setTranslatesAutoresizingMaskIntoConstraints(true);
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    view.setNeedsDisplay(true);
+    view
+}
 
 /// Objective-C `NSGlassEffectViewStyleRegular` constant (`NSGlassEffectView.h`).
 const NS_GLASS_EFFECT_VIEW_STYLE_REGULAR: isize = 0;
@@ -152,6 +201,7 @@ enum BackdropWrapper {
     None,
     Glass(Retained<NSView>),
     VisualEffect(Retained<NSVisualEffectView>),
+    SolidPopup(Retained<SolidPopupContainerView>),
 }
 
 /// Manages the native AppKit backdrop view hierarchy for a single `NSWindow` + `TreeHost`.
@@ -198,9 +248,17 @@ impl SurfaceBackdropController {
             return;
         }
 
-        let needs_reparent = match (previous_mode, mode) {
-            (Some(AppKitBackdropMode::Solid), AppKitBackdropMode::Transparent)
-            | (Some(AppKitBackdropMode::Transparent), AppKitBackdropMode::Solid) => false,
+        let needs_reparent = match (self.kind, previous_mode, mode) {
+            (
+                BackdropSurfaceKind::Window,
+                Some(AppKitBackdropMode::Solid),
+                AppKitBackdropMode::Transparent,
+            )
+            | (
+                BackdropSurfaceKind::Window,
+                Some(AppKitBackdropMode::Transparent),
+                AppKitBackdropMode::Solid,
+            ) => false,
             _ => true,
         };
 
@@ -251,6 +309,12 @@ impl SurfaceBackdropController {
                         window.setContentView(Some(&effect));
                         *self.wrapper.borrow_mut() = BackdropWrapper::VisualEffect(effect);
                     }
+                    AppKitBackdropMode::Solid if self.kind == BackdropSurfaceKind::Popup => {
+                        let solid = make_solid_popup_container(bounds);
+                        solid.addSubview(content_host);
+                        window.setContentView(Some(&solid));
+                        *self.wrapper.borrow_mut() = BackdropWrapper::SolidPopup(solid);
+                    }
                     AppKitBackdropMode::Solid | AppKitBackdropMode::Transparent => {
                         window.setContentView(Some(content_host));
                     }
@@ -272,8 +336,11 @@ impl SurfaceBackdropController {
                     window.setHasShadow(true);
                 }
                 BackdropSurfaceKind::Popup => {
+                    // The rounded `SolidPopupContainerView` paints the opaque background inside
+                    // its 12pt rounded layer; keep the NSWindow itself non-opaque with clearColor
+                    // so the four corners are cleanly rounded with a matching rounded shadow.
                     window.setOpaque(false);
-                    window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+                    window.setBackgroundColor(Some(&NSColor::clearColor()));
                     window.setHasShadow(true);
                 }
             },
@@ -316,6 +383,10 @@ impl SurfaceBackdropController {
             }
             BackdropWrapper::VisualEffect(effect) => {
                 effect.setFrame(bounds);
+                content_host.setFrame(bounds);
+            }
+            BackdropWrapper::SolidPopup(solid) => {
+                solid.setFrame(bounds);
                 content_host.setFrame(bounds);
             }
         }

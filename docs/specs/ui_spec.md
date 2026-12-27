@@ -420,7 +420,7 @@ pub enum SurfaceBackdrop {
 - `SurfaceBackdrop::Translucent`: ブラーを伴う半透明マテリアル（macOS: `NSVisualEffectView`、WinUI 3: `DesktopAcrylicBackdrop` / 半透明サーフェス）。
 - `SurfaceBackdrop::Solid`: 不透明なシステム単色背景（ブラー・透過なし）。
 - `SurfaceBackdrop::Transparent`: ブラーなしの完全アルファ透過（従来の `Window.transparent: true` と同等）。
-- ボーダーレスな `PopupSurface`（AppKit）では `System` / `Glass` / `Translucent` で角丸とシャドウを適用し、`Transparent` では矩形シャドウを無効化する。
+- ボーダーレスな `PopupSurface`（AppKit）では `System` / `Glass` / `Translucent` / `Solid` で四隅の角丸とシャドウを適用し、`Transparent` では矩形シャドウを無効化する。
 
 ### `elwindui::ui::Window`
 

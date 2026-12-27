@@ -237,8 +237,10 @@ pub fn run_tray_runtime_regression() {
             tray_surface.set_backdrop(SurfaceBackdrop::Solid);
             let solid_view = win.contentView().expect("solid tray popup contentView");
             assert!(
-                solid_view.downcast_ref::<host::TreeHost>().is_some(),
-                "Solid tray popup must host TreeHost directly"
+                solid_view
+                    .downcast_ref::<inner::backdrop::SolidPopupContainerView>()
+                    .is_some(),
+                "Solid tray popup must host rounded SolidPopupContainerView"
             );
             assert!(win.hasShadow(), "Solid tray popup must keep shadow");
 

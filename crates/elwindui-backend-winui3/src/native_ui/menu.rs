@@ -78,6 +78,11 @@ impl WinUi3MenuPeer {
     pub(crate) fn create_flyout(&self) -> Result<InnerMenuFlyout, windows::core::Error> {
         self.inner.create_flyout()
     }
+
+    /// Underlying `InnerMenu` for tray native Win32 menu snapshots.
+    pub(crate) fn inner(&self) -> &InnerMenu {
+        &self.inner
+    }
 }
 
 impl MenuPeer for WinUi3MenuPeer {

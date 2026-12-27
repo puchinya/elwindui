@@ -20,7 +20,7 @@ pub use elwindui_core::ui::NativeControlExt;
 use elwindui_core::ui::native::{
     ButtonPeer, CheckBoxPeer, DropdownPeer, MenuBarItemPeer, MenuBarPeer, MenuItemPeer, MenuPeer,
     NativePeerFactory, PasswordBoxPeer, RadioButtonPeer, ScrollViewPeer, SliderPeer, TabViewPeer,
-    TextAreaPeer, TextBoxPeer, ToggleSwitchPeer, WindowPeer,
+    TextAreaPeer, TextBoxPeer, ToggleSwitchPeer, TrayIconPeer, WindowPeer,
 };
 use std::rc::{Rc, Weak};
 
@@ -79,6 +79,12 @@ impl NativePeerFactory for AppKitPeerFactory {
     fn create_window(&self, owner: Weak<dyn elwindui_core::ui::WindowExt>) -> Rc<dyn WindowPeer> {
         Rc::new(window::AppKitWindowPeer::new(owner))
     }
+    fn create_tray_icon(
+        &self,
+        owner: Weak<dyn elwindui_core::ui::TrayIconExt>,
+    ) -> Rc<dyn TrayIconPeer> {
+        Rc::new(tray_icon::AppKitTrayIconPeer::new(owner))
+    }
 }
 
 /// Converts a native control into this backend's [`crate::AnyView`], realizing its peer if
@@ -115,4 +121,5 @@ mod slider;
 pub(crate) mod tab_view;
 mod text;
 mod toggle_switch;
+mod tray_icon;
 mod window;

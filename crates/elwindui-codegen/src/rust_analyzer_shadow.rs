@@ -323,8 +323,9 @@ pub(crate) fn build_component_struct_shadow(
     // Its `content` field is a native host slot; emitting both the host's capability and an own
     // component field with the same name would create two `TemplateProperty<KEY>` impls on the
     // same shadow target.  This mirrors `generate_view`'s structural Control-only condition.
-    let is_window_host =
-        base.is_some_and(|base_name| component.base_path.is_none() && base_name == "Window");
+    let is_window_host = base.is_some_and(|base_name| {
+        component.base_path.is_none() && matches!(base_name, "Window" | "TrayIcon")
+    });
     // Real generation emits the bridge only from `generate_view`, which runs for a component's
     // *effective* view (`codegen::resolve_view_for`): its own authored view (ordinary or explicit
     // template), or — when it authored none — its same-crate base's effective *ordinary* view,
@@ -489,16 +490,19 @@ pub(crate) fn build_component_struct_shadow(
     // embedded backend façade.  The same helper is reused by this component's exported inherit
     // macro for a future component inheriting the host component.
     let window_extension_forward = base
-        .filter(|base_name| component.base_path.is_none() && *base_name == "Window")
-        .map(|_| window_extension_forward_impl(quote! { #ident }));
+        .filter(|base_name| {
+            component.base_path.is_none() && matches!(*base_name, "Window" | "TrayIcon")
+        })
+        .map(|base_name| host_extension_forward_impl(base_name, quote! { #ident }));
 
     let component_inherit_macro = base.map(|base_name| {
         let component_ext_ident = format_ident!("{ident}Ext");
         let component_inherit_ident = format_ident!("__elwindui_inherit_{ident}");
         let component_macro_mod_ident = format_ident!("__elwindui_macros_of_{ident}");
-        let base_forward = if component.base_path.is_none() && base_name == "Window" {
-            window_extension_forward_impl(quote! { $SubType })
-        } else {
+        let base_forward =
+            if component.base_path.is_none() && matches!(base_name, "Window" | "TrayIcon") {
+                host_extension_forward_impl(base_name, quote! { $SubType })
+            } else {
             // These paths are spliced into an exported `macro_rules!` that downstream crates
             // expand, so a crate-relative base path must name the defining crate (`$crate`).
             let base_macro = exported_macro_path(base_inherit_macro_path(component, base_name));
@@ -540,7 +544,7 @@ pub(crate) fn build_component_struct_shadow(
     // inherit macro emits only inert trait/accessor glue here; it never constructs, mounts, or
     // subscribes anything.
     let base_hierarchy_shadow = base
-        .filter(|base_name| *base_name != "Window")
+        .filter(|base_name| !matches!(*base_name, "Window" | "TrayIcon"))
         .map(|base_name| {
             let base_path = base_type_path(component, base_name);
             let inherit_macro = base_inherit_macro_path(component, base_name);
@@ -607,6 +611,9 @@ fn base_ext_trait_path(component: &ComponentDef, base_name: &str) -> TokenStream
     if component.base_path.is_none() && base_name == "Window" {
         return quote! { elwindui::core::ui::WindowExt };
     }
+    if component.base_path.is_none() && base_name == "TrayIcon" {
+        return quote! { elwindui::core::ui::TrayIconExt };
+    }
     let mut path: syn::Path = if let Some(path) = component.base_path.as_deref() {
         syn::parse_str(path).expect("component base path must parse as a Rust path")
     } else {
@@ -667,6 +674,52 @@ fn snake_case_ident(name: &str) -> String {
         out.extend(ch.to_lowercase());
     }
     out
+}
+
+fn host_extension_forward_impl(base_name: &str, target: TokenStream) -> TokenStream {
+    if base_name == "TrayIcon" {
+        tray_icon_extension_forward_impl(target)
+    } else {
+        window_extension_forward_impl(target)
+    }
+}
+
+fn tray_icon_extension_forward_impl(target: TokenStream) -> TokenStream {
+    quote! {
+        impl elwindui::core::ui::TrayIconExt for #target {
+            fn as_ui_element(&self) -> &elwindui::core::ui::TrayIcon {
+                elwindui::core::ui::TrayIconExt::as_ui_element(&self.base)
+            }
+
+            fn __dyn_tray_icon(&self) -> &dyn elwindui::core::ui::TrayIconExt {
+                elwindui::core::ui::TrayIconExt::__dyn_tray_icon(&self.base)
+            }
+
+            fn __dyn_x_for_show(&self) -> &dyn elwindui::core::ui::TrayIconExt {
+                elwindui::core::ui::TrayIconExt::__dyn_x_for_show(&self.base)
+            }
+
+            fn __dyn_x_for_hide(&self) -> &dyn elwindui::core::ui::TrayIconExt {
+                elwindui::core::ui::TrayIconExt::__dyn_x_for_hide(&self.base)
+            }
+
+            fn __dyn_x_for_close(&self) -> &dyn elwindui::core::ui::TrayIconExt {
+                elwindui::core::ui::TrayIconExt::__dyn_x_for_close(&self.base)
+            }
+
+            fn __dyn_x_for_mount_override(
+                &self,
+            ) -> &dyn elwindui::core::ui::TrayIconExt {
+                elwindui::core::ui::TrayIconExt::__dyn_x_for_mount_override(&self.base)
+            }
+
+            fn __dyn_x_for_unmount_override(
+                &self,
+            ) -> &dyn elwindui::core::ui::TrayIconExt {
+                elwindui::core::ui::TrayIconExt::__dyn_x_for_unmount_override(&self.base)
+            }
+        }
+    }
 }
 
 fn window_extension_forward_impl(target: TokenStream) -> TokenStream {
@@ -915,6 +968,32 @@ mod tests {
             !s.contains("__view_owner"),
             "shadow must not fake runtime state: {s}"
         );
+    }
+
+    #[test]
+    fn struct_shadow_supports_tray_icon_host_composition() {
+        let component = demo_component(Some("TrayIcon"));
+        let item_struct: syn::ItemStruct = syn::parse_quote! {
+            pub struct ShadowDemo {
+                #[bindable]
+                vm: std::rc::Rc<ShadowDemoViewModel>,
+                #[environment(layout_spacing)]
+                layout_spacing: f32,
+            }
+        };
+        let view = empty_view("ShadowDemo");
+        let shadow =
+            build_component_struct_shadow(Some("TrayIcon"), &item_struct, &component, Some(&view))
+                .expect("tray struct shadow should build");
+        parses_as_items(&shadow);
+        let s = shadow.to_string();
+        assert!(s.contains("impl std :: ops :: Deref for ShadowDemo"), "{s}");
+        assert!(s.contains("elwindui :: ui :: TrayIcon"), "{s}");
+        assert!(
+            s.contains("impl elwindui :: core :: ui :: TrayIconExt for ShadowDemo"),
+            "{s}"
+        );
+        assert!(s.contains("__dyn_tray_icon"), "{s}");
     }
 
     #[test]

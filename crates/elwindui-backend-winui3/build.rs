@@ -263,6 +263,8 @@ fn main() {
         "Microsoft.UI.Xaml.Automation.AutomationProperties".to_owned(),
         "Microsoft.UI.Xaml.XamlRoot".to_owned(),
         "Microsoft.UI.Xaml.Window".to_owned(),
+        "Microsoft.UI.Xaml.WindowActivatedEventArgs".to_owned(),
+        "Microsoft.UI.Xaml.WindowActivationState".to_owned(),
         "Microsoft.UI.Xaml.WindowEventArgs".to_owned(),
         // Issue #225: the top-level `Window`'s own `SizeChanged` (WinUI effective/logical pixels,
         // matching XAML layout units directly) is the authoritative content-host viewport signal —

@@ -315,6 +315,13 @@ fn icon_geometry() -> &'static [(Path, IconPaint); 12] {
 /// public semantic identity, only a backend-neutral visual used by `IconSourceElement` (including
 /// the Custom Context Menu; native presentation uses the OS's own system icon instead — see
 /// `icon_source_design.md` §3). Intrinsic size `16x16`, viewBox `(0,0,16,16)`.
+/// Backend-internal bridge to Core's canonical monochrome vector fallback for [`SystemIcon`],
+/// used when a backend needs an offscreen bitmap (such as a Win32 `HICON` tray icon).
+#[doc(hidden)]
+pub fn __system_icon_vector(icon: SystemIcon, foreground: Brush) -> ImageSource {
+    system_icon_vector(icon, foreground)
+}
+
 pub(crate) fn system_icon_vector(icon: SystemIcon, foreground: Brush) -> ImageSource {
     let (path, paint) = &icon_geometry()[icon.index()];
     let node = VectorNode::Path(VectorPathNode {

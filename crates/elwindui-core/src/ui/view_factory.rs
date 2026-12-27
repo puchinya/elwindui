@@ -86,6 +86,25 @@ impl ViewFactory {
         let _owner: Rc<dyn UIElementExt> = context.owner.upgrade()?;
         self.factory.build(context)
     }
+
+    /// Builds the view subtree for a non-`UIElement` host owner (such as [`crate::ui::TrayIcon`]),
+    /// or returns `None` if `owner` is no longer alive.
+    ///
+    /// Preserves the same mechanical owner-liveness guarantee as [`Self::build`] without requiring
+    /// a [`UIElementExt`] owner. The underlying factory receives `environment` and an empty
+    /// [`ViewBuildContext::owner`] weak reference; declarative `view! { .. }` factories capture
+    /// their own typed `Weak<LexicalOwner>` directly.
+    pub fn build_for_any_owner(
+        &self,
+        owner: &Weak<dyn Any>,
+        environment: EnvironmentContext,
+    ) -> Option<Rc<dyn UIElementExt>> {
+        let _owner: Rc<dyn Any> = owner.upgrade()?;
+        self.factory.build(ViewBuildContext {
+            owner: Weak::<crate::ui::UIElement>::new(),
+            environment,
+        })
+    }
 }
 
 impl<F> From<F> for ViewFactory
@@ -281,5 +300,30 @@ mod tests {
         let template = ViewFactory::new(|_ctx| Some(crate::ui::TextBlock::new()));
         let value: Option<ViewFactory> = __coerce_deferred_view_assignment_target(template);
         assert!(value.is_some());
+    }
+
+    #[test]
+    fn build_for_any_owner_enforces_owner_liveness_without_ui_element() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_for_factory = calls.clone();
+        let factory = ViewFactory::new(move |_ctx| {
+            calls_for_factory.set(calls_for_factory.get() + 1);
+            Some(crate::ui::TextBlock::new() as Rc<dyn UIElementExt>)
+        });
+
+        let owner: Rc<dyn Any> = Rc::new(());
+        let weak_owner = Rc::downgrade(&owner);
+        let built = factory.build_for_any_owner(&weak_owner, EnvironmentContext::root());
+        assert!(built.is_some());
+        assert_eq!(calls.get(), 1);
+
+        drop(owner);
+        let after_drop = factory.build_for_any_owner(&weak_owner, EnvironmentContext::root());
+        assert!(after_drop.is_none());
+        assert_eq!(
+            calls.get(),
+            1,
+            "factory must not run once the non-UIElement owner is dropped"
+        );
     }
 }

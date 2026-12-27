@@ -24,10 +24,23 @@ impl elwindui_core::ui::native::NativePeerFactory for Gtk4PeerFactory {
 
 /// Placeholder for GTK4's future application activation callback.
 pub mod application {
+    pub use elwindui_core::application::ActivationPolicy;
+
     pub fn run<F>(startup: F)
     where
         F: FnOnce() + 'static,
     {
         startup();
+    }
+
+    /// Placeholder for GTK4's future explicit application exit.
+    pub fn exit() {}
+
+    /// Placeholder for GTK4's future process activation policy.
+    pub fn set_activation_policy(_policy: ActivationPolicy) {}
+
+    /// Placeholder for GTK4's future process activation policy getter.
+    pub fn activation_policy() -> ActivationPolicy {
+        ActivationPolicy::Regular
     }
 }

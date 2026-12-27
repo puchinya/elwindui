@@ -361,13 +361,90 @@ impl ContextMenuService {
         environment: EnvironmentContext,
         work_area: Rect,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        let owner_weak = Rc::downgrade(owner);
+        Self::open_custom_popup_with_builder(
+            host,
+            anchor,
+            environment,
+            work_area,
+            None,
+            |_| {},
+            move |popup_environment| {
+                template.build(ViewBuildContext {
+                    owner: owner_weak.clone(),
+                    environment: popup_environment,
+                })
+            },
+        )
+    }
+
+    /// Opens a custom popup for a non-`UIElement` host owner (such as [`crate::ui::TrayIcon`]),
+    /// sharing the exact `PopupDismissAction`, placement, and failure-unmount semantics of
+    /// [`Self::open_custom_popup`].
+    pub fn open_custom_popup_for_host(
+        host: &dyn PopupHost,
+        owner: &Weak<dyn std::any::Any>,
+        template: &ViewFactory,
+        anchor: &PopupAnchor,
+        environment: EnvironmentContext,
+        work_area: Rect,
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        Self::open_custom_popup_for_host_with_cancel(
+            host,
+            owner,
+            template,
+            anchor,
+            environment,
+            work_area,
+            None,
+            |_| {},
+        )
+    }
+
+    /// Host-internal variant of [`Self::open_custom_popup_for_host`] that hands the caller a
+    /// [`PopupDismissAction`] *before* `template` builds or `host.show_popup` runs, and attaches an
+    /// optional [`PopupTeardownScope`] so host lifecycle operations (`TrayIcon::hide` / `close` /
+    /// `close_popup`) both cancel in-flight opens and defer final host teardown until any popup
+    /// dismiss/detach (Core-driven or backend-originated) completes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_custom_popup_for_host_with_cancel(
+        host: &dyn PopupHost,
+        owner: &Weak<dyn std::any::Any>,
+        template: &ViewFactory,
+        anchor: &PopupAnchor,
+        environment: EnvironmentContext,
+        work_area: Rect,
+        teardown_scope: Option<PopupTeardownScope>,
+        on_opening: impl FnOnce(PopupDismissAction),
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        Self::open_custom_popup_with_builder(
+            host,
+            anchor,
+            environment,
+            work_area,
+            teardown_scope,
+            on_opening,
+            move |popup_environment| template.build_for_any_owner(owner, popup_environment),
+        )
+    }
+
+    fn open_custom_popup_with_builder(
+        host: &dyn PopupHost,
+        anchor: &PopupAnchor,
+        environment: EnvironmentContext,
+        work_area: Rect,
+        teardown_scope: Option<PopupTeardownScope>,
+        on_opening: impl FnOnce(PopupDismissAction),
+        build: impl FnOnce(EnvironmentContext) -> Option<Rc<dyn UIElementExt>>,
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
         let popup_environment = environment.derive();
 
         // `PopupDismissState` distinguishes "not shown yet" from "shown" from "already dismissed",
         // so a dismiss request arriving during `template.build` (i.e. during a generated
-        // Component's own `on_mount`, once #162 lands) is captured rather than lost — see
-        // `PopupDismissState`'s own doc comment for the full state machine. Private to this
-        // function; `PopupDismissAction`'s own public shape stays a plain callback.
+        // Component's own `on_mount`, once #162 lands) or from a host cancellation (`hide`/`close`/
+        // `close_popup`) is captured rather than lost — see `PopupDismissState`'s own doc comment
+        // for the full state machine. Private to this function; `PopupDismissAction`'s own public
+        // shape stays a plain callback.
         let dismiss_state = Rc::new(RefCell::new(PopupDismissState::Building));
         let state_for_dismiss = Rc::clone(&dismiss_state);
         let dismiss_action = PopupDismissAction::new(move || {
@@ -383,12 +460,13 @@ impl ContextMenuService {
                 }
             }
         });
-        popup_environment.set::<PopupDismissActionKey>(Some(dismiss_action));
+        popup_environment.set::<PopupDismissActionKey>(Some(dismiss_action.clone()));
+        on_opening(dismiss_action);
+        if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
+            return None;
+        }
 
-        let content = template.build(ViewBuildContext {
-            owner: Rc::downgrade(owner),
-            environment: popup_environment.clone(),
-        })?;
+        let content = build(popup_environment.clone())?;
 
         if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
             // Dismissed synchronously during build/mount, before any native surface exists — the
@@ -425,6 +503,7 @@ impl ContextMenuService {
             work_area,
             focus_policy: PopupFocusPolicy::None,
             dismiss_policy: PopupDismissPolicy::LightDismiss,
+            teardown_scope,
         }) else {
             // Backend show failed (e.g. WinUI3 coordinate conversion / Popup construction) — the
             // content above may already carry mounted Component state; tear it down rather than
@@ -435,6 +514,14 @@ impl ContextMenuService {
             unmount_subtree(&content);
             return None;
         };
+        // If the backend took ownership of `content`, attached it, and then experienced a
+        // synchronous native close/deactivation during `show_popup`, it already ran the single
+        // `unmount_subtree` and returns a closed handle (`!handle.is_open()`). Finalize
+        // `dismiss_state` and return `None` WITHOUT running `unmount_subtree` a second time.
+        if !handle.is_open() {
+            *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
+            return None;
+        }
         // Single atomic transition out of `Building`: either publish the real handle (the common
         // case) or discover that `dismiss()` already ran *during* `show_popup` and fired against an
         // empty slot — in which case this freshly-created `handle` must still be closed (the
@@ -473,21 +560,47 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         work_area: Rect,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
-        let handle_slot: Rc<RefCell<Option<std::rc::Weak<dyn PopupSurfaceHandle>>>> =
-            Rc::new(RefCell::new(None));
-        let slot_clone = Rc::clone(&handle_slot);
+        Self::open_custom_menu_with_cancel(host, menu, anchor, work_area, None, |_| {})
+    }
 
-        let on_close: Rc<dyn Fn()> = Rc::new(move || {
-            let weak_opt = slot_clone.borrow_mut().take();
-            if let Some(weak_handle) = weak_opt {
-                let handle: Option<Rc<dyn PopupSurfaceHandle>> = weak_handle.upgrade();
-                if let Some(handle) = handle {
-                    handle.close();
+    /// Host-internal variant of [`Self::open_custom_menu`] exposing a [`PopupDismissAction`] before
+    /// `build_menu_view` / `host.show_popup` and an optional [`PopupTeardownScope`] so host
+    /// `hide`/`close`/`close_popup` can cancel an in-flight custom menu open cleanly and defer final
+    /// host teardown until custom menu teardown completes.
+    pub(crate) fn open_custom_menu_with_cancel(
+        host: &dyn PopupHost,
+        menu: &dyn MenuExt,
+        anchor: &PopupAnchor,
+        work_area: Rect,
+        teardown_scope: Option<PopupTeardownScope>,
+        on_opening: impl FnOnce(PopupDismissAction),
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        let dismiss_state = Rc::new(RefCell::new(PopupDismissState::Building));
+        let state_for_dismiss = Rc::clone(&dismiss_state);
+        let dismiss_action = PopupDismissAction::new(move || {
+            let mut state = state_for_dismiss.borrow_mut();
+            match std::mem::replace(&mut *state, PopupDismissState::Dismissed) {
+                PopupDismissState::Building | PopupDismissState::Dismissed => {}
+                PopupDismissState::Open(weak_handle) => {
+                    drop(state);
+                    let handle: Option<Rc<dyn PopupSurfaceHandle>> = weak_handle.upgrade();
+                    if let Some(handle) = handle {
+                        handle.close();
+                    }
                 }
             }
         });
+        on_opening(dismiss_action.clone());
+        if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
+            return None;
+        }
 
+        let on_close: Rc<dyn Fn()> = Rc::new(move || dismiss_action.dismiss());
         let content = ContextMenuPresenter::build_menu_view(menu, on_close);
+        if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
+            unmount_subtree(&content);
+            return None;
+        }
         content.measure(Size {
             width: work_area.width,
             height: work_area.height,
@@ -510,16 +623,42 @@ impl ContextMenuService {
             work_area,
             focus_policy: PopupFocusPolicy::Root,
             dismiss_policy: PopupDismissPolicy::LightDismiss,
+            teardown_scope,
         }) else {
+            *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
             unmount_subtree(&content);
             return None;
         };
+
+        if !inner_handle.is_open() {
+            *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
+            return None;
+        }
 
         let wrapped_handle: Rc<dyn PopupSurfaceHandle> = Rc::new(CustomMenuPopupHandle {
             inner: inner_handle,
             closed: std::cell::Cell::new(false),
         });
-        *handle_slot.borrow_mut() = Some(Rc::downgrade(&wrapped_handle));
+        let dismissed_during_show = {
+            let mut state = dismiss_state.borrow_mut();
+            match std::mem::replace(&mut *state, PopupDismissState::Dismissed) {
+                PopupDismissState::Building => {
+                    *state = PopupDismissState::Open(Rc::downgrade(&wrapped_handle));
+                    false
+                }
+                PopupDismissState::Dismissed => true,
+                PopupDismissState::Open(_) => {
+                    unreachable!(
+                        "PopupDismissState cannot already be Open before open_custom_menu \
+                         publishes a handle into it"
+                    )
+                }
+            }
+        };
+        if dismissed_during_show {
+            wrapped_handle.close();
+            return None;
+        }
         Some(wrapped_handle)
     }
 }
@@ -535,6 +674,10 @@ impl PopupSurfaceHandle for CustomMenuPopupHandle {
             self.closed.set(true);
             self.inner.close();
         }
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed.get() && self.inner.is_open()
     }
 }
 
@@ -777,6 +920,15 @@ impl ContextMenuPresenter {
 pub trait PopupSurfaceHandle {
     /// Closes the popup surface and cleans up native resources.
     fn close(&self);
+
+    /// Whether the popup surface is still open (not yet dismissed or closed).
+    ///
+    /// Backends that support native light-dismiss should override this to report live state so
+    /// toggle-style hosts (such as [`crate::ui::TrayIcon`]) can distinguish an already-dismissed
+    /// handle from an open surface.
+    fn is_open(&self) -> bool {
+        true
+    }
 }
 
 /// Focus policy for newly opened popup surface.
@@ -801,6 +953,47 @@ pub enum PopupDismissPolicy {
     Explicit,
 }
 
+/// RAII guard returned by [`PopupTeardownScope::enter`]. Backends hold this guard across the
+/// entire popup teardown (`unmount_subtree` of all descendants plus native window/host detach) so
+/// any reentrant host `close()` defers final host/peer teardown until popup teardown completes.
+pub struct PopupTeardownGuard {
+    on_end: Option<Box<dyn FnOnce()>>,
+}
+
+impl PopupTeardownGuard {
+    /// Creates a guard whose `on_end` callback runs once when dropped.
+    pub fn new(on_end: Box<dyn FnOnce()>) -> Self {
+        Self {
+            on_end: Some(on_end),
+        }
+    }
+}
+
+impl Drop for PopupTeardownGuard {
+    fn drop(&mut self) {
+        if let Some(on_end) = self.on_end.take() {
+            on_end();
+        }
+    }
+}
+
+/// Cloneable teardown-scope factory attached to [`PopupRequest::teardown_scope`] by a host owner
+/// (such as [`crate::ui::TrayIcon`]).
+#[derive(Clone)]
+pub struct PopupTeardownScope(Rc<dyn Fn() -> PopupTeardownGuard>);
+
+impl PopupTeardownScope {
+    /// Creates a new teardown scope from an enter callback returning a [`PopupTeardownGuard`].
+    pub fn new(enter: impl Fn() -> PopupTeardownGuard + 'static) -> Self {
+        Self(Rc::new(enter))
+    }
+
+    /// Enters the popup teardown scope until the returned guard is dropped.
+    pub fn enter(&self) -> PopupTeardownGuard {
+        (self.0)()
+    }
+}
+
 /// A request to display a popup surface.
 #[derive(Clone)]
 pub struct PopupRequest {
@@ -817,6 +1010,10 @@ pub struct PopupRequest {
     pub work_area: Rect,
     pub focus_policy: PopupFocusPolicy,
     pub dismiss_policy: PopupDismissPolicy,
+    /// Optional host teardown scope entered by the backend around popup close (`unmount_subtree` +
+    /// native surface detach) so reentrant host `close()` / `application::exit()` defers until
+    /// popup teardown completes.
+    pub teardown_scope: Option<PopupTeardownScope>,
 }
 
 /// Capability trait implemented by backend window hosts to display standalone popup surfaces.

@@ -1933,7 +1933,7 @@ fn check_view_modifiers(
                     .unwrap_or(node.type_path.as_str());
                 if matches!(
                     bare_type,
-                    "Window" | "Menu" | "MenuBar" | "MenuItem" | "MenuBarItem"
+                    "Window" | "TrayIcon" | "Menu" | "MenuBar" | "MenuItem" | "MenuBarItem"
                 ) {
                     errors.item_local(format!(
                         "{component_name}: `#[transition]` is not supported on `{}`",

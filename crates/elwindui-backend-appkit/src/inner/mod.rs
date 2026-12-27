@@ -14,6 +14,7 @@ mod slider;
 mod tab_view;
 mod text;
 mod toggle_switch;
+mod tray_icon;
 mod window;
 
 pub(crate) use button::InnerButton;
@@ -27,4 +28,5 @@ pub(crate) use slider::InnerSlider;
 pub(crate) use tab_view::InnerTabView;
 pub(crate) use text::{InnerPasswordBox, InnerTextArea, InnerTextBox};
 pub(crate) use toggle_switch::InnerToggleSwitch;
+pub(crate) use tray_icon::InnerTrayIcon;
 pub(crate) use window::InnerWindow;

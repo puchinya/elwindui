@@ -18,6 +18,7 @@
 | CustomTabView / CustomGridSplitter runtime | [`runtime/custom_controls_design.md`](runtime/custom_controls_design.md) |
 | Docking realization, ownership, and transactions | [`runtime/docking_design.md`](runtime/docking_design.md) |
 | Context Menu、PopupSurface、ContextRequest | [`runtime/popup_context_menu_design.md`](runtime/popup_context_menu_design.md) |
+| TrayIcon、トレイメニュー・ポップアップ、アプリ終了ライフサイクル（#401） | [`runtime/tray_icon_design.md`](runtime/tray_icon_design.md) |
 | ViewFactory（汎用 deferred View factory） | [`runtime/view_factory_design.md`](runtime/view_factory_design.md) |
 | Component state、ViewModel、async | [`runtime/state_management_design.md`](runtime/state_management_design.md) |
 | AppKit backend | [`backends/appkit_backend_design.md`](backends/appkit_backend_design.md) |

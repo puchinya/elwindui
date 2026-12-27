@@ -544,6 +544,10 @@ impl InnerMenu {
     /// `MenuBarItem` (see `installed_into`'s doc comment), reachable post-construction so
     /// the menu peer (`native_ui::menu`) can reconcile a changed child list without rebuilding the
     /// native menu from scratch.
+    pub(crate) fn items_snapshot(&self) -> Vec<InnerMenuItem> {
+        self.items.borrow().clone()
+    }
+
     pub(crate) fn add_item(&self, item: &InnerMenuItem) {
         self.items.borrow_mut().push(item.clone());
         if let Some(items) = self.installed_into.borrow().as_ref() {

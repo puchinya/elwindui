@@ -443,6 +443,43 @@ A `#[elwindui::component(inherits Window)]`-declared component ("host compositio
 
 ---
 
+### `elwindui::ui::TrayIcon`
+
+OS のタスクトレイ / メニューバー領域に常駐アイコンを配置するトップレベルホストコンポーネント（`Window` と同格であり、`UIElement` ではない）。`#[elwindui::component(inherits TrayIcon)]` によるホスト合成をサポートする。
+
+#### Properties & Events
+
+| Name | Type | Binding | Description |
+|---|---|---|---|
+| `icon` | `Option<IconSource>` | OneWay | トレイアイコンとして表示する `IconSource`（`SystemIcon` / `ImageSource`）。既定値 `None` |
+| `tooltip` | `Option<String>` | OneWay | ホバー時に表示するツールチップ。空文字列の指定でクリアする |
+| `menu` | `Option<Menu>` | OneWay | コンテキストメニューとして表示する標準 `Menu`（既定値 `None`） |
+| `menu_presentation` | `ContextMenuPresentation` | OneWay | `menu` の表示方式（`Native` / `Custom`、既定値 `Native`） |
+| `popup` | `Option<ViewFactory>` | OneWay | 任意の `UIElement` ツリーを表示するポップアップ（`popup: view! { .. }` の宣言的記述に対応、既定値 `None`） |
+| `on_click` | `fn()` | Event | 主クリック（左クリック）時に呼ばれるコールバック |
+
+#### Interaction Semantics
+
+- `menu` と `popup` は単独でも**同時指定**でも利用できる。
+- **主クリック（Primary）**:
+  - `popup` が設定されている場合: 自身のポップアップが表示中ならトグルで閉じ、非表示なら開く（`on_click` も設定されていれば発火する）。
+  - `popup` が未設定かつ `on_click` が設定されている場合: `on_click` を発火する。
+  - `popup`・`on_click` ともに未設定かつ `menu` が設定されている場合: `menu` を `menu_presentation` に従って表示する。
+- **副クリック（Secondary）**:
+  - 表示中のトレイポップアップがあれば先に閉じ、`menu` が設定されていれば `menu_presentation` に従って表示する。
+- `popup` は開くたびに `ViewFactory` から新しい `UIElement` サブツリーを構築し、`TrayIcon` の有効な `EnvironmentContext` から派生したポップアップ専用コンテキストに `PopupDismissAction`（`#[environment(popup_dismiss)]`）を設定してマウントする。トレイアイコンの画面アンカー矩形とモニター作業領域から配置を計算し、外クリック・Escape・`popup_dismiss`・トグルクリック・`close_popup()`・`hide()`・`close()` のいずれの経路でも `unmount_subtree` をちょうど 1 回実行する。
+- 変換不能なユーザー画像 `IconSource` は panic せずアイコン表示を省略し、`tooltip`・クリック・`menu`・`popup` の動作を維持する。
+
+#### Lifecycle
+
+- `#[elwindui::component(inherits TrayIcon)]` のインスタンスは構築時点では未マウントであり、初回 `show()` 時に `application_environment()` から派生した `EnvironmentContext` でマウントして OS トレイへ表示する。
+- `hide()`: トレイアイコンを非表示にし、表示中のトレイポップアップを閉じる。マウント状態と購読は維持し、再度の `show()` で再マウントせず再表示する。
+- `close()`: 冪等な終端操作。`unmount_override`（表示中のトレイポップアップを先に閉じる）→ コンポーネントの `on_unmount` / 購読解除 → ネイティブトレイアイコンの破棄・保持解除を順に実行する。
+- `close_popup()`: 現在開いているトレイポップアップ／カスタムメニューがあれば閉じる（開いていなければ no-op）。
+- 表示中（`show()` 済みかつ `close()` 前）の `TrayIcon` が 1 つ以上存在する間、すべての `Window` が閉じられてもアプリケーションは自動終了しない。すべての `Window` と `TrayIcon` が閉じられたとき、または `elwindui::application::exit()` が呼ばれたときにアプリケーションは終了する。
+
+---
+
 ---
 
 ## 5. Layout

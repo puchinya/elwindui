@@ -49,6 +49,7 @@ mod text_area;
 mod text_block;
 mod text_box;
 mod toggle_switch;
+mod tray_icon;
 mod vertical_layout;
 mod window;
 
@@ -86,5 +87,6 @@ pub use text_area::*;
 pub use text_block::*;
 pub use text_box::*;
 pub use toggle_switch::*;
+pub use tray_icon::*;
 pub use vertical_layout::*;
 pub use window::*;

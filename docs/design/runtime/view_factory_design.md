@@ -54,6 +54,11 @@ pub struct ViewFactory {
 impl ViewFactory {
     pub fn new(factory: impl Fn(ViewBuildContext) -> Option<Rc<dyn UIElementExt>> + 'static) -> Self;
     pub fn build(&self, context: ViewBuildContext) -> Option<Rc<dyn UIElementExt>>;
+    pub fn build_for_any_owner(
+        &self,
+        owner: &Weak<dyn std::any::Any>,
+        environment: EnvironmentContext,
+    ) -> Option<Rc<dyn UIElementExt>>;
 }
 ```
 
@@ -61,9 +66,11 @@ impl ViewFactory {
 (`PopupDismissAction`) is threaded through the popup-scoped `EnvironmentContext` instead
 (`docs/design/runtime/popup_context_menu_design.md` §6), never through `ViewBuildContext` itself, so
 that `ViewFactory` stays a genuinely general primitive: today `context_popup`
-(`crate::ui::element::UIElement::context_popup`), potentially in the future lazy tab content,
-dialogs, sheets, or popovers — none of which is implemented against `ViewFactory` yet, but the type
-carries no popup-only shape that would need to be generalized later.
+(`crate::ui::element::UIElement::context_popup`) and `TrayIcon::popup`
+(`crate::ui::controls::tray_icon::TrayIcon`, which is not a `UIElement` and therefore uses
+`build_for_any_owner` to keep mechanical owner-liveness enforcement without breaking
+`ViewBuildContext::owner`'s existing `Weak<dyn UIElementExt>` signature), and potentially in the
+future lazy tab content, dialogs, sheets, or popovers.
 
 `owner` is always `Weak`: a `ViewFactory` value is typically stored as a property of the very element
 it is a deferred view *for* (e.g. `context_popup` on the element that opens the popup), so a factory

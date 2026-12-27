@@ -23,7 +23,8 @@ pub use elwindui_core::{
     __elwindui_ctor_NativeControl, __elwindui_ctor_PasswordBox, __elwindui_ctor_RadioButton,
     __elwindui_ctor_ScrollView, __elwindui_ctor_Slider, __elwindui_ctor_TabView,
     __elwindui_ctor_TabViewItem, __elwindui_ctor_TextArea, __elwindui_ctor_TextBox,
-    __elwindui_ctor_ToggleSwitch, __elwindui_ctor_VerticalLayout, __elwindui_ctor_Window,
+    __elwindui_ctor_ToggleSwitch, __elwindui_ctor_TrayIcon, __elwindui_ctor_VerticalLayout,
+    __elwindui_ctor_Window,
 };
 /// `#[elwindui::component(inherits Base)] struct Name { ..fields.., body: view! { .. } }` — writes
 /// a `component`+`view` pair (docs/specs/dsl_spec.md §3/§13) as a single ordinary Rust `struct`,
@@ -444,20 +445,28 @@ pub mod platform {
 }
 
 /// `application::run(startup)` initializes the native GUI loop and invokes `startup` on its UI
-/// thread. `init()` and `run()` must be called from that same OS thread.
+/// thread; `application::exit()` cleanly closes retained tray icons and windows and exits the loop;
+/// `application::set_activation_policy(policy)` / `activation_policy()` controls Dock / switcher
+/// presence for tray-resident apps. All must be called from the UI thread.
 #[cfg(all(target_os = "macos", feature = "backend-appkit"))]
 pub mod application {
-    pub use elwindui_backend_appkit::application::run;
+    pub use elwindui_backend_appkit::application::{
+        ActivationPolicy, activation_policy, exit, run, set_activation_policy,
+    };
 }
 
 /// See the `backend-appkit` `application` module above. WinUI3 verification state is recorded in
 /// `docs/status/backend_status.md`.
 #[cfg(all(target_os = "windows", feature = "backend-winui3"))]
 pub mod application {
-    pub use elwindui_backend_winui3::application::run;
+    pub use elwindui_backend_winui3::application::{
+        ActivationPolicy, activation_policy, exit, run, set_activation_policy,
+    };
 }
 
 #[cfg(all(target_os = "linux", feature = "backend-gtk4"))]
 pub mod application {
-    pub use elwindui_backend_gtk4::application::run;
+    pub use elwindui_backend_gtk4::application::{
+        ActivationPolicy, activation_policy, exit, run, set_activation_policy,
+    };
 }

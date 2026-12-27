@@ -2051,23 +2051,27 @@ impl TreeHost {
     }
 
     pub(crate) fn set_transparent_background(&self, transparent: bool) {
-        use crate::bindings::Microsoft::UI::Xaml::Media::SolidColorBrush;
-        use windows::UI::Color;
-
         if transparent {
-            if let Ok(brush) = SolidColorBrush::new() {
-                let _ = brush.SetColor(Color {
-                    A: 0,
-                    R: 0,
-                    G: 0,
-                    B: 0,
-                });
-                let _ = self.canvas.SetBackground(&brush);
-            }
+            self.set_solid_color_background(0, 0, 0, 0);
         } else if let Ok(property) =
             crate::bindings::Microsoft::UI::Xaml::Controls::Panel::BackgroundProperty()
         {
             let _ = self.canvas.ClearValue(&property);
+        }
+    }
+
+    pub(crate) fn set_solid_color_background(&self, a: u8, r: u8, g: u8, b: u8) {
+        use crate::bindings::Microsoft::UI::Xaml::Media::SolidColorBrush;
+        use windows::UI::Color;
+
+        if let Ok(brush) = SolidColorBrush::new() {
+            let _ = brush.SetColor(Color {
+                A: a,
+                R: r,
+                G: g,
+                B: b,
+            });
+            let _ = self.canvas.SetBackground(&brush);
         }
     }
 
@@ -3672,9 +3676,14 @@ impl TreeHost {
                         }
                         let host = crate::inner::WinUI3PopupHost::new(canvas.clone())
                             .with_on_native_dismiss(on_dismissed);
-                        let handle = elwindui_core::ui::ContextMenuService::open_custom_menu(
-                            &host, &*menu, &anchor, work_area,
-                        );
+                        let handle =
+                            elwindui_core::ui::ContextMenuService::open_custom_menu_with_backdrop(
+                                &host,
+                                &*menu,
+                                &anchor,
+                                work_area,
+                                resolved.owner.context_popup_backdrop(),
+                            );
                         let opened = handle.is_some();
                         *active_popup.borrow_mut() = handle;
                         return opened;

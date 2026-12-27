@@ -184,6 +184,7 @@ pub(crate) fn test_builtin_modules() -> Vec<Module> {
             context_menu: Option<std::rc::Rc<dyn elwindui::core::ui::MenuExt>>,
             context_menu_presentation: Option<elwindui::core::ui::ContextMenuPresentation>,
             context_popup: Option<elwindui::core::ui::ViewFactory>,
+            context_popup_backdrop: elwindui::core::ui::SurfaceBackdrop,
             "#,
         )),
         Item::Component(builtin_component(
@@ -228,6 +229,9 @@ pub(crate) fn test_builtin_modules() -> Vec<Module> {
             title: String,
             menu_bar: Option<MenuBar>,
             content: std::rc::Rc<dyn UIElement>,
+            backdrop: elwindui::core::ui::SurfaceBackdrop,
+            transparent: bool,
+            always_on_top: bool,
             #[onetime]
             left: Option<f32>,
             #[onetime]
@@ -253,6 +257,7 @@ pub(crate) fn test_builtin_modules() -> Vec<Module> {
             menu: Option<Menu>,
             menu_presentation: elwindui::core::ui::popup::ContextMenuPresentation,
             popup: Option<elwindui::core::ui::ViewFactory>,
+            popup_backdrop: elwindui::core::ui::SurfaceBackdrop,
             on_click: fn(),
             "#,
         )),

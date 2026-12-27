@@ -124,8 +124,8 @@ pub fn run_tray_runtime_regression() {
         PopupFocusPolicy, PopupRequest,
     };
     use elwindui_core::ui::{
-        Menu, MenuExt, MenuItem, MenuItemExt, TextBlock, TrayIcon, TrayIconExt, UIElementExt,
-        ViewFactory, Window, WindowExt,
+        Menu, MenuExt, MenuItem, MenuItemExt, SurfaceBackdrop, TextBlock, TextBox, TextBoxExt,
+        TrayIcon, TrayIconExt, UIElementExt, ViewFactory, Window, WindowExt,
     };
     use objc2::{ClassType, msg_send};
     use objc2_app_kit::{
@@ -187,6 +187,7 @@ pub fn run_tray_runtime_regression() {
                 },
                 focus_policy: PopupFocusPolicy::None,
                 dismiss_policy: PopupDismissPolicy::LightDismiss,
+                backdrop: SurfaceBackdrop::System,
                 teardown_scope: None,
             },
             None,
@@ -194,10 +195,69 @@ pub fn run_tray_runtime_regression() {
         );
         {
             let win = tray_surface.window_for_regression();
+            let glass_expected = inner::backdrop::runtime_glass_effect_class().is_some();
             assert!(
                 win.isKindOfClass(NSPanel::class()),
                 "ownerless tray popup must be an NSPanel"
             );
+            assert!(
+                !win.isOpaque() && win.hasShadow(),
+                "default tray popup must be non-opaque with shadow"
+            );
+            let default_view = win.contentView().expect("tray popup contentView");
+            if glass_expected {
+                let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                assert!(
+                    default_view.isKindOfClass(glass_cls),
+                    "macOS 26+ tray popup default must host NSGlassEffectView"
+                );
+                let corner_radius: f64 = unsafe { msg_send![&*default_view, cornerRadius] };
+                assert!(
+                    (corner_radius - inner::backdrop::POPUP_CORNER_RADIUS).abs() < 0.01,
+                    "tray popup glass view must apply rounded corners, got {corner_radius}"
+                );
+            } else {
+                assert!(
+                    default_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()),
+                    "pre-macOS-26 tray popup default must host NSVisualEffectView"
+                );
+            }
+
+            // Live backdrop transitions on the open tray NSPanel.
+            tray_surface.set_backdrop(SurfaceBackdrop::Translucent);
+            let vef_view = win
+                .contentView()
+                .expect("translucent tray popup contentView");
+            assert!(
+                vef_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()),
+                "Translucent tray popup must host NSVisualEffectView"
+            );
+            assert!(win.hasShadow(), "Translucent tray popup must keep shadow");
+
+            tray_surface.set_backdrop(SurfaceBackdrop::Solid);
+            let solid_view = win.contentView().expect("solid tray popup contentView");
+            assert!(
+                solid_view.downcast_ref::<host::TreeHost>().is_some(),
+                "Solid tray popup must host TreeHost directly"
+            );
+            assert!(win.hasShadow(), "Solid tray popup must keep shadow");
+
+            tray_surface.set_backdrop(SurfaceBackdrop::Transparent);
+            assert!(
+                !win.isOpaque() && !win.hasShadow(),
+                "Transparent tray popup must disable window shadow"
+            );
+
+            tray_surface.set_backdrop(SurfaceBackdrop::System);
+            let restored_view = win.contentView().expect("restored tray popup contentView");
+            if glass_expected {
+                let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                assert!(
+                    restored_view.isKindOfClass(glass_cls),
+                    "restoring System must return to NSGlassEffectView"
+                );
+            }
+            assert!(win.hasShadow(), "restoring System must restore shadow");
             assert!(
                 win.canBecomeKeyWindow(),
                 "ownerless tray NSPanel must allow key window focus for Escape and controls"
@@ -245,9 +305,12 @@ pub fn run_tray_runtime_regression() {
             "Escape dismissal must unmount tray popup subtree exactly once"
         );
 
-        // 3. Existing `Window`-owned popup focus regression: plain `NSWindow`, `canBecomeKeyWindow == false`.
+        // 3. Existing `Window`-owned popup focus regression + live Window/Popup backdrop switching.
         let owner_win = Window::new();
         owner_win.set_title("Focus Regression Owner");
+        let focus_field = TextBox::new();
+        focus_field.set_text("Keep focus");
+        owner_win.set_content(Rc::clone(&focus_field) as Rc<dyn UIElementExt>);
         owner_win.show();
         let owner_ns = {
             let ns_windows = ns_app.windows();
@@ -256,6 +319,60 @@ pub fn run_tray_runtime_regression() {
                 .find(|w| w.title().to_string() == "Focus Regression Owner")
                 .expect("owner NSWindow must exist")
         };
+        {
+            let glass_expected = inner::backdrop::runtime_glass_effect_class().is_some();
+            let initial_view = owner_ns.contentView().expect("window contentView");
+            if glass_expected {
+                let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                assert!(
+                    initial_view.isKindOfClass(glass_cls),
+                    "macOS 26+ Window default must host NSGlassEffectView"
+                );
+            } else {
+                assert!(
+                    initial_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()),
+                    "pre-macOS-26 Window default must host NSVisualEffectView"
+                );
+            }
+            assert!(!owner_ns.isOpaque());
+
+            // Focus the native field and verify dynamic backdrop switching preserves responder & size.
+            let _ = focus_field.focus();
+            for (mode, expect_opaque) in [
+                (SurfaceBackdrop::Translucent, false),
+                (SurfaceBackdrop::Solid, true),
+                (SurfaceBackdrop::Transparent, false),
+                (SurfaceBackdrop::Glass, false),
+                (SurfaceBackdrop::System, false),
+            ] {
+                owner_win.set_backdrop(mode);
+                assert_eq!(
+                    owner_ns.isOpaque(),
+                    expect_opaque,
+                    "unexpected Window isOpaque for {mode:?}"
+                );
+                let content_view = owner_ns.contentView().expect("window contentView");
+                match mode {
+                    SurfaceBackdrop::Translucent => assert!(
+                        content_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
+                    ),
+                    SurfaceBackdrop::Solid | SurfaceBackdrop::Transparent => {
+                        assert!(content_view.downcast_ref::<host::TreeHost>().is_some());
+                    }
+                    SurfaceBackdrop::Glass | SurfaceBackdrop::System if glass_expected => {
+                        let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                        assert!(content_view.isKindOfClass(glass_cls));
+                    }
+                    SurfaceBackdrop::Glass | SurfaceBackdrop::System => assert!(
+                        content_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
+                    ),
+                }
+                assert!(
+                    content_view.frame().size.width > 0.0 && content_view.frame().size.height > 0.0,
+                    "Window contentView must keep non-zero frame after {mode:?}"
+                );
+            }
+        }
         let win_popup_unmounts = Rc::new(Cell::new(0usize));
         let win_popup_root = TextBlock::new();
         let u2 = Rc::clone(&win_popup_unmounts);
@@ -277,6 +394,7 @@ pub fn run_tray_runtime_regression() {
                 },
                 focus_policy: PopupFocusPolicy::None,
                 dismiss_policy: PopupDismissPolicy::LightDismiss,
+                backdrop: SurfaceBackdrop::System,
                 teardown_scope: None,
             },
             Some(&owner_ns),
@@ -284,6 +402,7 @@ pub fn run_tray_runtime_regression() {
         );
         {
             let win = win_popup_surface.window_for_regression();
+            let glass_expected = inner::backdrop::runtime_glass_effect_class().is_some();
             assert!(
                 !win.isKindOfClass(NSPanel::class()),
                 "Window-owned popup must remain a plain NSWindow"
@@ -292,6 +411,24 @@ pub fn run_tray_runtime_regression() {
                 !win.canBecomeKeyWindow(),
                 "Window-owned popup must preserve canBecomeKeyWindow == false focus contract"
             );
+            let default_view = win.contentView().expect("window popup contentView");
+            if glass_expected {
+                let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                assert!(
+                    default_view.isKindOfClass(glass_cls),
+                    "macOS 26+ Window-owned popup default must host NSGlassEffectView"
+                );
+            }
+            win_popup_surface.set_backdrop(SurfaceBackdrop::Translucent);
+            assert!(
+                win.contentView()
+                    .expect("contentView")
+                    .isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
+            );
+            win_popup_surface.set_backdrop(SurfaceBackdrop::Transparent);
+            assert!(!win.hasShadow());
+            win_popup_surface.set_backdrop(SurfaceBackdrop::Solid);
+            assert!(win.hasShadow());
         }
         win_popup_surface.close();
         assert_eq!(win_popup_unmounts.get(), 1);

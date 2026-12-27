@@ -76,6 +76,11 @@ pub struct TreeHostIvars {
     /// The settled native leaves of a host that is leaving its window, from
     /// `viewWillMoveToWindow:` until `viewDidMoveToWindow` (Issue #393).
     pub(crate) leaving_native_views: RefCell<Vec<AnyView>>,
+    /// `true` while [`crate::inner::backdrop::SurfaceBackdropController`] reparents this host
+    /// inside the same `NSWindow` (for example swapping between `NSGlassEffectView`,
+    /// `NSVisualEffectView`, and direct content view), preventing spurious pointer cancellation
+    /// and detached-reading snapshots (Issue #405).
+    pub(crate) reparenting_in_same_window: Cell<bool>,
     /// Stable synthetic AX objects keyed by Core semantic identity. The cache contains no native
     /// widget state; each object reads the current immutable Core snapshot on demand.
     pub(crate) accessibility_elements: RefCell<
@@ -601,10 +606,11 @@ define_class!(
         /// different one. Cancel before AppKit performs that ownership transition.
         #[unsafe(method(viewWillMoveToWindow:))]
         fn view_will_move_to_window(&self, new_window: Option<&NSWindow>) {
-            if self
-                .window()
-                .as_deref()
-                .is_some_and(|current| new_window.is_none_or(|new| !std::ptr::eq(current, new)))
+            if !self.ivars().reparenting_in_same_window.get()
+                && self
+                    .window()
+                    .as_deref()
+                    .is_some_and(|current| new_window.is_none_or(|new| !std::ptr::eq(current, new)))
             {
                 self.ivars().pointer.cancel();
                 if new_window.is_none() {
@@ -877,8 +883,13 @@ impl TreeHost {
                 }
                 ContextMenuPresentation::Custom => {
                     let host = crate::inner::AppKitPopupHost::new(self.window());
-                    let handle =
-                        ContextMenuService::open_custom_menu(&host, &*menu, &anchor, work_area);
+                    let handle = ContextMenuService::open_custom_menu_with_backdrop(
+                        &host,
+                        &*menu,
+                        &anchor,
+                        work_area,
+                        resolved.owner.context_popup_backdrop(),
+                    );
                     *self.ivars().active_popup.borrow_mut() = handle;
                     std::ptr::null_mut()
                 }
@@ -983,6 +994,22 @@ impl TreeHost {
         })
     }
 
+    /// Runs `f` while marking this `TreeHost` as reparenting inside the same `NSWindow`, so
+    /// `viewWillMoveToWindow:` does not treat the transient superview swap as detaching from the
+    /// window (Issue #405).
+    pub(crate) fn with_same_window_reparent<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Guard<'a>(&'a Cell<bool>, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let flag = &self.ivars().reparenting_in_same_window;
+        let prev = flag.replace(true);
+        let _guard = Guard(flag, prev);
+        f()
+    }
+
     pub(crate) fn new() -> Retained<Self> {
         let m = mtm();
         let ivars = TreeHostIvars {
@@ -993,6 +1020,7 @@ impl TreeHost {
             native_owner_elements: RefCell::new(HashMap::new()),
             native_measurements_unsettled: Cell::new(false),
             leaving_native_views: RefCell::new(Vec::new()),
+            reparenting_in_same_window: Cell::new(false),
             accessibility_elements: RefCell::new(HashMap::new()),
             accessibility_runtime: elwindui_core::accessibility::AccessibilityRuntime::new(),
             hosted_owner: RefCell::new(None),

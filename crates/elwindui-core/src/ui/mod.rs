@@ -57,6 +57,33 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Native surface backdrop appearance for [`Window`] and popup surfaces (`TrayIcon.popup`,
+/// `UIElement.context_popup`, and `ContextMenuPresentation::Custom`).
+///
+/// Normative specification: `docs/specs/ui_spec.md` §4 (`SurfaceBackdrop`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceBackdrop {
+    /// Platform-standard translucent surface backdrop (default).
+    ///
+    /// - macOS 26+ (AppKit): Liquid Glass (`NSGlassEffectView`).
+    /// - macOS < 26 (AppKit): frosted translucency (`NSVisualEffectView`).
+    /// - Windows (WinUI 3): `MicaBackdrop` for `Window`, `DesktopAcrylicBackdrop` / translucent
+    ///   surface for popups (falling back safely when unsupported).
+    #[default]
+    System,
+    /// Explicit Liquid Glass backdrop on macOS 26+ (`NSGlassEffectView`).
+    ///
+    /// Falls back to [`Self::Translucent`] on older macOS and backends without native glass.
+    Glass,
+    /// Frosted-glass vibrancy / translucency (`NSVisualEffectView` on macOS,
+    /// `DesktopAcrylicBackdrop` / translucent surface on WinUI 3).
+    Translucent,
+    /// Opaque solid system window background (no blur or translucency).
+    Solid,
+    /// Fully alpha-transparent surface with no blur (reveals windows behind transparent pixels).
+    Transparent,
+}
+
 // Submodule declaration order is load-bearing. `#[elwindui_macros::class]` registers each class in
 // a cross-invocation "same crate classes" table as it expands, and a derived class that expands
 // *before* its base is registered falls back to emitting

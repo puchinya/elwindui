@@ -52,6 +52,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSWindow",
     "NSPanel",
     "NSView",
+    "NSVisualEffectView",
     "NSEvent",
     "NSTrackingArea",
     "NSGraphics",

@@ -69,6 +69,7 @@ enum ActivePopup {
 #[prop(menu: Option<std::rc::Rc<dyn crate::ui::MenuExt>>)]
 #[prop(menu_presentation: crate::ui::popup::ContextMenuPresentation)]
 #[prop(popup: Option<crate::ui::ViewFactory>)]
+#[prop(popup_backdrop: crate::ui::SurfaceBackdrop)]
 #[prop(on_click: fn())]
 pub struct TrayIcon {
     /// The most-derived `TrayIcon`: the backend retention registry upgrades it on first `show()`.
@@ -82,6 +83,7 @@ pub struct TrayIcon {
     menu: RefCell<Option<Rc<dyn MenuExt>>>,
     menu_presentation: Cell<ContextMenuPresentation>,
     popup: RefCell<Option<ViewFactory>>,
+    popup_backdrop: Cell<SurfaceBackdrop>,
     on_click: RefCell<Option<Rc<dyn Fn()>>>,
     environment: RefCell<Option<EnvironmentContext>>,
     close_state: Cell<TrayCloseState>,
@@ -156,6 +158,27 @@ impl TrayIcon {
     /// Sets or clears the arbitrary popup factory (supports `popup: view! { .. }` in DSL).
     fn set_popup(&self, popup: Option<ViewFactory>) {
         *self.as_ui_element().popup.borrow_mut() = popup;
+    }
+
+    /// Returns the backdrop applied to tray popups and custom-rendered tray menus.
+    fn popup_backdrop(&self) -> SurfaceBackdrop {
+        self.as_ui_element().popup_backdrop.get()
+    }
+
+    /// Sets the backdrop applied to tray popups and custom-rendered tray menus.
+    ///
+    /// When a tray popup or custom tray menu is already open, updates its live surface backdrop
+    /// immediately without closing it.
+    fn set_popup_backdrop(&self, backdrop: SurfaceBackdrop) {
+        let this = self.as_ui_element();
+        this.popup_backdrop.set(backdrop);
+        let open_handle = match this.active_popup.borrow().as_ref() {
+            Some(ActivePopup::Open { handle, .. }) if handle.is_open() => Some(Rc::clone(handle)),
+            _ => None,
+        };
+        if let Some(handle) = open_handle {
+            handle.set_backdrop(backdrop);
+        }
     }
 
     /// Installs the primary-click callback.
@@ -241,6 +264,7 @@ impl TrayIcon {
             menu: RefCell::new(None),
             menu_presentation: Cell::new(ContextMenuPresentation::Native),
             popup: RefCell::new(None),
+            popup_backdrop: Cell::new(SurfaceBackdrop::System),
             on_click: RefCell::new(None),
             environment: RefCell::new(None),
             close_state: Cell::new(TrayCloseState::Open),
@@ -515,12 +539,14 @@ impl TrayIcon {
                 let host = peer.popup_host();
                 let session_id = self.allocate_popup_session();
                 let teardown_scope = Some(self.popup_teardown_scope());
+                let backdrop = self.popup_backdrop.get();
                 self.with_popup_activity_depth(|| {
                     let handle = ContextMenuService::open_custom_menu_with_cancel(
                         host.as_ref(),
                         &**menu,
                         anchor,
                         work_area,
+                        backdrop,
                         teardown_scope,
                         |cancel| self.begin_popup_session(session_id, cancel),
                     );
@@ -575,6 +601,7 @@ impl TrayIcon {
             let environment = self.effective_environment();
             let session_id = self.allocate_popup_session();
             let teardown_scope = Some(self.popup_teardown_scope());
+            let backdrop = self.popup_backdrop.get();
             self.with_popup_activity_depth(|| {
                 let handle = ContextMenuService::open_custom_popup_for_host_with_cancel(
                     host.as_ref(),
@@ -583,6 +610,7 @@ impl TrayIcon {
                     &anchor,
                     environment,
                     work_area,
+                    backdrop,
                     teardown_scope,
                     |cancel| self.begin_popup_session(session_id, cancel),
                 );
@@ -689,6 +717,7 @@ mod tests {
         teardown_scope: Option<PopupTeardownScope>,
         on_detach: Option<Rc<dyn Fn()>>,
         close_calls: Rc<Cell<usize>>,
+        live_backdrops: RefCell<Vec<SurfaceBackdrop>>,
     }
 
     impl PopupSurfaceHandle for MockPopupHandle {
@@ -708,6 +737,10 @@ mod tests {
         fn is_open(&self) -> bool {
             self.open.get()
         }
+
+        fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+            self.live_backdrops.borrow_mut().push(backdrop);
+        }
     }
 
     struct MockPopupHost {
@@ -718,6 +751,7 @@ mod tests {
         on_detach_hook: RefCell<Option<Rc<dyn Fn()>>>,
         show_calls: Cell<usize>,
         close_calls: Rc<Cell<usize>>,
+        last_backdrop: Cell<Option<SurfaceBackdrop>>,
         last_handle: RefCell<Option<Rc<MockPopupHandle>>>,
     }
 
@@ -731,6 +765,7 @@ mod tests {
                 on_detach_hook: RefCell::new(None),
                 show_calls: Cell::new(0),
                 close_calls: Rc::new(Cell::new(0)),
+                last_backdrop: Cell::new(None),
                 last_handle: RefCell::new(None),
             })
         }
@@ -739,6 +774,7 @@ mod tests {
     impl PopupHost for MockPopupHost {
         fn show_popup(&self, request: PopupRequest) -> Option<Rc<dyn PopupSurfaceHandle>> {
             self.show_calls.set(self.show_calls.get() + 1);
+            self.last_backdrop.set(Some(request.backdrop));
             if self.dismiss_during_show.get() {
                 if let Some(env) = request.content.environment_context() {
                     if let Some(dismiss) = env.get::<PopupDismissActionKey>() {
@@ -759,6 +795,7 @@ mod tests {
                 teardown_scope: request.teardown_scope,
                 on_detach: self.on_detach_hook.borrow().clone(),
                 close_calls: Rc::clone(&self.close_calls),
+                live_backdrops: RefCell::new(Vec::new()),
             });
             if self.sync_native_close_after_attach.get() {
                 // Simulates WinUI `InnerTrayPopupSurface::show` attaching content, then receiving a
@@ -1503,5 +1540,54 @@ mod tests {
                 "unexpected teardown order for {dismiss_kind}"
             );
         }
+    }
+
+    #[test]
+    fn popup_backdrop_defaults_propagates_and_updates_open_surface_live() {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let tray = TrayIcon::new();
+        assert_eq!(tray.popup_backdrop(), SurfaceBackdrop::System);
+
+        tray.set_popup(Some(ViewFactory::new(|_| {
+            Some(TextBlock::new() as Rc<dyn UIElementExt>)
+        })));
+        let menu = Menu::new();
+        let item = MenuItem::new();
+        item.set_text("Item");
+        menu.add(item as Rc<dyn MenuItemExt>);
+        tray.set_menu(Some(menu as Rc<dyn MenuExt>));
+        tray.set_menu_presentation(ContextMenuPresentation::Custom);
+        tray.show();
+
+        // Default System backdrop on popup open.
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(
+            peer.popup_host.last_backdrop.get(),
+            Some(SurfaceBackdrop::System)
+        );
+
+        // Live update while open forwards to the active PopupSurfaceHandle without closing.
+        tray.set_popup_backdrop(SurfaceBackdrop::Translucent);
+        assert_eq!(tray.popup_backdrop(), SurfaceBackdrop::Translucent);
+        let handle = peer
+            .popup_host
+            .last_handle
+            .borrow()
+            .clone()
+            .expect("open handle");
+        assert!(handle.is_open());
+        assert_eq!(
+            handle.live_backdrops.borrow().as_slice(),
+            &[SurfaceBackdrop::Translucent]
+        );
+
+        // Secondary click opens custom menu with the configured popup_backdrop.
+        tray.set_popup_backdrop(SurfaceBackdrop::Solid);
+        peer.fire_click(TrayClickKind::Secondary);
+        assert_eq!(
+            peer.popup_host.last_backdrop.get(),
+            Some(SurfaceBackdrop::Solid)
+        );
+        tray.close();
     }
 }

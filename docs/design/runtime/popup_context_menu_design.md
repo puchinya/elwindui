@@ -142,6 +142,8 @@ pub struct PopupRequest {
     pub work_area: Rect,
     pub focus_policy: PopupFocusPolicy,
     pub dismiss_policy: PopupDismissPolicy,
+    pub backdrop: SurfaceBackdrop,
+    pub teardown_scope: Option<PopupTeardownScope>,
 }
 
 pub trait PopupHost {
@@ -154,6 +156,11 @@ pub trait PopupHost {
 
 pub trait PopupSurfaceHandle {
     fn close(&self);
+    fn is_open(&self) -> bool {
+        true
+    }
+    /// Updates the native backdrop of an already-open popup surface when supported by the backend.
+    fn set_backdrop(&self, _backdrop: SurfaceBackdrop) {}
 }
 ```
 

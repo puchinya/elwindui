@@ -2,6 +2,7 @@
 //!
 //! Hosts arbitrary `UIElement` subtrees inside a lightweight, light-dismissable XAML `Popup`.
 
+use super::backdrop::apply_xaml_popup_backdrop;
 use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::Popup;
 use crate::bindings::Microsoft::UI::Xaml::SizeChangedEventHandler;
 use crate::ffi::{UiCallbackRegistryOwner, invoke_ui_event_callback};
@@ -11,7 +12,7 @@ use elwindui_core::ui::popup::{
     PopupAnchor, PopupDismissPolicy, PopupFocusPolicy, PopupHost, PopupPlacement, PopupRequest,
     PopupSurfaceHandle, calculate_popup_placement,
 };
-use elwindui_core::ui::{UIElementExt, unmount_subtree};
+use elwindui_core::ui::{SurfaceBackdrop, UIElementExt, unmount_subtree};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::Interface;
@@ -85,6 +86,7 @@ impl InnerPopupSurface {
         popup.SetChild(&uie).ok()?;
         // A Popup outside the visual tree does not inherit its owner's theme (Issue #370).
         crate::appearance::register_root(&uie);
+        apply_xaml_popup_backdrop(&content_host, request.backdrop);
         popup.SetHorizontalOffset(local.x as f64).ok()?;
         popup.SetVerticalOffset(local.y as f64).ok()?;
         popup.SetShouldConstrainToRootBounds(false).ok()?;
@@ -336,6 +338,12 @@ impl PopupSurfaceHandle for WinUI3PopupHandle {
 
     fn is_open(&self) -> bool {
         *self.surface.is_open.borrow()
+    }
+
+    fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        if *self.surface.is_open.borrow() {
+            apply_xaml_popup_backdrop(&self.surface.content_host, backdrop);
+        }
     }
 }
 

@@ -182,6 +182,7 @@ pub trait FocusHost {
 #[prop(context_menu: Option<std::rc::Rc<dyn crate::ui::MenuExt>>)]
 #[prop(context_menu_presentation: crate::ui::ContextMenuPresentation)]
 #[prop(context_popup: Option<crate::ui::ViewFactory>)]
+#[prop(context_popup_backdrop: crate::ui::SurfaceBackdrop)]
 pub struct UIElement {
     /// Stable identity of this Visual's retained RenderGroup. Never reused within a process.
     pub render_group_id: u64,
@@ -235,6 +236,7 @@ pub struct UIElement {
     pub context_menu: RefCell<Option<Rc<dyn MenuExt>>>,
     pub context_menu_presentation: Cell<ContextMenuPresentation>,
     pub context_popup: RefCell<Option<ViewFactory>>,
+    pub context_popup_backdrop: Cell<SurfaceBackdrop>,
     pub environment: RefCell<Option<crate::environment::EnvironmentContext>>,
     /// WinUI3's `UIElement.DesiredSize` — the result of the most recent `UIElement::measure` pass,
     /// `None` before the first one (or right after `invalidate_measure` — see that method's own doc
@@ -567,6 +569,7 @@ impl UIElement {
             context_menu: RefCell::new(None),
             context_menu_presentation: Cell::new(ContextMenuPresentation::Native),
             context_popup: RefCell::new(None),
+            context_popup_backdrop: Cell::new(SurfaceBackdrop::System),
             environment: RefCell::new(None),
             begin_unmount_hooks: RefCell::new(Vec::new()),
             mount_hooks: RefCell::new(Vec::new()),
@@ -995,6 +998,12 @@ impl UIElement {
     }
     fn set_context_popup(&self, popup: Option<ViewFactory>) {
         *self.as_ui_element().context_popup.borrow_mut() = popup;
+    }
+    fn context_popup_backdrop(&self) -> SurfaceBackdrop {
+        self.as_ui_element().context_popup_backdrop.get()
+    }
+    fn set_context_popup_backdrop(&self, backdrop: SurfaceBackdrop) {
+        self.as_ui_element().context_popup_backdrop.set(backdrop);
     }
     fn environment_context(&self) -> Option<crate::environment::EnvironmentContext> {
         self.as_ui_element().environment.borrow().clone()

@@ -10,7 +10,7 @@ use crate::bindings::Microsoft::UI::Windowing::{DisplayArea, DisplayAreaFallback
 use crate::inner::menu::InnerMenu;
 use crate::inner::tray_popup::{TrayToggleSuppressor, WinUI3TrayPopupHost};
 use elwindui_core::base::{Point, Rect};
-use elwindui_core::graphics::{Color, IconSource, ImageData, ImageSource};
+use elwindui_core::graphics::{AlphaMode, Color, IconSource, ImageData, ImageSource};
 use elwindui_core::ui::TrayIconExt;
 use elwindui_core::ui::native::{TrayClickEvent, TrayClickKind};
 use elwindui_core::ui::popup::{PopupAnchor, PopupHost};
@@ -21,24 +21,26 @@ use windows::Graphics::PointInt32;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, GetDC, ReleaseDC,
+    DeleteObject, GetDC, HBITMAP, ReleaseDC,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetDpiForWindow,
-    GetSystemMetricsForDpi, GetWindowLongPtrW, HICON, ICONINFO, MF_DISABLED, MF_ENABLED, MF_GRAYED,
-    MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, HMENU, ICONINFO,
+    InsertMenuItemW, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFS_GRAYED, MFT_STRING, MIIM_BITMAP,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetWindowLongPtrW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TPMPARAMS,
+    TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, PWSTR, w};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 0x201;
 const NIN_SELECT: u32 = 0x0400;
@@ -80,7 +82,8 @@ impl TraySharedState {
             data.hIcon = hicon;
             data.uFlags |= NIF_ICON;
         }
-        data.uFlags |= NIF_MESSAGE | NIF_TIP;
+        // `NOTIFYICON_VERSION_4` suppresses the standard tooltip unless `NIF_SHOWTIP` is set.
+        data.uFlags |= NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         if let Some(tip) = self.tooltip.borrow().as_deref() {
             let encoded: Vec<u16> = tip.encode_utf16().take(data.szTip.len() - 1).collect();
             data.szTip[..encoded.len()].copy_from_slice(&encoded);
@@ -103,6 +106,9 @@ impl TraySharedState {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
             } else if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
                 let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+                // Re-apply flags/tooltip under `NOTIFYICON_VERSION_4` so `NIF_SHOWTIP` is active
+                // immediately on initial add and after `TaskbarCreated` re-registration.
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
                 self.added_to_shell.set(true);
             }
         }
@@ -226,9 +232,13 @@ impl TraySharedState {
     }
 
     fn dispatch_click(&self, kind: TrayClickKind) {
-        if kind == TrayClickKind::Primary && self.suppressor.take_if_recent() {
-            return;
-        }
+        let popup_dismissed_by_this_click = match kind {
+            TrayClickKind::Primary => self.suppressor.take_if_recent(),
+            TrayClickKind::Secondary => {
+                self.suppressor.clear();
+                false
+            }
+        };
         let cb = self.click_cb.borrow().clone();
         if let Some(cb) = cb {
             let (anchor, work_area) = self.anchor_and_work_area();
@@ -236,6 +246,7 @@ impl TraySharedState {
                 kind,
                 anchor,
                 work_area,
+                popup_dismissed_by_this_click,
             });
         }
     }
@@ -295,24 +306,49 @@ fn ensure_tray_window_class() {
     });
 }
 
-fn icon_source_to_hicon(icon: &IconSource, width: u32, height: u32) -> Option<HICON> {
-    let bgra = match icon {
+fn icon_source_to_bgra(
+    icon: &IconSource,
+    width: u32,
+    height: u32,
+    system_fg: Color,
+    premultiply: bool,
+) -> Option<Vec<u8>> {
+    match icon {
         IconSource::System(system_icon) => {
-            let fg = Color::rgb(240, 240, 240);
-            let vec_source = elwindui_core::graphics::__system_icon_vector(*system_icon, fg.into());
+            let vec_source =
+                elwindui_core::graphics::__system_icon_vector(*system_icon, system_fg.into());
             let ImageSource::Vector(vector) = vec_source else {
                 return None;
             };
-            rasterize_vector_to_bgra(&vector, width, height)?
+            rasterize_vector_to_bgra(&vector, width, height)
         }
         IconSource::Image(ImageSource::Vector(vector)) => {
-            rasterize_vector_to_bgra(vector, width, height)?
+            rasterize_vector_to_bgra(vector, width, height)
         }
         IconSource::Image(ImageSource::Raster(bitmap)) => {
-            raster_bitmap_to_bgra(bitmap, width, height)?
+            raster_bitmap_to_bgra(bitmap, width, height, premultiply)
         }
+    }
+}
+
+fn icon_source_to_hicon(icon: &IconSource, width: u32, height: u32) -> Option<HICON> {
+    let system_fg = if elwindui_core::theme::platform_prefers_dark().unwrap_or(true) {
+        Color::rgb(240, 240, 240)
+    } else {
+        Color::rgb(32, 32, 32)
     };
+    let bgra = icon_source_to_bgra(icon, width, height, system_fg, false)?;
     create_hicon_from_bgra(&bgra, width, height)
+}
+
+fn icon_source_to_hbitmap(icon: &IconSource, width: u32, height: u32) -> Option<HBITMAP> {
+    let system_fg = if elwindui_core::theme::platform_prefers_dark().unwrap_or(false) {
+        Color::rgb(240, 240, 240)
+    } else {
+        Color::rgb(32, 32, 32)
+    };
+    let bgra = icon_source_to_bgra(icon, width, height, system_fg, true)?;
+    create_hbitmap_from_bgra(&bgra, width, height)
 }
 
 fn rasterize_vector_to_bgra(
@@ -342,6 +378,7 @@ fn raster_bitmap_to_bgra(
     bitmap: &elwindui_core::graphics::BitmapImage,
     width: u32,
     height: u32,
+    premultiply: bool,
 ) -> Option<Vec<u8>> {
     match bitmap.data() {
         ImageData::Rgba8 {
@@ -349,7 +386,7 @@ fn raster_bitmap_to_bgra(
             height: src_h,
             stride,
             pixels,
-            ..
+            alpha,
         } => {
             if *src_w == 0 || *src_h == 0 || *stride < *src_w * 4 {
                 return None;
@@ -363,11 +400,25 @@ fn raster_bitmap_to_bgra(
                     if src_idx + 4 > pixels.len() {
                         return None;
                     }
+                    let mut r = pixels[src_idx];
+                    let mut g = pixels[src_idx + 1];
+                    let mut b = pixels[src_idx + 2];
+                    let a = if *alpha == AlphaMode::Opaque {
+                        255
+                    } else {
+                        pixels[src_idx + 3]
+                    };
+                    if premultiply && *alpha == AlphaMode::Straight {
+                        let a16 = u16::from(a);
+                        r = ((u16::from(r) * a16 + 127) / 255) as u8;
+                        g = ((u16::from(g) * a16 + 127) / 255) as u8;
+                        b = ((u16::from(b) * a16 + 127) / 255) as u8;
+                    }
                     let dst_idx = ((y * width + x) * 4) as usize;
-                    out[dst_idx] = pixels[src_idx + 2];
-                    out[dst_idx + 1] = pixels[src_idx + 1];
-                    out[dst_idx + 2] = pixels[src_idx];
-                    out[dst_idx + 3] = pixels[src_idx + 3];
+                    out[dst_idx] = b;
+                    out[dst_idx + 1] = g;
+                    out[dst_idx + 2] = r;
+                    out[dst_idx + 3] = a;
                 }
             }
             Some(out)
@@ -401,7 +452,7 @@ fn raster_bitmap_to_bgra(
     }
 }
 
-fn create_hicon_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HICON> {
+fn create_hbitmap_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HBITMAP> {
     if bgra.len() != (width * height * 4) as usize {
         return None;
     }
@@ -409,7 +460,7 @@ fn create_hicon_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HICON>
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width as i32,
-            biHeight: -(height as i32), // top-down DIB
+            biHeight: -(height as i32), // top-down 32bpp DIB (required for ARGB menu bitmaps)
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -420,14 +471,21 @@ fn create_hicon_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HICON>
     unsafe {
         let hdc = GetDC(None);
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let color_bmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok();
+        let bmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok();
         let _ = ReleaseDC(None, hdc);
-        let color_bmp = color_bmp?;
+        let bmp = bmp?;
         if bits.is_null() {
-            let _ = DeleteObject(color_bmp.into());
+            let _ = DeleteObject(bmp.into());
             return None;
         }
         std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+        Some(bmp)
+    }
+}
+
+fn create_hicon_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HICON> {
+    let color_bmp = create_hbitmap_from_bgra(bgra, width, height)?;
+    unsafe {
         let mask_bmp = CreateBitmap(width as i32, height as i32, 1, 1, None);
         let icon_info = ICONINFO {
             fIcon: true.into(),
@@ -440,6 +498,26 @@ fn create_hicon_from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<HICON>
         let _ = DeleteObject(color_bmp.into());
         let _ = DeleteObject(mask_bmp.into());
         hicon
+    }
+}
+
+/// RAII guard ensuring the native `HMENU` and every item `HBITMAP` are released in safe order
+/// (`DestroyMenu` before `DeleteObject`) on selection, cancellation, and error paths.
+struct NativeMenuCleanup {
+    hmenu: HMENU,
+    bitmaps: Vec<HBITMAP>,
+}
+
+impl Drop for NativeMenuCleanup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.hmenu);
+            for bmp in self.bitmaps.drain(..) {
+                if !bmp.0.is_null() {
+                    let _ = DeleteObject(bmp.into());
+                }
+            }
+        }
     }
 }
 
@@ -575,7 +653,7 @@ impl InnerTrayIcon {
         *self.state.click_cb.borrow_mut() = callback.map(Rc::from);
     }
 
-    pub(crate) fn show_native_menu(&self, menu: &InnerMenu) {
+    pub(crate) fn show_native_menu(&self, menu: &InnerMenu, anchor: &PopupAnchor) {
         let hwnd = self.state.hwnd.get();
         if hwnd.0.is_null() {
             return;
@@ -584,40 +662,113 @@ impl InnerTrayIcon {
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
+        let mut cleanup = NativeMenuCleanup {
+            hmenu,
+            bitmaps: Vec::new(),
+        };
+
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if dpi > 0 { dpi } else { 96 };
+        let icon_w = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16) as u32;
+        let icon_h = unsafe { GetSystemMetricsForDpi(SM_CYSMICON, dpi) }.max(16) as u32;
+
         for (index, item) in items.iter().enumerate() {
-            let mut flags = MF_STRING;
-            if item.enabled() {
-                flags |= MF_ENABLED;
-            } else {
-                flags |= MF_DISABLED | MF_GRAYED;
-            }
-            let text_wide: Vec<u16> = item.text().encode_utf16().chain(Some(0)).collect();
-            let _ = unsafe {
-                AppendMenuW(
-                    hmenu,
-                    flags,
-                    index + 1,
-                    PCWSTR::from_raw(text_wide.as_ptr()),
-                )
+            let label = match item.shortcut() {
+                Some(shortcut) if !shortcut.is_empty() => format!("{}\t{}", item.text(), shortcut),
+                _ => item.text(),
             };
+            let mut text_wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+            let mut mask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING;
+            let state = if item.enabled() {
+                MFS_ENABLED
+            } else {
+                MFS_DISABLED | MFS_GRAYED
+            };
+            let hbmp = item
+                .icon()
+                .and_then(|src| icon_source_to_hbitmap(&src, icon_w, icon_h));
+            let hbmp_item = if let Some(bmp) = hbmp {
+                mask |= MIIM_BITMAP;
+                cleanup.bitmaps.push(bmp);
+                bmp
+            } else {
+                HBITMAP::default()
+            };
+            let mii = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: mask,
+                fType: MFT_STRING,
+                fState: state,
+                wID: (index + 1) as u32,
+                dwTypeData: PWSTR(text_wide.as_mut_ptr()),
+                hbmpItem: hbmp_item,
+                ..Default::default()
+            };
+            let _ = unsafe { InsertMenuItemW(cleanup.hmenu, index as u32, true, &mii) };
         }
 
-        let mut cursor = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let scale = self.state.dpi_scale();
+        let (x, y, tpm_flags, exclude_rect) = match anchor {
+            PopupAnchor::Rect(r)
+                if r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite() =>
+            {
+                let left = (r.x as f64 * scale).round() as i32;
+                let top = (r.y as f64 * scale).round() as i32;
+                let right = ((r.x + r.width.max(1.0)) as f64 * scale).round() as i32;
+                let bottom = ((r.y + r.height.max(1.0)) as f64 * scale).round() as i32;
+                let (anchor_y, align) = if top <= 64 {
+                    (bottom, TPM_LEFTALIGN | TPM_TOPALIGN)
+                } else {
+                    (top, TPM_LEFTALIGN | TPM_BOTTOMALIGN)
+                };
+                (
+                    left,
+                    anchor_y,
+                    align | TPM_RETURNCMD | TPM_NONOTIFY,
+                    Some(RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    }),
+                )
+            }
+            PopupAnchor::Point(p) if p.x.is_finite() && p.y.is_finite() => (
+                (p.x as f64 * scale).round() as i32,
+                (p.y as f64 * scale).round() as i32,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                None,
+            ),
+            _ => {
+                let mut cursor = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut cursor) };
+                (
+                    cursor.x,
+                    cursor.y,
+                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                    None,
+                )
+            }
+        };
+        let tpm_params = exclude_rect.map(|rcExclude| TPMPARAMS {
+            cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
+            rcExclude,
+        });
+        let tpm_ptr = tpm_params.as_ref().map(|p| p as *const TPMPARAMS);
+
         let cmd = unsafe {
             let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenuEx(
-                hmenu,
-                (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
-                cursor.x,
-                cursor.y,
-                hwnd,
-                None,
-            );
+            let cmd = TrackPopupMenuEx(cleanup.hmenu, tpm_flags.0, x, y, hwnd, tpm_ptr);
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(hmenu);
             cmd
         };
+        // Release `HMENU` and all item `HBITMAP`s before invoking `on_select` so a handler calling
+        // `application::exit()` or nested dialogs never leaks GDI handles.
+        drop(cleanup);
+
         if cmd.0 > 0 {
             let idx = (cmd.0 - 1) as usize;
             if let Some(item) = items.get(idx) {

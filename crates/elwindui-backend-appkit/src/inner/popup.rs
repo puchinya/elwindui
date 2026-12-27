@@ -12,10 +12,10 @@ use elwindui_core::ui::popup::{
 use elwindui_core::ui::{UIElementExt, unmount_subtree};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{MainThreadOnly, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType,
-    NSFloatingWindowLevel, NSRunningApplication, NSScreen, NSWindow, NSWindowOrderingMode,
+    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSFloatingWindowLevel, NSPanel,
+    NSPopUpMenuWindowLevel, NSScreen, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode,
     NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -23,17 +23,31 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-define_class!(
-    #[unsafe(super(NSWindow))]
-    #[thread_kind = MainThreadOnly]
-    struct ElwinduiPopupWindow;
+struct TrayPopupPanelIvars {
+    on_escape: RefCell<Option<Rc<dyn Fn()>>>,
+}
 
-    impl ElwinduiPopupWindow {
-        /// Borderless `NSWindow` returns `NO` by default; allow key focus so ownerless tray popups
-        /// can receive Escape dismissal and keyboard input in interactive controls.
+define_class!(
+    #[unsafe(super(NSPanel))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TrayPopupPanelIvars]
+    struct ElwinduiTrayPopupPanel;
+
+    impl ElwinduiTrayPopupPanel {
+        /// Borderless `NSPanel` returns `NO` by default; allow key focus so ownerless tray popups
+        /// can receive Escape dismissal and keyboard input in interactive controls without
+        /// disturbing the focus contract of `Window`-owned popups.
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> Bool {
             Bool::YES
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            let cb = self.ivars().on_escape.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
         }
     }
 );
@@ -41,6 +55,7 @@ define_class!(
 /// Internal AppKit representation of a standalone popup surface.
 pub(crate) struct InnerPopupSurface {
     window: Retained<NSWindow>,
+    tray_panel: Option<Retained<ElwinduiTrayPopupPanel>>,
     content_host: Retained<TreeHost>,
     // `RefCell<Option<..>>`, not a bare `Rc`: `close()` must be able to release this surface's own
     // strong reference to the popup content root once teardown completes, not merely unmount it —
@@ -58,6 +73,15 @@ impl InnerPopupSurface {
     /// Creates and displays a popup surface while allowing clicks on `excluded_window_number`
     /// (such as a `TrayIcon`'s `NSStatusBarButton` window) to pass through the local light-dismiss
     /// monitor untouched so the tray icon can toggle the popup closed without reopening it.
+    ///
+    /// - When `owner_window` is `Some`, uses a plain borderless `NSWindow` (`canBecomeKeyWindow ==
+    ///   NO`) attached as a child window so the owner `Window`'s existing focus contract is
+    ///   preserved unchanged.
+    /// - When `owner_window` is `None` (ownerless `TrayIcon` popups), uses an `ElwinduiTrayPopupPanel`
+    ///   (`NSPanel` subclass with `NonactivatingPanel`, `canBecomeKeyWindow == YES`,
+    ///   `hidesOnDeactivate == false`, `NSPopUpMenuWindowLevel`, and
+    ///   `CanJoinAllSpaces | FullScreenAuxiliary | Transient` collection behavior) so the popup
+    ///   appears on the active Space and above fullscreen menu bars without forcing a Space switch.
     pub(crate) fn show_with_exclusion(
         request: PopupRequest,
         owner_window: Option<&NSWindow>,
@@ -78,21 +102,49 @@ impl InnerPopupSurface {
             NSPoint::new(request.position.x as f64, appkit_y),
             NSSize::new(request.size.width as f64, request.size.height as f64),
         );
-        let style = NSWindowStyleMask::Borderless;
-        let window: Retained<NSWindow> = unsafe {
-            let alloc = ElwinduiPopupWindow::alloc(m);
-            let popup_win: Retained<ElwinduiPopupWindow> = msg_send![
-                alloc,
-                initWithContentRect: content_rect,
-                styleMask: style,
-                backing: NSBackingStoreType::Buffered,
-                defer: false,
-            ];
-            Retained::into_super(popup_win)
-        };
 
-        // Floating level ensures popup sits above controls
-        window.setLevel(NSFloatingWindowLevel);
+        let (window, tray_panel): (Retained<NSWindow>, Option<Retained<ElwinduiTrayPopupPanel>>) =
+            if owner_window.is_some() {
+                let style = NSWindowStyleMask::Borderless;
+                let window: Retained<NSWindow> = unsafe {
+                    let alloc = NSWindow::alloc(m);
+                    msg_send![
+                        alloc,
+                        initWithContentRect: content_rect,
+                        styleMask: style,
+                        backing: NSBackingStoreType::Buffered,
+                        defer: false,
+                    ]
+                };
+                window.setLevel(NSFloatingWindowLevel);
+                (window, None)
+            } else {
+                let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+                let panel: Retained<ElwinduiTrayPopupPanel> = unsafe {
+                    let alloc = ElwinduiTrayPopupPanel::alloc(m).set_ivars(TrayPopupPanelIvars {
+                        on_escape: RefCell::new(None),
+                    });
+                    msg_send![
+                        super(alloc),
+                        initWithContentRect: content_rect,
+                        styleMask: style,
+                        backing: NSBackingStoreType::Buffered,
+                        defer: false,
+                    ]
+                };
+                panel.setFloatingPanel(true);
+                panel.setHidesOnDeactivate(false);
+                panel.setLevel(NSPopUpMenuWindowLevel);
+                panel.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        | NSWindowCollectionBehavior::Transient,
+                );
+                let ns_panel: Retained<NSPanel> = Retained::into_super(panel.clone());
+                let window: Retained<NSWindow> = Retained::into_super(ns_panel);
+                (window, Some(panel))
+            };
+
         window.setOpaque(false);
         window.setHasShadow(true);
         window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
@@ -114,6 +166,7 @@ impl InnerPopupSurface {
 
         let surface = Rc::new(Self {
             window,
+            tray_panel,
             content_host,
             content: RefCell::new(Some(Rc::clone(&request.content))),
             is_open: RefCell::new(true),
@@ -121,11 +174,17 @@ impl InnerPopupSurface {
             global_monitor: RefCell::new(None),
         });
 
-        if owner_window.is_none() {
-            #[allow(deprecated)]
-            let _ = NSRunningApplication::currentApplication()
-                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        if request.dismiss_policy == PopupDismissPolicy::LightDismiss {
+            if let Some(panel) = &surface.tray_panel {
+                let weak_surface = Rc::downgrade(&surface);
+                *panel.ivars().on_escape.borrow_mut() = Some(Rc::new(move || {
+                    if let Some(s) = weak_surface.upgrade() {
+                        s.close();
+                    }
+                }));
+            }
         }
+
         surface.window.makeKeyAndOrderFront(None);
         surface.window.display();
 
@@ -224,9 +283,17 @@ impl InnerPopupSurface {
         *self.is_open.borrow()
     }
 
+    #[cfg(feature = "tray-regression")]
+    pub(crate) fn window_for_regression(&self) -> &NSWindow {
+        &self.window
+    }
+
     pub(crate) fn close(&self) {
         if *self.is_open.borrow() {
             *self.is_open.borrow_mut() = false;
+            if let Some(panel) = &self.tray_panel {
+                *panel.ivars().on_escape.borrow_mut() = None;
+            }
             if let Some(mon) = self.local_monitor.borrow_mut().take() {
                 unsafe { NSEvent::removeMonitor(&mon) };
             }

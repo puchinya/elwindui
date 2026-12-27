@@ -5,9 +5,24 @@ use crate::environment::{EnvironmentContext, application_environment};
 use crate::graphics::IconSource;
 use crate::ui::native::{TrayClickEvent, TrayClickKind, TrayIconPeer, create_native_peer};
 use crate::ui::popup::{
-    ContextMenuPresentation, ContextMenuService, PopupAnchor, PopupSurfaceHandle,
+    ContextMenuPresentation, ContextMenuService, PopupAnchor, PopupDismissAction,
+    PopupSurfaceHandle,
 };
 use std::cell::OnceCell;
+
+/// Tracks either an in-flight popup/custom-menu open (so `hide`/`close`/`close_popup` can cancel it
+/// during `ViewFactory::build` or `PopupHost::show_popup`) or a live open `PopupSurfaceHandle`.
+enum ActivePopup {
+    Opening {
+        session_id: u64,
+        cancel: PopupDismissAction,
+    },
+    Open {
+        #[allow(dead_code)]
+        session_id: u64,
+        handle: Rc<dyn PopupSurfaceHandle>,
+    },
+}
 
 /// `elwindui::ui::TrayIcon`, a top-level host component representing an OS system tray icon
 /// (Windows notification area) or menu bar status item (macOS `NSStatusItem`).
@@ -55,7 +70,10 @@ pub struct TrayIcon {
     popup: RefCell<Option<ViewFactory>>,
     on_click: RefCell<Option<Rc<dyn Fn()>>>,
     environment: RefCell<Option<EnvironmentContext>>,
-    active_popup: RefCell<Option<Rc<dyn PopupSurfaceHandle>>>,
+    closed: Cell<bool>,
+    visible: Cell<bool>,
+    next_popup_session: Cell<u64>,
+    active_popup: RefCell<Option<ActivePopup>>,
 }
 
 #[elwindui_macros::component]
@@ -67,9 +85,12 @@ impl TrayIcon {
 
     /// Sets or clears the tray icon source.
     fn set_icon(&self, icon: Option<IconSource>) {
-        *self.as_ui_element().icon.borrow_mut() = icon.clone();
-        if let Some(peer) = self.as_ui_element().peer.get().cloned() {
-            peer.set_icon(icon);
+        let this = self.as_ui_element();
+        *this.icon.borrow_mut() = icon.clone();
+        if !this.closed.get() {
+            if let Some(peer) = this.peer.get().cloned() {
+                peer.set_icon(icon);
+            }
         }
     }
 
@@ -81,9 +102,12 @@ impl TrayIcon {
 
     /// Sets the hover tooltip. Passing an empty string clears the tooltip.
     fn set_tooltip(&self, tooltip: &str) {
-        *self.as_ui_element().tooltip.borrow_mut() = tooltip.to_string();
-        if let Some(peer) = self.as_ui_element().peer.get().cloned() {
-            peer.set_tooltip((!tooltip.is_empty()).then_some(tooltip));
+        let this = self.as_ui_element();
+        *this.tooltip.borrow_mut() = tooltip.to_string();
+        if !this.closed.get() {
+            if let Some(peer) = this.peer.get().cloned() {
+                peer.set_tooltip((!tooltip.is_empty()).then_some(tooltip));
+            }
         }
     }
 
@@ -122,40 +146,60 @@ impl TrayIcon {
         *self.as_ui_element().on_click.borrow_mut() = Some(Rc::from(callback));
     }
 
-    /// Closes any currently open tray popup or custom menu owned by this `TrayIcon`.
+    /// Closes or cancels any currently opening or open tray popup or custom menu owned by this
+    /// `TrayIcon`.
     ///
     /// Safe to call when no popup is open (no-op) and safe against reentrant dismissal.
     fn close_popup(&self) {
-        let handle = self.as_ui_element().active_popup.borrow_mut().take();
-        if let Some(handle) = handle {
-            handle.close();
+        let entry = self.as_ui_element().active_popup.borrow_mut().take();
+        if let Some(entry) = entry {
+            TrayIcon::dismiss_entry(entry);
         }
     }
 
     /// Shows the tray icon, realizing its native peer on the first call.
+    ///
+    /// No-op if [`Self::close`] has already been called.
     #[overridable]
     fn show(&self) {
-        let peer = self.as_ui_element().__tray_icon_peer().clone();
+        let this = self.as_ui_element();
+        if this.closed.get() {
+            return;
+        }
+        this.visible.set(true);
+        let peer = this.__tray_icon_peer().clone();
+        if this.closed.get() || !this.visible.get() {
+            return;
+        }
         peer.show();
     }
 
-    /// Hides the tray icon and closes any active tray popup without unmounting component state.
-    /// Does nothing before realization beyond closing any open popup.
+    /// Hides the tray icon and closes/cancels any active tray popup without unmounting component
+    /// state. Does nothing before realization beyond closing any open popup and clearing visible
+    /// state.
     #[overridable]
     fn hide(&self) {
+        let this = self.as_ui_element();
+        this.visible.set(false);
         self.close_popup();
-        if let Some(peer) = self.as_ui_element().peer.get().cloned() {
+        if let Some(peer) = this.peer.get().cloned() {
             peer.hide();
         }
     }
 
-    /// Permanently closes the tray icon, closing any active popup first and releasing backend
-    /// retention. Repeated calls are no-ops.
+    /// Permanently closes the tray icon, marking terminal state first, closing/cancelling any
+    /// active popup, and releasing backend retention. Repeated calls and subsequent [`Self::show`]
+    /// calls are no-ops.
     #[overridable]
     fn close(&self) {
+        let this = self.as_ui_element();
+        if this.closed.replace(true) {
+            return;
+        }
+        this.visible.set(false);
         self.close_popup();
-        let _ = self.as_ui_element().liveness.borrow_mut().take();
-        if let Some(peer) = self.as_ui_element().peer.get().cloned() {
+        let _ = this.liveness.borrow_mut().take();
+        if let Some(peer) = this.peer.get().cloned() {
             peer.close();
         }
     }
@@ -187,6 +231,9 @@ impl TrayIcon {
             popup: RefCell::new(None),
             on_click: RefCell::new(None),
             environment: RefCell::new(None),
+            closed: Cell::new(false),
+            visible: Cell::new(false),
+            next_popup_session: Cell::new(1),
             active_popup: RefCell::new(None),
         }
     }
@@ -244,14 +291,79 @@ impl TrayIcon {
     /// (`docs/specs/ui_spec.md` §4 `TrayIcon`, `docs/design/runtime/tray_icon_design.md` §2).
     pub(crate) fn handle_click(&self, event: TrayClickEvent) {
         match event.kind {
-            TrayClickKind::Primary => self.handle_primary_click(event.anchor, event.work_area),
+            TrayClickKind::Primary => self.handle_primary_click(
+                event.anchor,
+                event.work_area,
+                event.popup_dismissed_by_this_click,
+            ),
             TrayClickKind::Secondary => self.handle_secondary_click(event.anchor, event.work_area),
         }
     }
 
-    fn take_if_still_open(&self) -> Option<Rc<dyn PopupSurfaceHandle>> {
+    fn dismiss_entry(entry: ActivePopup) {
+        match entry {
+            ActivePopup::Opening { cancel, .. } => cancel.dismiss(),
+            ActivePopup::Open { handle, .. } => handle.close(),
+        }
+    }
+
+    fn allocate_popup_session(&self) -> u64 {
+        let id = self.next_popup_session.get();
+        self.next_popup_session.set(id.wrapping_add(1).max(1));
+        id
+    }
+
+    fn begin_popup_session(&self, session_id: u64, cancel: PopupDismissAction) {
+        let previous = self
+            .active_popup
+            .borrow_mut()
+            .replace(ActivePopup::Opening { session_id, cancel });
+        if let Some(previous) = previous {
+            Self::dismiss_entry(previous);
+        }
+    }
+
+    fn finish_popup_session(&self, session_id: u64, handle: Option<Rc<dyn PopupSurfaceHandle>>) {
+        match handle {
+            Some(handle) => {
+                let should_install = !self.closed.get()
+                    && self.visible.get()
+                    && matches!(
+                        self.active_popup.borrow().as_ref(),
+                        Some(ActivePopup::Opening { session_id: id, .. }) if *id == session_id
+                    );
+                if should_install {
+                    *self.active_popup.borrow_mut() =
+                        Some(ActivePopup::Open { session_id, handle });
+                } else {
+                    // Cancelled, closed, hidden, or superseded by a newer session: close this late
+                    // handle without clobbering the current `active_popup` slot.
+                    handle.close();
+                }
+            }
+            None => {
+                let is_ours = matches!(
+                    self.active_popup.borrow().as_ref(),
+                    Some(ActivePopup::Opening { session_id: id, .. }) if *id == session_id
+                );
+                if is_ours {
+                    let _ = self.active_popup.borrow_mut().take();
+                }
+            }
+        }
+    }
+
+    fn take_if_still_open(&self) -> Option<ActivePopup> {
         let existing = self.active_popup.borrow_mut().take();
-        existing.filter(|handle| handle.is_open())
+        match existing {
+            Some(ActivePopup::Opening { session_id, cancel }) => {
+                Some(ActivePopup::Opening { session_id, cancel })
+            }
+            Some(ActivePopup::Open { session_id, handle }) if handle.is_open() => {
+                Some(ActivePopup::Open { session_id, handle })
+            }
+            _ => None,
+        }
     }
 
     fn effective_environment(&self) -> EnvironmentContext {
@@ -272,6 +384,9 @@ impl TrayIcon {
     }
 
     fn open_menu(&self, menu: &Rc<dyn MenuExt>, anchor: &PopupAnchor, work_area: Rect) {
+        if self.closed.get() || !self.visible.get() {
+            return;
+        }
         let Some(peer) = self.peer.get().cloned() else {
             return;
         };
@@ -282,25 +397,37 @@ impl TrayIcon {
             }
             ContextMenuPresentation::Custom => {
                 let host = peer.popup_host();
-                let handle =
-                    ContextMenuService::open_custom_menu(host.as_ref(), &**menu, anchor, work_area);
-                if let Some(handle) = handle {
-                    let previous = self.active_popup.borrow_mut().replace(handle);
-                    if let Some(previous) = previous {
-                        previous.close();
-                    }
-                }
+                let session_id = self.allocate_popup_session();
+                let handle = ContextMenuService::open_custom_menu_with_cancel(
+                    host.as_ref(),
+                    &**menu,
+                    anchor,
+                    work_area,
+                    |cancel| self.begin_popup_session(session_id, cancel),
+                );
+                self.finish_popup_session(session_id, handle);
             }
         }
     }
 
-    fn handle_primary_click(&self, anchor: PopupAnchor, work_area: Rect) {
+    fn handle_primary_click(
+        &self,
+        anchor: PopupAnchor,
+        work_area: Rect,
+        popup_dismissed_by_this_click: bool,
+    ) {
+        if self.closed.get() || !self.visible.get() {
+            return;
+        }
         let has_popup = self.popup.borrow().is_some();
         let on_click = self.on_click.borrow().clone();
 
         if has_popup {
-            if let Some(open_handle) = self.take_if_still_open() {
-                open_handle.close();
+            let open_entry = self.take_if_still_open();
+            if open_entry.is_some() || popup_dismissed_by_this_click {
+                if let Some(entry) = open_entry {
+                    Self::dismiss_entry(entry);
+                }
                 if let Some(callback) = on_click {
                     callback();
                 }
@@ -309,9 +436,13 @@ impl TrayIcon {
             if let Some(callback) = on_click {
                 callback();
             }
-            // Re-read after `on_click` so a callback that replaced/cleared `popup` or closed the
-            // tray icon is respected cleanly.
-            let Some(template) = self.popup.borrow().clone() else {
+            // Re-check after `on_click` so callbacks that called `hide()`/`close()` or cleared
+            // `popup` are honored cleanly without reopening.
+            if self.closed.get() || !self.visible.get() {
+                return;
+            }
+            let template = self.popup.borrow().clone();
+            let Some(template) = template else {
                 return;
             };
             let Some(peer) = self.peer.get().cloned() else {
@@ -320,39 +451,53 @@ impl TrayIcon {
             let host = peer.popup_host();
             let owner_weak = self.owner_any_weak();
             let environment = self.effective_environment();
-            let handle = ContextMenuService::open_custom_popup_for_host(
+            let session_id = self.allocate_popup_session();
+            let handle = ContextMenuService::open_custom_popup_for_host_with_cancel(
                 host.as_ref(),
                 &owner_weak,
                 &template,
                 &anchor,
                 environment,
                 work_area,
+                |cancel| self.begin_popup_session(session_id, cancel),
             );
-            if let Some(handle) = handle {
-                let previous = self.active_popup.borrow_mut().replace(handle);
-                if let Some(previous) = previous {
-                    previous.close();
-                }
-            }
+            self.finish_popup_session(session_id, handle);
             return;
         }
 
         // No `popup`: close any open custom menu first.
-        if let Some(open_handle) = self.take_if_still_open() {
-            open_handle.close();
+        if let Some(entry) = self.take_if_still_open() {
+            Self::dismiss_entry(entry);
+        }
+        if self.closed.get() || !self.visible.get() {
+            return;
         }
         if let Some(callback) = on_click {
             callback();
-        } else if let Some(menu) = self.menu.borrow().clone() {
-            self.open_menu(&menu, &anchor, work_area);
+        } else {
+            // Clone `menu` in its own statement so `self.menu`'s RefCell borrow drops BEFORE
+            // `open_menu` (native menus may synchronously invoke `on_select` which mutates `menu`).
+            let menu = self.menu.borrow().clone();
+            if let Some(menu) = menu {
+                self.open_menu(&menu, &anchor, work_area);
+            }
         }
     }
 
     fn handle_secondary_click(&self, anchor: PopupAnchor, work_area: Rect) {
-        if let Some(open_handle) = self.take_if_still_open() {
-            open_handle.close();
+        if self.closed.get() || !self.visible.get() {
+            return;
         }
-        if let Some(menu) = self.menu.borrow().clone() {
+        if let Some(entry) = self.take_if_still_open() {
+            Self::dismiss_entry(entry);
+        }
+        if self.closed.get() || !self.visible.get() {
+            return;
+        }
+        // Clone `menu` in its own statement so `self.menu`'s RefCell borrow drops BEFORE
+        // `open_menu`.
+        let menu = self.menu.borrow().clone();
+        if let Some(menu) = menu {
             self.open_menu(&menu, &anchor, work_area);
         }
     }
@@ -360,9 +505,11 @@ impl TrayIcon {
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
-        let handle = self.active_popup.borrow_mut().take();
-        if let Some(handle) = handle {
-            handle.close();
+        self.closed.set(true);
+        self.visible.set(false);
+        let entry = self.active_popup.borrow_mut().take();
+        if let Some(entry) = entry {
+            Self::dismiss_entry(entry);
         }
         let _ = self.liveness.borrow_mut().take();
         if let Some(peer) = self.peer.get() {
@@ -381,21 +528,29 @@ mod tests {
     };
     use crate::ui::popup::{PopupDismissActionKey, PopupHost, PopupRequest};
 
-    struct MockMenuItemPeer;
+    struct MockMenuItemPeer {
+        on_select: RefCell<Option<Rc<dyn Fn()>>>,
+    }
     impl MenuItemPeer for MockMenuItemPeer {
         fn set_text(&self, _text: &str) {}
         fn set_icon(&self, _icon: Option<IconSource>) {}
         fn set_shortcut(&self, _shortcut: &str) {}
         fn set_enabled(&self, _enabled: bool) {}
-        fn set_on_select(&self, _callback: Option<Box<dyn Fn()>>) {}
+        fn set_on_select(&self, callback: Option<Box<dyn Fn()>>) {
+            *self.on_select.borrow_mut() = callback.map(Rc::from);
+        }
         fn as_any(&self) -> &dyn Any {
             self
         }
     }
 
-    struct MockMenuPeer;
+    struct MockMenuPeer {
+        items: RefCell<Vec<Rc<dyn MenuItemPeer>>>,
+    }
     impl MenuPeer for MockMenuPeer {
-        fn set_items(&self, _items: &[Rc<dyn MenuItemPeer>]) {}
+        fn set_items(&self, items: &[Rc<dyn MenuItemPeer>]) {
+            *self.items.borrow_mut() = items.to_vec();
+        }
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -425,6 +580,7 @@ mod tests {
     struct MockPopupHost {
         fail_show: Cell<bool>,
         dismiss_during_show: Cell<bool>,
+        on_show_hook: RefCell<Option<Rc<dyn Fn()>>>,
         show_calls: Cell<usize>,
         close_calls: Rc<Cell<usize>>,
         last_handle: RefCell<Option<Rc<MockPopupHandle>>>,
@@ -435,6 +591,7 @@ mod tests {
             Rc::new(Self {
                 fail_show: Cell::new(false),
                 dismiss_during_show: Cell::new(false),
+                on_show_hook: RefCell::new(None),
                 show_calls: Cell::new(0),
                 close_calls: Rc::new(Cell::new(0)),
                 last_handle: RefCell::new(None),
@@ -451,6 +608,10 @@ mod tests {
                         dismiss.dismiss();
                     }
                 }
+            }
+            let hook = self.on_show_hook.borrow().clone();
+            if let Some(hook) = hook {
+                hook();
             }
             if self.fail_show.get() {
                 return None;
@@ -469,8 +630,9 @@ mod tests {
         log: RefCell<Vec<String>>,
         icon: RefCell<Option<IconSource>>,
         tooltip: RefCell<Option<String>>,
-        click_cb: RefCell<Option<Box<dyn Fn(TrayClickEvent)>>>,
+        click_cb: RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>,
         native_menu_shows: Cell<usize>,
+        select_first_menu_item_synchronously: Cell<bool>,
         popup_host: Rc<MockPopupHost>,
         disposed: Cell<bool>,
     }
@@ -483,12 +645,21 @@ mod tests {
                 tooltip: RefCell::new(None),
                 click_cb: RefCell::new(None),
                 native_menu_shows: Cell::new(0),
+                select_first_menu_item_synchronously: Cell::new(false),
                 popup_host: MockPopupHost::new(),
                 disposed: Cell::new(false),
             })
         }
 
         fn fire_click(&self, kind: TrayClickKind) {
+            self.fire_click_with_dismissal(kind, false);
+        }
+
+        fn fire_click_with_dismissal(
+            &self,
+            kind: TrayClickKind,
+            popup_dismissed_by_this_click: bool,
+        ) {
             let event = TrayClickEvent {
                 kind,
                 anchor: PopupAnchor::Rect(Rect {
@@ -503,8 +674,10 @@ mod tests {
                     width: 1440.0,
                     height: 876.0,
                 },
+                popup_dismissed_by_this_click,
             };
-            if let Some(cb) = self.click_cb.borrow().as_ref() {
+            let cb = self.click_cb.borrow().clone();
+            if let Some(cb) = cb {
                 cb(event);
             }
         }
@@ -530,11 +703,26 @@ mod tests {
         }
         fn set_on_click_event(&self, callback: Option<Box<dyn Fn(TrayClickEvent)>>) {
             self.log.borrow_mut().push("set_on_click_event".into());
-            *self.click_cb.borrow_mut() = callback;
+            *self.click_cb.borrow_mut() = callback.map(Rc::from);
         }
-        fn show_native_menu(&self, _menu: Rc<dyn MenuPeer>, _anchor: &PopupAnchor) {
+        fn show_native_menu(&self, menu: Rc<dyn MenuPeer>, _anchor: &PopupAnchor) {
             self.native_menu_shows.set(self.native_menu_shows.get() + 1);
             self.log.borrow_mut().push("show_native_menu".into());
+            if self.select_first_menu_item_synchronously.get() {
+                let first_item = menu
+                    .as_any()
+                    .downcast_ref::<MockMenuPeer>()
+                    .and_then(|m| m.items.borrow().first().cloned());
+                if let Some(item) = first_item {
+                    let cb = item
+                        .as_any()
+                        .downcast_ref::<MockMenuItemPeer>()
+                        .and_then(|i| i.on_select.borrow().clone());
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+            }
         }
         fn popup_host(&self) -> Rc<dyn PopupHost> {
             Rc::clone(&self.popup_host) as Rc<dyn PopupHost>
@@ -555,10 +743,14 @@ mod tests {
             "mock-tray"
         }
         fn create_menu_item(&self) -> Rc<dyn MenuItemPeer> {
-            Rc::new(MockMenuItemPeer)
+            Rc::new(MockMenuItemPeer {
+                on_select: RefCell::new(None),
+            })
         }
         fn create_menu(&self) -> Rc<dyn MenuPeer> {
-            Rc::new(MockMenuPeer)
+            Rc::new(MockMenuPeer {
+                items: RefCell::new(Vec::new()),
+            })
         }
         fn create_tray_icon(&self, _owner: Weak<dyn TrayIconExt>) -> Rc<dyn TrayIconPeer> {
             self.create_calls.set(self.create_calls.get() + 1);
@@ -752,5 +944,215 @@ mod tests {
         peer.fire_click(TrayClickKind::Primary);
         assert_eq!(tray.tooltip().as_deref(), Some("closing"));
         assert!(peer.log.borrow().contains(&"close".to_string()));
+    }
+
+    #[test]
+    fn sync_native_menu_on_select_can_replace_menu_on_primary_and_secondary_click() {
+        let (_factory, peer, _guard) = install_mock_factory();
+        peer.select_first_menu_item_synchronously.set(true);
+        let tray = TrayIcon::new();
+        let replacements = Rc::new(Cell::new(0));
+
+        // Primary click (menu-only) runs `on_select` synchronously inside `show_native_menu` and
+        // replaces `tray.set_menu(...)` without triggering a `RefCell` borrow panic.
+        let menu1 = Menu::new();
+        let item1 = MenuItem::new();
+        item1.set_text("ReplacePrimary");
+        let weak_tray = Rc::downgrade(&tray);
+        let rep = Rc::clone(&replacements);
+        let menu2 = Menu::new();
+        let item2 = MenuItem::new();
+        item2.set_text("ClearSecondary");
+        let weak_tray2 = Rc::downgrade(&tray);
+        let rep2 = Rc::clone(&replacements);
+        item2.set_on_select(Box::new(move || {
+            rep2.set(rep2.get() + 1);
+            if let Some(t) = weak_tray2.upgrade() {
+                t.set_menu(None);
+            }
+        }));
+        menu2.add_item(&*item2);
+        let menu2_for_cb: Rc<dyn MenuExt> = menu2.clone();
+        item1.set_on_select(Box::new(move || {
+            rep.set(rep.get() + 1);
+            if let Some(t) = weak_tray.upgrade() {
+                t.set_menu(Some(Rc::clone(&menu2_for_cb)));
+            }
+        }));
+        menu1.add_item(&*item1);
+
+        tray.set_menu(Some(menu1));
+        tray.show();
+
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(replacements.get(), 1);
+        assert!(tray.menu().is_some());
+
+        // Secondary click replaces menu with `None` synchronously inside `show_native_menu`.
+        peer.fire_click(TrayClickKind::Secondary);
+        assert_eq!(replacements.get(), 2);
+        assert!(tray.menu().is_none());
+    }
+
+    #[test]
+    fn hide_close_and_close_popup_cancel_inflight_popup_during_on_click_build_and_show() {
+        // 1. `on_click` calls `tray.hide()`: popup must NOT open.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            let weak_tray = Rc::downgrade(&tray);
+            tray.set_on_click(Box::new(move || {
+                if let Some(t) = weak_tray.upgrade() {
+                    t.hide();
+                }
+            }));
+            tray.set_popup(Some(ViewFactory::new(|_| {
+                Some(TextBlock::new() as Rc<dyn UIElementExt>)
+            })));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+            assert_eq!(peer.popup_host.show_calls.get(), 0);
+            assert!(tray.active_popup.borrow().is_none());
+        }
+
+        // 2. `ViewFactory` calls `tray.close_popup()`: `show_popup` == 0, unmount == 1, no active popup.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            let unmounts = Rc::new(Cell::new(0));
+            let weak_tray = Rc::downgrade(&tray);
+            let u = Rc::clone(&unmounts);
+            tray.set_popup(Some(ViewFactory::new(move |_| {
+                let tb = TextBlock::new();
+                let u_hook = Rc::clone(&u);
+                tb.add_unmount_hook(Box::new(move || u_hook.set(u_hook.get() + 1)));
+                if let Some(t) = weak_tray.upgrade() {
+                    t.close_popup();
+                }
+                Some(tb as Rc<dyn UIElementExt>)
+            })));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+            assert_eq!(peer.popup_host.show_calls.get(), 0);
+            assert_eq!(unmounts.get(), 1);
+            assert!(tray.active_popup.borrow().is_none());
+        }
+
+        // 3. `ViewFactory` calls `tray.close()`: `show_popup` == 0, unmount == 1, tray stays closed.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            let unmounts = Rc::new(Cell::new(0));
+            let weak_tray = Rc::downgrade(&tray);
+            let u = Rc::clone(&unmounts);
+            tray.set_popup(Some(ViewFactory::new(move |_| {
+                let tb = TextBlock::new();
+                let u_hook = Rc::clone(&u);
+                tb.add_unmount_hook(Box::new(move || u_hook.set(u_hook.get() + 1)));
+                if let Some(t) = weak_tray.upgrade() {
+                    t.close();
+                }
+                Some(tb as Rc<dyn UIElementExt>)
+            })));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+            assert_eq!(peer.popup_host.show_calls.get(), 0);
+            assert_eq!(unmounts.get(), 1);
+            assert!(tray.active_popup.borrow().is_none());
+            // Closed tray does not reopen on further show/click.
+            let shows_before = peer.log.borrow().iter().filter(|s| *s == "show").count();
+            tray.show();
+            assert_eq!(
+                peer.log.borrow().iter().filter(|s| *s == "show").count(),
+                shows_before
+            );
+        }
+
+        // 4. `show_popup` synchronously calls `tray.hide()` / `tray.close()`: returned handle is
+        // closed immediately, unmount == 1, active_popup == None, no subsequent reopen.
+        for call_close in [false, true] {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            let unmounts = Rc::new(Cell::new(0));
+            let u = Rc::clone(&unmounts);
+            tray.set_popup(Some(ViewFactory::new(move |_| {
+                let tb = TextBlock::new();
+                let u_hook = Rc::clone(&u);
+                tb.add_unmount_hook(Box::new(move || u_hook.set(u_hook.get() + 1)));
+                Some(tb as Rc<dyn UIElementExt>)
+            })));
+            let weak_tray = Rc::downgrade(&tray);
+            *peer.popup_host.on_show_hook.borrow_mut() = Some(Rc::new(move || {
+                if let Some(t) = weak_tray.upgrade() {
+                    if call_close {
+                        t.close();
+                    } else {
+                        t.hide();
+                    }
+                }
+            }));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+            assert_eq!(peer.popup_host.show_calls.get(), 1);
+            assert_eq!(peer.popup_host.close_calls.get(), 1);
+            assert_eq!(unmounts.get(), 1);
+            assert!(tray.active_popup.borrow().is_none());
+            if call_close {
+                let shows_before = peer.log.borrow().iter().filter(|s| *s == "show").count();
+                tray.show();
+                assert_eq!(
+                    peer.log.borrow().iter().filter(|s| *s == "show").count(),
+                    shows_before
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn close_is_terminal_before_show_after_show_and_repeated() {
+        // Bare `close()` before `show()` requires no backend and prohibits later peer realization.
+        clear_native_peer_factory();
+        let bare = TrayIcon::new();
+        bare.close();
+        let (factory, peer, _guard) = install_mock_factory();
+        bare.show();
+        assert_eq!(factory.create_calls.get(), 0);
+        assert!(peer.log.borrow().is_empty());
+
+        // `show()` -> `close()` -> `show()` and repeated `close()` are terminal and idempotent.
+        let (factory2, peer2, _guard2) = install_mock_factory();
+        let tray = TrayIcon::new();
+        tray.show();
+        tray.close();
+        tray.close();
+        tray.show();
+        assert_eq!(factory2.create_calls.get(), 1);
+        assert_eq!(
+            peer2.log.borrow().iter().filter(|s| *s == "show").count(),
+            1
+        );
+        assert_eq!(
+            peer2.log.borrow().iter().filter(|s| *s == "close").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn backend_reported_popup_dismissed_by_this_click_fires_on_click_once_without_reopen() {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let tray = TrayIcon::new();
+        let clicks = Rc::new(Cell::new(0));
+        let clicks_cb = Rc::clone(&clicks);
+        tray.set_on_click(Box::new(move || clicks_cb.set(clicks_cb.get() + 1)));
+        tray.set_popup(Some(ViewFactory::new(|_| {
+            Some(TextBlock::new() as Rc<dyn UIElementExt>)
+        })));
+        tray.show();
+
+        // Simulate Windows deactivation-before-click toggle: backend already light-dismissed the
+        // popup on mouse-down and reports `popup_dismissed_by_this_click: true`.
+        peer.fire_click_with_dismissal(TrayClickKind::Primary, true);
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(peer.popup_host.show_calls.get(), 0);
     }
 }

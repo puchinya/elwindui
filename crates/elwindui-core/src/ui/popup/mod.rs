@@ -367,6 +367,7 @@ impl ContextMenuService {
             anchor,
             environment,
             work_area,
+            |_| {},
             move |popup_environment| {
                 template.build(ViewBuildContext {
                     owner: owner_weak.clone(),
@@ -387,11 +388,36 @@ impl ContextMenuService {
         environment: EnvironmentContext,
         work_area: Rect,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        Self::open_custom_popup_for_host_with_cancel(
+            host,
+            owner,
+            template,
+            anchor,
+            environment,
+            work_area,
+            |_| {},
+        )
+    }
+
+    /// Host-internal variant of [`Self::open_custom_popup_for_host`] that hands the caller a
+    /// [`PopupDismissAction`] *before* `template` builds or `host.show_popup` runs, so host
+    /// lifecycle operations (`TrayIcon::hide` / `close` / `close_popup`) can cancel an in-flight
+    /// build or show synchronously through the same [`PopupDismissState`] state machine.
+    pub(crate) fn open_custom_popup_for_host_with_cancel(
+        host: &dyn PopupHost,
+        owner: &Weak<dyn std::any::Any>,
+        template: &ViewFactory,
+        anchor: &PopupAnchor,
+        environment: EnvironmentContext,
+        work_area: Rect,
+        on_opening: impl FnOnce(PopupDismissAction),
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
         Self::open_custom_popup_with_builder(
             host,
             anchor,
             environment,
             work_area,
+            on_opening,
             move |popup_environment| template.build_for_any_owner(owner, popup_environment),
         )
     }
@@ -401,15 +427,17 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         environment: EnvironmentContext,
         work_area: Rect,
+        on_opening: impl FnOnce(PopupDismissAction),
         build: impl FnOnce(EnvironmentContext) -> Option<Rc<dyn UIElementExt>>,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
         let popup_environment = environment.derive();
 
         // `PopupDismissState` distinguishes "not shown yet" from "shown" from "already dismissed",
         // so a dismiss request arriving during `template.build` (i.e. during a generated
-        // Component's own `on_mount`, once #162 lands) is captured rather than lost — see
-        // `PopupDismissState`'s own doc comment for the full state machine. Private to this
-        // function; `PopupDismissAction`'s own public shape stays a plain callback.
+        // Component's own `on_mount`, once #162 lands) or from a host cancellation (`hide`/`close`/
+        // `close_popup`) is captured rather than lost — see `PopupDismissState`'s own doc comment
+        // for the full state machine. Private to this function; `PopupDismissAction`'s own public
+        // shape stays a plain callback.
         let dismiss_state = Rc::new(RefCell::new(PopupDismissState::Building));
         let state_for_dismiss = Rc::clone(&dismiss_state);
         let dismiss_action = PopupDismissAction::new(move || {
@@ -425,7 +453,11 @@ impl ContextMenuService {
                 }
             }
         });
-        popup_environment.set::<PopupDismissActionKey>(Some(dismiss_action));
+        popup_environment.set::<PopupDismissActionKey>(Some(dismiss_action.clone()));
+        on_opening(dismiss_action);
+        if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
+            return None;
+        }
 
         let content = build(popup_environment.clone())?;
 
@@ -512,21 +544,45 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         work_area: Rect,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
-        let handle_slot: Rc<RefCell<Option<std::rc::Weak<dyn PopupSurfaceHandle>>>> =
-            Rc::new(RefCell::new(None));
-        let slot_clone = Rc::clone(&handle_slot);
+        Self::open_custom_menu_with_cancel(host, menu, anchor, work_area, |_| {})
+    }
 
-        let on_close: Rc<dyn Fn()> = Rc::new(move || {
-            let weak_opt = slot_clone.borrow_mut().take();
-            if let Some(weak_handle) = weak_opt {
-                let handle: Option<Rc<dyn PopupSurfaceHandle>> = weak_handle.upgrade();
-                if let Some(handle) = handle {
-                    handle.close();
+    /// Host-internal variant of [`Self::open_custom_menu`] exposing a [`PopupDismissAction`] before
+    /// `build_menu_view` / `host.show_popup` so host `hide`/`close`/`close_popup` can cancel an
+    /// in-flight custom menu open cleanly.
+    pub(crate) fn open_custom_menu_with_cancel(
+        host: &dyn PopupHost,
+        menu: &dyn MenuExt,
+        anchor: &PopupAnchor,
+        work_area: Rect,
+        on_opening: impl FnOnce(PopupDismissAction),
+    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+        let dismiss_state = Rc::new(RefCell::new(PopupDismissState::Building));
+        let state_for_dismiss = Rc::clone(&dismiss_state);
+        let dismiss_action = PopupDismissAction::new(move || {
+            let mut state = state_for_dismiss.borrow_mut();
+            match std::mem::replace(&mut *state, PopupDismissState::Dismissed) {
+                PopupDismissState::Building | PopupDismissState::Dismissed => {}
+                PopupDismissState::Open(weak_handle) => {
+                    drop(state);
+                    let handle: Option<Rc<dyn PopupSurfaceHandle>> = weak_handle.upgrade();
+                    if let Some(handle) = handle {
+                        handle.close();
+                    }
                 }
             }
         });
+        on_opening(dismiss_action.clone());
+        if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
+            return None;
+        }
 
+        let on_close: Rc<dyn Fn()> = Rc::new(move || dismiss_action.dismiss());
         let content = ContextMenuPresenter::build_menu_view(menu, on_close);
+        if matches!(*dismiss_state.borrow(), PopupDismissState::Dismissed) {
+            unmount_subtree(&content);
+            return None;
+        }
         content.measure(Size {
             width: work_area.width,
             height: work_area.height,
@@ -550,6 +606,7 @@ impl ContextMenuService {
             focus_policy: PopupFocusPolicy::Root,
             dismiss_policy: PopupDismissPolicy::LightDismiss,
         }) else {
+            *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
             unmount_subtree(&content);
             return None;
         };
@@ -558,7 +615,26 @@ impl ContextMenuService {
             inner: inner_handle,
             closed: std::cell::Cell::new(false),
         });
-        *handle_slot.borrow_mut() = Some(Rc::downgrade(&wrapped_handle));
+        let dismissed_during_show = {
+            let mut state = dismiss_state.borrow_mut();
+            match std::mem::replace(&mut *state, PopupDismissState::Dismissed) {
+                PopupDismissState::Building => {
+                    *state = PopupDismissState::Open(Rc::downgrade(&wrapped_handle));
+                    false
+                }
+                PopupDismissState::Dismissed => true,
+                PopupDismissState::Open(_) => {
+                    unreachable!(
+                        "PopupDismissState cannot already be Open before open_custom_menu \
+                         publishes a handle into it"
+                    )
+                }
+            }
+        };
+        if dismissed_during_show {
+            wrapped_handle.close();
+            return None;
+        }
         Some(wrapped_handle)
     }
 }

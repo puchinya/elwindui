@@ -8945,6 +8945,9 @@ fn generate_view(
                 if self.__mount_environment.get().is_none() {
                     self.mount(elwindui::core::environment::application_environment());
                 }
+                if self.__closed.get() {
+                    return;
+                }
                 self.base.show();
             }
 

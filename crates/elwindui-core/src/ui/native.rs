@@ -404,6 +404,11 @@ pub struct TrayClickEvent {
     pub anchor: PopupAnchor,
     /// Work area of the monitor containing the anchor, in Core top-left logical coordinates.
     pub work_area: Rect,
+    /// Set by backends whose native light-dismiss closes the tray popup on deactivation *before*
+    /// the tray click message arrives (e.g. Windows `Shell_NotifyIconW`). When `true` on a primary
+    /// click, Core treats the click as a toggle-off: `on_click` still fires once, and `popup` is
+    /// not reopened.
+    pub popup_dismissed_by_this_click: bool,
 }
 
 /// The native system-tray / menu-bar status item behind `elwindui::ui::TrayIcon`.

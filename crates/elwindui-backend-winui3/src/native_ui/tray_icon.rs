@@ -45,13 +45,13 @@ impl TrayIconPeer for WinUi3TrayIconPeer {
         self.inner.set_on_click_event(callback);
     }
 
-    fn show_native_menu(&self, menu: Rc<dyn MenuPeer>, _anchor: &PopupAnchor) {
+    fn show_native_menu(&self, menu: Rc<dyn MenuPeer>, anchor: &PopupAnchor) {
         let menu = menu
             .as_any()
             .downcast_ref::<WinUi3MenuPeer>()
             .expect("WinUI 3 tray menu peer must be a WinUi3MenuPeer")
             .inner();
-        self.inner.show_native_menu(menu);
+        self.inner.show_native_menu(menu, anchor);
     }
 
     fn popup_host(&self) -> Rc<dyn PopupHost> {

@@ -66,6 +66,7 @@ define_class!(
                 kind,
                 anchor,
                 work_area,
+                popup_dismissed_by_this_click: false,
             };
             let cb = self.ivars().click_cb.borrow().clone();
             if let Some(cb) = cb {
@@ -272,6 +273,11 @@ impl InnerTrayIcon {
             .and_then(|button| button.window())
             .map(|window| window.windowNumber());
         Rc::new(AppKitPopupHost::with_excluded_window(None, excluded))
+    }
+
+    #[cfg(feature = "tray-regression")]
+    pub(crate) fn status_item_for_regression(&self) -> Option<Retained<NSStatusItem>> {
+        self.status_item.borrow().clone()
     }
 
     fn apply_icon_to_button(&self, button: &NSStatusBarButton) {

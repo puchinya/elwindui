@@ -20,7 +20,7 @@ use std::rc::{Rc, Weak};
 
 struct MockMenuItemPeer {
     text: RefCell<String>,
-    on_select: RefCell<Option<Box<dyn Fn()>>>,
+    on_select: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl MenuItemPeer for MockMenuItemPeer {
@@ -31,16 +31,20 @@ impl MenuItemPeer for MockMenuItemPeer {
     fn set_shortcut(&self, _shortcut: &str) {}
     fn set_enabled(&self, _enabled: bool) {}
     fn set_on_select(&self, callback: Option<Box<dyn Fn()>>) {
-        *self.on_select.borrow_mut() = callback;
+        *self.on_select.borrow_mut() = callback.map(Rc::from);
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-struct MockMenuPeer;
+struct MockMenuPeer {
+    items: RefCell<Vec<Rc<dyn MenuItemPeer>>>,
+}
 impl MenuPeer for MockMenuPeer {
-    fn set_items(&self, _items: &[Rc<dyn MenuItemPeer>]) {}
+    fn set_items(&self, items: &[Rc<dyn MenuItemPeer>]) {
+        *self.items.borrow_mut() = items.to_vec();
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -101,7 +105,8 @@ struct MockTrayPeer {
     icon: RefCell<Option<IconSource>>,
     tooltip: RefCell<Option<String>>,
     native_menu_shows: Cell<usize>,
-    click_cb: RefCell<Option<Box<dyn Fn(TrayClickEvent)>>>,
+    select_first_menu_item_synchronously: Cell<bool>,
+    click_cb: RefCell<Option<Rc<dyn Fn(TrayClickEvent)>>>,
     popup_host: Rc<MockPopupHost>,
 }
 
@@ -113,6 +118,7 @@ impl MockTrayPeer {
             icon: RefCell::new(None),
             tooltip: RefCell::new(None),
             native_menu_shows: Cell::new(0),
+            select_first_menu_item_synchronously: Cell::new(false),
             click_cb: RefCell::new(None),
             popup_host: MockPopupHost::new(),
         })
@@ -133,8 +139,10 @@ impl MockTrayPeer {
                 width: 1440.0,
                 height: 876.0,
             },
+            popup_dismissed_by_this_click: false,
         };
-        if let Some(cb) = self.click_cb.borrow().as_ref() {
+        let cb = self.click_cb.borrow().clone();
+        if let Some(cb) = cb {
             cb(event);
         }
     }
@@ -158,10 +166,25 @@ impl TrayIconPeer for MockTrayPeer {
         *self.tooltip.borrow_mut() = tooltip.map(str::to_string);
     }
     fn set_on_click_event(&self, callback: Option<Box<dyn Fn(TrayClickEvent)>>) {
-        *self.click_cb.borrow_mut() = callback;
+        *self.click_cb.borrow_mut() = callback.map(Rc::from);
     }
-    fn show_native_menu(&self, _menu: Rc<dyn MenuPeer>, _anchor: &PopupAnchor) {
+    fn show_native_menu(&self, menu: Rc<dyn MenuPeer>, _anchor: &PopupAnchor) {
         self.native_menu_shows.set(self.native_menu_shows.get() + 1);
+        if self.select_first_menu_item_synchronously.get() {
+            let first = menu
+                .as_any()
+                .downcast_ref::<MockMenuPeer>()
+                .and_then(|m| m.items.borrow().first().cloned());
+            if let Some(item) = first {
+                let cb = item
+                    .as_any()
+                    .downcast_ref::<MockMenuItemPeer>()
+                    .and_then(|i| i.on_select.borrow().clone());
+                if let Some(cb) = cb {
+                    cb();
+                }
+            }
+        }
     }
     fn popup_host(&self) -> Rc<dyn PopupHost> {
         Rc::clone(&self.popup_host) as Rc<dyn PopupHost>
@@ -170,6 +193,7 @@ impl TrayIconPeer for MockTrayPeer {
 
 struct MockFactory {
     peer: Rc<MockTrayPeer>,
+    create_calls: Cell<usize>,
 }
 
 impl NativePeerFactory for MockFactory {
@@ -183,9 +207,12 @@ impl NativePeerFactory for MockFactory {
         })
     }
     fn create_menu(&self) -> Rc<dyn MenuPeer> {
-        Rc::new(MockMenuPeer)
+        Rc::new(MockMenuPeer {
+            items: RefCell::new(Vec::new()),
+        })
     }
     fn create_tray_icon(&self, _owner: Weak<dyn TrayIconExt>) -> Rc<dyn TrayIconPeer> {
+        self.create_calls.set(self.create_calls.get() + 1);
         Rc::clone(&self.peer) as Rc<dyn TrayIconPeer>
     }
 }
@@ -197,13 +224,14 @@ impl Drop for FactoryGuard {
     }
 }
 
-fn install_mock_factory() -> (Rc<MockTrayPeer>, FactoryGuard) {
+fn install_mock_factory() -> (Rc<MockFactory>, Rc<MockTrayPeer>, FactoryGuard) {
     let peer = MockTrayPeer::new();
     let factory = Rc::new(MockFactory {
         peer: Rc::clone(&peer),
+        create_calls: Cell::new(0),
     });
-    register_native_peer_factory(factory);
-    (peer, FactoryGuard)
+    register_native_peer_factory(Rc::clone(&factory) as Rc<dyn NativePeerFactory>);
+    (factory, peer, FactoryGuard)
 }
 
 #[elwindui::viewmodel]
@@ -320,7 +348,7 @@ impl DeclarativeCombinedTray {}
 
 #[test]
 fn declarative_tray_icon_supports_icon_menu_popup_reactive_updates_and_lifecycle() {
-    let (peer, _guard) = install_mock_factory();
+    let (_factory, peer, _guard) = install_mock_factory();
     let vm = TrayTestVm::new();
     let tray_mounts = Rc::new(Cell::new(0));
     let tray_unmounts = Rc::new(Cell::new(0));
@@ -413,4 +441,174 @@ fn declarative_tray_icon_supports_icon_menu_popup_reactive_updates_and_lifecycle
     tray.close();
     assert_eq!(popup_unmounts.get(), 3);
     assert_eq!(tray_unmounts.get(), 1);
+}
+
+#[elwindui::component(inherits TrayIcon)]
+struct SelfClosingOnMountTray {
+    #[prop]
+    mounts: Rc<Cell<usize>>,
+
+    #[prop]
+    unmounts: Rc<Cell<usize>>,
+
+    body: view! {
+        on_mount {
+            mounts.set(mounts.get() + 1);
+            self.close();
+        }
+        on_unmount {
+            unmounts.set(unmounts.get() + 1);
+        }
+        tooltip: "SelfClosing"
+    },
+}
+
+#[elwindui::component]
+impl SelfClosingOnMountTray {}
+
+#[test]
+fn generated_tray_component_close_inside_on_mount_prevents_show_and_peer_creation() {
+    let (factory, peer, _guard) = install_mock_factory();
+    let mounts = Rc::new(Cell::new(0));
+    let unmounts = Rc::new(Cell::new(0));
+    let tray = elwindui::new!(
+        SelfClosingOnMountTray(mounts: Rc::clone(&mounts), unmounts: Rc::clone(&unmounts))
+    );
+
+    tray.show();
+    assert_eq!(mounts.get(), 1);
+    assert_eq!(unmounts.get(), 1);
+    assert_eq!(factory.create_calls.get(), 0);
+    assert!(!peer.shown.get());
+
+    // Subsequent `show()` after close remains a no-op.
+    tray.show();
+    assert_eq!(factory.create_calls.get(), 0);
+    assert!(!peer.shown.get());
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct CancellingPopupBody {
+    #[prop]
+    mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    #[prop]
+    unmounts: Rc<Cell<usize>>,
+
+    body: view! {
+        on_mount {
+            let cb = mount_action_slot.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+        on_unmount {
+            unmounts.set(unmounts.get() + 1);
+        }
+        TextBlock { text: "cancelling" }
+    },
+}
+
+#[elwindui::component]
+impl CancellingPopupBody {}
+
+#[elwindui::component(inherits TrayIcon)]
+struct PopupCancellingTray {
+    #[prop]
+    mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    #[prop]
+    unmounts: Rc<Cell<usize>>,
+
+    body: view! {
+        popup: view! {
+            CancellingPopupBody {
+                mount_action_slot: mount_action_slot
+                unmounts: unmounts
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl PopupCancellingTray {}
+
+#[test]
+fn declarative_popup_on_mount_close_and_close_popup_cancel_before_show() {
+    for cancel_close in [false, true] {
+        let (_factory, peer, _guard) = install_mock_factory();
+        let unmounts = Rc::new(Cell::new(0));
+        let mount_action_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let tray = elwindui::new!(
+            PopupCancellingTray(
+                mount_action_slot: Rc::clone(&mount_action_slot),
+                unmounts: Rc::clone(&unmounts),
+            )
+        );
+        let weak_tray = Rc::downgrade(&tray);
+        *mount_action_slot.borrow_mut() = Some(Rc::new(move || {
+            if let Some(t) = weak_tray.upgrade() {
+                if cancel_close {
+                    t.close();
+                } else {
+                    t.close_popup();
+                }
+            }
+        }));
+        tray.show();
+        peer.fire_click(TrayClickKind::Primary);
+        assert_eq!(peer.popup_host.show_calls.get(), 0);
+        assert_eq!(unmounts.get(), 1);
+        if cancel_close {
+            assert!(peer.closed.get());
+            tray.show();
+            assert!(!peer.shown.get());
+        }
+    }
+}
+
+#[elwindui::component(inherits TrayIcon)]
+struct SyncMutatingMenuTray {
+    #[prop]
+    select_action: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+
+    body: view! {
+        menu: Menu {
+            MenuItem {
+                text: "ClearMenu"
+                on_select: || {
+                    let cb = select_action.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl SyncMutatingMenuTray {}
+
+#[test]
+fn dsl_native_menu_sync_on_select_can_mutate_menu_on_primary_and_secondary_click() {
+    for kind in [TrayClickKind::Primary, TrayClickKind::Secondary] {
+        let (_factory, peer, _guard) = install_mock_factory();
+        peer.select_first_menu_item_synchronously.set(true);
+        let selections = Rc::new(Cell::new(0));
+        let select_action: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let tray = elwindui::new!(SyncMutatingMenuTray(select_action: Rc::clone(&select_action)));
+        let weak_tray = Rc::downgrade(&tray);
+        let sel = Rc::clone(&selections);
+        *select_action.borrow_mut() = Some(Rc::new(move || {
+            sel.set(sel.get() + 1);
+            if let Some(t) = weak_tray.upgrade() {
+                t.set_menu(None);
+            }
+        }));
+        tray.show();
+        peer.fire_click(kind);
+        assert_eq!(selections.get(), 1);
+        assert!(tray.menu().is_none());
+    }
 }

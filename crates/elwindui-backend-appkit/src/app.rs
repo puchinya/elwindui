@@ -251,12 +251,12 @@ pub(crate) fn reset_window_lifecycle_test_state() {
     RELEASE_TRAY_CALLS.with(|calls| calls.set(0));
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "tray-regression"))]
 pub(crate) fn retained_window_count_for_test() -> usize {
     WINDOWS.with(|windows| windows.borrow().len())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "tray-regression"))]
 pub(crate) fn retained_tray_count_for_test() -> usize {
     TRAYS.with(|trays| trays.borrow().len())
 }

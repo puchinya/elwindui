@@ -16,22 +16,22 @@
 
 ## 2. Click Routing (Core Single Source of Truth)
 
-バックエンドの `TrayIconPeer` は OS 固有のイベントを platform-neutral な `TrayClickEvent { kind: TrayClickKind, anchor: PopupAnchor, work_area: Rect }` に変換して Core へ通知する。ルーティング規則は Core の `TrayIcon::handle_click` に一元化する:
+バックエンドの `TrayIconPeer` は OS 固有のイベントを platform-neutral な `TrayClickEvent { kind: TrayClickKind, anchor: PopupAnchor, work_area: Rect, popup_dismissed_by_this_click: bool }` に変換して Core へ通知する。ルーティング規則は Core の `TrayIcon::handle_click` に一元化する:
 
 1. **`TrayClickKind::Primary`**:
-   - `popup` が `Some`: 現在開いているトレイポップアップがあれば閉じてトグル終了（`on_click` があれば発火）。閉じていれば `on_click`（設定時）の後に `ContextMenuService::open_custom_popup_for_host` でポップアップを開く。
-   - `popup` が `None`: 開いているアクティブポップアップを閉じた上で、`on_click` があれば発火、無ければ `menu` があれば `menu_presentation` に従って表示する。
+   - `popup` が `Some`: 現在開いているトレイポップアップがあるか、`popup_dismissed_by_this_click == true`（Windows の deactivation-before-click のように同一クリックで既に light-dismiss 済み）の場合は閉じてトグル終了（`on_click` があれば 1 回だけ発火し、再オープンしない）。閉じていれば `on_click`（設定時）の後に、トレイが依然可視かつ未クローズであることを再確認してから `ContextMenuService::open_custom_popup_for_host_with_cancel` でポップアップを開く。
+   - `popup` が `None`: 開いているアクティブポップアップを閉じた上で、`on_click` があれば発火、無ければ `self.menu` の借用を解放してから `menu` を `menu_presentation` に従って表示する。
 2. **`TrayClickKind::Secondary`**:
    - 開いているアクティブポップアップを先に閉じる。
-   - `menu` が `Some` なら `Native`（`peer.show_native_menu`）または `Custom`（`ContextMenuService::open_custom_menu`）で表示する。
+   - `self.menu` の借用を解放してから、`menu` が `Some` なら `Native`（`peer.show_native_menu`）または `Custom`（`ContextMenuService::open_custom_menu_with_cancel`）で表示する。
 
 ## 3. Non-`UIElement` `ViewFactory` & Popup Lifecycle
 
 - `ViewBuildContext { owner: Weak<dyn UIElementExt>, environment }` と `ViewFactory::build` は既存契約を維持する。
 - 非 `UIElement` ホスト（`TrayIcon`）向けに `ViewFactory::build_for_any_owner(&self, owner: &Weak<dyn Any>, environment: EnvironmentContext)` を追加し、`owner.upgrade()?` による機械的な生存保証を維持する。宣言的 `popup: view! { .. }` は `context_popup: view! { .. }` と同一の `elwindui-codegen` lowering 経路を使い、`Weak<LexicalOwner>` を直接捕捉する。
-- `ContextMenuService::open_custom_popup_for_host` は `open_custom_popup` と同一の `PopupDismissState`（`Building` → `Open` / `Dismissed`）・`PopupDismissAction`・`calculate_popup_placement`・失敗時 `unmount_subtree` 経路を共有する。
+- `ContextMenuService::open_custom_popup_for_host_with_cancel` / `open_custom_menu_with_cancel` は `open_custom_popup` と同一の `PopupDismissState`（`Building` → `Open` / `Dismissed`）・`PopupDismissAction`・`calculate_popup_placement`・失敗時 `unmount_subtree` 経路を共有し、build 開始前に `TrayIcon` へ取消ハンドルを登録することで `hide()` / `close()` / `close_popup()` が生成中・表示中のポップアップを確実にキャンセルし、1 回のみ `unmount_subtree` して遅れた handle を閉じる。
 - `PopupSurfaceHandle::is_open(&self) -> bool` により、トレイアイコン再クリック時にネイティブ light-dismiss 済みか現在表示中かを正確に判定する。
-- `TrayIcon::unmount_override()` と `TrayIcon::hide()` はアクティブなトレイポップアップを閉じる。`TrayIcon::close()` は `unmount_override()` → 生成コンポーネントの unmount → peer の `close()` / `dispose()` の順に実行する。
+- `TrayIcon::close()` は最初に終端状態（`closed = true`）を確定し、`close()` 後の `show()` や peer 生成を禁止する。`TrayIcon::unmount_override()` と `TrayIcon::hide()` はアクティブまたは生成中のトレイポップアップを閉じる。`TrayIcon::close()` は終端確定 → `unmount_override()` → 生成コンポーネントの unmount → peer の `close()` / `dispose()` の順に実行する。
 
 ## 4. Application Retention & Termination
 
@@ -49,15 +49,15 @@
 - `NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength)` を `show()` 時に生成し、`hide()` / `close()` / `dispose()` で `removeStatusItem:` により確実に除去する。
 - ボタンは `LeftMouseDown | RightMouseDown` でアクションを受け取り、トレイ用 `InnerPopupSurface` のローカル監視からステータスアイテム自身の `windowNumber` を除外することで、ポップアップ表示中のトレイアイコン再クリックが「light-dismiss → 即再オープン」せず確実にトグルクローズされるようにする。
 - `IconSource::System` は SF Symbol `NSImage`（`setTemplate(true)`）を、`IconSource::Image` は既存の `resolve_cgimage` / `rasterize_vector_image_to_cgimage` を 18×18pt の `NSImage` に変換して再利用する。
-- Native メニューは `statusItem.popUpStatusItemMenu:` を都度呼び出し（`setMenu:` の常時固定を行わないことで Core の左/右クリック振り分けを維持）、Popup / Custom メニューは既存の ownerless `NSPanel` ベース `InnerPopupSurface` を利用する。
+- Native メニューは `NSStatusBarButton` 上で `NSMenu::popUpMenuPositioningItem_atLocation_inView` を都度呼び出し（`setMenu:` の常時固定を行わないことで Core の左/右クリック振り分けを維持）、Popup / Custom メニューは `owner_window == None` の場合に ownerless `NSPanel` サブクラス（`ElwinduiTrayPopupPanel`: `NonactivatingPanel`, `canBecomeKeyWindow == YES`, `hidesOnDeactivate == false`, `NSPopUpMenuWindowLevel`, `CanJoinAllSpaces | FullScreenAuxiliary | Transient`）を使用する。既存の `Window` 所有ポップアップは従来どおり平の `NSWindow`（`canBecomeKeyWindow == NO`）を維持してフォーカス契約を不変に保つ。
 
 ### WinUI 3 (`crates/elwindui-backend-winui3`)
 
-- UI スレッド上にメッセージ受信用隠し HWND を生成し、`Shell_NotifyIconW`（`NIM_ADD` / `NIM_MODIFY` / `NIM_DELETE` / `NOTIFYICON_VERSION_4`）でトレイアイコンを管理する。`RegisterWindowMessageW("TaskbarCreated")` を監視し、Explorer 再起動時に可視トレイアイコンを再登録する。
-- `IconSource` は既存 Win2D パイプライン（`IconSource::System` は Core の `system_icon_vector` 経由）で DPI 対応サイズ（`SM_CXSMICON`/`SM_CYSMICON`）の RGBA8 へラスタライズし、`CreateIconIndirect` で `HICON` を生成する（差し替え・破棄時に `DestroyIcon`）。
+- UI スレッド上にメッセージ受信用隠し HWND を生成し、`Shell_NotifyIconW`（`NIM_ADD` / `NIM_SETVERSION` / `NIM_MODIFY` / `NIM_DELETE` / `NOTIFYICON_VERSION_4` + `NIF_SHOWTIP`）でトレイアイコンと標準 tooltip を管理する。`RegisterWindowMessageW("TaskbarCreated")` を監視し、Explorer 再起動時に可視トレイアイコンと tooltip を再登録する。
+- `IconSource` は既存 Win2D パイプライン（`IconSource::System` は Core の `__system_icon_vector` 経由）で DPI 対応サイズ（`Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi}` による `SM_CXSMICON`/`SM_CYSMICON`）の BGRA8 へラスタライズし、`CreateIconIndirect` で `HICON` を生成する（差し替え・破棄時に `DestroyIcon`）。
 - アンカー矩形は `Shell_NotifyIconGetRect`（失敗時は `GetCursorPos` フォールバック）から Core Screen Logical 座標へ変換し、`DisplayArea::GetFromPoint` で作業領域を取得する。
-- Native メニューは可視 XAML ウィンドウ 0 個でも動作するよう Win32 `CreatePopupMenu` + `TrackPopupMenuEx` で `Menu` の項目（テキスト・有効状態・`on_select`）を構築・実行する。
-- `popup` / `Custom` メニュー用の `PopupHost`（`inner/tray_popup.rs`）は、親 `Window` の `XamlRoot` に依存しない枠なし独立 WinUI `Window`（`AppWindow` の `OverlappedPresenter` でタイトルバー/枠なし・`IsShownInSwitchers = false`・`IsAlwaysOnTop = true`）上に `TreeHost` を載せ、`SizeChanged` 再配置・Escape / `Activated(Deactivated)` による light-dismiss・トレイ矩形内クリック時のトグル再オープン抑止・`begin_close` 1 回 `unmount_subtree` 契約を守る。
+- Native メニューは可視 XAML ウィンドウ 0 個でも動作するよう Win32 `CreatePopupMenu` + `InsertMenuItemW`（`MENUITEMINFOW` でテキスト・ショートカット・有効状態・`MIIM_BITMAP` による premultiplied 32bpp `HBITMAP` アイコンを設定）+ `TrackPopupMenuEx`（`anchor` 変換座標と `TPMPARAMS.rcExclude` を使用）で構築・実行し、選択・キャンセル・失敗の全経路で RAII ガードにより `DestroyMenu` と全 `HBITMAP` を解放する。
+- `popup` / `Custom` メニュー用の `PopupHost`（`inner/tray_popup.rs`）は、親 `Window` の `XamlRoot` に依存しない枠なし独立 WinUI `Window`（`AppWindow` の `OverlappedPresenter` でタイトルバー/枠なし・`IsShownInSwitchers = false`・`IsAlwaysOnTop = true`）上に `TreeHost` を載せ、`Activate()` / `set_tree()` 後の open-state 再確認・`SizeChanged` 再配置・Escape / `Activated(Deactivated)` による light-dismiss・トレイ矩形内クリック時の `popup_dismissed_by_this_click` 通知（`on_click` を失わず再オープンのみ抑止）・1 回 `unmount_subtree` 契約を守る。
 
 ### GTK4 (`crates/elwindui-backend-gtk4`)
 

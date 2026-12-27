@@ -44,6 +44,10 @@ impl TrayToggleSuppressor {
         self.suppressed_at.set(Some(Instant::now()));
     }
 
+    pub(crate) fn clear(&self) {
+        self.suppressed_at.set(None);
+    }
+
     pub(crate) fn take_if_recent(&self) -> bool {
         let Some(when) = self.suppressed_at.take() else {
             return false;
@@ -73,6 +77,7 @@ impl InnerTrayPopupSurface {
         tray_physical_rect: Rc<dyn Fn() -> Option<RECT>>,
         suppressor: Rc<TrayToggleSuppressor>,
     ) -> Option<Rc<Self>> {
+        suppressor.clear();
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -210,11 +215,24 @@ impl InnerTrayPopupSurface {
 
         surface.xaml.Activate().ok()?;
 
+        // Synchronous `Closed` / `Deactivated` may have fired during `Activate()`. Content is
+        // still unattached, so returning `None` hands single-unmount ownership cleanly to Core.
+        if !surface.is_open.get() {
+            return None;
+        }
+
         // Structural setup succeeded: attach and retain `request.content`.
         *surface.content.borrow_mut() = Some(Rc::clone(&request.content));
         surface.content_host.set_tree(Rc::clone(&request.content));
+        if !surface.is_open.get() {
+            return None;
+        }
+
         if request.focus_policy == PopupFocusPolicy::Root {
             surface.content_host.focus_element(&request.content);
+        }
+        if !surface.is_open.get() {
+            return None;
         }
 
         Some(surface)

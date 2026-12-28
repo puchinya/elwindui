@@ -227,6 +227,7 @@ fn main() {
         "Microsoft.UI.Dispatching.DispatcherQueueHandler".to_owned(),
         "Microsoft.UI.Xaml.Application".to_owned(),
         "Microsoft.UI.Xaml.ApplicationInitializationCallback".to_owned(),
+        "Microsoft.UI.Xaml.DispatcherShutdownMode".to_owned(),
         "Microsoft.UI.Xaml.ResourceDictionary".to_owned(),
         "Microsoft.UI.Xaml.Controls.XamlControlsResources".to_owned(),
         "Microsoft.Windows.ApplicationModel.Resources.IResourceManager".to_owned(),

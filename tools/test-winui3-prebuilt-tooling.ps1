@@ -115,6 +115,23 @@ try {
     # T7: a valid candidate verifies.
     Expect-Success "T7 candidate verifies" { & $verify -Root $CandidateRoot -AllowLocal:(-not $isCi) }
 
+    # Non-Windows hosts (macOS / Linux) have no ProgramFiles(x86) env var; Find-Winui3Dumpbin
+    # must return cleanly without throwing so promote-winui3-prebuilt.ps1 works out of the box.
+    Expect-Success "Find-Winui3Dumpbin handles unset ProgramFiles(x86)" {
+        $hadPf86 = Test-Path "Env:ProgramFiles(x86)"
+        $savedPf86 = ${env:ProgramFiles(x86)}
+        try {
+            Remove-Item "Env:ProgramFiles(x86)" -ErrorAction SilentlyContinue
+            $result = Find-Winui3Dumpbin
+            if (-not (Get-Command dumpbin.exe -ErrorAction SilentlyContinue) -and $null -ne $result) {
+                throw "expected null when dumpbin.exe is not on PATH and ProgramFiles(x86) is unset, got '$result'"
+            }
+        } finally {
+            if ($hadPf86) { ${env:ProgramFiles(x86)} = $savedPf86 }
+            else { Remove-Item "Env:ProgramFiles(x86)" -ErrorAction SilentlyContinue }
+        }
+    }
+
     # T8: tampering / incompleteness.
     $c = New-Copy "t8-byte"
     $lib = Join-Path $c "$arm64/elwindui_winui3_app_host.lib"

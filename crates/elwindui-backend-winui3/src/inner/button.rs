@@ -590,6 +590,18 @@ mod hosted_xaml_regression_tests {
         crate::init().expect("elwindui_backend_winui3::init");
 
         crate::application::run(move || {
+            // Issue #413: startup_trampoline() must switch WinUI 3 to explicit shutdown before
+            // user startup runs so closing a tray popup or transient Window never terminates a
+            // tray-only app ahead of `crate::app::exit_if_idle()`.
+            assert_eq!(
+                crate::bindings::Microsoft::UI::Xaml::Application::Current()
+                    .expect("Application::Current")
+                    .DispatcherShutdownMode()
+                    .expect("Application::DispatcherShutdownMode"),
+                crate::bindings::Microsoft::UI::Xaml::DispatcherShutdownMode::OnExplicitShutdown,
+                "WinUI 3 startup must configure DispatcherShutdownMode::OnExplicitShutdown"
+            );
+
             // Run the hosted structural TreeHost coverage inside this existing single
             // Application session; WinUI 3 must not be bootstrapped a second time in this test
             // process.

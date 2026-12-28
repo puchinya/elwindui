@@ -112,11 +112,21 @@ unsafe extern "C" {
 
 /// The C ABI entry point `cpp/app_host.cpp`'s `App::OnLaunched` calls, once, after
 /// `Application.Resources` already has `XamlControlsResources` merged in and before any
-/// `Window`/control is constructed. Installs the task executor (needs a live `DispatcherQueue`,
-/// which only exists once `Microsoft.UI.Xaml.Application::Start` has actually started running —
-/// same requirement the old pure-Rust callback had), then runs the user's `startup`.
+/// `Window`/control is constructed. Configures `DispatcherShutdownMode::OnExplicitShutdown` so
+/// closing a transient `Window` or tray popup never causes WinUI 3 to terminate a tray-only
+/// application behind `exit_if_idle()`'s back (Issue #413), installs the task executor (needs a
+/// live `DispatcherQueue`, which only exists once `Microsoft.UI.Xaml.Application::Start` has
+/// actually started running — same requirement the old pure-Rust callback had), then runs the
+/// user's `startup`.
 extern "C" fn startup_trampoline() {
     trace_startup_phase("application_callback");
+    bindings::Microsoft::UI::Xaml::Application::Current()
+        .and_then(|app| {
+            app.SetDispatcherShutdownMode(
+                bindings::Microsoft::UI::Xaml::DispatcherShutdownMode::OnExplicitShutdown,
+            )
+        })
+        .expect("Microsoft.UI.Xaml.Application::SetDispatcherShutdownMode(OnExplicitShutdown)");
     let queue = bindings::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread()
         .expect("Microsoft.UI.Dispatching.DispatcherQueue::GetForCurrentThread");
     elwindui_core::task::set_current(LocalExecutor::new(WinUI3Dispatcher { queue }));
@@ -341,6 +351,19 @@ pub(crate) fn retained_window_count_for_test() -> usize {
 #[cfg(test)]
 pub(crate) fn release_window_call_count_for_test() -> usize {
     RELEASE_WINDOW_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn retain_window_for_unit_test(owner: Rc<dyn elwindui_core::ui::WindowExt>) -> u64 {
+    let id = NEXT_WINDOW_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    });
+    WINDOWS.with(|windows| {
+        windows.borrow_mut().push(RetainedWindow { id, owner });
+    });
+    id
 }
 
 /// Runs `startup` from the C++/WinRT shim's `App::OnLaunched` (via `startup_trampoline`), then
@@ -642,6 +665,117 @@ mod tray_exit_drain_tests {
                     "tray1:retention_release",
                     "app:terminate",
                 ]
+            );
+        }
+    }
+
+    #[test]
+    fn tray_retained_survives_transient_window_close_and_exits_when_last_owner_closes() {
+        // 1. With a retained TrayIcon, opening/closing transient Windows must not trigger exit.
+        {
+            super::reset_window_lifecycle_test_state();
+            let _guard = Guard;
+            let terminate_calls = Rc::new(Cell::new(0usize));
+            let terminate_calls_hook = Rc::clone(&terminate_calls);
+            super::TERMINATE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Rc::new(move || {
+                    terminate_calls_hook.set(terminate_calls_hook.get() + 1);
+                }));
+            });
+
+            let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let factory = Rc::new(RetainingFactory {
+                names: RefCell::new(vec!["tray1"]),
+                peers: RefCell::new(Vec::new()),
+                log: Rc::clone(&log),
+            });
+            register_native_peer_factory(Rc::clone(&factory) as Rc<dyn NativePeerFactory>);
+
+            let tray = TrayIcon::new();
+            tray.show();
+
+            for _ in 0..2 {
+                let transient: Rc<dyn elwindui_core::ui::WindowExt> =
+                    elwindui_core::ui::Window::new();
+                let window_id = super::retain_window_for_unit_test(transient);
+                assert_eq!(super::retained_window_count_for_test(), 1);
+                super::release_window(window_id);
+                assert_eq!(super::retained_window_count_for_test(), 0);
+                assert_eq!(
+                    terminate_calls.get(),
+                    0,
+                    "closing a transient Window while a TrayIcon is retained must not trigger exit"
+                );
+            }
+
+            tray.close();
+            assert_eq!(
+                terminate_calls.get(),
+                1,
+                "closing the final TrayIcon when WINDOWS is empty must trigger exit once"
+            );
+        }
+
+        // 2. Without any TrayIcon, closing the final retained Window triggers exit once.
+        {
+            super::reset_window_lifecycle_test_state();
+            let _guard = Guard;
+            let terminate_calls = Rc::new(Cell::new(0usize));
+            let terminate_calls_hook = Rc::clone(&terminate_calls);
+            super::TERMINATE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Rc::new(move || {
+                    terminate_calls_hook.set(terminate_calls_hook.get() + 1);
+                }));
+            });
+
+            let main_window: Rc<dyn elwindui_core::ui::WindowExt> =
+                elwindui_core::ui::Window::new();
+            let window_id = super::retain_window_for_unit_test(main_window);
+            assert_eq!(super::retained_window_count_for_test(), 1);
+            super::release_window(window_id);
+            assert_eq!(super::retained_window_count_for_test(), 0);
+            assert_eq!(
+                terminate_calls.get(),
+                1,
+                "closing the final Window with no TrayIcon must trigger exit once"
+            );
+        }
+
+        // 3. Explicit application::exit() drains both retained TrayIcons and Windows before exiting.
+        {
+            super::reset_window_lifecycle_test_state();
+            let _guard = Guard;
+            let terminate_calls = Rc::new(Cell::new(0usize));
+            let terminate_calls_hook = Rc::clone(&terminate_calls);
+            super::TERMINATE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Rc::new(move || {
+                    terminate_calls_hook.set(terminate_calls_hook.get() + 1);
+                }));
+            });
+
+            let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let factory = Rc::new(RetainingFactory {
+                names: RefCell::new(vec!["tray1"]),
+                peers: RefCell::new(Vec::new()),
+                log: Rc::clone(&log),
+            });
+            register_native_peer_factory(Rc::clone(&factory) as Rc<dyn NativePeerFactory>);
+
+            let tray = TrayIcon::new();
+            tray.show();
+            let window: Rc<dyn elwindui_core::ui::WindowExt> = elwindui_core::ui::Window::new();
+            let _ = super::retain_window_for_unit_test(window);
+
+            super::exit();
+            assert_eq!(super::retained_window_count_for_test(), 0);
+            assert_eq!(
+                *log.borrow(),
+                vec!["tray1:peer_close", "tray1:retention_release"]
+            );
+            assert_eq!(
+                terminate_calls.get(),
+                1,
+                "application::exit() must trigger exit once after draining trays and windows"
             );
         }
     }

@@ -106,13 +106,16 @@ function Get-Winui3ExpectedNativeAbi([string]$RepoRoot = $script:Winui3RepoRoot)
 function Find-Winui3Dumpbin {
     $command = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) {
-        $vs = & $vswhere -latest -products * -property installationPath
-        if ($vs) {
-            $candidates = Get-ChildItem -Path (Join-Path $vs "VC\Tools\MSVC\*\bin\*\*\dumpbin.exe") -ErrorAction SilentlyContinue |
-                Sort-Object FullName
-            if ($candidates) { return @($candidates)[-1].FullName }
+    $programFilesX86 = ${env:ProgramFiles(x86)}
+    if (-not [string]::IsNullOrWhiteSpace($programFilesX86)) {
+        $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * -property installationPath
+            if ($vs) {
+                $candidates = Get-ChildItem -Path (Join-Path $vs "VC\Tools\MSVC\*\bin\*\*\dumpbin.exe") -ErrorAction SilentlyContinue |
+                    Sort-Object FullName
+                if ($candidates) { return @($candidates)[-1].FullName }
+            }
         }
     }
     $null

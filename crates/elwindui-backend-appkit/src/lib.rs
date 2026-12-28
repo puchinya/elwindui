@@ -480,6 +480,24 @@ pub fn run_tray_runtime_regression() {
         };
         {
             let glass_expected = inner::backdrop::runtime_glass_effect_class().is_some();
+            let assert_window_glass_unmasked = |view: &objc2_app_kit::NSView, context: &str| {
+                let corner_radius: f64 = unsafe { msg_send![view, cornerRadius] };
+                assert!(
+                    corner_radius.abs() < 0.01,
+                    "{context}: Window NSGlassEffectView must keep cornerRadius == 0.0, got {corner_radius}"
+                );
+                if let Some(layer) = view.layer() {
+                    assert!(
+                        layer.cornerRadius().abs() < 0.01,
+                        "{context}: Window NSGlassEffectView CALayer must not apply 12pt popup cornerRadius, got {}",
+                        layer.cornerRadius()
+                    );
+                    assert!(
+                        !layer.masksToBounds(),
+                        "{context}: Window NSGlassEffectView CALayer must not apply popup masksToBounds"
+                    );
+                }
+            };
             let initial_view = owner_ns.contentView().expect("window contentView");
             if glass_expected {
                 let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
@@ -487,11 +505,19 @@ pub fn run_tray_runtime_regression() {
                     initial_view.isKindOfClass(glass_cls),
                     "macOS 26+ Window default must host NSGlassEffectView"
                 );
+                assert_window_glass_unmasked(&initial_view, "initial System Window");
             } else {
                 assert!(
                     initial_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()),
                     "pre-macOS-26 Window default must host NSVisualEffectView"
                 );
+                if let Some(layer) = initial_view.layer() {
+                    assert!(
+                        layer.cornerRadius().abs() < 0.01,
+                        "initial Window NSVisualEffectView CALayer must not apply popup cornerRadius, got {}",
+                        layer.cornerRadius()
+                    );
+                }
             }
             assert!(!owner_ns.isOpaque());
 
@@ -572,10 +598,23 @@ pub fn run_tray_runtime_regression() {
                     SurfaceBackdrop::Glass | SurfaceBackdrop::System if glass_expected => {
                         let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
                         assert!(content_view.isKindOfClass(glass_cls));
+                        assert_window_glass_unmasked(
+                            &content_view,
+                            &format!("cycled {mode:?} Window"),
+                        );
                     }
-                    SurfaceBackdrop::Glass | SurfaceBackdrop::System => assert!(
-                        content_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
-                    ),
+                    SurfaceBackdrop::Glass | SurfaceBackdrop::System => {
+                        assert!(
+                            content_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
+                        );
+                        if let Some(layer) = content_view.layer() {
+                            assert!(
+                                layer.cornerRadius().abs() < 0.01,
+                                "cycled {mode:?} Window NSVisualEffectView CALayer must not apply popup cornerRadius, got {}",
+                                layer.cornerRadius()
+                            );
+                        }
+                    }
                 }
                 assert!(
                     content_view.frame().size.width > 0.0 && content_view.frame().size.height > 0.0,

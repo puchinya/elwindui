@@ -35,6 +35,7 @@ enum ActivePopup {
         #[allow(dead_code)]
         session_id: u64,
         handle: Rc<dyn PopupSurfaceHandle>,
+        applied_backdrop: Cell<SurfaceBackdrop>,
     },
 }
 
@@ -93,6 +94,7 @@ pub struct TrayIcon {
     pending_host_teardown: RefCell<Option<Box<dyn FnOnce()>>>,
     next_popup_session: Cell<u64>,
     active_popup: RefCell<Option<ActivePopup>>,
+    syncing_popup_backdrop: Cell<bool>,
 }
 
 #[elwindui_macros::component]
@@ -172,13 +174,7 @@ impl TrayIcon {
     fn set_popup_backdrop(&self, backdrop: SurfaceBackdrop) {
         let this = self.as_ui_element();
         this.popup_backdrop.set(backdrop);
-        let open_handle = match this.active_popup.borrow().as_ref() {
-            Some(ActivePopup::Open { handle, .. }) if handle.is_open() => Some(Rc::clone(handle)),
-            _ => None,
-        };
-        if let Some(handle) = open_handle {
-            handle.set_backdrop(backdrop);
-        }
+        this.sync_open_popup_backdrop();
     }
 
     /// Installs the primary-click callback.
@@ -274,6 +270,7 @@ impl TrayIcon {
             pending_host_teardown: RefCell::new(None),
             next_popup_session: Cell::new(1),
             active_popup: RefCell::new(None),
+            syncing_popup_backdrop: Cell::new(false),
         }
     }
 }
@@ -463,9 +460,58 @@ impl TrayIcon {
         }
     }
 
-    fn finish_popup_session(&self, session_id: u64, handle: Option<Rc<dyn PopupSurfaceHandle>>) {
-        match handle {
-            Some(handle) => {
+    fn sync_open_popup_backdrop(&self) {
+        if self.syncing_popup_backdrop.replace(true) {
+            // An outer convergence loop is already active; once its in-flight `set_backdrop`
+            // returns it will re-read `self.popup_backdrop` and converge to the newest value so an
+            // older outer call can never overwrite a newer inner update.
+            return;
+        }
+        struct SyncGuard<'a>(&'a TrayIcon);
+        impl Drop for SyncGuard<'_> {
+            fn drop(&mut self) {
+                self.0.syncing_popup_backdrop.set(false);
+            }
+        }
+        let _guard = SyncGuard(self);
+
+        loop {
+            if self.is_closing_or_closed() || !self.visible.get() {
+                break;
+            }
+            let desired = self.popup_backdrop.get();
+            let next_handle = {
+                let active = self.active_popup.borrow();
+                match active.as_ref() {
+                    Some(ActivePopup::Open {
+                        handle,
+                        applied_backdrop,
+                        ..
+                    }) if handle.is_open() => {
+                        if applied_backdrop.get() == desired {
+                            None
+                        } else {
+                            applied_backdrop.set(desired);
+                            Some(Rc::clone(handle))
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            let Some(handle) = next_handle else {
+                break;
+            };
+            handle.set_backdrop(desired);
+        }
+    }
+
+    fn finish_popup_session(
+        &self,
+        session_id: u64,
+        result: Option<(Rc<dyn PopupSurfaceHandle>, SurfaceBackdrop)>,
+    ) {
+        match result {
+            Some((handle, requested_backdrop)) => {
                 let should_install = !self.is_closing_or_closed()
                     && self.visible.get()
                     && matches!(
@@ -473,11 +519,16 @@ impl TrayIcon {
                         Some(ActivePopup::Opening { session_id: id, .. }) if *id == session_id
                     );
                 if should_install {
-                    *self.active_popup.borrow_mut() =
-                        Some(ActivePopup::Open { session_id, handle });
+                    *self.active_popup.borrow_mut() = Some(ActivePopup::Open {
+                        session_id,
+                        handle,
+                        applied_backdrop: Cell::new(requested_backdrop),
+                    });
+                    self.sync_open_popup_backdrop();
                 } else {
                     // Cancelled, closed, hidden, or superseded by a newer session: close this late
-                    // handle without clobbering the current `active_popup` slot.
+                    // handle without clobbering the current `active_popup` slot and without
+                    // forwarding late backdrop updates to it.
                     handle.close();
                 }
             }
@@ -499,9 +550,15 @@ impl TrayIcon {
             Some(ActivePopup::Opening { session_id, cancel }) => {
                 Some(ActivePopup::Opening { session_id, cancel })
             }
-            Some(ActivePopup::Open { session_id, handle }) if handle.is_open() => {
-                Some(ActivePopup::Open { session_id, handle })
-            }
+            Some(ActivePopup::Open {
+                session_id,
+                handle,
+                applied_backdrop,
+            }) if handle.is_open() => Some(ActivePopup::Open {
+                session_id,
+                handle,
+                applied_backdrop,
+            }),
             _ => None,
         }
     }
@@ -539,18 +596,17 @@ impl TrayIcon {
                 let host = peer.popup_host();
                 let session_id = self.allocate_popup_session();
                 let teardown_scope = Some(self.popup_teardown_scope());
-                let backdrop = self.popup_backdrop.get();
                 self.with_popup_activity_depth(|| {
-                    let handle = ContextMenuService::open_custom_menu_with_cancel(
+                    let result = ContextMenuService::open_custom_menu_with_cancel(
                         host.as_ref(),
                         &**menu,
                         anchor,
                         work_area,
-                        backdrop,
+                        || self.popup_backdrop.get(),
                         teardown_scope,
                         |cancel| self.begin_popup_session(session_id, cancel),
                     );
-                    self.finish_popup_session(session_id, handle);
+                    self.finish_popup_session(session_id, result);
                 });
             }
         }
@@ -601,20 +657,19 @@ impl TrayIcon {
             let environment = self.effective_environment();
             let session_id = self.allocate_popup_session();
             let teardown_scope = Some(self.popup_teardown_scope());
-            let backdrop = self.popup_backdrop.get();
             self.with_popup_activity_depth(|| {
-                let handle = ContextMenuService::open_custom_popup_for_host_with_cancel(
+                let result = ContextMenuService::open_custom_popup_for_host_with_cancel(
                     host.as_ref(),
                     &owner_weak,
                     &template,
                     &anchor,
                     environment,
                     work_area,
-                    backdrop,
+                    || self.popup_backdrop.get(),
                     teardown_scope,
                     |cancel| self.begin_popup_session(session_id, cancel),
                 );
-                self.finish_popup_session(session_id, handle);
+                self.finish_popup_session(session_id, result);
             });
             return;
         }
@@ -718,6 +773,7 @@ mod tests {
         on_detach: Option<Rc<dyn Fn()>>,
         close_calls: Rc<Cell<usize>>,
         live_backdrops: RefCell<Vec<SurfaceBackdrop>>,
+        on_set_backdrop: Option<Rc<dyn Fn(SurfaceBackdrop)>>,
     }
 
     impl PopupSurfaceHandle for MockPopupHandle {
@@ -740,6 +796,9 @@ mod tests {
 
         fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
             self.live_backdrops.borrow_mut().push(backdrop);
+            if let Some(hook) = &self.on_set_backdrop {
+                hook(backdrop);
+            }
         }
     }
 
@@ -749,10 +808,12 @@ mod tests {
         sync_native_close_after_attach: Cell<bool>,
         on_show_hook: RefCell<Option<Rc<dyn Fn()>>>,
         on_detach_hook: RefCell<Option<Rc<dyn Fn()>>>,
+        on_set_backdrop_hook: RefCell<Option<Rc<dyn Fn(SurfaceBackdrop)>>>,
         show_calls: Cell<usize>,
         close_calls: Rc<Cell<usize>>,
         last_backdrop: Cell<Option<SurfaceBackdrop>>,
         last_handle: RefCell<Option<Rc<MockPopupHandle>>>,
+        all_handles: RefCell<Vec<Rc<MockPopupHandle>>>,
     }
 
     impl MockPopupHost {
@@ -763,10 +824,12 @@ mod tests {
                 sync_native_close_after_attach: Cell::new(false),
                 on_show_hook: RefCell::new(None),
                 on_detach_hook: RefCell::new(None),
+                on_set_backdrop_hook: RefCell::new(None),
                 show_calls: Cell::new(0),
                 close_calls: Rc::new(Cell::new(0)),
                 last_backdrop: Cell::new(None),
                 last_handle: RefCell::new(None),
+                all_handles: RefCell::new(Vec::new()),
             })
         }
     }
@@ -796,6 +859,7 @@ mod tests {
                 on_detach: self.on_detach_hook.borrow().clone(),
                 close_calls: Rc::clone(&self.close_calls),
                 live_backdrops: RefCell::new(Vec::new()),
+                on_set_backdrop: self.on_set_backdrop_hook.borrow().clone(),
             });
             if self.sync_native_close_after_attach.get() {
                 // Simulates WinUI `InnerTrayPopupSurface::show` attaching content, then receiving a
@@ -803,6 +867,7 @@ mod tests {
                 // runs `teardown_content()` (single `unmount_subtree`) and returns `Some(closed)`.
                 handle.close();
             }
+            self.all_handles.borrow_mut().push(Rc::clone(&handle));
             *self.last_handle.borrow_mut() = Some(Rc::clone(&handle));
             Some(handle)
         }
@@ -1589,5 +1654,213 @@ mod tests {
             Some(SurfaceBackdrop::Solid)
         );
         tray.close();
+    }
+
+    #[test]
+    fn popup_backdrop_updated_during_build_and_show_converges_and_skips_cancelled_or_superseded() {
+        // 1. Update during ViewFactory::build / on_mount is reflected directly in PopupRequest.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            let weak_tray = Rc::downgrade(&tray);
+            tray.set_popup(Some(ViewFactory::new(move |_| {
+                if let Some(t) = weak_tray.upgrade() {
+                    t.set_popup_backdrop(SurfaceBackdrop::Translucent);
+                }
+                Some(TextBlock::new() as Rc<dyn UIElementExt>)
+            })));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+            assert_eq!(
+                peer.popup_host.last_backdrop.get(),
+                Some(SurfaceBackdrop::Translucent),
+                "backdrop changed inside ViewFactory::build must reach PopupRequest directly"
+            );
+            let handle = peer.popup_host.last_handle.borrow().clone().expect("open");
+            assert!(handle.is_open());
+            assert!(
+                handle.live_backdrops.borrow().is_empty(),
+                "no redundant set_backdrop call when initial request already carries latest value"
+            );
+            tray.close();
+        }
+
+        // 2. Update synchronously inside host.show_popup converges via finish_popup_session
+        //    (covers both arbitrary popup and Custom menu).
+        for kind in [TrayClickKind::Primary, TrayClickKind::Secondary] {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            tray.set_popup(Some(ViewFactory::new(|_| {
+                Some(TextBlock::new() as Rc<dyn UIElementExt>)
+            })));
+            let menu = Menu::new();
+            let item = MenuItem::new();
+            item.set_text("Open");
+            menu.add(item as Rc<dyn MenuItemExt>);
+            tray.set_menu(Some(menu as Rc<dyn MenuExt>));
+            tray.set_menu_presentation(ContextMenuPresentation::Custom);
+            let weak_tray = Rc::downgrade(&tray);
+            *peer.popup_host.on_show_hook.borrow_mut() = Some(Rc::new(move || {
+                if let Some(t) = weak_tray.upgrade() {
+                    t.set_popup_backdrop(SurfaceBackdrop::Solid);
+                }
+            }));
+            tray.show();
+            peer.fire_click(kind);
+            assert_eq!(
+                peer.popup_host.last_backdrop.get(),
+                Some(SurfaceBackdrop::System),
+                "PopupRequest was built before show_popup mutated backdrop ({kind:?})"
+            );
+            let handle = peer.popup_host.last_handle.borrow().clone().expect("open");
+            assert!(handle.is_open());
+            assert_eq!(
+                handle.live_backdrops.borrow().as_slice(),
+                &[SurfaceBackdrop::Solid],
+                "finish_popup_session must converge open handle to updated backdrop ({kind:?})"
+            );
+            tray.close();
+        }
+
+        // 3. Reentrant set_popup_backdrop inside handle.set_backdrop converges to newest value
+        //    without allowing an older outer call to overwrite a newer inner call.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            tray.set_popup(Some(ViewFactory::new(|_| {
+                Some(TextBlock::new() as Rc<dyn UIElementExt>)
+            })));
+            let weak_tray = Rc::downgrade(&tray);
+            let reentered = Rc::new(Cell::new(false));
+            let reentered_flag = Rc::clone(&reentered);
+            *peer.popup_host.on_set_backdrop_hook.borrow_mut() = Some(Rc::new(move |seen| {
+                if seen == SurfaceBackdrop::Translucent && !reentered_flag.replace(true) {
+                    if let Some(t) = weak_tray.upgrade() {
+                        t.set_popup_backdrop(SurfaceBackdrop::Solid);
+                        t.set_popup_backdrop(SurfaceBackdrop::Transparent);
+                    }
+                }
+            }));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+            tray.set_popup_backdrop(SurfaceBackdrop::Translucent);
+            let handle = peer.popup_host.last_handle.borrow().clone().expect("open");
+            assert_eq!(tray.popup_backdrop(), SurfaceBackdrop::Transparent);
+            assert_eq!(
+                handle.live_backdrops.borrow().as_slice(),
+                &[SurfaceBackdrop::Translucent, SurfaceBackdrop::Transparent],
+                "reentrant updates must converge cleanly to the newest value"
+            );
+            tray.close();
+        }
+
+        // 4. Cancelled opens (close_popup / hide / close / dismiss) during show_popup NEVER
+        //    receive late set_backdrop calls even when popup_backdrop also changed during show.
+        for cancel_mode in ["close_popup", "hide", "close", "dismiss"] {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            tray.set_popup(Some(ViewFactory::new(|_| {
+                Some(TextBlock::new() as Rc<dyn UIElementExt>)
+            })));
+            let weak_tray = Rc::downgrade(&tray);
+            if cancel_mode == "dismiss" {
+                peer.popup_host.dismiss_during_show.set(true);
+            }
+            *peer.popup_host.on_show_hook.borrow_mut() = Some(Rc::new(move || {
+                if let Some(t) = weak_tray.upgrade() {
+                    t.set_popup_backdrop(SurfaceBackdrop::Solid);
+                    match cancel_mode {
+                        "close_popup" => t.close_popup(),
+                        "hide" => t.hide(),
+                        "close" => t.close(),
+                        "dismiss" => {}
+                        _ => unreachable!(),
+                    }
+                }
+            }));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+            let handle = peer
+                .popup_host
+                .last_handle
+                .borrow()
+                .clone()
+                .expect("handle");
+            assert!(
+                !handle.is_open(),
+                "cancelled handle must be closed ({cancel_mode})"
+            );
+            assert!(
+                handle.live_backdrops.borrow().is_empty(),
+                "cancelled open must never receive late set_backdrop ({cancel_mode})"
+            );
+            tray.close();
+        }
+
+        // 5. Superseded session during show_popup closes old handle without late set_backdrop,
+        //    while the superseding newer session receives the converged backdrop.
+        {
+            let (_factory, peer, _guard) = install_mock_factory();
+            let tray = TrayIcon::new();
+            tray.set_popup(Some(ViewFactory::new(|_| {
+                Some(TextBlock::new() as Rc<dyn UIElementExt>)
+            })));
+            let menu = Menu::new();
+            let item = MenuItem::new();
+            item.set_text("Supersede");
+            menu.add(item as Rc<dyn MenuItemExt>);
+            tray.set_menu(Some(menu as Rc<dyn MenuExt>));
+            tray.set_menu_presentation(ContextMenuPresentation::Custom);
+
+            let weak_tray = Rc::downgrade(&tray);
+            let peer_for_hook = Rc::clone(&peer);
+            let fired_once = Rc::new(Cell::new(false));
+            let fired_flag = Rc::clone(&fired_once);
+            *peer.popup_host.on_show_hook.borrow_mut() = Some(Rc::new(move || {
+                if !fired_flag.replace(true) {
+                    if let Some(t) = weak_tray.upgrade() {
+                        t.set_popup_backdrop(SurfaceBackdrop::Solid);
+                        // Open a superseding custom menu session while the first popup is still
+                        // inside show_popup.
+                        peer_for_hook.fire_click(TrayClickKind::Secondary);
+                    }
+                } else if let Some(t) = weak_tray.upgrade() {
+                    // Also mutate during the superseding session's show_popup!
+                    t.set_popup_backdrop(SurfaceBackdrop::Translucent);
+                }
+            }));
+            tray.show();
+            peer.fire_click(TrayClickKind::Primary);
+
+            let handles = peer.popup_host.all_handles.borrow();
+            assert_eq!(
+                handles.len(),
+                2,
+                "expected inner superseding handle + outer superseded handle"
+            );
+            // handles[0] is the inner superseding custom menu (created first during on_show_hook),
+            // handles[1] is the outer superseded popup (created after on_show_hook returned).
+            let superseding = &handles[0];
+            let superseded = &handles[1];
+            assert!(
+                superseding.is_open(),
+                "superseding session must remain open"
+            );
+            assert_eq!(
+                superseding.live_backdrops.borrow().as_slice(),
+                &[SurfaceBackdrop::Translucent],
+                "superseding session must converge to latest backdrop"
+            );
+            assert!(
+                !superseded.is_open(),
+                "superseded outer handle must be closed"
+            );
+            assert!(
+                superseded.live_backdrops.borrow().is_empty(),
+                "superseded outer handle must NEVER receive late set_backdrop"
+            );
+            drop(handles);
+            tray.close();
+        }
     }
 }

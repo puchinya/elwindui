@@ -116,29 +116,49 @@ pub(crate) fn apply_xaml_window_backdrop(
     }
 }
 
-/// Applies `requested` to a XAML `Popup`-backed surface (`InnerPopupSurface`).
-pub(crate) fn apply_xaml_popup_backdrop(content_host: &TreeHost, requested: SurfaceBackdrop) {
-    let prefers_dark = elwindui_core::theme::platform_prefers_dark().unwrap_or(false);
+/// Returns whether a XAML `Popup` backdrop depends on the effective Light/Dark appearance and
+/// should re-apply its brush when `observe_platform_appearance` fires (`Transparent` is never
+/// modified on appearance changes).
+pub(crate) fn should_reapply_xaml_popup_on_appearance_change(requested: SurfaceBackdrop) -> bool {
+    !matches!(
+        resolve_winui3_backdrop_plan(requested, WinUI3SurfaceKind::XamlPopup),
+        WinUI3BackdropPlan::Transparent
+    )
+}
+
+/// Computes the concrete `(a, r, g, b)` brush color for a XAML `Popup` surface under
+/// `prefers_dark`, or `None` for `SurfaceBackdrop::Transparent` (alpha-0 transparent background).
+pub(crate) fn xaml_popup_brush_argb(
+    requested: SurfaceBackdrop,
+    prefers_dark: bool,
+) -> Option<(u8, u8, u8, u8)> {
     match resolve_winui3_backdrop_plan(requested, WinUI3SurfaceKind::XamlPopup) {
         WinUI3BackdropPlan::PopupTranslucent
         | WinUI3BackdropPlan::MicaThenAcrylic
         | WinUI3BackdropPlan::AcrylicThenMica => {
             if prefers_dark {
-                content_host.set_solid_color_background(216, 36, 36, 40);
+                Some((216, 36, 36, 40))
             } else {
-                content_host.set_solid_color_background(224, 248, 248, 252);
+                Some((224, 248, 248, 252))
             }
         }
         WinUI3BackdropPlan::Solid => {
             if prefers_dark {
-                content_host.set_solid_color_background(255, 40, 40, 44);
+                Some((255, 40, 40, 44))
             } else {
-                content_host.set_solid_color_background(255, 249, 249, 251);
+                Some((255, 249, 249, 251))
             }
         }
-        WinUI3BackdropPlan::Transparent => {
-            content_host.set_transparent_background(true);
-        }
+        WinUI3BackdropPlan::Transparent => None,
+    }
+}
+
+/// Applies `requested` to a XAML `Popup`-backed surface (`InnerPopupSurface`).
+pub(crate) fn apply_xaml_popup_backdrop(content_host: &TreeHost, requested: SurfaceBackdrop) {
+    let prefers_dark = elwindui_core::theme::platform_prefers_dark().unwrap_or(false);
+    match xaml_popup_brush_argb(requested, prefers_dark) {
+        Some((a, r, g, b)) => content_host.set_solid_color_background(a, r, g, b),
+        None => content_host.set_transparent_background(true),
     }
 }
 
@@ -210,6 +230,42 @@ mod tests {
                 WinUI3SurfaceKind::XamlPopup
             ),
             WinUI3BackdropPlan::Transparent
+        );
+    }
+
+    #[test]
+    fn xaml_popup_appearance_refresh_updates_solid_and_translucent_and_skips_transparent() {
+        for mode in [
+            SurfaceBackdrop::System,
+            SurfaceBackdrop::Glass,
+            SurfaceBackdrop::Translucent,
+        ] {
+            assert!(should_reapply_xaml_popup_on_appearance_change(mode));
+            let light = xaml_popup_brush_argb(mode, false).expect("light translucent brush");
+            let dark = xaml_popup_brush_argb(mode, true).expect("dark translucent brush");
+            assert_ne!(light, dark);
+            assert!(light.0 < 255 && dark.0 < 255);
+        }
+        assert!(should_reapply_xaml_popup_on_appearance_change(
+            SurfaceBackdrop::Solid
+        ));
+        let light_solid =
+            xaml_popup_brush_argb(SurfaceBackdrop::Solid, false).expect("light solid brush");
+        let dark_solid =
+            xaml_popup_brush_argb(SurfaceBackdrop::Solid, true).expect("dark solid brush");
+        assert_ne!(light_solid, dark_solid);
+        assert_eq!((light_solid.0, dark_solid.0), (255, 255));
+
+        assert!(!should_reapply_xaml_popup_on_appearance_change(
+            SurfaceBackdrop::Transparent
+        ));
+        assert_eq!(
+            xaml_popup_brush_argb(SurfaceBackdrop::Transparent, false),
+            None
+        );
+        assert_eq!(
+            xaml_popup_brush_argb(SurfaceBackdrop::Transparent, true),
+            None
         );
     }
 }

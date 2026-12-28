@@ -51,6 +51,47 @@ use replay::*;
 /// again meanwhile.
 const MAX_NATIVE_CORRECTION_PASSES: usize = 3;
 
+thread_local! {
+    /// Stack of `NSWindow` pointers currently undergoing a synchronous same-window backdrop
+    /// reparent transaction (`inner::backdrop::SurfaceBackdropController::apply`, Issue #405).
+    ///
+    /// Scoped to the exact `NSWindow` pointer and popped by an RAII guard so every `TreeHost` in
+    /// that window's subtree — including nested hosts inside `InnerTabView` and `InnerScrollView` —
+    /// ignores only the transient `viewWillMoveToWindow(nil)` / `viewWillMoveToWindow(same_window)`
+    /// pair while real window moves, detaches, and closes continue to cancel gestures and snapshot
+    /// leaving native views unchanged.
+    static REPARENTING_WINDOWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` while marking `window` as performing a same-window backdrop reparent transaction.
+pub(crate) fn with_same_window_reparent<R>(window: &NSWindow, f: impl FnOnce() -> R) -> R {
+    let key = window as *const NSWindow as usize;
+    REPARENTING_WINDOWS.with(|stack| stack.borrow_mut().push(key));
+    struct PopGuard(usize);
+    impl Drop for PopGuard {
+        fn drop(&mut self) {
+            REPARENTING_WINDOWS.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                if let Some(pos) = stack.iter().rposition(|&entry| entry == self.0) {
+                    stack.remove(pos);
+                }
+            });
+        }
+    }
+    let _guard = PopGuard(key);
+    f()
+}
+
+/// Returns whether `window` is currently inside a synchronous same-window reparent transaction.
+pub(crate) fn is_window_reparenting(window: &NSWindow) -> bool {
+    let key = window as *const NSWindow as usize;
+    REPARENTING_WINDOWS.with(|stack| stack.borrow().contains(&key))
+}
+
+fn is_same_window_reparent_transition(current: &NSWindow, new_window: Option<&NSWindow>) -> bool {
+    is_window_reparenting(current) && new_window.is_none_or(|new| std::ptr::eq(current, new))
+}
+
 /// The single reusable "reflect an `Rc<dyn elwindui_core::ui::UIElement>` into real `NSView`
 /// subviews/`CAShapeLayer`/`CATextLayer` sublayers" host — `InnerWindow`'s content view and
 /// `InnerTabView`'s per-tab content area both are one of these.
@@ -76,11 +117,6 @@ pub struct TreeHostIvars {
     /// The settled native leaves of a host that is leaving its window, from
     /// `viewWillMoveToWindow:` until `viewDidMoveToWindow` (Issue #393).
     pub(crate) leaving_native_views: RefCell<Vec<AnyView>>,
-    /// `true` while [`crate::inner::backdrop::SurfaceBackdropController`] reparents this host
-    /// inside the same `NSWindow` (for example swapping between `NSGlassEffectView`,
-    /// `NSVisualEffectView`, and direct content view), preventing spurious pointer cancellation
-    /// and detached-reading snapshots (Issue #405).
-    pub(crate) reparenting_in_same_window: Cell<bool>,
     /// Stable synthetic AX objects keyed by Core semantic identity. The cache contains no native
     /// widget state; each object reads the current immutable Core snapshot on demand.
     pub(crate) accessibility_elements: RefCell<
@@ -606,12 +642,10 @@ define_class!(
         /// different one. Cancel before AppKit performs that ownership transition.
         #[unsafe(method(viewWillMoveToWindow:))]
         fn view_will_move_to_window(&self, new_window: Option<&NSWindow>) {
-            if !self.ivars().reparenting_in_same_window.get()
-                && self
-                    .window()
-                    .as_deref()
-                    .is_some_and(|current| new_window.is_none_or(|new| !std::ptr::eq(current, new)))
-            {
+            if self.window().as_deref().is_some_and(|current| {
+                !is_same_window_reparent_transition(current, new_window)
+                    && new_window.is_none_or(|new| !std::ptr::eq(current, new))
+            }) {
                 self.ivars().pointer.cancel();
                 if new_window.is_none() {
                     *self.ivars().leaving_native_views.borrow_mut() = self.settled_native_views();
@@ -994,22 +1028,6 @@ impl TreeHost {
         })
     }
 
-    /// Runs `f` while marking this `TreeHost` as reparenting inside the same `NSWindow`, so
-    /// `viewWillMoveToWindow:` does not treat the transient superview swap as detaching from the
-    /// window (Issue #405).
-    pub(crate) fn with_same_window_reparent<R>(&self, f: impl FnOnce() -> R) -> R {
-        struct Guard<'a>(&'a Cell<bool>, bool);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.1);
-            }
-        }
-        let flag = &self.ivars().reparenting_in_same_window;
-        let prev = flag.replace(true);
-        let _guard = Guard(flag, prev);
-        f()
-    }
-
     pub(crate) fn new() -> Retained<Self> {
         let m = mtm();
         let ivars = TreeHostIvars {
@@ -1020,7 +1038,6 @@ impl TreeHost {
             native_owner_elements: RefCell::new(HashMap::new()),
             native_measurements_unsettled: Cell::new(false),
             leaving_native_views: RefCell::new(Vec::new()),
-            reparenting_in_same_window: Cell::new(false),
             accessibility_elements: RefCell::new(HashMap::new()),
             accessibility_runtime: elwindui_core::accessibility::AccessibilityRuntime::new(),
             hosted_owner: RefCell::new(None),

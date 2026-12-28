@@ -362,13 +362,13 @@ impl ContextMenuService {
         work_area: Rect,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
         let owner_weak = Rc::downgrade(owner);
-        let backdrop = owner.context_popup_backdrop();
+        let owner_for_backdrop = Rc::clone(owner);
         Self::open_custom_popup_with_builder(
             host,
             anchor,
             environment,
             work_area,
-            backdrop,
+            move || owner_for_backdrop.context_popup_backdrop(),
             None,
             |_| {},
             move |popup_environment| {
@@ -378,6 +378,7 @@ impl ContextMenuService {
                 })
             },
         )
+        .map(|(handle, _)| handle)
     }
 
     /// Opens a custom popup for a non-`UIElement` host owner (such as [`crate::ui::TrayIcon`]),
@@ -398,17 +399,20 @@ impl ContextMenuService {
             anchor,
             environment,
             work_area,
-            SurfaceBackdrop::System,
+            || SurfaceBackdrop::System,
             None,
             |_| {},
         )
+        .map(|(handle, _)| handle)
     }
 
     /// Host-internal variant of [`Self::open_custom_popup_for_host`] that hands the caller a
-    /// [`PopupDismissAction`] *before* `template` builds or `host.show_popup` runs, and attaches an
-    /// optional [`PopupTeardownScope`] so host lifecycle operations (`TrayIcon::hide` / `close` /
-    /// `close_popup`) both cancel in-flight opens and defer final host teardown until any popup
-    /// dismiss/detach (Core-driven or backend-originated) completes.
+    /// [`PopupDismissAction`] *before* `template` builds or `host.show_popup` runs, reads the
+    /// latest [`SurfaceBackdrop`] right before `host.show_popup`, returns both the open handle and
+    /// the exact backdrop requested on creation, and attaches an optional [`PopupTeardownScope`]
+    /// so host lifecycle operations (`TrayIcon::hide` / `close` / `close_popup`) both cancel
+    /// in-flight opens and defer final host teardown until any popup dismiss/detach (Core-driven
+    /// or backend-originated) completes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_custom_popup_for_host_with_cancel(
         host: &dyn PopupHost,
@@ -417,16 +421,16 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         environment: EnvironmentContext,
         work_area: Rect,
-        backdrop: SurfaceBackdrop,
+        read_backdrop: impl Fn() -> SurfaceBackdrop,
         teardown_scope: Option<PopupTeardownScope>,
         on_opening: impl FnOnce(PopupDismissAction),
-    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+    ) -> Option<(Rc<dyn PopupSurfaceHandle>, SurfaceBackdrop)> {
         Self::open_custom_popup_with_builder(
             host,
             anchor,
             environment,
             work_area,
-            backdrop,
+            read_backdrop,
             teardown_scope,
             on_opening,
             move |popup_environment| template.build_for_any_owner(owner, popup_environment),
@@ -439,11 +443,11 @@ impl ContextMenuService {
         anchor: &PopupAnchor,
         environment: EnvironmentContext,
         work_area: Rect,
-        backdrop: SurfaceBackdrop,
+        read_backdrop: impl Fn() -> SurfaceBackdrop,
         teardown_scope: Option<PopupTeardownScope>,
         on_opening: impl FnOnce(PopupDismissAction),
         build: impl FnOnce(EnvironmentContext) -> Option<Rc<dyn UIElementExt>>,
-    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+    ) -> Option<(Rc<dyn PopupSurfaceHandle>, SurfaceBackdrop)> {
         let popup_environment = environment.derive();
 
         // `PopupDismissState` distinguishes "not shown yet" from "shown" from "already dismissed",
@@ -502,6 +506,7 @@ impl ContextMenuService {
         // covers up to this call, not through it. `dismiss_state` is checked again, atomically,
         // immediately after `show_popup` returns, so a dismiss during the call is never silently
         // overwritten by the unconditional `Open` transition that used to follow.
+        let requested_backdrop = read_backdrop();
         let Some(handle) = host.show_popup(PopupRequest {
             content: Rc::clone(&content),
             position,
@@ -510,7 +515,7 @@ impl ContextMenuService {
             work_area,
             focus_policy: PopupFocusPolicy::None,
             dismiss_policy: PopupDismissPolicy::LightDismiss,
-            backdrop,
+            backdrop: requested_backdrop,
             teardown_scope,
         }) else {
             // Backend show failed (e.g. WinUI3 coordinate conversion / Popup construction) — the
@@ -556,7 +561,7 @@ impl ContextMenuService {
             handle.close();
             return None;
         }
-        Some(handle)
+        Some((handle, requested_backdrop))
     }
 
     /// Opens a custom-rendered standard menu on the provided popup host. Returns `None` (after
@@ -579,23 +584,25 @@ impl ContextMenuService {
         work_area: Rect,
         backdrop: SurfaceBackdrop,
     ) -> Option<Rc<dyn PopupSurfaceHandle>> {
-        Self::open_custom_menu_with_cancel(host, menu, anchor, work_area, backdrop, None, |_| {})
+        Self::open_custom_menu_with_cancel(host, menu, anchor, work_area, || backdrop, None, |_| {})
+            .map(|(handle, _)| handle)
     }
 
     /// Host-internal variant of [`Self::open_custom_menu`] exposing a [`PopupDismissAction`] before
-    /// `build_menu_view` / `host.show_popup` and an optional [`PopupTeardownScope`] so host
-    /// `hide`/`close`/`close_popup` can cancel an in-flight custom menu open cleanly and defer final
-    /// host teardown until custom menu teardown completes.
+    /// `build_menu_view` / `host.show_popup`, reading the latest [`SurfaceBackdrop`] right before
+    /// `host.show_popup`, returning both the handle and the requested backdrop, and attaching an
+    /// optional [`PopupTeardownScope`] so host `hide`/`close`/`close_popup` can cancel an in-flight
+    /// custom menu open cleanly and defer final host teardown until custom menu teardown completes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_custom_menu_with_cancel(
         host: &dyn PopupHost,
         menu: &dyn MenuExt,
         anchor: &PopupAnchor,
         work_area: Rect,
-        backdrop: SurfaceBackdrop,
+        read_backdrop: impl Fn() -> SurfaceBackdrop,
         teardown_scope: Option<PopupTeardownScope>,
         on_opening: impl FnOnce(PopupDismissAction),
-    ) -> Option<Rc<dyn PopupSurfaceHandle>> {
+    ) -> Option<(Rc<dyn PopupSurfaceHandle>, SurfaceBackdrop)> {
         let dismiss_state = Rc::new(RefCell::new(PopupDismissState::Building));
         let state_for_dismiss = Rc::clone(&dismiss_state);
         let dismiss_action = PopupDismissAction::new(move || {
@@ -636,6 +643,7 @@ impl ContextMenuService {
         };
         let position =
             calculate_popup_placement(anchor, popup_size, work_area, PopupPlacement::AutoFlip);
+        let requested_backdrop = read_backdrop();
         let Some(inner_handle) = host.show_popup(PopupRequest {
             content: Rc::clone(&content),
             position,
@@ -644,7 +652,7 @@ impl ContextMenuService {
             work_area,
             focus_policy: PopupFocusPolicy::Root,
             dismiss_policy: PopupDismissPolicy::LightDismiss,
-            backdrop,
+            backdrop: requested_backdrop,
             teardown_scope,
         }) else {
             *dismiss_state.borrow_mut() = PopupDismissState::Dismissed;
@@ -681,7 +689,7 @@ impl ContextMenuService {
             wrapped_handle.close();
             return None;
         }
-        Some(wrapped_handle)
+        Some((wrapped_handle, requested_backdrop))
     }
 }
 
@@ -718,6 +726,40 @@ impl Drop for CustomMenuPopupHandle {
 /// Default presenter that builds an ElwindUI custom-rendered `UIElement` tree from a [`MenuExt`].
 pub struct ContextMenuPresenter;
 
+#[derive(Clone, Copy)]
+struct ContextMenuPalette {
+    enabled_ink: crate::graphics::Color,
+    disabled_ink: crate::graphics::Color,
+    enabled_shortcut_ink: crate::graphics::Color,
+    disabled_shortcut_ink: crate::graphics::Color,
+    highlight_bg: crate::graphics::Color,
+    highlight_ink: crate::graphics::Color,
+    highlight_shortcut_ink: crate::graphics::Color,
+}
+
+impl ContextMenuPalette {
+    fn current() -> Self {
+        let prefers_dark = crate::theme::platform_prefers_dark().unwrap_or(false);
+        Self {
+            enabled_ink: if prefers_dark {
+                crate::graphics::Color::rgb(240, 240, 240)
+            } else {
+                crate::graphics::Color::rgb(30, 30, 32)
+            },
+            disabled_ink: crate::graphics::Color::rgb(128, 128, 128),
+            enabled_shortcut_ink: if prefers_dark {
+                crate::graphics::Color::rgb(175, 175, 180)
+            } else {
+                crate::graphics::Color::rgb(110, 110, 115)
+            },
+            disabled_shortcut_ink: crate::graphics::Color::rgb(128, 128, 128),
+            highlight_bg: crate::graphics::Color::rgba(0, 120, 215, 220),
+            highlight_ink: crate::graphics::Color::rgb(255, 255, 255),
+            highlight_shortcut_ink: crate::graphics::Color::rgba(255, 255, 255, 215),
+        }
+    }
+}
+
 impl ContextMenuPresenter {
     /// Builds a custom-rendered context menu UIElement tree for a menu.
     /// When an item is selected or dismissed, `on_close` is invoked.
@@ -729,22 +771,7 @@ impl ContextMenuPresenter {
         layout.set_background(None);
         layout.set_tab_stop(true);
 
-        let prefers_dark = crate::theme::platform_prefers_dark().unwrap_or(false);
-        let enabled_ink = if prefers_dark {
-            crate::graphics::Color::rgb(240, 240, 240)
-        } else {
-            crate::graphics::Color::rgb(30, 30, 32)
-        };
-        let disabled_ink = crate::graphics::Color::rgb(128, 128, 128);
-        let enabled_shortcut_ink = if prefers_dark {
-            crate::graphics::Color::rgb(175, 175, 180)
-        } else {
-            crate::graphics::Color::rgb(110, 110, 115)
-        };
-        let disabled_shortcut_ink = crate::graphics::Color::rgb(128, 128, 128);
-        let highlight_bg = crate::graphics::Color::rgba(0, 120, 215, 220);
-        let highlight_ink = crate::graphics::Color::rgb(255, 255, 255);
-        let highlight_shortcut_ink = crate::graphics::Color::rgba(255, 255, 255, 215);
+        let initial_palette = ContextMenuPalette::current();
 
         let items = menu.items().to_vec();
         // §2.9 icon column: reserved on every row once any item in the menu has an icon, so
@@ -764,7 +791,11 @@ impl ContextMenuPresenter {
         let rows_for_highlight = Rc::clone(&rows);
         let items_for_highlight = items.clone();
         let selected_for_highlight = Rc::clone(&selected_index);
-        let update_highlight = Rc::new(move || {
+        let update_highlight: Rc<dyn Fn()> = Rc::new(move || {
+            // Re-read the effective platform appearance on every refresh so live Light/Dark
+            // switches while the menu is open keep every row's ink, icon, and shortcut readable
+            // (`theme_environment_spec.md` §6a/§8, Issue #405).
+            let palette = ContextMenuPalette::current();
             let sel = selected_for_highlight.get();
             let rows_borrow = rows_for_highlight.borrow();
             for (i, visuals) in rows_borrow.iter().enumerate() {
@@ -773,28 +804,36 @@ impl ContextMenuPresenter {
                     .map(|it| it.enabled())
                     .unwrap_or(true);
                 if enabled && sel == Some(i) {
-                    visuals.row.set_background(Some(highlight_bg.into()));
-                    visuals.label.set_foreground(Some(highlight_ink.into()));
+                    visuals
+                        .row
+                        .set_background(Some(palette.highlight_bg.into()));
+                    visuals
+                        .label
+                        .set_foreground(Some(palette.highlight_ink.into()));
                     if let Some(icon) = &visuals.icon {
-                        icon.set_foreground(Some(highlight_ink.into()));
+                        icon.set_foreground(Some(palette.highlight_ink.into()));
                     }
                     if let Some(shortcut) = &visuals.shortcut {
-                        shortcut.set_foreground(Some(highlight_shortcut_ink.into()));
+                        shortcut.set_foreground(Some(palette.highlight_shortcut_ink.into()));
                     }
                 } else {
                     visuals
                         .row
                         .set_background(Some(crate::graphics::Color::transparent().into()));
-                    let ink = if enabled { enabled_ink } else { disabled_ink };
+                    let ink = if enabled {
+                        palette.enabled_ink
+                    } else {
+                        palette.disabled_ink
+                    };
                     visuals.label.set_foreground(Some(ink.into()));
                     if let Some(icon) = &visuals.icon {
                         icon.set_foreground(Some(ink.into()));
                     }
                     if let Some(shortcut) = &visuals.shortcut {
                         let sc = if enabled {
-                            enabled_shortcut_ink
+                            palette.enabled_shortcut_ink
                         } else {
-                            disabled_shortcut_ink
+                            palette.disabled_shortcut_ink
                         };
                         shortcut.set_foreground(Some(sc.into()));
                     }
@@ -810,7 +849,11 @@ impl ContextMenuPresenter {
             }
 
             let enabled = item.enabled();
-            let text_color = if enabled { enabled_ink } else { disabled_ink };
+            let text_color = if enabled {
+                initial_palette.enabled_ink
+            } else {
+                initial_palette.disabled_ink
+            };
 
             let mut icon_visual = None;
             if any_icon {
@@ -839,9 +882,9 @@ impl ContextMenuPresenter {
                 let shortcut_label = crate::ui::TextBlock::new();
                 shortcut_label.set_text(&format!("   {}", shortcut_str));
                 let sc_color = if enabled {
-                    enabled_shortcut_ink
+                    initial_palette.enabled_shortcut_ink
                 } else {
-                    disabled_shortcut_ink
+                    initial_palette.disabled_shortcut_ink
                 };
                 shortcut_label.set_foreground(Some(sc_color.into()));
                 crate::ui::LayoutExt::children(&*row)
@@ -990,6 +1033,20 @@ impl ContextMenuPresenter {
                 }
             }),
         );
+
+        // Observe live platform appearance changes while the custom menu stays open and release
+        // the subscription when the popup unmounts. Hold only a `Weak` to `update_highlight` inside
+        // the observer so the global listener list never keeps a closed/dropped menu alive.
+        let weak_refresh = Rc::downgrade(&update_highlight);
+        let appearance_sub =
+            RefCell::new(Some(crate::theme::observe_platform_appearance(move || {
+                if let Some(refresh) = weak_refresh.upgrade() {
+                    refresh();
+                }
+            })));
+        layout.add_unmount_hook(Box::new(move || {
+            let _ = appearance_sub.borrow_mut().take();
+        }));
 
         layout as Rc<dyn UIElementExt>
     }
@@ -2450,58 +2507,231 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_presenter_uses_clear_root_and_appearance_adaptive_ink() {
+    fn context_menu_presenter_updates_live_across_light_dark_light_and_releases_on_unmount() {
         let menu = FakeMenu::new();
-        let item = crate::ui::MenuItem::new();
-        item.set_text("Copy");
-        menu.add(item as Rc<dyn MenuItemExt>);
 
-        crate::theme::set_platform_appearance_provider(Some(Rc::new(|| Some(false))));
-        let light_view = ContextMenuPresenter::build_menu_view(&*menu, Rc::new(|| {}));
-        let light_layout = light_view
+        let item0_selected = Rc::new(Cell::new(false));
+        let item0 = crate::ui::MenuItem::new();
+        item0.set_text("Copy");
+        item0.set_icon(Some(IconSource::System(SystemIcon::Copy)));
+        item0.set_shortcut("Cmd+C");
+        let sel0 = Rc::clone(&item0_selected);
+        item0.set_on_select(Box::new(move || sel0.set(true)));
+
+        let item1_selected = Rc::new(Cell::new(false));
+        let item1 = crate::ui::MenuItem::new();
+        item1.set_text("Paste");
+        item1.set_icon(Some(IconSource::System(SystemIcon::Paste)));
+        item1.set_shortcut("Cmd+V");
+        let sel1 = Rc::clone(&item1_selected);
+        item1.set_on_select(Box::new(move || sel1.set(true)));
+
+        let item2 = crate::ui::MenuItem::new();
+        item2.set_text("Disabled");
+        item2.set_enabled(false);
+        item2.set_icon(Some(IconSource::System(SystemIcon::Delete)));
+        item2.set_shortcut("Cmd+D");
+
+        menu.add(Rc::clone(&item0) as Rc<dyn MenuItemExt>);
+        menu.add(Rc::clone(&item1) as Rc<dyn MenuItemExt>);
+        menu.add(Rc::clone(&item2) as Rc<dyn MenuItemExt>);
+
+        let dark_flag = Rc::new(Cell::new(false));
+        let dark_provider = Rc::clone(&dark_flag);
+        crate::theme::set_platform_appearance_provider(Some(Rc::new(move || {
+            Some(dark_provider.get())
+        })));
+
+        let closed = Rc::new(Cell::new(false));
+        let closed_cb = Rc::clone(&closed);
+        let view =
+            ContextMenuPresenter::build_menu_view(&*menu, Rc::new(move || closed_cb.set(true)));
+        let layout = view
             .as_any()
             .downcast_ref::<VerticalLayout>()
             .expect("VerticalLayout");
         assert!(
-            light_layout.background().is_none(),
+            layout.background().is_none(),
             "custom menu root must leave background unset so SurfaceBackdrop shows through"
         );
-        let light_row = crate::ui::LayoutExt::children(light_layout).to_vec()[0].clone();
-        let light_row_layout = light_row
-            .as_any()
-            .downcast_ref::<HorizontalLayout>()
-            .expect("row");
-        let light_label = crate::ui::LayoutExt::children(light_row_layout).to_vec()[0]
-            .as_any()
-            .downcast_ref::<TextBlock>()
-            .expect("label")
-            .foreground();
 
-        crate::theme::set_platform_appearance_provider(Some(Rc::new(|| Some(true))));
-        let dark_view = ContextMenuPresenter::build_menu_view(&*menu, Rc::new(|| {}));
-        let dark_layout = dark_view
-            .as_any()
-            .downcast_ref::<VerticalLayout>()
-            .expect("VerticalLayout");
-        let dark_row = crate::ui::LayoutExt::children(dark_layout).to_vec()[0].clone();
-        let dark_row_layout = dark_row
-            .as_any()
-            .downcast_ref::<HorizontalLayout>()
-            .expect("row");
-        let dark_label = crate::ui::LayoutExt::children(dark_row_layout).to_vec()[0]
-            .as_any()
-            .downcast_ref::<TextBlock>()
-            .expect("label")
-            .foreground();
+        let row_parts = |row_idx: usize| {
+            let rows = crate::ui::LayoutExt::children(layout).to_vec();
+            let row = rows[row_idx]
+                .as_any()
+                .downcast_ref::<HorizontalLayout>()
+                .expect("row");
+            let children = crate::ui::LayoutExt::children(row).to_vec();
+            let icon = children[0]
+                .as_any()
+                .downcast_ref::<IconSourceElement>()
+                .expect("icon")
+                .foreground();
+            let label = children[1]
+                .as_any()
+                .downcast_ref::<TextBlock>()
+                .expect("label")
+                .foreground();
+            let shortcut = children[2]
+                .as_any()
+                .downcast_ref::<TextBlock>()
+                .expect("shortcut")
+                .foreground();
+            (row.background(), icon, label, shortcut)
+        };
+
+        // Select row 0 via keyboard (Down) while row 1 stays unselected and row 2 is disabled.
+        let routed = crate::input::RoutedEventArgs::default();
+        crate::ui::dispatch_routed(
+            &view,
+            "on_key_down",
+            &crate::input::KeyEventArgs {
+                key: crate::input::Key::Down,
+                modifiers: crate::input::KeyModifiers::default(),
+                is_repeat: false,
+            },
+            &routed,
+        );
+
+        let light_ink = Some(crate::graphics::Color::rgb(30, 30, 32).into());
+        let dark_ink = Some(crate::graphics::Color::rgb(240, 240, 240).into());
+        let light_sc = Some(crate::graphics::Color::rgb(110, 110, 115).into());
+        let dark_sc = Some(crate::graphics::Color::rgb(175, 175, 180).into());
+        let disabled_ink = Some(crate::graphics::Color::rgb(128, 128, 128).into());
+        let hl_bg = Some(crate::graphics::Color::rgba(0, 120, 215, 220).into());
+        let hl_ink = Some(crate::graphics::Color::rgb(255, 255, 255).into());
+        let hl_sc = Some(crate::graphics::Color::rgba(255, 255, 255, 215).into());
+        let clear_bg = Some(crate::graphics::Color::transparent().into());
+
+        // 1. Light mode initial state.
+        assert_eq!(
+            row_parts(0),
+            (hl_bg.clone(), hl_ink.clone(), hl_ink.clone(), hl_sc.clone())
+        );
+        assert_eq!(
+            row_parts(1),
+            (
+                clear_bg.clone(),
+                light_ink.clone(),
+                light_ink.clone(),
+                light_sc.clone()
+            )
+        );
+        assert_eq!(
+            row_parts(2),
+            (
+                clear_bg.clone(),
+                disabled_ink.clone(),
+                disabled_ink.clone(),
+                disabled_ink.clone()
+            )
+        );
+
+        // 2. Live switch Light -> Dark while the SAME menu surface stays open.
+        dark_flag.set(true);
+        crate::theme::notify_platform_appearance_changed();
+        assert!(layout.background().is_none());
+        assert_eq!(
+            row_parts(0),
+            (hl_bg.clone(), hl_ink.clone(), hl_ink.clone(), hl_sc.clone())
+        );
+        assert_eq!(
+            row_parts(1),
+            (
+                clear_bg.clone(),
+                dark_ink.clone(),
+                dark_ink.clone(),
+                dark_sc.clone()
+            )
+        );
+        assert_eq!(
+            row_parts(2),
+            (
+                clear_bg.clone(),
+                disabled_ink.clone(),
+                disabled_ink.clone(),
+                disabled_ink.clone()
+            )
+        );
+
+        // 3. Move keyboard selection Down to row 1 while in Dark mode -> row 0 reverts to dark ink!
+        crate::ui::dispatch_routed(
+            &view,
+            "on_key_down",
+            &crate::input::KeyEventArgs {
+                key: crate::input::Key::Down,
+                modifiers: crate::input::KeyModifiers::default(),
+                is_repeat: false,
+            },
+            &routed,
+        );
+        assert_eq!(
+            row_parts(0),
+            (
+                clear_bg.clone(),
+                dark_ink.clone(),
+                dark_ink.clone(),
+                dark_sc.clone()
+            )
+        );
+        assert_eq!(
+            row_parts(1),
+            (hl_bg.clone(), hl_ink.clone(), hl_ink.clone(), hl_sc.clone())
+        );
+
+        // 4. Live switch Dark -> Light while still open -> row 0 returns to light ink, row 1 stays highlighted.
+        dark_flag.set(false);
+        crate::theme::notify_platform_appearance_changed();
+        assert_eq!(
+            row_parts(0),
+            (
+                clear_bg.clone(),
+                light_ink.clone(),
+                light_ink.clone(),
+                light_sc.clone()
+            )
+        );
+        assert_eq!(row_parts(1), (hl_bg, hl_ink.clone(), hl_ink, hl_sc));
+        assert_eq!(
+            row_parts(2),
+            (
+                clear_bg,
+                disabled_ink.clone(),
+                disabled_ink.clone(),
+                disabled_ink
+            )
+        );
+
+        // 5. Enter still activates the selected item (item1) after appearance switches.
+        crate::ui::dispatch_routed(
+            &view,
+            "on_key_down",
+            &crate::input::KeyEventArgs {
+                key: crate::input::Key::Enter,
+                modifiers: crate::input::KeyModifiers::default(),
+                is_repeat: false,
+            },
+            &routed,
+        );
+        assert!(item1_selected.get());
+        assert!(closed.get());
+
+        // 6. Unmount releases the appearance subscription: toggling to Dark afterwards does NOT
+        //    mutate the unmounted rows, and dropping `view` releases it cleanly.
+        unmount_subtree(&view);
+        let weak_view = Rc::downgrade(&view);
+        dark_flag.set(true);
+        crate::theme::notify_platform_appearance_changed();
+        assert_eq!(
+            row_parts(0).2,
+            light_ink,
+            "unmounted menu must no longer receive live appearance updates"
+        );
+        drop(view);
+        assert!(
+            weak_view.upgrade().is_none(),
+            "appearance observer must not retain a strong reference to a closed menu"
+        );
         crate::theme::set_platform_appearance_provider(None);
-
-        assert_eq!(
-            light_label,
-            Some(crate::graphics::Color::rgb(30, 30, 32).into())
-        );
-        assert_eq!(
-            dark_label,
-            Some(crate::graphics::Color::rgb(240, 240, 240).into())
-        );
     }
 }

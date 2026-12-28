@@ -17,11 +17,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSColor, NSResponder, NSView,
+    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSColor, NSResponder, NSTextView, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow,
 };
-use objc2_foundation::{NSPoint, NSProcessInfo, NSRect};
+use objc2_foundation::{NSPoint, NSProcessInfo, NSRange, NSRect};
+use objc2_quartz_core::kCACornerCurveContinuous;
 use std::cell::{Cell, RefCell};
 
 /// Corner radius (points) applied to borderless popup surfaces on macOS (`System`, `Glass`,
@@ -55,6 +56,7 @@ define_class!(
                 });
                 appearance.performAsCurrentDrawingAppearance(&block);
                 layer.setCornerRadius(POPUP_CORNER_RADIUS);
+                layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
                 layer.setMasksToBounds(true);
             }
         }
@@ -132,6 +134,68 @@ pub(crate) fn runtime_glass_effect_class() -> Option<&'static AnyClass> {
     AnyClass::get(c"NSGlassEffectView")
 }
 
+/// Snapshot of a first responder inside `content_host` captured before reparenting so editing
+/// state (including an `NSTextField`'s field editor and caret/selection range) survives wrapper
+/// swaps without losing focus or detaching the field editor.
+struct SavedResponder {
+    responder: Retained<NSResponder>,
+    field_editor_selection: Option<NSRange>,
+}
+
+/// Captures `responder` if it lies inside `content_host`, unwrapping an AppKit field editor
+/// (`NSTextView` with `isFieldEditor == true`) to its owning `NSControl` delegate plus selection
+/// range because AppKit ends editing and detaches the field editor during `removeFromSuperview`.
+fn capture_saved_responder(
+    responder: Retained<NSResponder>,
+    content_host: &TreeHost,
+) -> Option<SavedResponder> {
+    if !responder_is_inside_host(&responder, content_host) {
+        return None;
+    }
+    if let Some(text_view) = responder.downcast_ref::<NSTextView>() {
+        let is_field_editor: bool = unsafe { msg_send![text_view, isFieldEditor] };
+        if is_field_editor {
+            let selection: NSRange = unsafe { msg_send![text_view, selectedRange] };
+            let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![text_view, delegate] };
+            if let Some(owner) = delegate.and_then(|d| d.downcast::<NSResponder>().ok()) {
+                if responder_is_inside_host(&owner, content_host) {
+                    return Some(SavedResponder {
+                        responder: owner,
+                        field_editor_selection: Some(selection),
+                    });
+                }
+            }
+        }
+    }
+    Some(SavedResponder {
+        responder,
+        field_editor_selection: None,
+    })
+}
+
+fn restore_saved_responder(window: &NSWindow, saved: SavedResponder) {
+    let current = window.firstResponder();
+    let already_same = current
+        .as_deref()
+        .is_some_and(|c| std::ptr::eq(c as *const NSResponder, &*saved.responder));
+    if !already_same {
+        window.makeFirstResponder(Some(&saved.responder));
+    }
+    if let Some(range) = saved.field_editor_selection {
+        if let Some(editor) = window
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSTextView>().ok())
+        {
+            let is_field_editor: bool = unsafe { msg_send![&*editor, isFieldEditor] };
+            if is_field_editor {
+                unsafe {
+                    let _: () = msg_send![&*editor, setSelectedRange: range];
+                }
+            }
+        }
+    }
+}
+
 /// Returns whether `responder` is `content_host` itself or one of its descendant `NSView`s.
 fn responder_is_inside_host(responder: &NSResponder, content_host: &TreeHost) -> bool {
     let host_ptr = content_host as *const TreeHost as *const NSView;
@@ -191,6 +255,7 @@ fn make_visual_effect_view(
         view.setWantsLayer(true);
         if let Some(layer) = view.layer() {
             layer.setCornerRadius(corner_radius);
+            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
             layer.setMasksToBounds(true);
         }
     }
@@ -265,7 +330,7 @@ impl SurfaceBackdropController {
         let saved_responder = if needs_reparent {
             window
                 .firstResponder()
-                .filter(|r| responder_is_inside_host(r, content_host))
+                .and_then(|r| capture_saved_responder(r, content_host))
         } else {
             None
         };
@@ -275,7 +340,7 @@ impl SurfaceBackdropController {
         let corner_radius = self.corner_radius();
 
         if needs_reparent {
-            content_host.with_same_window_reparent(|| {
+            crate::host::with_same_window_reparent(window, || {
                 let old_wrapper =
                     std::mem::replace(&mut *self.wrapper.borrow_mut(), BackdropWrapper::None);
                 if let BackdropWrapper::Glass(old_glass) = &old_wrapper {
@@ -320,6 +385,12 @@ impl SurfaceBackdropController {
                     }
                 }
                 drop(old_wrapper);
+
+                // Restore responder inside the same-window reparent guard so `ElwinduiWindow` does
+                // not emit transient focus-loss / focus-gain noise while the wrapper swaps.
+                if let Some(saved) = saved_responder {
+                    restore_saved_responder(window, saved);
+                }
             });
         }
 
@@ -355,16 +426,6 @@ impl SurfaceBackdropController {
 
         self.current_mode.set(Some(mode));
         self.sync_frames(window, content_host);
-
-        if let Some(responder) = saved_responder {
-            let current = window.firstResponder();
-            let same = current
-                .as_deref()
-                .is_some_and(|c| std::ptr::eq(c as *const NSResponder, &*responder));
-            if !same {
-                window.makeFirstResponder(Some(&responder));
-            }
-        }
         window.invalidateShadow();
     }
 

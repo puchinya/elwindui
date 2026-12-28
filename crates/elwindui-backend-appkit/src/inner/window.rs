@@ -190,6 +190,9 @@ define_class!(
         /// whole app, since the panic then unwound across this method's own ObjC callback boundary.
         #[unsafe(method(makeFirstResponder:))]
         fn make_first_responder(&self, responder: Option<&NSResponder>) -> Bool {
+            if crate::host::is_window_reparenting(self) {
+                return unsafe { msg_send![super(self), makeFirstResponder: responder] };
+            }
             let old = self.firstResponder();
             let ok: Bool = unsafe { msg_send![super(self), makeFirstResponder: responder] };
             if !ok.as_bool() {

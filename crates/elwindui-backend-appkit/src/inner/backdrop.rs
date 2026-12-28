@@ -226,6 +226,18 @@ fn make_glass_effect_view(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
+        if corner_radius > 0.0 {
+            // `NSGlassEffectView.cornerRadius` rounds the Liquid Glass effect itself, while
+            // WindowServer derives a borderless key `NSPanel`'s shadow rim from the content view's
+            // backing `CALayer` mask; mirror the continuous corner mask on the layer so no square
+            // outer border appears around rounded popups (Issue #410).
+            view.setWantsLayer(true);
+            if let Some(layer) = view.layer() {
+                layer.setCornerRadius(corner_radius);
+                layer.setCornerCurve(kCACornerCurveContinuous);
+                layer.setMasksToBounds(true);
+            }
+        }
         view
     }
 }

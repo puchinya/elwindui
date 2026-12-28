@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "native_abi": 3,
-  "source_commit": "2958b307da1dd13139031603382eab5d8bf8ea74",
-  "source_inputs_sha256": "86e3a8e9fc8a403f9692f2e58e4bba369f955092dd8b10eeb6e1eef7c9fb4589",
+  "source_commit": "4730e25286f9ed5a4067f42008b4b029da169b3d",
+  "source_inputs_sha256": "a8d34b21d6bf55f68be79f9fc2e0de0380b6c1cac2d2421c54d157b91d49f9df",
   "windows_app_sdk": "1.8.260209005",
   "windows_app_sdk_winui": "1.8.260204000",
   "win2d": "1.4.0",
@@ -12,8 +12,8 @@
       "windows_sdk_version": "10.0.26100.0",
       "msvc_version": "14.52.37025",
       "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-      "lib_sha256": "67af0b533682dd33bfa679f6d18c5e13a263b2ed6952bafa8fa3800349446cfb",
-      "winmd_sha256": "7e509e42fdc9f180a0cc4872678451b07208726e6588ee78d003091bf89505f5",
+      "lib_sha256": "06a40b2b859a898c361e61c0fa13303fdca7589452dcbdc305362812a22f25de",
+      "winmd_sha256": "e6de486a4c89be0b626759f1d078991910bc695d325fcb6265b9602436c9e8ec",
       "pri_sha256": "7d5b8ecd18a1464b7c031f6de53c343e42c55b15b2373d6e421f287543d3190b"
     },
     "aarch64-pc-windows-msvc": {
@@ -21,17 +21,17 @@
       "windows_sdk_version": "10.0.26100.0",
       "msvc_version": "14.52.37025",
       "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-      "lib_sha256": "4b06bc23a950e22fea43fec069bf130de932ed84539aae4df133e13265b98693",
-      "winmd_sha256": "bd5a2f042e11eb58ab55d18ac29852527bc4cebff2433a389cacf7957e4e7ee2",
+      "lib_sha256": "a86fa85db9d057c4829702da2a4e583b3bec4733e457d3416dc67ccf8f52cf64",
+      "winmd_sha256": "8e7e3b85a3f88c646a1f02dfe8aaa50ea46d50cfcc4e36b7760bab6c1ad4eb2a",
       "pri_sha256": "7d5b8ecd18a1464b7c031f6de53c343e42c55b15b2373d6e421f287543d3190b"
     }
   },
   "ci": {
     "repository": "puchinya/elwindui",
-    "workflow_ref": "puchinya/elwindui/.github/workflows/winui3-prebuilt.yml@refs/pull/406/merge",
+    "workflow_ref": "puchinya/elwindui/.github/workflows/winui3-prebuilt.yml@refs/pull/409/merge",
     "event": "pull_request",
-    "run_id": "52204168035",
+    "run_id": "52208877570",
     "run_attempt": "1",
-    "run_url": "https://github.com/puchinya/elwindui/actions/runs/52204168035"
+    "run_url": "https://github.com/puchinya/elwindui/actions/runs/52208877570"
   }
 }

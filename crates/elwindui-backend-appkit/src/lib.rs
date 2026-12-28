@@ -251,6 +251,31 @@ pub fn run_tray_runtime_regression() {
                 !win.isOpaque() && win.hasShadow(),
                 "default tray popup must be non-opaque with shadow"
             );
+            let assert_rounded_layer = |view: &objc2_app_kit::NSView, context: &str| {
+                assert!(
+                    view.wantsLayer(),
+                    "{context}: popup backdrop view must be layer-backed"
+                );
+                let layer = view
+                    .layer()
+                    .expect("popup backdrop view must have a CALayer");
+                assert!(
+                    (layer.cornerRadius() - inner::backdrop::POPUP_CORNER_RADIUS).abs() < 0.01,
+                    "{context}: expected layer cornerRadius={}, got {}",
+                    inner::backdrop::POPUP_CORNER_RADIUS,
+                    layer.cornerRadius()
+                );
+                assert!(
+                    layer.masksToBounds(),
+                    "{context}: popup backdrop CALayer must mask to bounds so key NSPanel shadow rim is rounded"
+                );
+                let expected_curve = unsafe { objc2_quartz_core::kCACornerCurveContinuous };
+                assert_eq!(
+                    layer.cornerCurve().to_string(),
+                    expected_curve.to_string(),
+                    "{context}: popup backdrop CALayer must use kCACornerCurveContinuous"
+                );
+            };
             let default_view = win.contentView().expect("tray popup contentView");
             if glass_expected {
                 let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
@@ -263,11 +288,13 @@ pub fn run_tray_runtime_regression() {
                     (corner_radius - inner::backdrop::POPUP_CORNER_RADIUS).abs() < 0.01,
                     "tray popup glass view must apply rounded corners, got {corner_radius}"
                 );
+                assert_rounded_layer(&default_view, "default Glass tray popup");
             } else {
                 assert!(
                     default_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()),
                     "pre-macOS-26 tray popup default must host NSVisualEffectView"
                 );
+                assert_rounded_layer(&default_view, "default VisualEffect tray popup");
             }
 
             // Force initial layout so the tray popup's native `NSTextField` island is attached.
@@ -302,6 +329,7 @@ pub fn run_tray_runtime_regression() {
                 match mode {
                     SurfaceBackdrop::Translucent => {
                         assert!(cv.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()));
+                        assert_rounded_layer(&cv, "Translucent tray popup");
                         assert!(win.hasShadow());
                     }
                     SurfaceBackdrop::Solid => {
@@ -319,6 +347,7 @@ pub fn run_tray_runtime_regression() {
                         if glass_expected {
                             let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
                             assert!(cv.isKindOfClass(glass_cls));
+                            assert_rounded_layer(&cv, "cycled Glass tray popup");
                         }
                         assert!(win.hasShadow());
                     }

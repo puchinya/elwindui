@@ -4,7 +4,7 @@ use super::menu::WinUi3MenuBarPeer;
 use crate::inner::InnerWindow;
 use elwindui_core::base::Rect;
 use elwindui_core::ui::native::{MenuBarPeer, WindowPeer};
-use elwindui_core::ui::{UIElementExt, WindowExt};
+use elwindui_core::ui::{SurfaceBackdrop, UIElementExt, WindowExt};
 use std::rc::{Rc, Weak};
 
 /// [`WindowPeer`] over a XAML `Window`/`AppWindow`. Created by [`super::WinUi3PeerFactory`].
@@ -79,8 +79,8 @@ impl WindowPeer for WinUi3WindowPeer {
     fn set_content(&self, content: Rc<dyn UIElementExt>) {
         self.inner.set_content(content);
     }
-    fn set_transparent(&self, transparent: bool) {
-        self.inner.set_transparent(transparent);
+    fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        self.inner.set_backdrop(backdrop);
     }
     fn set_always_on_top(&self, always_on_top: bool) {
         self.inner.set_always_on_top(always_on_top);

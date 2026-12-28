@@ -7,6 +7,7 @@
 //! native controls, reactive bindings, and `PopupDismissAction` working identically with zero open
 //! main windows.
 
+use super::backdrop::{WinUI3SurfaceKind, apply_xaml_window_backdrop};
 use crate::bindings::Microsoft::UI::Windowing::OverlappedPresenter;
 use crate::bindings::Microsoft::UI::Xaml::Input::{
     KeyboardAccelerator, KeyboardAcceleratorInvokedEventArgs,
@@ -21,7 +22,7 @@ use elwindui_core::ui::popup::{
     PopupAnchor, PopupDismissPolicy, PopupFocusPolicy, PopupHost, PopupPlacement, PopupRequest,
     PopupSurfaceHandle, PopupTeardownScope, calculate_popup_placement,
 };
-use elwindui_core::ui::{UIElementExt, unmount_subtree};
+use elwindui_core::ui::{SurfaceBackdrop, UIElementExt, unmount_subtree};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Foundation::TypedEventHandler;
@@ -213,6 +214,12 @@ impl InnerTrayPopupSurface {
         let uie: crate::bindings::Microsoft::UI::Xaml::UIElement = canvas.cast().ok()?;
         xaml.SetContent(&uie).ok()?;
         crate::appearance::register_root(&uie);
+        apply_xaml_window_backdrop(
+            &xaml,
+            &content_host,
+            request.backdrop,
+            WinUI3SurfaceKind::TrayPopup,
+        );
 
         let initial_rect = RectInt32 {
             X: (request.position.x as f64 * scale).round() as i32,
@@ -457,6 +464,17 @@ impl PopupSurfaceHandle for WinUI3TrayPopupHandle {
 
     fn is_open(&self) -> bool {
         self.surface.is_open()
+    }
+
+    fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        if self.surface.is_open() {
+            apply_xaml_window_backdrop(
+                &self.surface.xaml,
+                &self.surface.content_host,
+                backdrop,
+                WinUI3SurfaceKind::TrayPopup,
+            );
+        }
     }
 }
 

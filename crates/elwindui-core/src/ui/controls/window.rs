@@ -38,6 +38,7 @@ use std::cell::OnceCell;
 #[prop(menu_bar: std::rc::Rc<dyn crate::ui::MenuBarExt>)]
 #[content(content)]
 #[prop(content: std::rc::Rc<dyn crate::ui::UIElementExt>)]
+#[prop(backdrop: crate::ui::SurfaceBackdrop)]
 #[prop(transparent: bool)]
 #[prop(always_on_top: bool)]
 #[prop(onetime, left: Option<f32>)]
@@ -53,6 +54,7 @@ pub struct Window {
     title: RefCell<Option<String>>,
     menu_bar: RefCell<Option<Rc<dyn MenuBarExt>>>,
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
+    backdrop: Cell<SurfaceBackdrop>,
     transparent: Cell<bool>,
     always_on_top: Cell<bool>,
     left: Cell<Option<f32>>,
@@ -95,13 +97,41 @@ impl Window {
         }
     }
 
-    /// Enables or disables an alpha-capable client surface.
+    /// Returns the window's effective surface backdrop.
+    fn backdrop(&self) -> SurfaceBackdrop {
+        self.as_ui_element().effective_backdrop()
+    }
+
+    /// Sets the window's native surface backdrop (`System`, `Glass`, `Translucent`, `Solid`, or
+    /// `Transparent`). Synchronizes the legacy `transparent` flag so the last setter wins.
+    fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        let this = self.as_ui_element();
+        this.backdrop.set(backdrop);
+        this.transparent
+            .set(backdrop == SurfaceBackdrop::Transparent);
+        if let Some(peer) = this.peer.get() {
+            peer.set_backdrop(backdrop);
+        }
+    }
+
+    /// Returns whether this window is currently configured for blur-free full alpha transparency.
+    fn transparent(&self) -> bool {
+        self.as_ui_element().effective_backdrop() == SurfaceBackdrop::Transparent
+    }
+
+    /// Enables or disables a blur-free alpha-capable client surface (legacy compatibility
+    /// shorthand for [`SurfaceBackdrop::Transparent`]).
     ///
     /// Transparent pixels reveal windows behind this one; native window decorations are unchanged.
     fn set_transparent(&self, transparent: bool) {
-        self.as_ui_element().transparent.set(transparent);
-        if let Some(peer) = self.as_ui_element().peer.get() {
-            peer.set_transparent(transparent);
+        let this = self.as_ui_element();
+        this.transparent.set(transparent);
+        if !transparent && this.backdrop.get() == SurfaceBackdrop::Transparent {
+            this.backdrop.set(SurfaceBackdrop::System);
+        }
+        let effective = this.effective_backdrop();
+        if let Some(peer) = this.peer.get() {
+            peer.set_backdrop(effective);
         }
     }
 
@@ -240,6 +270,7 @@ impl Window {
             title: RefCell::new(None),
             menu_bar: RefCell::new(None),
             content: RefCell::new(None),
+            backdrop: Cell::new(SurfaceBackdrop::System),
             transparent: Cell::new(false),
             always_on_top: Cell::new(false),
             left: Cell::new(None),
@@ -281,8 +312,9 @@ impl Window {
         if let Some(menu_bar) = menu_bar {
             peer.set_menu_bar(__menu_bar_peer_of(&*menu_bar));
         }
-        if self.transparent.get() {
-            peer.set_transparent(true);
+        let effective_backdrop = self.effective_backdrop();
+        if effective_backdrop != SurfaceBackdrop::System {
+            peer.set_backdrop(effective_backdrop);
         }
         if self.always_on_top.get() {
             peer.set_always_on_top(true);
@@ -313,6 +345,15 @@ impl Window {
             peer.set_bounds_changed_handler(bounds_changed);
         }
         peer
+    }
+
+    /// Resolves the effective backdrop combining `backdrop` and legacy `transparent`.
+    fn effective_backdrop(&self) -> SurfaceBackdrop {
+        if self.transparent.get() {
+            SurfaceBackdrop::Transparent
+        } else {
+            self.backdrop.get()
+        }
     }
 
     /// Whether this Window's native peer has been realized.
@@ -481,8 +522,8 @@ mod tests {
         fn set_content(&self, _content: Rc<dyn UIElementExt>) {
             self.record("content");
         }
-        fn set_transparent(&self, transparent: bool) {
-            self.record(format!("transparent:{transparent}"));
+        fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+            self.record(format!("backdrop:{backdrop:?}"));
         }
         fn set_always_on_top(&self, always_on_top: bool) {
             self.record(format!("always_on_top:{always_on_top}"));
@@ -622,7 +663,7 @@ mod tests {
             factory.log.borrow().as_slice(),
             [
                 "title:Title",
-                "transparent:true",
+                "backdrop:Transparent",
                 "always_on_top:true",
                 "left:1",
                 "top:2",
@@ -803,6 +844,91 @@ mod tests {
     fn showing_on_a_backend_without_windows_panics() {
         register_native_peer_factory(Rc::new(EmptyFactory));
         Window::new().show();
+    }
+
+    #[test]
+    fn backdrop_defaults_and_legacy_transparent_compatibility() {
+        let factory = install_mock();
+        let window = Window::new();
+        assert_eq!(window.backdrop(), SurfaceBackdrop::System);
+        assert!(!window.transparent());
+
+        // Realizing with default `System` pushes no override (peer starts in `System`).
+        window.show();
+        assert!(
+            !factory
+                .log
+                .borrow()
+                .iter()
+                .any(|entry| entry.starts_with("backdrop:")),
+            "default System backdrop should not emit redundant override on realization"
+        );
+
+        // Switching through all five variants after realization pushes straight to the peer.
+        factory.log.borrow_mut().clear();
+        for variant in [
+            SurfaceBackdrop::Glass,
+            SurfaceBackdrop::Translucent,
+            SurfaceBackdrop::Solid,
+            SurfaceBackdrop::Transparent,
+            SurfaceBackdrop::System,
+        ] {
+            window.set_backdrop(variant);
+            assert_eq!(window.backdrop(), variant);
+            assert_eq!(
+                window.transparent(),
+                variant == SurfaceBackdrop::Transparent
+            );
+        }
+        assert_eq!(
+            factory.log.borrow().as_slice(),
+            [
+                "backdrop:Glass",
+                "backdrop:Translucent",
+                "backdrop:Solid",
+                "backdrop:Transparent",
+                "backdrop:System",
+            ]
+        );
+
+        // Legacy `transparent: true` takes effect as `Transparent`; `transparent: false` restores
+        // a previously explicit non-`Transparent` backdrop (or `System` if backdrop was
+        // `Transparent`).
+        factory.log.borrow_mut().clear();
+        window.set_backdrop(SurfaceBackdrop::Solid);
+        window.set_transparent(true);
+        assert_eq!(window.backdrop(), SurfaceBackdrop::Transparent);
+        assert!(window.transparent());
+        window.set_transparent(false);
+        assert_eq!(window.backdrop(), SurfaceBackdrop::Solid);
+        assert!(!window.transparent());
+
+        // `set_backdrop` after `set_transparent(true)` wins (last-setter-wins).
+        window.set_transparent(true);
+        window.set_backdrop(SurfaceBackdrop::Glass);
+        assert_eq!(window.backdrop(), SurfaceBackdrop::Glass);
+        assert!(!window.transparent());
+
+        // `set_backdrop(Transparent)` followed by `set_transparent(false)` returns to `System`.
+        window.set_backdrop(SurfaceBackdrop::Transparent);
+        window.set_transparent(false);
+        assert_eq!(window.backdrop(), SurfaceBackdrop::System);
+        assert!(!window.transparent());
+
+        assert_eq!(
+            factory.log.borrow().as_slice(),
+            [
+                "backdrop:Solid",
+                "backdrop:Transparent",
+                "backdrop:Solid",
+                "backdrop:Transparent",
+                "backdrop:Glass",
+                "backdrop:Transparent",
+                "backdrop:System",
+            ]
+        );
+        window.close();
+        clear_native_peer_factory();
     }
 
     #[test]

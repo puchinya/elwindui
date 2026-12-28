@@ -245,6 +245,7 @@ pub trait CoordinateHost {
 | `context_menu` | `Option<Menu>` | OneWay | 要素またはその子孫に対する標準コンテキストメニュー（既定値: `None`） |
 | `context_menu_presentation` | `ContextMenuPresentation` | OneWay | コンテキストメニューの表示方式（`Native` / `Custom`, 既定値: `Native`） |
 | `context_popup` | `Option<ViewFactory>` | OneWay | 任意のUIElementツリーを内容とするCustom Context Popup（既定値: `None`）。`ViewFactory` は popup 専用ではない汎用の deferred View factory型 — 詳細は `docs/design/runtime/view_factory_design.md` |
+| `context_popup_backdrop` | `SurfaceBackdrop` | OneWay | この要素が所有する `context_popup` および `context_menu`（`ContextMenuPresentation::Custom`）の `PopupSurface` 背景外観（既定値: `SurfaceBackdrop::System`） |
 
 #### Context Request & Lookup Semantics
 
@@ -258,8 +259,9 @@ pub trait CoordinateHost {
   - 同一の要素に対して `context_menu` と `context_popup` を同時に指定することは禁止され、DSL コンパイル時エラーとなる。
 - **Presentation**:
   - `ContextMenuPresentation::Native`: プラットフォーム固有のネイティブメニュー（macOS: `NSMenu`, Windows: `MenuFlyout`）を用いて表示する。
-  - `ContextMenuPresentation::Custom`: 標準 `Menu` セマンティックモデルを ElwindUI 自前描画の `ContextMenuPresenter` を介して `PopupSurface` 上に表示する。
+  - `ContextMenuPresentation::Custom`: 標準 `Menu` セマンティックモデルを ElwindUI 自前描画の `ContextMenuPresenter` を介して `PopupSurface` 上に表示する。`ContextMenuPresenter` のルート背景は透過（未設定）として `PopupSurface` の `SurfaceBackdrop` を活かし、有効項目の文字・アイコン色は実効外観（`platform_prefers_dark()`）に応じてライト/ダーク適応し、無効項目は中間グレー、ホバー行はハイライト背景＋高コントラスト文字で描画する。
   - `context_popup` は常に Custom Render（`PopupSurface`）として表示される。
+  - `PopupSurface` の背景外観は、解決された所有要素（`UIElement` の `context_popup_backdrop`、または `TrayIcon` の `popup_backdrop`）の `SurfaceBackdrop`（既定値: `SurfaceBackdrop::System`）に従う。
 
 #### PopupSurface & Lifecycle
 
@@ -396,6 +398,30 @@ rollback の後に `GridSplitterResize*EventArgs` として発行される。
 
 ## 4. Window
 
+### `elwindui::ui::SurfaceBackdrop`
+
+`Window` および `PopupSurface`（`TrayIcon.popup`、`UIElement.context_popup`、`ContextMenuPresentation::Custom`）のネイティブ背景マテリアル / 透過外観を指定する列挙型。
+
+```rust
+pub enum SurfaceBackdrop {
+    System,      // 既定値: OS・サーフェス種別に応じた標準の半透明外観
+    Glass,       // macOS 26+ Liquid Glass（非対応環境では Translucent 相当へフォールバック）
+    Translucent, // すりガラス / Vibrancy / Desktop Acrylic 等の半透明マテリアル
+    Solid,       // 不透明な単色システム背景（ブラー・透過なし）
+    Transparent, // ブラーなしの完全アルファ透過（未描画・透明pixel越しに背後を表示）
+}
+```
+
+- `SurfaceBackdrop::System`（既定値）:
+  - macOS 26+ (AppKit): Liquid Glass（`NSGlassEffectView`）。
+  - macOS 26 未満 (AppKit): すりガラス（`NSVisualEffectView`、`Window` は `UnderWindowBackground`、`PopupSurface` は `Popover`）。
+  - Windows (WinUI 3): `Window` は `MicaBackdrop`、`PopupSurface` は `DesktopAcrylicBackdrop` 相当の半透明サーフェス（OS 非対応・生成失敗時は安全にフォールバック）。
+- `SurfaceBackdrop::Glass`: macOS 26+ で Liquid Glass を明示指定する。旧 macOS や非対応バックエンドでは `Translucent` 相当へ安全にフォールバックする。
+- `SurfaceBackdrop::Translucent`: ブラーを伴う半透明マテリアル（macOS: `NSVisualEffectView`、WinUI 3: `DesktopAcrylicBackdrop` / 半透明サーフェス）。
+- `SurfaceBackdrop::Solid`: 不透明なシステム単色背景（ブラー・透過なし）。
+- `SurfaceBackdrop::Transparent`: ブラーなしの完全アルファ透過（従来の `Window.transparent: true` と同等）。
+- ボーダーレスな `PopupSurface`（AppKit）では `System` / `Glass` / `Translucent` / `Solid` で四隅の角丸とシャドウを適用し、`Transparent` では矩形シャドウを無効化する。
+
 ### `elwindui::ui::Window`
 
 アプリケーションの最上位領域を表すトップレベルウィンドウ。
@@ -408,7 +434,8 @@ rollback の後に `GridSplitterResize*EventArgs` として発行される。
 | `menu_bar` | `Option<MenuBar>` | OneWay | アプリケーションメニューバー |
 | `content` | `UIElement` | OneWay | ウィンドウのメインコンテンツ |
 | `theme` | `Option<ThemeHandle>` | OneWay | ウィンドウ固有のテーマ設定 |
-| `transparent` | `bool` | OneWay | `true` ではclient領域のalphaを保持し、未描画・透明pixel越しに背後のwindowを表示する。既定値は`false`。window decorationは変更しない |
+| `backdrop` | `SurfaceBackdrop` | OneWay | ウィンドウの背景外観（マテリアル・透過種別）。既定値は `SurfaceBackdrop::System`。window decoration は変更しない |
+| `transparent` | `bool` | OneWay | 後方互換プロパティ。`true` では client 領域の alpha を保持し、ブラーなしで背後の window を表示する（`SurfaceBackdrop::Transparent` 相当）。既定値は `false`。window decoration は変更しない |
 | `always_on_top` | `bool` | OneWay | `true` では通常windowより上のplatform topmost/floating levelを使い、`false` では通常levelへ戻す。既定値は`false` |
 | `left` | `Option<f32>` | OneTime | 初期X座標 |
 | `top` | `Option<f32>` | OneTime | 初期Y座標 |
@@ -420,7 +447,7 @@ rollback の後に `GridSplitterResize*EventArgs` として発行される。
 ```rust
 Window {
     title: "ElwindUI Application"
-    transparent: false
+    backdrop: SurfaceBackdrop::System
     always_on_top: false
     width: 800.0
     height: 600.0
@@ -430,7 +457,7 @@ Window {
 }
 ```
 
-`transparent` と `always_on_top` は初回 `show()` の前でも表示中でも setter により変更できる。透過はclick-through、frameless化、任意contentからのwindow dragを含まない。
+`backdrop`、`transparent`、`always_on_top` は初回 `show()` の前でも表示中でも setter により変更できる。`transparent: true` を設定すると実効バックドロップは `SurfaceBackdrop::Transparent` となり、`transparent: false` へ戻すと `backdrop` が `Transparent` だった場合は既定の `SurfaceBackdrop::System` へ戻る（それ以外の明示 `backdrop` が保持されている場合はそれを復元する）。`set_backdrop(value)` は `backdrop` を更新し、同時に `transparent` を `value == SurfaceBackdrop::Transparent` へ同期する（後勝ち）。透過・半透明は click-through、frameless 化、任意 content からの window drag を含まない。
 
 #### Lifecycle (CI-8 of #80, `docs/design/runtime/component_lifecycle_design.md` §4g)
 
@@ -456,6 +483,7 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 | `menu` | `Option<Menu>` | OneWay | コンテキストメニューとして表示する標準 `Menu`（既定値 `None`） |
 | `menu_presentation` | `ContextMenuPresentation` | OneWay | `menu` の表示方式（`Native` / `Custom`、既定値 `Native`） |
 | `popup` | `Option<ViewFactory>` | OneWay | 任意の `UIElement` ツリーを表示するポップアップ（`popup: view! { .. }` の宣言的記述に対応、既定値 `None`） |
+| `popup_backdrop` | `SurfaceBackdrop` | OneWay | `popup` および `menu`（`ContextMenuPresentation::Custom`）を表示する `PopupSurface` の背景外観（既定値 `SurfaceBackdrop::System`）。表示中に変更した場合は開いているポップアップへも即時反映される |
 | `on_click` | `fn()` | Event | 主クリック（左クリック）時に呼ばれるコールバック |
 
 #### Interaction Semantics

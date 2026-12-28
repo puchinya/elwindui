@@ -3,6 +3,7 @@
 //! Hosts arbitrary `UIElement` subtrees inside a borderless, floating, transparent `NSWindow`
 //! above normal content and native controls.
 
+use super::backdrop::{BackdropSurfaceKind, SurfaceBackdropController};
 use crate::ffi::mtm;
 use crate::host::TreeHost;
 use block2::RcBlock;
@@ -10,12 +11,12 @@ use elwindui_core::ui::popup::{
     PopupDismissPolicy, PopupFocusPolicy, PopupHost, PopupRequest, PopupSurfaceHandle,
     PopupTeardownScope,
 };
-use elwindui_core::ui::{UIElementExt, unmount_subtree};
+use elwindui_core::ui::{SurfaceBackdrop, UIElementExt, unmount_subtree};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSFloatingWindowLevel, NSPanel,
+    NSBackingStoreType, NSEvent, NSEventMask, NSEventType, NSFloatingWindowLevel, NSPanel,
     NSPopUpMenuWindowLevel, NSScreen, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode,
     NSWindowStyleMask,
 };
@@ -58,6 +59,7 @@ pub(crate) struct InnerPopupSurface {
     window: Retained<NSWindow>,
     tray_panel: Option<Retained<ElwinduiTrayPopupPanel>>,
     content_host: Retained<TreeHost>,
+    backdrop: SurfaceBackdropController,
     // `RefCell<Option<..>>`, not a bare `Rc`: `close()` must be able to release this surface's own
     // strong reference to the popup content root once teardown completes, not merely unmount it —
     // otherwise a closed-but-not-yet-dropped `InnerPopupSurface` (reachable via `active_popup` until
@@ -147,10 +149,6 @@ impl InnerPopupSurface {
                 (window, Some(panel))
             };
 
-        window.setOpaque(false);
-        window.setHasShadow(true);
-        window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
-
         let content_host = TreeHost::new();
         content_host.setTranslatesAutoresizingMaskIntoConstraints(true);
         content_host.setFrame(NSRect::new(
@@ -158,7 +156,9 @@ impl InnerPopupSurface {
             NSSize::new(request.size.width as f64, request.size.height as f64),
         ));
         content_host.set_tree(Rc::clone(&request.content));
-        window.setContentView(Some(&content_host));
+
+        let backdrop = SurfaceBackdropController::new(BackdropSurfaceKind::Popup);
+        backdrop.apply(&window, &content_host, request.backdrop);
 
         if let Some(owner) = owner_window {
             unsafe {
@@ -170,6 +170,7 @@ impl InnerPopupSurface {
             window,
             tray_panel,
             content_host,
+            backdrop,
             content: RefCell::new(Some(Rc::clone(&request.content))),
             is_open: RefCell::new(true),
             teardown_scope: request.teardown_scope.clone(),
@@ -286,6 +287,13 @@ impl InnerPopupSurface {
         *self.is_open.borrow()
     }
 
+    pub(crate) fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        if *self.is_open.borrow() {
+            self.backdrop
+                .apply(&self.window, &self.content_host, backdrop);
+        }
+    }
+
     #[cfg(feature = "tray-regression")]
     pub(crate) fn window_for_regression(&self) -> &NSWindow {
         &self.window
@@ -351,6 +359,10 @@ impl PopupSurfaceHandle for AppKitPopupHandle {
 
     fn is_open(&self) -> bool {
         self.surface.is_open()
+    }
+
+    fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        self.surface.set_backdrop(backdrop);
     }
 }
 

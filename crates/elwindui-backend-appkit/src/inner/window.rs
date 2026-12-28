@@ -2,19 +2,19 @@
 //! back into core's `FocusTracker` — and the window's content-host wiring.
 
 use super::InnerMenuBar;
+use super::backdrop::{BackdropSurfaceKind, SurfaceBackdropController};
 use crate::ffi::mtm;
 use crate::host::TreeHost;
 use elwindui_core::base::Rect;
 use elwindui_core::input::FocusState;
-use elwindui_core::ui::UIElementExt;
+use elwindui_core::ui::{SurfaceBackdrop, UIElementExt};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSFloatingWindowLevel, NSNormalWindowLevel, NSResponder, NSScreen, NSView, NSWindow,
-    NSWindowDelegate, NSWindowDidMoveNotification, NSWindowDidResizeNotification,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSFloatingWindowLevel,
+    NSNormalWindowLevel, NSResponder, NSScreen, NSView, NSWindow, NSWindowDelegate,
+    NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSRect, NSString};
 use std::cell::{Cell, RefCell};
@@ -190,6 +190,9 @@ define_class!(
         /// whole app, since the panic then unwound across this method's own ObjC callback boundary.
         #[unsafe(method(makeFirstResponder:))]
         fn make_first_responder(&self, responder: Option<&NSResponder>) -> Bool {
+            if crate::host::is_window_reparenting(self) {
+                return unsafe { msg_send![super(self), makeFirstResponder: responder] };
+            }
             let old = self.firstResponder();
             let ok: Bool = unsafe { msg_send![super(self), makeFirstResponder: responder] };
             if !ok.as_bool() {
@@ -362,6 +365,7 @@ pub(crate) struct InnerWindow {
     owner: Weak<dyn elwindui_core::ui::WindowExt>,
     ns: Retained<NSWindow>,
     content_host: Retained<TreeHost>,
+    backdrop: Rc<SurfaceBackdropController>,
 }
 
 impl InnerWindow {
@@ -418,11 +422,13 @@ impl InnerWindow {
             objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
                 | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        ns.setContentView(Some(&content_host));
+        let backdrop = Rc::new(SurfaceBackdropController::new(BackdropSurfaceKind::Window));
+        backdrop.apply(&ns, &content_host, SurfaceBackdrop::System);
         Self {
             owner,
             ns,
             content_host,
+            backdrop,
         }
     }
 
@@ -457,14 +463,8 @@ impl InnerWindow {
         self.content_host.set_tree(content);
     }
 
-    pub(crate) fn set_transparent(&self, transparent: bool) {
-        self.ns.setOpaque(!transparent);
-        let background = if transparent {
-            NSColor::clearColor()
-        } else {
-            NSColor::windowBackgroundColor()
-        };
-        self.ns.setBackgroundColor(Some(&background));
+    pub(crate) fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        self.backdrop.apply(&self.ns, &self.content_host, backdrop);
     }
 
     pub(crate) fn set_always_on_top(&self, always_on_top: bool) {
@@ -476,12 +476,7 @@ impl InnerWindow {
     }
 
     fn sync_content_host_frame(&self) {
-        let client = self.ns.contentRectForFrameRect(self.ns.frame());
-        self.content_host.setFrame(NSRect::new(
-            objc2_foundation::NSPoint::new(0.0, 0.0),
-            client.size,
-        ));
-        self.content_host.setNeedsLayout(true);
+        self.backdrop.sync_frames(&self.ns, &self.content_host);
     }
 
     pub(crate) fn set_title(&self, title: &str) {

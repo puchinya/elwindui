@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "native_abi": 3,
-  "source_commit": "5f7b1b84754dae602bb586ac7f5fb08abbadc0d9",
-  "source_inputs_sha256": "4526fb145d8426de08f94978a01231f4c262a31bff510bfe3dbe02db3157a653",
+  "source_commit": "2958b307da1dd13139031603382eab5d8bf8ea74",
+  "source_inputs_sha256": "86e3a8e9fc8a403f9692f2e58e4bba369f955092dd8b10eeb6e1eef7c9fb4589",
   "windows_app_sdk": "1.8.260209005",
   "windows_app_sdk_winui": "1.8.260204000",
   "win2d": "1.4.0",
@@ -11,27 +11,27 @@
       "runner_label": "windows-2025-vs2026",
       "windows_sdk_version": "10.0.26100.0",
       "msvc_version": "14.52.37025",
-      "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-      "lib_sha256": "ea5bbb5393628d61d02ba7c5510bb70301fbbb4b2cb5b6cffb3600f804e30cf7",
-      "winmd_sha256": "91dbc9e1903d243580f5cd0263a4c7f34c08c8cb0338545d5524cbb27702f766",
+      "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+      "lib_sha256": "67af0b533682dd33bfa679f6d18c5e13a263b2ed6952bafa8fa3800349446cfb",
+      "winmd_sha256": "7e509e42fdc9f180a0cc4872678451b07208726e6588ee78d003091bf89505f5",
       "pri_sha256": "7d5b8ecd18a1464b7c031f6de53c343e42c55b15b2373d6e421f287543d3190b"
     },
     "aarch64-pc-windows-msvc": {
       "runner_label": "windows-11-vs2026-arm",
       "windows_sdk_version": "10.0.26100.0",
       "msvc_version": "14.52.37025",
-      "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-      "lib_sha256": "e283341b56090a56b3c35b90fbfde55a53382ee848e85ef61425fd7697fbc2a5",
-      "winmd_sha256": "b7e11fe39daaa57b697d88b5b36d1c987d06e8a2e843dd5d969f82a69b0cddd2",
+      "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+      "lib_sha256": "4b06bc23a950e22fea43fec069bf130de932ed84539aae4df133e13265b98693",
+      "winmd_sha256": "bd5a2f042e11eb58ab55d18ac29852527bc4cebff2433a389cacf7957e4e7ee2",
       "pri_sha256": "7d5b8ecd18a1464b7c031f6de53c343e42c55b15b2373d6e421f287543d3190b"
     }
   },
   "ci": {
     "repository": "puchinya/elwindui",
-    "workflow_ref": "puchinya/elwindui/.github/workflows/winui3-prebuilt.yml@refs/pull/368/merge",
+    "workflow_ref": "puchinya/elwindui/.github/workflows/winui3-prebuilt.yml@refs/pull/406/merge",
     "event": "pull_request",
-    "run_id": "47494398639",
+    "run_id": "52204168035",
     "run_attempt": "1",
-    "run_url": "https://github.com/puchinya/elwindui/actions/runs/47494398639"
+    "run_url": "https://github.com/puchinya/elwindui/actions/runs/52204168035"
   }
 }

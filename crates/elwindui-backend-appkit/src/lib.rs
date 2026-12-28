@@ -119,22 +119,65 @@ pub fn run_tray_runtime_regression() {
     use elwindui_core::application::ActivationPolicy;
     use elwindui_core::base::{Point, Rect, Size};
     use elwindui_core::graphics::{AlphaMode, BitmapImage, IconSource, ImageSource, SystemIcon};
+    use elwindui_core::input::{
+        FocusState, MouseButton, PointerEventArgs, RawPointerEvent, RawPointerEventKind,
+    };
     use elwindui_core::ui::popup::{
         ContextMenuPresentation, ContextMenuService, PopupAnchor, PopupDismissPolicy,
         PopupFocusPolicy, PopupRequest,
     };
     use elwindui_core::ui::{
-        Menu, MenuExt, MenuItem, MenuItemExt, TextBlock, TrayIcon, TrayIconExt, UIElementExt,
-        ViewFactory, Window, WindowExt,
+        LayoutExt, Menu, MenuExt, MenuItem, MenuItemExt, Rectangle, ScrollView, ScrollViewExt,
+        ShapeExt, SurfaceBackdrop, TextBlock, TextBox, TextBoxExt, TrayIcon, TrayIconExt,
+        UIElementExt, VerticalLayout, ViewFactory, Window, WindowExt,
     };
-    use objc2::{ClassType, msg_send};
+    use objc2::rc::Retained;
+    use objc2::{ClassType, DefinedClass, msg_send};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSPanel, NSPopUpMenuWindowLevel,
-        NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSScrollView, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
     };
-    use objc2_foundation::NSObjectProtocol;
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+    use objc2_foundation::{NSObjectProtocol, NSString};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    fn drain_main_queue() {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+    }
+
+    fn first_responder_is_within(window: &NSWindow, target: &NSView) -> bool {
+        let mut current: Option<Retained<NSView>> = window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<NSView>().ok());
+        while let Some(candidate) = current {
+            if std::ptr::eq::<NSView>(&*candidate, target) {
+                return true;
+            }
+            current = unsafe { candidate.superview() };
+        }
+        false
+    }
+
+    fn native_view<T: objc2::Message>(el: &Rc<impl UIElementExt + 'static>) -> Retained<T> {
+        let any_view = el
+            .try_as_native_control()
+            .expect("native control handle")
+            .downcast_ref::<ffi::AnyView>()
+            .expect("AnyView")
+            .clone();
+        unsafe { Retained::cast_unchecked::<T>(any_view.as_nsview()) }
+    }
+
+    fn type_into_first_responder(window: &NSWindow, text: &str) {
+        let responder = window
+            .firstResponder()
+            .expect("first responder must be active for typing");
+        let ns_text = NSString::from_str(text);
+        unsafe {
+            let _: () = msg_send![&*responder, insertText: &*ns_text];
+        }
+    }
 
     let _ = init();
     application::run(|| {
@@ -160,14 +203,18 @@ pub fn run_tray_runtime_regression() {
         application::set_activation_policy(ActivationPolicy::Accessory);
 
         // 2. Ownerless tray popup uses true `NSPanel` + `NonactivatingPanel` + Space/fullscreen
-        //    `collectionBehavior`, accepts key focus, and dismisses cleanly on `cancelOperation:` (Esc).
+        //    `collectionBehavior`, accepts key focus, preserves focused `TextBox`/field editor
+        //    across live backdrop transitions, and dismisses cleanly on `cancelOperation:` (Esc).
         let tray_popup_unmounts = Rc::new(Cell::new(0usize));
-        let tray_popup_root = TextBlock::new();
+        let tray_popup_field = TextBox::new();
+        tray_popup_field.set_text("Tray");
+        tray_popup_field.set_width(180.0);
+        tray_popup_field.set_height(28.0);
         let u = Rc::clone(&tray_popup_unmounts);
-        tray_popup_root.add_unmount_hook(Box::new(move || u.set(u.get() + 1)));
+        tray_popup_field.add_unmount_hook(Box::new(move || u.set(u.get() + 1)));
         let tray_surface = inner::popup::InnerPopupSurface::show_with_exclusion(
             PopupRequest {
-                content: tray_popup_root as Rc<dyn UIElementExt>,
+                content: Rc::clone(&tray_popup_field) as Rc<dyn UIElementExt>,
                 position: Point { x: 200.0, y: 40.0 },
                 size: Size {
                     width: 240.0,
@@ -187,6 +234,7 @@ pub fn run_tray_runtime_regression() {
                 },
                 focus_policy: PopupFocusPolicy::None,
                 dismiss_policy: PopupDismissPolicy::LightDismiss,
+                backdrop: SurfaceBackdrop::System,
                 teardown_scope: None,
             },
             None,
@@ -194,9 +242,102 @@ pub fn run_tray_runtime_regression() {
         );
         {
             let win = tray_surface.window_for_regression();
+            let glass_expected = inner::backdrop::runtime_glass_effect_class().is_some();
             assert!(
                 win.isKindOfClass(NSPanel::class()),
                 "ownerless tray popup must be an NSPanel"
+            );
+            assert!(
+                !win.isOpaque() && win.hasShadow(),
+                "default tray popup must be non-opaque with shadow"
+            );
+            let default_view = win.contentView().expect("tray popup contentView");
+            if glass_expected {
+                let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                assert!(
+                    default_view.isKindOfClass(glass_cls),
+                    "macOS 26+ tray popup default must host NSGlassEffectView"
+                );
+                let corner_radius: f64 = unsafe { msg_send![&*default_view, cornerRadius] };
+                assert!(
+                    (corner_radius - inner::backdrop::POPUP_CORNER_RADIUS).abs() < 0.01,
+                    "tray popup glass view must apply rounded corners, got {corner_radius}"
+                );
+            } else {
+                assert!(
+                    default_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()),
+                    "pre-macOS-26 tray popup default must host NSVisualEffectView"
+                );
+            }
+
+            // Force initial layout so the tray popup's native `NSTextField` island is attached.
+            for _ in 0..2 {
+                if let Some(cv) = win.contentView() {
+                    cv.setNeedsLayout(true);
+                    cv.layoutSubtreeIfNeeded();
+                }
+            }
+            let tray_field_ns: Retained<NSTextField> = native_view(&tray_popup_field);
+            assert!(
+                tray_popup_field.focus(),
+                "tray popup TextBox must accept focus"
+            );
+            drain_main_queue();
+            assert!(
+                first_responder_is_within(win, &tray_field_ns),
+                "tray popup TextBox/field editor must be firstResponder before backdrop switch"
+            );
+            assert_ne!(tray_popup_field.focus_state(), FocusState::Unfocused);
+
+            // Live backdrop transitions on the open tray NSPanel must preserve focus and typing.
+            for (mode, suffix) in [
+                (SurfaceBackdrop::Translucent, "1"),
+                (SurfaceBackdrop::Solid, "2"),
+                (SurfaceBackdrop::Transparent, "3"),
+                (SurfaceBackdrop::System, "4"),
+            ] {
+                tray_surface.set_backdrop(mode);
+                drain_main_queue();
+                let cv = win.contentView().expect("tray popup contentView");
+                match mode {
+                    SurfaceBackdrop::Translucent => {
+                        assert!(cv.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()));
+                        assert!(win.hasShadow());
+                    }
+                    SurfaceBackdrop::Solid => {
+                        assert!(
+                            cv.downcast_ref::<inner::backdrop::SolidPopupContainerView>()
+                                .is_some(),
+                            "Solid tray popup must host rounded SolidPopupContainerView"
+                        );
+                        assert!(win.hasShadow());
+                    }
+                    SurfaceBackdrop::Transparent => {
+                        assert!(!win.isOpaque() && !win.hasShadow());
+                    }
+                    SurfaceBackdrop::System | SurfaceBackdrop::Glass => {
+                        if glass_expected {
+                            let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                            assert!(cv.isKindOfClass(glass_cls));
+                        }
+                        assert!(win.hasShadow());
+                    }
+                }
+                assert!(
+                    first_responder_is_within(win, &tray_field_ns),
+                    "tray popup TextBox/field editor must remain firstResponder after {mode:?}"
+                );
+                assert_ne!(
+                    tray_popup_field.focus_state(),
+                    FocusState::Unfocused,
+                    "tray popup Core focus must remain active after {mode:?}"
+                );
+                type_into_first_responder(win, suffix);
+            }
+            assert!(
+                tray_field_ns.stringValue().to_string().ends_with("1234"),
+                "typing must continue into tray popup TextBox across backdrop switches, got {:?}",
+                tray_field_ns.stringValue().to_string()
             );
             assert!(
                 win.canBecomeKeyWindow(),
@@ -245,9 +386,61 @@ pub fn run_tray_runtime_regression() {
             "Escape dismissal must unmount tray popup subtree exactly once"
         );
 
-        // 3. Existing `Window`-owned popup focus regression: plain `NSWindow`, `canBecomeKeyWindow == false`.
+        // 3. Existing `Window`-owned popup focus regression + live Window/Popup backdrop switching
+        //    with focused `TextBox` (field editor) preservation and nested `ScrollView` `TreeHost`
+        //    pointer-gesture preservation vs real detach cancellation.
         let owner_win = Window::new();
         owner_win.set_title("Focus Regression Owner");
+        let owner_layout = VerticalLayout::new();
+        let focus_field = TextBox::new();
+        focus_field.set_text("Keep");
+        focus_field.set_width(220.0);
+        focus_field.set_height(28.0);
+        let focus_got = Rc::new(Cell::new(0usize));
+        let focus_lost = Rc::new(Cell::new(0usize));
+        {
+            let got = Rc::clone(&focus_got);
+            focus_field.register_routed_handler::<()>(
+                "on_got_focus",
+                Box::new(move |_, _| got.set(got.get() + 1)),
+            );
+            let lost = Rc::clone(&focus_lost);
+            focus_field.register_routed_handler::<()>(
+                "on_lost_focus",
+                Box::new(move |_, _| lost.set(lost.get() + 1)),
+            );
+        }
+        let scroll = ScrollView::new();
+        scroll.set_width(240.0);
+        scroll.set_height(120.0);
+        let nested_target = Rectangle::new();
+        nested_target.set_width(200.0);
+        nested_target.set_height(80.0);
+        nested_target.set_fill(Some(
+            elwindui_core::graphics::Color::rgb(200, 200, 200).into(),
+        ));
+        let nested_pressed = Rc::new(Cell::new(0usize));
+        let nested_canceled = Rc::new(Cell::new(0usize));
+        {
+            let p = Rc::clone(&nested_pressed);
+            nested_target.register_routed_handler::<PointerEventArgs>(
+                "on_pointer_pressed",
+                Box::new(move |_, _| p.set(p.get() + 1)),
+            );
+            let c = Rc::clone(&nested_canceled);
+            nested_target.register_routed_handler::<PointerEventArgs>(
+                "on_pointer_canceled",
+                Box::new(move |_, _| c.set(c.get() + 1)),
+            );
+        }
+        scroll.set_content(Rc::clone(&nested_target) as Rc<dyn UIElementExt>);
+        owner_layout
+            .children()
+            .add(Rc::clone(&focus_field) as Rc<dyn UIElementExt>);
+        owner_layout
+            .children()
+            .add(Rc::clone(&scroll) as Rc<dyn UIElementExt>);
+        owner_win.set_content(owner_layout as Rc<dyn UIElementExt>);
         owner_win.show();
         let owner_ns = {
             let ns_windows = ns_app.windows();
@@ -256,6 +449,145 @@ pub fn run_tray_runtime_regression() {
                 .find(|w| w.title().to_string() == "Focus Regression Owner")
                 .expect("owner NSWindow must exist")
         };
+        {
+            let glass_expected = inner::backdrop::runtime_glass_effect_class().is_some();
+            let initial_view = owner_ns.contentView().expect("window contentView");
+            if glass_expected {
+                let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                assert!(
+                    initial_view.isKindOfClass(glass_cls),
+                    "macOS 26+ Window default must host NSGlassEffectView"
+                );
+            } else {
+                assert!(
+                    initial_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class()),
+                    "pre-macOS-26 Window default must host NSVisualEffectView"
+                );
+            }
+            assert!(!owner_ns.isOpaque());
+
+            // Force layout on both the top-level host and the ScrollView's nested TreeHost.
+            let scroll_ns: Retained<NSScrollView> = native_view(&scroll);
+            for _ in 0..3 {
+                if let Some(cv) = owner_ns.contentView() {
+                    cv.setNeedsLayout(true);
+                    cv.layoutSubtreeIfNeeded();
+                }
+                if let Some(doc) = scroll_ns.documentView() {
+                    doc.setNeedsLayout(true);
+                    doc.layoutSubtreeIfNeeded();
+                }
+            }
+            let focus_field_ns: Retained<NSTextField> = native_view(&focus_field);
+            let nested_host = scroll_ns
+                .documentView()
+                .expect("ScrollView documentView")
+                .downcast::<host::TreeHost>()
+                .expect("ScrollView documentView is a nested TreeHost");
+
+            // Focus the native TextBox and start an active pointer press inside the nested ScrollView TreeHost.
+            assert!(
+                focus_field.focus(),
+                "Window TextBox must accept focus before backdrop switches"
+            );
+            drain_main_queue();
+            assert!(first_responder_is_within(&owner_ns, &focus_field_ns));
+            assert_eq!(
+                (focus_got.get(), focus_lost.get()),
+                (1, 0),
+                "initial TextBox focus fires got_focus once"
+            );
+
+            let nested_tree = nested_host
+                .ivars()
+                .tree
+                .borrow()
+                .clone()
+                .expect("nested TreeHost has tree");
+            nested_host.ivars().pointer.handle(
+                &nested_tree,
+                &nested_host.ivars().keyboard.focus,
+                RawPointerEvent {
+                    kind: RawPointerEventKind::Pressed(MouseButton::Left),
+                    position: Point { x: 20.0, y: 20.0 },
+                    screen_position: Some(Point { x: 20.0, y: 20.0 }),
+                    modifiers: Default::default(),
+                    timestamp_ms: 1.0,
+                },
+            );
+            assert_eq!(nested_pressed.get(), 1);
+            assert_eq!(nested_canceled.get(), 0);
+
+            for (mode, expect_opaque, suffix) in [
+                (SurfaceBackdrop::Translucent, false, "A"),
+                (SurfaceBackdrop::Solid, true, "B"),
+                (SurfaceBackdrop::Transparent, false, "C"),
+                (SurfaceBackdrop::Glass, false, "D"),
+                (SurfaceBackdrop::System, false, "E"),
+            ] {
+                owner_win.set_backdrop(mode);
+                drain_main_queue();
+                assert_eq!(
+                    owner_ns.isOpaque(),
+                    expect_opaque,
+                    "unexpected Window isOpaque for {mode:?}"
+                );
+                let content_view = owner_ns.contentView().expect("window contentView");
+                match mode {
+                    SurfaceBackdrop::Translucent => assert!(
+                        content_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
+                    ),
+                    SurfaceBackdrop::Solid | SurfaceBackdrop::Transparent => {
+                        assert!(content_view.downcast_ref::<host::TreeHost>().is_some());
+                    }
+                    SurfaceBackdrop::Glass | SurfaceBackdrop::System if glass_expected => {
+                        let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                        assert!(content_view.isKindOfClass(glass_cls));
+                    }
+                    SurfaceBackdrop::Glass | SurfaceBackdrop::System => assert!(
+                        content_view.isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
+                    ),
+                }
+                assert!(
+                    content_view.frame().size.width > 0.0 && content_view.frame().size.height > 0.0,
+                    "Window contentView must keep non-zero frame after {mode:?}"
+                );
+                assert!(
+                    first_responder_is_within(&owner_ns, &focus_field_ns),
+                    "Window TextBox/field editor must stay firstResponder after {mode:?}"
+                );
+                assert_ne!(
+                    focus_field.focus_state(),
+                    FocusState::Unfocused,
+                    "Window TextBox Core focus must remain active after {mode:?}"
+                );
+                assert_eq!(
+                    (focus_got.get(), focus_lost.get()),
+                    (1, 0),
+                    "backdrop switch to {mode:?} must not emit spurious focus events"
+                );
+                assert_eq!(
+                    nested_canceled.get(),
+                    0,
+                    "nested ScrollView TreeHost pointer capture must survive backdrop switch to {mode:?}"
+                );
+                type_into_first_responder(&owner_ns, suffix);
+            }
+            assert!(
+                focus_field_ns.stringValue().to_string().ends_with("ABCDE"),
+                "typing must continue into Window TextBox across all backdrop switches, got {:?}",
+                focus_field_ns.stringValue().to_string()
+            );
+
+            // Real detach (removing the nested TreeHost from its window) MUST still cancel the
+            // active pointer gesture (suppression is scoped only to same-window reparenting).
+            nested_host.removeFromSuperview();
+            assert_eq!(
+                nested_canceled.get(),
+                1,
+                "real detach of nested TreeHost must cancel its active pointer gesture"
+            );
+        }
         let win_popup_unmounts = Rc::new(Cell::new(0usize));
         let win_popup_root = TextBlock::new();
         let u2 = Rc::clone(&win_popup_unmounts);
@@ -277,6 +609,7 @@ pub fn run_tray_runtime_regression() {
                 },
                 focus_policy: PopupFocusPolicy::None,
                 dismiss_policy: PopupDismissPolicy::LightDismiss,
+                backdrop: SurfaceBackdrop::System,
                 teardown_scope: None,
             },
             Some(&owner_ns),
@@ -284,6 +617,7 @@ pub fn run_tray_runtime_regression() {
         );
         {
             let win = win_popup_surface.window_for_regression();
+            let glass_expected = inner::backdrop::runtime_glass_effect_class().is_some();
             assert!(
                 !win.isKindOfClass(NSPanel::class()),
                 "Window-owned popup must remain a plain NSWindow"
@@ -292,6 +626,24 @@ pub fn run_tray_runtime_regression() {
                 !win.canBecomeKeyWindow(),
                 "Window-owned popup must preserve canBecomeKeyWindow == false focus contract"
             );
+            let default_view = win.contentView().expect("window popup contentView");
+            if glass_expected {
+                let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
+                assert!(
+                    default_view.isKindOfClass(glass_cls),
+                    "macOS 26+ Window-owned popup default must host NSGlassEffectView"
+                );
+            }
+            win_popup_surface.set_backdrop(SurfaceBackdrop::Translucent);
+            assert!(
+                win.contentView()
+                    .expect("contentView")
+                    .isKindOfClass(objc2_app_kit::NSVisualEffectView::class())
+            );
+            win_popup_surface.set_backdrop(SurfaceBackdrop::Transparent);
+            assert!(!win.hasShadow());
+            win_popup_surface.set_backdrop(SurfaceBackdrop::Solid);
+            assert!(win.hasShadow());
         }
         win_popup_surface.close();
         assert_eq!(win_popup_unmounts.get(), 1);

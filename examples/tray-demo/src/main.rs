@@ -19,8 +19,8 @@ use elwindui::core::graphics::{
     VectorGroup, VectorImageBuilder, VectorNode, VectorPaint, VectorPaintOrder, VectorPathNode,
     VectorShapeRendering,
 };
-use elwindui::core::ui::TrayIconExt;
 use elwindui::core::ui::popup::{ContextMenuPresentation, PopupDismissAction};
+use elwindui::core::ui::{SurfaceBackdrop, TrayIconExt};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -83,8 +83,8 @@ fn icon_for_index(index: usize) -> (IconSource, &'static str) {
 #[elwindui::viewmodel]
 mod tray_demo_view_model {
     use super::{
-        ActivationPolicy, ContextMenuPresentation, IconSource, SystemIcon, format_tooltip,
-        icon_for_index,
+        ActivationPolicy, ContextMenuPresentation, IconSource, SurfaceBackdrop, SystemIcon,
+        format_tooltip, icon_for_index,
     };
 
     struct TrayDemoViewModel {
@@ -106,6 +106,9 @@ mod tray_demo_view_model {
         #[observable(default = ActivationPolicy::Accessory)]
         dock_policy: ActivationPolicy,
 
+        #[observable(default = SurfaceBackdrop::System)]
+        popup_backdrop: SurfaceBackdrop,
+
         #[computed(expr = format_tooltip(&icon_label, counter))]
         tooltip_text: String,
 
@@ -120,6 +123,15 @@ mod tray_demo_view_model {
             ActivationPolicy::Accessory => String::from("Dock: Accessory / Hidden (click -> Show)"),
         })]
         dock_policy_label: String,
+
+        #[computed(expr = match popup_backdrop {
+            SurfaceBackdrop::System => String::from("Backdrop: System (click to cycle)"),
+            SurfaceBackdrop::Glass => String::from("Backdrop: Glass (click to cycle)"),
+            SurfaceBackdrop::Translucent => String::from("Backdrop: Translucent (click to cycle)"),
+            SurfaceBackdrop::Solid => String::from("Backdrop: Solid (click to cycle)"),
+            SurfaceBackdrop::Transparent => String::from("Backdrop: Transparent (click to cycle)"),
+        })]
+        backdrop_label: String,
     }
 
     impl TrayDemoViewModel {
@@ -149,6 +161,16 @@ mod tray_demo_view_model {
             };
             dock_policy = next;
             elwindui::application::set_activation_policy(next);
+        }
+
+        fn cycle_backdrop(&self) {
+            popup_backdrop = match popup_backdrop {
+                SurfaceBackdrop::System => SurfaceBackdrop::Glass,
+                SurfaceBackdrop::Glass => SurfaceBackdrop::Translucent,
+                SurfaceBackdrop::Translucent => SurfaceBackdrop::Solid,
+                SurfaceBackdrop::Solid => SurfaceBackdrop::Transparent,
+                SurfaceBackdrop::Transparent => SurfaceBackdrop::System,
+            };
         }
 
         fn quit(&self) {
@@ -186,6 +208,7 @@ struct DemoTray {
         icon: vm.tray_icon
         tooltip: vm.tooltip_text
         menu_presentation: vm.menu_presentation
+        popup_backdrop: vm.popup_backdrop
 
         menu: Menu {
             MenuItem {
@@ -243,6 +266,10 @@ struct DemoTray {
                 Button {
                     text: vm.dock_policy_label
                     on_click: vm.toggle_dock_policy
+                }
+                Button {
+                    text: vm.backdrop_label
+                    on_click: vm.cycle_backdrop
                 }
                 HorizontalLayout {
                     spacing: 8.0

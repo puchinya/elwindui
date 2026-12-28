@@ -51,6 +51,47 @@ use replay::*;
 /// again meanwhile.
 const MAX_NATIVE_CORRECTION_PASSES: usize = 3;
 
+thread_local! {
+    /// Stack of `NSWindow` pointers currently undergoing a synchronous same-window backdrop
+    /// reparent transaction (`inner::backdrop::SurfaceBackdropController::apply`, Issue #405).
+    ///
+    /// Scoped to the exact `NSWindow` pointer and popped by an RAII guard so every `TreeHost` in
+    /// that window's subtree — including nested hosts inside `InnerTabView` and `InnerScrollView` —
+    /// ignores only the transient `viewWillMoveToWindow(nil)` / `viewWillMoveToWindow(same_window)`
+    /// pair while real window moves, detaches, and closes continue to cancel gestures and snapshot
+    /// leaving native views unchanged.
+    static REPARENTING_WINDOWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` while marking `window` as performing a same-window backdrop reparent transaction.
+pub(crate) fn with_same_window_reparent<R>(window: &NSWindow, f: impl FnOnce() -> R) -> R {
+    let key = window as *const NSWindow as usize;
+    REPARENTING_WINDOWS.with(|stack| stack.borrow_mut().push(key));
+    struct PopGuard(usize);
+    impl Drop for PopGuard {
+        fn drop(&mut self) {
+            REPARENTING_WINDOWS.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                if let Some(pos) = stack.iter().rposition(|&entry| entry == self.0) {
+                    stack.remove(pos);
+                }
+            });
+        }
+    }
+    let _guard = PopGuard(key);
+    f()
+}
+
+/// Returns whether `window` is currently inside a synchronous same-window reparent transaction.
+pub(crate) fn is_window_reparenting(window: &NSWindow) -> bool {
+    let key = window as *const NSWindow as usize;
+    REPARENTING_WINDOWS.with(|stack| stack.borrow().contains(&key))
+}
+
+fn is_same_window_reparent_transition(current: &NSWindow, new_window: Option<&NSWindow>) -> bool {
+    is_window_reparenting(current) && new_window.is_none_or(|new| std::ptr::eq(current, new))
+}
+
 /// The single reusable "reflect an `Rc<dyn elwindui_core::ui::UIElement>` into real `NSView`
 /// subviews/`CAShapeLayer`/`CATextLayer` sublayers" host — `InnerWindow`'s content view and
 /// `InnerTabView`'s per-tab content area both are one of these.
@@ -601,11 +642,10 @@ define_class!(
         /// different one. Cancel before AppKit performs that ownership transition.
         #[unsafe(method(viewWillMoveToWindow:))]
         fn view_will_move_to_window(&self, new_window: Option<&NSWindow>) {
-            if self
-                .window()
-                .as_deref()
-                .is_some_and(|current| new_window.is_none_or(|new| !std::ptr::eq(current, new)))
-            {
+            if self.window().as_deref().is_some_and(|current| {
+                !is_same_window_reparent_transition(current, new_window)
+                    && new_window.is_none_or(|new| !std::ptr::eq(current, new))
+            }) {
                 self.ivars().pointer.cancel();
                 if new_window.is_none() {
                     *self.ivars().leaving_native_views.borrow_mut() = self.settled_native_views();
@@ -877,8 +917,13 @@ impl TreeHost {
                 }
                 ContextMenuPresentation::Custom => {
                     let host = crate::inner::AppKitPopupHost::new(self.window());
-                    let handle =
-                        ContextMenuService::open_custom_menu(&host, &*menu, &anchor, work_area);
+                    let handle = ContextMenuService::open_custom_menu_with_backdrop(
+                        &host,
+                        &*menu,
+                        &anchor,
+                        work_area,
+                        resolved.owner.context_popup_backdrop(),
+                    );
                     *self.ivars().active_popup.borrow_mut() = handle;
                     std::ptr::null_mut()
                 }

@@ -344,8 +344,8 @@ pub trait WindowPeer {
     fn set_menu_bar(&self, menu_bar: Rc<dyn MenuBarPeer>);
     /// Hosts `content` as the window's root element.
     fn set_content(&self, content: Rc<dyn UIElementExt>);
-    /// Enables or disables an alpha-capable client surface.
-    fn set_transparent(&self, transparent: bool);
+    /// Applies the window's effective surface backdrop (`SurfaceBackdrop`).
+    fn set_backdrop(&self, backdrop: crate::ui::SurfaceBackdrop);
     /// Pins the window above normal windows, or restores normal Z-order.
     fn set_always_on_top(&self, always_on_top: bool);
     /// The native left edge.

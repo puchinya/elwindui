@@ -2,6 +2,7 @@
 //!
 //! Hosts arbitrary `UIElement` subtrees inside a lightweight, light-dismissable XAML `Popup`.
 
+use super::backdrop::{apply_xaml_popup_backdrop, should_reapply_xaml_popup_on_appearance_change};
 use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::Popup;
 use crate::bindings::Microsoft::UI::Xaml::SizeChangedEventHandler;
 use crate::ffi::{UiCallbackRegistryOwner, invoke_ui_event_callback};
@@ -11,7 +12,7 @@ use elwindui_core::ui::popup::{
     PopupAnchor, PopupDismissPolicy, PopupFocusPolicy, PopupHost, PopupPlacement, PopupRequest,
     PopupSurfaceHandle, calculate_popup_placement,
 };
-use elwindui_core::ui::{UIElementExt, unmount_subtree};
+use elwindui_core::ui::{SurfaceBackdrop, UIElementExt, unmount_subtree};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::Interface;
@@ -26,6 +27,8 @@ pub(crate) struct InnerPopupSurface {
     // `InnerPopupSurface::content` (same shape) for the full rationale.
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
     is_open: RefCell<bool>,
+    backdrop: Cell<SurfaceBackdrop>,
+    appearance_subscription: RefCell<Option<elwindui_core::reactive::Subscription>>,
     callback_owner: UiCallbackRegistryOwner,
     /// Re-placement inputs — see [`Self::replace_for_realized_size`].
     owner_canvas: crate::bindings::Microsoft::UI::Xaml::Controls::Canvas,
@@ -85,6 +88,7 @@ impl InnerPopupSurface {
         popup.SetChild(&uie).ok()?;
         // A Popup outside the visual tree does not inherit its owner's theme (Issue #370).
         crate::appearance::register_root(&uie);
+        apply_xaml_popup_backdrop(&content_host, request.backdrop);
         popup.SetHorizontalOffset(local.x as f64).ok()?;
         popup.SetVerticalOffset(local.y as f64).ok()?;
         popup.SetShouldConstrainToRootBounds(false).ok()?;
@@ -98,6 +102,8 @@ impl InnerPopupSurface {
             content_host,
             content: RefCell::new(None),
             is_open: RefCell::new(true),
+            backdrop: Cell::new(request.backdrop),
+            appearance_subscription: RefCell::new(None),
             callback_owner: UiCallbackRegistryOwner::default(),
             owner_canvas: owner_canvas.clone(),
             anchor: request.anchor.clone(),
@@ -114,6 +120,18 @@ impl InnerPopupSurface {
         // `on_native_closed`, not `close`: WinUI has already set `Popup.IsOpen = false` by the time
         // this fires (native light-dismiss included), so this path must not call `SetIsOpen(false)`
         // again — see `on_native_closed`'s own doc comment.
+        let weak_for_appearance = Rc::downgrade(&surface);
+        *surface.appearance_subscription.borrow_mut() = Some(
+            elwindui_core::theme::observe_platform_appearance(move || {
+                if let Some(s) = weak_for_appearance.upgrade() {
+                    let mode = s.backdrop.get();
+                    if *s.is_open.borrow() && should_reapply_xaml_popup_on_appearance_change(mode) {
+                        apply_xaml_popup_backdrop(&s.content_host, mode);
+                    }
+                }
+            }),
+        );
+
         let weak_surface = Rc::downgrade(&surface);
         let callback_id = surface.callback_owner.register_event(Rc::new(move || {
             let surface: Option<Rc<Self>> = weak_surface.upgrade();
@@ -243,6 +261,7 @@ impl InnerPopupSurface {
     fn begin_close(&self) -> bool {
         if *self.is_open.borrow() {
             *self.is_open.borrow_mut() = false;
+            let _ = self.appearance_subscription.borrow_mut().take();
             true
         } else {
             false
@@ -336,6 +355,13 @@ impl PopupSurfaceHandle for WinUI3PopupHandle {
 
     fn is_open(&self) -> bool {
         *self.surface.is_open.borrow()
+    }
+
+    fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        self.surface.backdrop.set(backdrop);
+        if *self.surface.is_open.borrow() {
+            apply_xaml_popup_backdrop(&self.surface.content_host, backdrop);
+        }
     }
 }
 

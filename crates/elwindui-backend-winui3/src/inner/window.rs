@@ -1,6 +1,7 @@
 //! The XAML `Window` and its content-host wiring.
 
 use super::InnerMenuBar;
+use super::backdrop::{WinUI3SurfaceKind, apply_xaml_window_backdrop};
 use crate::bindings;
 use crate::bindings::Microsoft::UI::Xaml::Controls::Canvas;
 use crate::bindings::Microsoft::UI::Xaml::{Window as XamlWindow, WindowSizeChangedEventArgs};
@@ -10,6 +11,7 @@ use crate::ffi::{
 };
 use crate::host::{TreeHost, TreeHostViewport};
 use elwindui_core::base::Rect;
+use elwindui_core::ui::SurfaceBackdrop;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use windows::Graphics::PointInt32;
@@ -156,6 +158,12 @@ impl InnerWindow {
         let content_host = Rc::new(TreeHost::new());
         let _ = xaml.SetContent(&content_host.as_element());
         crate::appearance::register_root(&content_host.as_element());
+        apply_xaml_window_backdrop(
+            &xaml,
+            &content_host,
+            SurfaceBackdrop::System,
+            WinUI3SurfaceKind::Window,
+        );
         let menu_wrapper: Rc<RefCell<Option<Canvas>>> = Rc::new(RefCell::new(None));
         let top_inset = Rc::new(Cell::new(0.0f64));
         let callback_owner = UiCallbackRegistryOwner::default();
@@ -387,8 +395,13 @@ impl InnerWindow {
         crate::app::trace_startup_phase("window_content_complete");
     }
 
-    pub(crate) fn set_transparent(&self, transparent: bool) {
-        self.content_host.set_transparent_background(transparent);
+    pub(crate) fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
+        apply_xaml_window_backdrop(
+            &self.xaml,
+            &self.content_host,
+            backdrop,
+            WinUI3SurfaceKind::Window,
+        );
     }
 
     pub(crate) fn set_always_on_top(&self, always_on_top: bool) {

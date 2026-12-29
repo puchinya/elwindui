@@ -68,6 +68,67 @@ fn external(host: &IdHost) -> Rc<ExternalProbeItem> {
     host.external()
 }
 
+/// Other types with a builtin's name are not elements: the accessor returns the builtin. A
+/// component imported from another module is one.
+mod names_in_scope {
+    #[allow(unused_imports)]
+    use super::{IdBadge, IdBadgeExt as _};
+    use elwindui_external_component_fixture::ExternalProbeItem as HorizontalLayout;
+    use std::rc::Rc;
+
+    pub struct TextBlock;
+
+    #[elwindui::component(inherits VerticalLayout)]
+    pub struct CollidingHost {
+        body: view! {
+            #[id("label")]
+            let label = TextBlock { text: "builtin" };
+            #[id("row")]
+            let row = HorizontalLayout { spacing: 4.0 };
+            #[id("imported")]
+            let imported = IdBadge { caption: "imported" };
+
+            label
+            row
+            imported
+        },
+    }
+
+    #[elwindui::component]
+    impl CollidingHost {}
+
+    pub fn label(host: &CollidingHost) -> Rc<elwindui::ui::TextBlock> {
+        host.label()
+    }
+
+    pub fn row(host: &CollidingHost) -> Rc<elwindui::ui::HorizontalLayout> {
+        host.row()
+    }
+
+    pub fn imported(host: &CollidingHost) -> Rc<super::IdBadge> {
+        host.imported()
+    }
+
+    pub fn plain_types() -> (TextBlock, Option<Rc<HorizontalLayout>>) {
+        (TextBlock, None)
+    }
+}
+
+#[test]
+fn other_types_with_a_builtin_name_do_not_change_an_accessor() {
+    use names_in_scope::*;
+    let host = CollidingHost::new();
+    let children = host.visual_children();
+    assert_eq!(children.len(), 3);
+    assert_eq!(
+        label(&host).render_group_id(),
+        children[0].render_group_id()
+    );
+    assert_eq!(row(&host).render_group_id(), children[1].render_group_id());
+    assert_eq!(imported(&host).caption(), "imported");
+    let _ = plain_types();
+}
+
 #[test]
 fn accessors_return_the_mounted_elements() {
     let host = IdHost::new();

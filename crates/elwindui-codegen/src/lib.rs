@@ -322,6 +322,7 @@ pub fn generate_template_view_expression(input: TokenStream) -> Result<TokenStre
 /// quietly implementing a second property/dynamic/lifecycle compiler.
 pub(crate) struct CompiledTemplateBody {
     root: TokenStream,
+    refreshed_root: Option<syn::Ident>,
     let_statements: TokenStream,
     captured_names: Vec<syn::Ident>,
     refresh: TokenStream,
@@ -493,6 +494,7 @@ pub(crate) fn compile_template_body_for(
     }
     Ok(CompiledTemplateBody {
         root: lowered.root,
+        refreshed_root: lowered.refreshed_root,
         let_statements: lowered.let_statements,
         captured_names,
         refresh: lowered.refresh,
@@ -1512,6 +1514,7 @@ pub(crate) fn emit_compiled_template_factory(
     let let_statements = &body.let_statements;
     let capture_clones = template_capture_clones(&body.captured_names);
     let refresh = &body.refresh;
+    let (downgrade_root, upgrade_root) = weak_refreshed_root(body);
     let property_subscriptions =
         emit_template_property_subscriptions(&target_type, &body.property_bounds, &body.row_reads);
     let on_mount_hook = body
@@ -1674,8 +1677,8 @@ pub(crate) fn emit_compiled_template_factory(
             >> = std::rc::Rc::new(
                 std::cell::RefCell::new(None::<std::rc::Rc<dyn Fn()>>),
             );
-            let __elwindui_template_refresh_parent: std::rc::Rc<#target_type> =
-                __elwindui_template_parent.clone();
+            let __elwindui_template_refresh_parent: std::rc::Weak<#target_type> =
+                std::rc::Rc::downgrade(&__elwindui_template_parent);
             let __elwindui_template_refresh_environment = __environment.clone();
             let __elwindui_template_refresh_cell_for_callback: std::rc::Rc<std::cell::RefCell<
                 Option<std::rc::Rc<dyn Fn()>>,
@@ -1684,8 +1687,11 @@ pub(crate) fn emit_compiled_template_factory(
             let _ = &this;
             #capture_clones
             #let_statements
+                #downgrade_root
             let __root: std::rc::Rc<dyn elwindui::core::ui::UIElementExt> = #root;
-            // Handlers of the elements a refresh builds need the cell; the callback inside it must
+            // The instance owns the callback, and the templated parent or the root owns the
+                // instance, so the callback holds all three weakly.
+                // Handlers of the elements a refresh builds need the cell; the callback inside it must
             // not own it.
             let __elwindui_template_refresh_cell_weak =
                 std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
@@ -1697,8 +1703,12 @@ pub(crate) fn emit_compiled_template_factory(
                         return;
                     };
                     let _ = &__elwindui_template_refresh_cell;
-                        let __elwindui_template_parent: std::rc::Rc<#target_type> =
-                            __elwindui_template_refresh_parent.clone();
+                        let ::core::option::Option::Some(__elwindui_template_parent) =
+                            __elwindui_template_refresh_parent.upgrade()
+                        else {
+                            return;
+                        };
+                        #upgrade_root
                         let this: std::rc::Rc<#target_type> = __elwindui_template_parent.clone();
                         let _ = &this;
                     let __environment = __elwindui_template_refresh_environment.clone();
@@ -1742,6 +1752,23 @@ pub(crate) fn emit_compiled_template_factory(
     factory
 }
 
+/// Declares a weak handle of the root element for the refresh callback, and upgrades it inside.
+/// The root's hooks own the subscriptions, which own the callback.
+fn weak_refreshed_root(body: &CompiledTemplateBody) -> (TokenStream, TokenStream) {
+    let Some(root) = &body.refreshed_root else {
+        return (TokenStream::new(), TokenStream::new());
+    };
+    let weak = format_ident!("__elwindui_template_refresh_root");
+    (
+        quote! { let #weak = std::rc::Rc::downgrade(&#root); },
+        quote! {
+            let ::core::option::Option::Some(#root) = #weak.upgrade() else {
+                return;
+            };
+        },
+    )
+}
+
 /// Emits a `ViewFactory` factory for a deferred expression nested inside a ControlTemplate.  The
 /// deferred value keeps the same semantic body backend as its enclosing template; only the outer
 /// lifecycle context changes from `ControlTemplateContext` to `ViewBuildContext`.  The concrete
@@ -1756,6 +1783,7 @@ fn emit_view_factory(
     let let_statements = &body.let_statements;
     let capture_clones = template_capture_clones(&body.captured_names);
     let refresh = &body.refresh;
+    let (downgrade_root, upgrade_root) = weak_refreshed_root(body);
     let property_subscriptions =
         emit_template_property_subscriptions(&target_type, &body.property_bounds, &body.row_reads);
     let on_mount_hook = body
@@ -1924,8 +1952,8 @@ fn emit_view_factory(
                 >> = std::rc::Rc::new(
                     std::cell::RefCell::new(None::<std::rc::Rc<dyn Fn()>>),
                 );
-                let __elwindui_template_refresh_parent: std::rc::Rc<#target_type> =
-                    __elwindui_template_parent.clone();
+                let __elwindui_template_refresh_parent: std::rc::Weak<#target_type> =
+                std::rc::Rc::downgrade(&__elwindui_template_parent);
                 let __elwindui_template_refresh_environment = __environment.clone();
                 let __elwindui_template_refresh_cell_for_callback: std::rc::Rc<
                     std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
@@ -1934,7 +1962,10 @@ fn emit_view_factory(
                 let _ = &this;
                 #capture_clones
                 #let_statements
+                #downgrade_root
                 let __root: std::rc::Rc<dyn elwindui::core::ui::UIElementExt> = #root;
+                // The instance owns the callback, and the templated parent or the root owns the
+                // instance, so the callback holds all three weakly.
                 // Handlers of the elements a refresh builds need the cell; the callback inside it must
                 // not own it.
                 let __elwindui_template_refresh_cell_weak =
@@ -1947,8 +1978,12 @@ fn emit_view_factory(
                             return;
                         };
                         let _ = &__elwindui_template_refresh_cell;
-                        let __elwindui_template_parent: std::rc::Rc<#target_type> =
-                            __elwindui_template_refresh_parent.clone();
+                        let ::core::option::Option::Some(__elwindui_template_parent) =
+                            __elwindui_template_refresh_parent.upgrade()
+                        else {
+                            return;
+                        };
+                        #upgrade_root
                         let this: std::rc::Rc<#target_type> = __elwindui_template_parent.clone();
                         let _ = &this;
                         let __environment = __elwindui_template_refresh_environment.clone();

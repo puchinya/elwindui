@@ -347,3 +347,165 @@ fn template_handlers_share_the_templated_parent_without_keeping_it() {
         "a handler kept the templated parent"
     );
 }
+
+#[elwindui::component(inherits VerticalLayout)]
+struct MacroRows {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[state(default = String::new())]
+    log: String,
+    body: view! {
+        for it in items {
+            TextBlock {
+                text: it.name
+                on_tapped: |_event| {
+                    let it = it.name();
+                    assert_eq!(it, "a");
+                    log = it;
+                }
+            }
+            TextBlock { text: it.name on_tapped: |_event| { assert!(it.taps() == 0); it.set_taps(1); } }
+        }
+    },
+}
+
+#[elwindui::component]
+impl MacroRows {}
+
+#[test]
+fn a_handler_reads_the_item_before_a_local_hides_it_and_inside_a_macro() {
+    let view = MacroRows::new();
+    tap(&view, 0);
+    assert_eq!(view.log(), "a");
+    tap(&view, 1);
+    assert_eq!(view.items()[0].taps(), 1);
+}
+
+/// Everything a template instance can hold: handlers, rows, an owner path and a hook, with a root
+/// whose own attributes are refreshed.
+#[elwindui::component(inherits Control)]
+struct OwnedTemplate {
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[prop(default = None)]
+    current: Option<Rc<Item>>,
+    #[prop(default = 1.0)]
+    gap: f32,
+    template: template_view!(|this: Self| {
+        on_mount { this.set_gap(2.0); }
+        VerticalLayout {
+            spacing: this.gap
+            for it in this.items {
+                TextBlock { text: it.name on_tapped: |_event| { it.set_taps(it.taps() + 1); } }
+            }
+            if let Some(shown) = this.current {
+                TextBlock { text: shown.name on_tapped: |_event| { this.set_gap(3.0); } }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl OwnedTemplate {}
+
+fn build_popup(target: &Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
+    target
+        .context_popup()
+        .expect("a popup")
+        .build(elwindui::core::ui::ViewBuildContext {
+            owner: Rc::downgrade(target),
+            environment: elwindui::core::environment::application_environment(),
+        })
+        .expect("the popup is built")
+}
+
+/// Dropping a view releases it and its items even if it was never unmounted.
+#[test]
+fn a_dropped_template_is_released_without_an_unmount() {
+    let a = item("a");
+    let view = OwnedTemplate::new();
+    view.set_items(vec![Rc::clone(&a)]);
+    view.set_current(Some(Rc::clone(&a)));
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    tap(&view, 0);
+    tap(&view, 1);
+    assert_eq!((a.taps(), view.gap()), (1, 3.0));
+    let weak = Rc::downgrade(&view);
+    drop((view, root));
+    assert!(weak.upgrade().is_none(), "the template kept its parent");
+    assert_eq!(Rc::strong_count(&a), 1);
+}
+
+#[test]
+fn a_dropped_standalone_template_and_its_popup_are_released_without_an_unmount() {
+    let template: elwindui::core::ui::ControlTemplate<OwnedTemplate> = elwindui::template_view!(|this: OwnedTemplate| {
+        VerticalLayout {
+            spacing: this.gap
+            TextBlock {
+                text: "target"
+                on_tapped: |_event| { this.set_gap(5.0); }
+                context_popup: view! {
+                    VerticalLayout {
+                        spacing: this.gap
+                        for it in this.items {
+                            TextBlock {
+                                text: it.name
+                                on_tapped: |_event| { it.set_taps(it.taps() + 1); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let a = item("a");
+    let view = OwnedTemplate::__new_unmounted();
+    view.set_items(vec![Rc::clone(&a)]);
+    let root = template.__build(elwindui::core::ui::ControlTemplateContext {
+        control: view.clone(),
+        environment: elwindui::core::environment::application_environment(),
+    });
+    let target = root.visual_children().remove(0);
+    let popup = build_popup(&target);
+    let mut rows = Vec::new();
+    blocks(&popup, &mut rows);
+    tap_element(&rows[0]);
+    assert_eq!(a.taps(), 1);
+    view.set_items(vec![Rc::clone(&a), item("b")]);
+    rows.clear();
+    blocks(&popup, &mut rows);
+    assert_eq!(rows.len(), 2, "the popup follows the parent");
+    rows.clear();
+
+    let weak_popup = Rc::downgrade(&popup);
+    drop(popup);
+    assert!(weak_popup.upgrade().is_none(), "the popup kept itself");
+    tap_element(&target);
+    assert_eq!(view.gap(), 5.0);
+    let (weak_root, weak_view) = (Rc::downgrade(&root), Rc::downgrade(&view));
+    drop((target, root, view));
+    assert!(weak_root.upgrade().is_none());
+    assert!(weak_view.upgrade().is_none());
+    assert_eq!(Rc::strong_count(&a), 1);
+}
+
+#[test]
+fn a_dropped_popup_of_a_component_is_released_without_an_unmount() {
+    let view = PopupRows::new();
+    let item = view.items().remove(0);
+    let target = view.visual_children().remove(0);
+    let popup = build_popup(&target);
+    let (weak_popup, weak_view) = (Rc::downgrade(&popup), Rc::downgrade(&view));
+    drop((popup, target));
+    assert!(weak_popup.upgrade().is_none());
+    drop(view);
+    assert!(weak_view.upgrade().is_none());
+    assert_eq!(Rc::strong_count(&item), 1);
+}

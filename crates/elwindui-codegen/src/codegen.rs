@@ -11703,6 +11703,8 @@ fn resolve_template_info<'a>(
 /// an ordinary `view!`.
 pub(crate) struct LoweredTemplateBody {
     pub(crate) root: TokenStream,
+    /// The local that holds the root element, if `refresh` uses it and the root is not dynamic.
+    pub(crate) refreshed_root: Option<syn::Ident>,
     pub(crate) let_statements: TokenStream,
     pub(crate) refresh: TokenStream,
     pub(crate) property_bounds: Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
@@ -12095,8 +12097,11 @@ pub(crate) fn lower_template_body(
     );
     let has_deferred_views = template_body_has_deferred_views(body, lets);
     let requires_parent = !wiring.is_empty() || root_is_dynamic;
+    let refreshed_root = (!root_is_dynamic && contains_ident(&refresh, &root_binding.to_string()))
+        .then_some(root_binding);
     Ok(LoweredTemplateBody {
         root: root_value,
+        refreshed_root,
         let_statements: statements,
         refresh,
         property_bounds,
@@ -14848,6 +14853,23 @@ fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
             literal.contains(&format!("{{{name}}}")) || literal.contains(&format!("{{{name}:"))
         }
         _ => false,
+    })
+}
+
+/// `contains_ident`, except where `name` follows a single `.`: a method or a field.
+fn reads_ident(tokens: &TokenStream, name: &str) -> bool {
+    let mut dots = 0;
+    tokens.clone().into_iter().any(|token| {
+        let member = dots == 1;
+        dots = match &token {
+            proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '.' => dots + 1,
+            _ => 0,
+        };
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => !member && ident == name,
+            proc_macro2::TokenTree::Group(group) => reads_ident(&group.stream(), name),
+            token => contains_ident(&token.into(), name),
+        }
     })
 }
 
@@ -20587,7 +20609,7 @@ fn emit_wiring_with_widget(
                     ViewExpr::Closure { params, body } => {
                         emit_on_event_closure_body(body, params, ctx, &self_mode)
                     }
-                    other => bind_row_items(emit_expr(other, ctx, &self_mode), &[], ctx),
+                    other => emit_handler_value(other, &[], ctx, &self_mode),
                 };
                 let closure_params = match expr {
                     ViewExpr::Closure { params, .. } => params
@@ -20721,7 +20743,7 @@ fn emit_wiring_with_widget(
                         "`{name}` takes no parameters, but a closure with {} parameter(s) was given",
                         params.len()
                     ),
-                    other => bind_row_items(emit_expr(other, ctx, &self_mode), &[], ctx),
+                    other => emit_handler_value(other, &[], ctx, &self_mode),
                 };
                 // An action can mutate a collection used by a dynamic child range. Observable
                 // collection helpers normally publish that change too, but the event callback is
@@ -20987,51 +21009,90 @@ fn emit_on_event_closure_body(
     ctx: &ViewCtx,
     mode: &EmitMode,
 ) -> TokenStream {
-    let body = match body {
-        ClosureBody::Expr(inner) => match inner.as_ref() {
-            ViewExpr::Expr(raw) => {
-                rewrite_view_closure_expr(raw.clone(), closure_params, ctx, mode)
-            }
-            other => emit_expr(other, ctx, mode),
-        },
+    match body {
+        ClosureBody::Expr(inner) => emit_handler_value(inner, closure_params, ctx, mode),
         ClosureBody::Block(block) => {
-            rewrite_view_closure_block(block.clone(), closure_params, ctx, mode)
+            let mut block = block.clone();
+            let mut rewriter = ViewClosureRewriter::new(closure_params, ctx, mode);
+            rewriter.visit_block_mut(&mut block);
+            bind_row_items(quote! { #block }, &rewriter.row_items, ctx)
         }
         ClosureBody::Element(_) => panic!(
             "an `on_*` event handler's closure body must be an expression or `{{ .. }}` block, \
              not a nested element"
         ),
+    }
+}
+
+/// A stored handler given as an expression, or whose closure's body is one.
+fn emit_handler_value(
+    value: &ViewExpr,
+    closure_params: &[String],
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+) -> TokenStream {
+    let mut items = BTreeSet::new();
+    let body = match value {
+        ViewExpr::Expr(expr) => {
+            let mut expr = expr.clone();
+            let mut rewriter = ViewClosureRewriter::new(closure_params, ctx, mode);
+            rewriter.visit_expr_mut(&mut expr);
+            items = rewriter.row_items;
+            quote! { #expr }
+        }
+        other => {
+            collect_handler_row_items(other, closure_params, ctx, mode, &mut items);
+            emit_expr(other, ctx, mode)
+        }
     };
-    bind_row_items(body, closure_params, ctx)
+    bind_row_items(body, &items, ctx)
+}
+
+/// The items of enclosing `for`s a handler written in the DSL's own shapes (`it.save`, `t!(..)`)
+/// reads.
+fn collect_handler_row_items(
+    value: &ViewExpr,
+    closure_params: &[String],
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+    items: &mut BTreeSet<String>,
+) {
+    let mut rewriter = ViewClosureRewriter::new(closure_params, ctx, mode);
+    match value {
+        ViewExpr::Path(path) => {
+            if let Some(root) = path.first() {
+                rewriter.record_row_item(root);
+            }
+        }
+        ViewExpr::Expr(expr) => rewriter.visit_expr_mut(&mut expr.clone()),
+        ViewExpr::TFluent(_, args) => {
+            for (_, value) in args {
+                collect_handler_row_items(value, closure_params, ctx, mode, items);
+            }
+        }
+        ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_) => {}
+    }
+    items.extend(rewriter.row_items);
 }
 
 fn handler_item_ident(name: &str) -> syn::Ident {
     format_ident!("__elwindui_handler_item_{name}")
 }
 
-/// Issue #425: gives the body of a stored handler in a `for` row the items it names, each a
+/// Issue #425: gives the body of a stored handler in a `for` row the `items` it reads, each a
 /// reference as everywhere else in the row, from the handler's own copies (`capture_row_items`).
-/// The handler's parameters hide an item of the same name.
-fn bind_row_items(body: TokenStream, closure_params: &[String], ctx: &ViewCtx) -> TokenStream {
-    let items: BTreeSet<&str> = ctx
-        .rows
-        .iter()
-        .map(|row| row.name.as_str())
-        .filter(|name| {
-            !closure_params.iter().any(|param| param == name) && contains_ident(&body, name)
-        })
-        .collect();
+fn bind_row_items(body: TokenStream, items: &BTreeSet<String>, ctx: &ViewCtx) -> TokenStream {
     if items.is_empty() {
         return body;
     }
-    let bindings = items.into_iter().map(|name| {
+    let bindings = items.iter().map(|name| {
         let item = format_ident!("{name}");
         let captured = handler_item_ident(name);
         let value = match ctx.shared_row_item(name) {
             Some(_) => quote! { &*#captured },
             None => quote! { &#captured },
         };
-        // The body may name only a method the item is called like.
+        // A macro may name an item without reading it (`record_row_items_in_tokens`).
         quote! {
             #[allow(unused_variables)]
             let #item = #value;
@@ -21085,6 +21146,9 @@ fn capture_row_items(handler: &TokenStream, ctx: &ViewCtx) -> TokenStream {
 /// the flat-set collector helper that revision relied on no longer exists.
 struct ViewClosureRewriter<'a> {
     scopes: Vec<HashSet<String>>,
+    /// Issue #425: the items of enclosing `for`s the code reads. A name a local binding hides at
+    /// that point, or that is only a method's or a field's, is not a read.
+    row_items: BTreeSet<String>,
     ctx: &'a ViewCtx,
     mode: &'a EmitMode,
 }
@@ -21093,8 +21157,25 @@ impl<'a> ViewClosureRewriter<'a> {
     fn new(closure_params: &[String], ctx: &'a ViewCtx, mode: &'a EmitMode) -> Self {
         Self {
             scopes: vec![closure_params.iter().cloned().collect()],
+            row_items: BTreeSet::new(),
             ctx,
             mode,
+        }
+    }
+
+    fn record_row_item(&mut self, name: &str) {
+        if self.ctx.rows.iter().any(|row| row.name == name) && !self.is_shadowed(name) {
+            self.row_items.insert(name.to_string());
+        }
+    }
+
+    /// The items a macro's unparsed tokens may read. Its grammar is unknown, so a local binding
+    /// inside the tokens counts as a read.
+    fn record_row_items_in_tokens(&mut self, tokens: &TokenStream) {
+        for row in &self.ctx.rows {
+            if reads_ident(tokens, &row.name) {
+                self.record_row_item(&row.name);
+            }
         }
     }
 
@@ -21379,6 +21460,9 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                     _ => resolve_owner_path(&path, self.ctx),
                 };
                 if let Some(resolved) = resolved {
+                    if let Some(root) = path.root_name() {
+                        self.record_row_item(root);
+                    }
                     let value = emit_owner_path_get(&resolved, self.ctx, self.mode);
                     *node =
                         syn::parse2(quote! { (#value) }).expect("generated owner-path read parses");
@@ -21618,6 +21702,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
             if let syn::Expr::Path(p) = call.func.as_ref() {
                 if let Some(ident) = p.path.get_ident() {
                     let name = ident.to_string();
+                    self.record_row_item(&name);
                     if !self.is_shadowed(&name) {
                         if let Some(value) = self.resolved_mutable_field_read(&name) {
                             *call.func = syn::parse_quote! { #value };
@@ -21741,6 +21826,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                 if self.is_shadowed(only) {
                     return;
                 }
+                self.record_row_item(only);
                 if p.qself.is_none() {
                     if let Some(value) = self.resolved_binding_read(only) {
                         *node = syn::parse_quote! { (#value) };
@@ -21803,12 +21889,18 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         syn::visit_mut::visit_expr_mut(self, node);
     }
 
+    /// A macro in statement position (`println!("{it}");`), which is left as written.
+    fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
+        self.record_row_items_in_tokens(&node.tokens);
+    }
+
     fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
         // Issue #138: an opaque macro's owner-path token sequences read through their owner
         // chain like any other owner path (the rest of its tokens are left untouched).
         if supported_macro_expr_arguments(node).is_none()
             && !crate::owner_path::is_owner_path_marker(node)
         {
+            self.record_row_items_in_tokens(&node.mac.tokens);
             let mut found = Vec::new();
             let ctx = self.ctx;
             let mode = self.mode;
@@ -21863,6 +21955,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                         if already_named.contains(&name) {
                             continue;
                         }
+                        self.record_row_item(&name);
                         let Some(value) = self
                             .resolved_binding_read(&name)
                             .or_else(|| self.resolved_mutable_field_read(&name))
@@ -27132,7 +27225,40 @@ struct NotepadWindow {
             assert_valid_rust("row_handler_items", &generated);
             generated.to_string()
         };
-        assert!(!generate("count += 1;").contains("__elwindui_handler_item_"));
+        for unused in [
+            "count += 1;",
+            "let it = 123; count += it;",
+            "{ let it = 1; count += it; } count += 1;",
+            "if let Some(it) = Some(1) { count += it; }",
+            "match Some(1) { Some(it) if it > 0 => count += it, _ => {} }",
+            "for it in 0..3 { count += it; }",
+            "let add = |it: i32| it + 1; count += add(1);",
+            "Counter::new().it();",
+            "let shown = Counter::new().it; count += shown;",
+            r#"let it = 1; let text = format!("{it}");"#,
+            r#"let it = 1; println!("{it}");"#,
+            r#"println!("{}", Counter::new().it());"#,
+        ] {
+            assert!(
+                !generate(unused).contains("__elwindui_handler_item_"),
+                "`{unused}` does not read the item"
+            );
+        }
+        for used in [
+            "let it = it.name(); drop(it);",
+            "{ let it = 1; count += it; } drop(it);",
+            "if let Some(it) = Some(1) { count += it; } else { drop(it); }",
+            "for it in it.name().chars() { drop(it); }",
+            "let show = || it.name(); drop(show());",
+            r#"let text = format!("{it}");"#,
+            r#"println!("{it:?}");"#,
+            r#"println!("{}", it.name());"#,
+        ] {
+            assert!(
+                generate(used).contains("let __elwindui_handler_item_it ="),
+                "`{used}` reads the item"
+            );
+        }
         assert!(
             generate(r#"it.set_name(String::new());"#).contains(
                 "let __elwindui_handler_item_it = :: core :: clone :: Clone :: clone (it)"

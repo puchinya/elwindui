@@ -1,0 +1,210 @@
+//! Issue #422: rows a virtualized list builds on demand read and follow the values of the component
+//! around the `for`, as eager rows do (`elwindui/tests/for_row_component_state.rs`).
+
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use elwindui::core::base::Size;
+use elwindui::core::ui::{TextBlock, UIElementExt, layout_root};
+
+thread_local! {
+    static BUILT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[elwindui::viewmodel]
+mod entry_model {
+    pub struct Entry {
+        #[observable(default = String::new())]
+        name: String,
+        #[observable(default = Vec::new())]
+        parts: Vec<std::rc::Rc<crate::Entry>>,
+    }
+}
+
+#[elwindui::viewmodel]
+mod page_model {
+    pub struct Page {
+        #[observable(default = String::from("t"))]
+        title: String,
+    }
+}
+
+fn entry(name: &str) -> Rc<Entry> {
+    let entry = Entry::new();
+    entry.set_name(name.to_string());
+    entry
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct Row {
+    #[prop(default = String::new())]
+    text: String,
+    body: view! {
+        on_mount { BUILT.with(|count| count.set(count.get() + 1)); }
+        height: 20.0
+        TextBlock { text: text }
+    },
+}
+
+#[elwindui::component]
+impl Row {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct EntryList {
+    #[bindable]
+    vm: Rc<Page>,
+    #[prop(default = Vec::new())]
+    entries: Vec<Rc<Entry>>,
+    #[state(default = 1)]
+    count: i32,
+    body: view! {
+        elwindui_custom_controls::CustomListView {
+            item_height: 20.0
+            show_separators: false
+            for it in entries {
+                Row { text: format!("{}:{count}:{}", it.name, vm.title) }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl EntryList {}
+
+/// The rows of each entry's own `for`, inside a row that is built on demand.
+#[elwindui::component(inherits VerticalLayout)]
+struct NestedList {
+    #[prop(default = Vec::new())]
+    entries: Vec<Rc<Entry>>,
+    #[prop(default = 1)]
+    count: i32,
+    body: view! {
+        elwindui_custom_controls::CustomListView {
+            show_separators: false
+            for it in entries {
+                VerticalLayout {
+                    height: 20.0
+                    for part in it.parts {
+                        TextBlock { text: format!("{}/{}/{count}", it.name, part.name) }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl NestedList {}
+
+#[elwindui::component(inherits Control)]
+struct TemplatedEntryList {
+    #[prop(default = Vec::new())]
+    entries: Vec<Rc<Entry>>,
+    #[prop(default = 1)]
+    count: i32,
+    template: template_view!(|this: Self| {
+        elwindui_custom_controls::CustomListView {
+            item_height: 20.0
+            show_separators: false
+            for it in this.entries {
+                Row { text: format!("{}:{}", it.name, this.count) }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplatedEntryList {}
+
+fn texts(view: &Rc<impl UIElementExt>) -> Vec<String> {
+    fn collect(node: &Rc<dyn UIElementExt>, out: &mut Vec<String>) {
+        if let Some(text) = node.as_any().downcast_ref::<TextBlock>() {
+            out.push(text.text.borrow().clone());
+        }
+        for child in node.visual_children() {
+            collect(&child, out);
+        }
+    }
+    let mut out = Vec::new();
+    for child in view.visual_children() {
+        collect(&child, &mut out);
+    }
+    out
+}
+
+fn layout(view: &Rc<impl UIElementExt>, height: f32) {
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 200.0,
+            height,
+        },
+    );
+}
+
+fn built() -> usize {
+    BUILT.with(|count| count.replace(0))
+}
+
+#[test]
+fn realized_rows_follow_without_being_built_again() {
+    let vm = Page::new();
+    let view = elwindui::new!(EntryList(vm: Rc::clone(&vm)));
+    let entries: Vec<_> = (0..1000).map(|index| entry(&index.to_string())).collect();
+    view.set_entries(entries.clone());
+    layout(&view, 60.0);
+    let realized = built();
+    assert!((3..100).contains(&realized), "{realized}");
+    assert_eq!(texts(&view)[0], "0:1:t");
+
+    view.set_count(2);
+    vm.set_title("T".to_string());
+    entries[0].set_name("zero".to_string());
+    layout(&view, 60.0);
+    assert_eq!(texts(&view)[..2], ["zero:2:T", "1:2:T"]);
+    assert_eq!(built(), 0, "a realized row was built again");
+
+    // A row built later starts from the current values, and discarded rows let go of their item.
+    view.set_entries(entries[500..].to_vec());
+    layout(&view, 60.0);
+    assert_eq!(texts(&view)[0], "500:2:T");
+    assert_eq!(Rc::strong_count(&entries[0]), 1);
+
+    let weak = Rc::downgrade(&view);
+    drop(view);
+    assert!(weak.upgrade().is_none(), "the rows kept the component");
+}
+
+#[test]
+fn a_nested_for_in_a_realized_row_follows_the_outer_item_and_the_component() {
+    let view = NestedList::new();
+    let (a, x) = (entry("a"), entry("x"));
+    a.set_parts(vec![Rc::clone(&x)]);
+    view.set_entries(vec![Rc::clone(&a)]);
+    layout(&view, 60.0);
+    assert_eq!(texts(&view), ["a/x/1"]);
+    a.set_name("A".to_string());
+    x.set_name("X".to_string());
+    view.set_count(2);
+    layout(&view, 60.0);
+    assert_eq!(texts(&view), ["A/X/2"]);
+    a.set_parts(vec![x, entry("y")]);
+    layout(&view, 60.0);
+    assert_eq!(texts(&view), ["A/X/2", "A/y/2"]);
+}
+
+#[test]
+fn realized_template_rows_follow_the_templated_parent() {
+    let view = TemplatedEntryList::new();
+    view.set_entries(vec![entry("a")]);
+    layout(&view, 60.0);
+    assert_eq!(texts(&view), ["a:1"]);
+    built();
+    view.set_count(2);
+    layout(&view, 60.0);
+    assert_eq!(texts(&view), ["a:2"]);
+    assert_eq!(built(), 0);
+}

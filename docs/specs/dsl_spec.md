@@ -931,19 +931,31 @@ impl ItemList {}
 
 ### `for`:繰り返し
 
-`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)は**リテラル要素のみ**で、その中にさらに`if`/`match`/`for`を入れ子にすることはできない(各item は使い捨てのローカル構造体であり、入れ子の動的領域を持つ永続状態を持たないため)。itemのテンプレート内(子要素の中、および`context_menu: Menu { .. }`のように属性値として書いた要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
+`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)の直下に書けるのは**リテラル要素のみ**である。別の`for`は、body内の要素の子として入れ子にできる。itemのテンプレート内(子要素の中、および`context_menu: Menu { .. }`のように属性値として書いた要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
 
 `collection`が変わった際にどの要素を作り直し、どの要素を使い回すかは、対象コレクションの型によって決まる:
 
 - **`collection`が`Vec<Rc<T>>`型の場合**(またはbodyがitemを子componentの`#[bindable]`へ束縛している場合)、`Rc` identityをitem identityとして使う。同じ`Rc`実体は対応するUI要素・購読を再利用し、削除されたitemの要素は破棄する
 - **それ以外の(`Rc`でラップされていない)コレクションの場合**、識別可能な安定したidが無いため、`for`が再評価されるたびにその範囲のUI要素を丸ごと作り直す(既存の要素は再利用されない)
 
+#### 行から読める値
+
+bodyの属性値は、itemのほかに次の値を読める。`format!`等の引数と`{name}`形式の埋め込みも同じである(§9「式の走査とマクロ」)。
+
+- componentのフィールド(`#[param]`/`#[prop]`/`#[state]`/`#[computed]`/`#[environment]`、および祖先が宣言したもの)を裸の名前で
+- 行の外を起点とするowner path(`vm.title`、`vm.document.title`)
+- 入れ子の`for`では、外側の`for`のitemも
+
+itemの名前はcomponentのフィールドより優先される。外側と内側のitemが同名なら内側が優先される。
+
+これらの値が変わると、表示中の行のうち、その値を読む属性だけが更新される。`Rc` identityを持つitemの行は作り直されない。itemに`Rc` identityが無い場合(collectionの型をビルド時に`Vec<Rc<T>>`と判定できない場合を含む。例: deferred viewからenclosing componentのcollectionを参照する`for`)は、値が変わるたびに行が作り直される。行が破棄されると、行の外の値に対する購読も破棄される。`<=>`の書き込み先にできるのは、その行のitemのpropertyだけである(§9)。
+
 #### 遅延`for`
 
 子要素の格納先が`#[content(field, lazy)]`(付録A)を宣言した要素(現在は`CustomListView`)の直下に置いた`for`は、itemのUI要素をまとめて生成しない。要素の側が、必要になったitemだけを生成し、不要になったら破棄する。書き方と、固定要素・`if`/`match`の分岐との混在、子の並び順は通常の`for`と同じである。違いは次のとおり:
 
 - itemの要素は、表示のために必要になったときに生成・mountされ、範囲から外れるとunmountされて購読ごと破棄される。要素の中だけにある状態は残らない。
-- 生成のたびに、その時点のitemとcomponentの値を読む。生成済みの要素は、通常の`for`と同じくitemの変更通知に追従する。
+- 生成のたびに、その時点のitemとcomponentの値を読む。生成済みの要素は、通常の`for`と同じくitemとcomponentの変更に追従する。
 - ownerのcomponentが破棄された後は、componentを参照するitemは生成されない。
 - itemのテンプレートに付けた`transition`は効かない。
 
@@ -1232,6 +1244,8 @@ OneWayの再評価・TwoWayの model→widget 方向の反映は、参照先が�
 4. **store・`#[environment]`・束縛・ネストを起点とするowner pathの変更**: (3)と同じ`PropertyChanged`のランタイム購読で受け取る。参照先が交換されうるowner(`#[environment]`、`if let`/`match`の束縛、ネストの中間property)では、購読をownerごとのスロットに保持し、交換時に「旧購読の解除→新しい参照先の購読→依存箇所の再同期」の順で張り替える。交換前に登録された通知が交換後に届いても無視される。storeは固定identityなので(3)と同様に1度だけ購読する。いずれもcomponent(または動的領域)が破棄されると解除され、Observable側がcomponentを強参照することはない
 
 `once!(expr)`はこれらのどの購読も生成しない。
+
+`for`の行が行の外の値を読む場合(§5「行から読める値」)、上記の通知はcomponentを経由して、その値を読む行の属性へ届く。行側の登録は対応する`DynamicChild`の寿命に属し、行はcomponentを強参照しない。
 
 `for` itemのTwoWayコールバックも(2)と同じ`DynamicChild`の寿命に属し、itemが置換・削除されると購読とともに解放される。`for`/`if`/`match`の構造変更(§5参照)は親view全体ではなく対応する動的領域だけを差し替える。依存プロパティを静的に特定できない任意のRust式(不透明マクロは前述「式の走査とマクロ」の規則に従う)はビルド時エラーとなり、必要な計算は`#[computed]`または解析可能なprop参照・owner pathへ分解する。依存を黙ってOnce扱いにすることはない。
 

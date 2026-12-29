@@ -340,6 +340,16 @@ active branch を setter で置換し、collection なら effective getter に�
 親の `#[content(field, lazy)]` は、直下の `for` を遅延させる。親が外部 crate の要素でも判定できるよう、refresh の生成コードは親の props macro の `@content_lazy { 遅延 } { 通常 }` に両方の lowering を渡して選ばせる。遅延側は item の renderer を `LazyItemsSource` に包んで `DynamicChildSlot::replace_lazy_items` へ渡し、host の children には代理要素 `LazyItems` を 1 つだけ置いて使い回す。renderer は後から何度も呼ばれるので、component と template の owner は `WiringWeak` で捕捉し（host が component を生かし続けない）、外側の `for` の item・Environment scope は clone で捕捉する。builtin の親は `lazy` を宣言しないため、生成コードは変わらない。
 
 `for` の Rc item 購読は、TypeInfo を持たない要素（組込み要素と外部 generated component）でも構築時と同じ props macro 経路で値を再適用する。item が通知を持つかは `ItemObservation` の autoref dispatch が item 型の確定後に判定し、`ObservableExt` を持たない plain `Rc<T>` には購読しない。外部 generated component の field が runtime-writable かは定義側 ctor macro の `@resync_item_set` が判定し、固定 `#[param]` は何も展開しない。
+
+`for` の行は `ViewCtx::rows`（外側からの item の列）を持つ文脈で生成する（#422）。item 名は component のフィールド・owner・束縛を隠す。行の構築は領域の refresh から後で実行され、`__build_view` のローカルは使えないため、component では値を receiver から読む（`ViewCtx::construction_mode`）。template はローカルを保持したままなので従来どおりである。
+
+行の外の値（component の値、または外側の item）を読む属性は `emit_row_outside_observers` が属性ごとに更新関数を1つ作る。更新関数は `capture_scope` で owner と要素を弱参照、item を clone で捕捉する（遅延 `for` の renderer と共通）。
+
+- component の値は、読み取り箇所ごとに計画時に番号（`RowRead::id`）を振り、行が `elwindui_core::reactive::RowObservers` にその番号で登録する。`__resync_<property>` 系のメソッドは、その property に依存する番号だけを通知する。template では instance ごとの `RowObservers` を refresh の末尾で全件通知する。行の外を読まない view には、この登録簿も通知も生成しない。
+- 外側の `Rc` item は、自分の item と同じ `ItemObservation` で購読する。
+- `Rc` でない item を読む値は、observer が item を保持できない。`rebuilding_row` が、作り直すべき最も外側の領域を求める。それが component 直下の領域なら component の refresh が、入れ子の領域ならそれを含む行の observer が、その領域を refresh する。
+
+入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
 `Control` は内部 scalar `visual_root` content destination を宣言し、
 setter が private `template_root` replacement path へ委譲するが、この runtime 実装は generic
 lowering からは見えない。`Layout` の `children`、`ContentControl` の `content`、将来の

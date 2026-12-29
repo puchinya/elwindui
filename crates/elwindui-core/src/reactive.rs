@@ -79,6 +79,62 @@ pub trait PlainItem {
 
 impl<T: ?Sized> PlainItem for &ItemObservation<'_, T> {}
 
+type RowCallbacks = std::collections::BTreeMap<(usize, u64), std::rc::Rc<dyn Fn()>>;
+
+/// The live `for` rows of one view that read values from outside the row (Issue #422). Generated
+/// code numbers those reads; a row subscribes the update of one attribute under its number, and the
+/// view notifies the numbers a change concerns. The row owns the returned [`Subscription`], so
+/// nothing here outlives it, and the subscription does not keep the view alive.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RowObservers {
+    callbacks: std::rc::Rc<std::cell::RefCell<RowCallbacks>>,
+    next_key: std::cell::Cell<u64>,
+}
+
+impl RowObservers {
+    pub fn subscribe(&self, read: usize, update: std::rc::Rc<dyn Fn()>) -> Subscription {
+        let key = (read, self.next_key.get());
+        self.next_key.set(key.1 + 1);
+        self.callbacks.borrow_mut().insert(key, update);
+        let callbacks = std::rc::Rc::downgrade(&self.callbacks);
+        Subscription::new(move || {
+            // The callback is dropped after the borrow ends: it owns row values.
+            let removed = callbacks
+                .upgrade()
+                .and_then(|callbacks| callbacks.borrow_mut().remove(&key));
+            drop(removed);
+        })
+    }
+
+    /// Updates every row that reads one of `reads`.
+    pub fn notify(&self, reads: &[usize]) {
+        self.run(|read| reads.contains(&read));
+    }
+
+    pub fn notify_all(&self) {
+        self.run(|_| true);
+    }
+
+    /// An update may add or remove rows, so only the callbacks present at the start run, and one
+    /// that is removed meanwhile does not.
+    fn run(&self, selected: impl Fn(usize) -> bool) {
+        let keys: Vec<_> = self
+            .callbacks
+            .borrow()
+            .keys()
+            .filter(|(read, _)| selected(*read))
+            .copied()
+            .collect();
+        for key in keys {
+            let update = self.callbacks.borrow().get(&key).cloned();
+            if let Some(update) = update {
+                update();
+            }
+        }
+    }
+}
+
 /// Autoref dispatch for an `if let` / `match` binding's value (Issue #138): an `Rc<T>` payload is an
 /// owner, bound into its [`OwnerSlot`] (identity-checked, observed when `T: ObservableExt`); any other
 /// payload is a plain value, which has no identity to compare, so the slot is cleared and the change
@@ -519,7 +575,47 @@ impl<T> Default for AsyncComputed<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ObservableExt, OwnerSlot, Subscription};
+    use super::{ObservableExt, OwnerSlot, RowObservers, Subscription};
+
+    #[test]
+    fn row_observers_run_only_live_callbacks_of_the_notified_reads() {
+        let rows = Rc::new(RowObservers::default());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let record = |name: &'static str| -> Rc<dyn Fn()> {
+            let log = Rc::clone(&log);
+            Rc::new(move || log.borrow_mut().push(name))
+        };
+        let first = rows.subscribe(1, record("first"));
+        let _other = rows.subscribe(2, record("other"));
+        rows.notify(&[1]);
+        assert_eq!(log.take(), ["first"]);
+        rows.notify_all();
+        assert_eq!(log.take(), ["first", "other"]);
+
+        // A callback that removes a later row and adds one: neither runs in this pass.
+        let later = Rc::new(RefCell::new(None));
+        let added = Rc::new(RefCell::new(None));
+        let _remover = rows.subscribe(1, {
+            let (rows, later, added) = (Rc::downgrade(&rows), later.clone(), added.clone());
+            let added_row = record("added");
+            Rc::new(move || {
+                later.borrow_mut().take();
+                let rows = rows.upgrade().expect("alive");
+                *added.borrow_mut() = Some(rows.subscribe(1, added_row.clone()));
+            })
+        });
+        *later.borrow_mut() = Some(rows.subscribe(1, record("later")));
+        rows.notify(&[1]);
+        assert_eq!(log.take(), ["first"]);
+
+        drop(first);
+        drop(added.take());
+        assert_eq!(rows.callbacks.borrow().len(), 2);
+        // A row may outlive the view.
+        let late = rows.subscribe(1, record("late"));
+        drop(rows);
+        drop(late);
+    }
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 

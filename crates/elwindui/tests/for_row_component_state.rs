@@ -1,0 +1,786 @@
+//! Issue #422: the rows of a `for` read values from outside themselves — the component's fields,
+//! owner paths, outer items — and follow them while they are on screen, without being rebuilt.
+//! `elwindui-custom-controls/tests/for_row_component_state.rs` covers rows built on demand.
+
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use elwindui::core::ui::{TextBlock, UIElementExt, unmount_subtree};
+
+fn collect(node: &Rc<dyn UIElementExt>, out: &mut Vec<Rc<dyn UIElementExt>>) {
+    if node.as_any().downcast_ref::<TextBlock>().is_some() {
+        out.push(Rc::clone(node));
+    }
+    for child in node.visual_children() {
+        collect(&child, out);
+    }
+}
+
+fn blocks(root: &dyn UIElementExt) -> Vec<Rc<dyn UIElementExt>> {
+    let mut out = Vec::new();
+    for child in root.visual_children() {
+        collect(&child, &mut out);
+    }
+    out
+}
+
+fn texts(root: &dyn UIElementExt) -> Vec<String> {
+    blocks(root)
+        .iter()
+        .map(|node| {
+            let text = node.as_any().downcast_ref::<TextBlock>().unwrap();
+            text.text.borrow().clone()
+        })
+        .collect()
+}
+
+/// Runs `change` and checks that the same text elements are still there.
+fn keeping_rows(root: &dyn UIElementExt, change: impl FnOnce()) {
+    let before = blocks(root);
+    change();
+    let after = blocks(root);
+    assert_eq!(before.len(), after.len());
+    for (before, after) in before.iter().zip(&after) {
+        assert!(Rc::ptr_eq(before, after), "a row was rebuilt");
+    }
+}
+
+#[elwindui::viewmodel]
+mod item_model {
+    pub struct Item {
+        #[observable(default = String::new())]
+        name: String,
+        #[observable(default = Vec::new())]
+        subs: Vec<std::rc::Rc<crate::Item>>,
+        #[observable(default = Vec::new())]
+        tags: Vec<String>,
+    }
+}
+
+fn item(name: &str) -> Rc<Item> {
+    let item = Item::new();
+    item.set_name(name.to_string());
+    item
+}
+
+#[elwindui::viewmodel]
+mod detail_model {
+    pub struct Detail {
+        #[observable(default = String::from("d"))]
+        label: String,
+    }
+}
+
+#[elwindui::viewmodel]
+mod list_model {
+    pub struct ListModel {
+        #[observable(default = Vec::new())]
+        items: Vec<std::rc::Rc<crate::Item>>,
+        #[observable(default = String::from("t"))]
+        title: String,
+        #[observable(default = crate::Detail::new())]
+        detail: std::rc::Rc<crate::Detail>,
+    }
+}
+
+#[elwindui::environment_key(name = for_row_accent, value = String, default = String::from("plain"))]
+pub struct ForRowAccent;
+
+#[elwindui::environment_key(name = for_row_scoped, value = String, default = String::from("none"))]
+pub struct ForRowScoped;
+
+#[elwindui::component(inherits VerticalLayout)]
+struct FieldRows {
+    #[param]
+    fixed: String,
+    #[prop(default = 1)]
+    count: i32,
+    #[state(default = String::from("s"))]
+    state: String,
+    #[computed(expr = count * 10)]
+    tenfold: i32,
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    body: view! {
+        for it in items {
+            TextBlock { text: fixed }
+            TextBlock { text: state }
+            TextBlock { text: format!("{}:{}", it.name, count) }
+            TextBlock { text: format!("{state}/{tenfold}") }
+        }
+    },
+}
+
+#[elwindui::component]
+impl FieldRows {}
+
+#[test]
+fn rows_read_and_follow_every_kind_of_own_field() {
+    let view = elwindui::new!(FieldRows(fixed: "f".to_string()));
+    let a = item("a");
+    view.set_items(vec![Rc::clone(&a), item("b")]);
+    assert_eq!(
+        texts(&*view),
+        ["f", "s", "a:1", "s/10", "f", "s", "b:1", "s/10"]
+    );
+
+    keeping_rows(&*view, || {
+        view.set_count(2);
+        view.set_state("S".to_string());
+        a.set_name("A".to_string());
+    });
+    assert_eq!(
+        texts(&*view),
+        ["f", "S", "A:2", "S/20", "f", "S", "b:2", "S/20"]
+    );
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct OwnerRows {
+    #[bindable]
+    vm: Rc<ListModel>,
+    body: view! {
+        for it in vm.items {
+            TextBlock { text: vm.title }
+            TextBlock { text: vm.detail.label }
+            TextBlock { text: format!("{}-{}", it.name, vm.title) }
+        }
+    },
+}
+
+#[elwindui::component]
+impl OwnerRows {}
+
+#[test]
+fn rows_read_and_follow_owner_paths() {
+    let vm = ListModel::new();
+    vm.set_items(vec![item("a")]);
+    let view = elwindui::new!(OwnerRows(vm: Rc::clone(&vm)));
+    assert_eq!(texts(&*view), ["t", "d", "a-t"]);
+    let old = vm.detail();
+    keeping_rows(&*view, || {
+        vm.set_title("T".to_string());
+        old.set_label("D".to_string());
+    });
+    assert_eq!(texts(&*view), ["T", "D", "a-T"]);
+    keeping_rows(&*view, || {
+        let detail = Detail::new();
+        detail.set_label("new".to_string());
+        vm.set_detail(detail);
+        old.set_label("stale".to_string());
+    });
+    assert_eq!(texts(&*view), ["T", "new", "a-T"]);
+}
+
+/// Shows what an `EnvironmentScope` in a row provides.
+#[elwindui::component(inherits VerticalLayout)]
+struct ScopedLabel {
+    #[environment(for_row_scoped)]
+    scoped: String,
+    body: view! {
+        TextBlock { text: scoped }
+    },
+}
+
+#[elwindui::component]
+impl ScopedLabel {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct AccentRows {
+    #[environment(for_row_accent)]
+    accent: String,
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = String::from("one"))]
+    scope: String,
+    body: view! {
+        for it in items {
+            TextBlock { text: format!("{}-{accent}", it.name) }
+            VerticalLayout {
+                EnvironmentScope {
+                    for_row_scoped: scope,
+                    ScopedLabel {}
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl AccentRows {}
+
+#[test]
+fn rows_read_and_follow_the_environment() {
+    let view = AccentRows::new();
+    assert_eq!(texts(&*view), ["a-plain", "one"]);
+    keeping_rows(&*view, || {
+        elwindui::core::environment::application_environment()
+            .set::<ForRowAccent>("vivid".to_string());
+        view.set_scope("two".to_string());
+    });
+    assert_eq!(texts(&*view), ["a-vivid", "two"]);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct LabelledBase {
+    #[prop(default = String::from("base"))]
+    label: String,
+}
+
+#[elwindui::component]
+impl LabelledBase {}
+
+#[elwindui::component(inherits crate::LabelledBase)]
+struct InheritingRows {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    body: view! {
+        for it in items {
+            TextBlock { text: label }
+            TextBlock { text: format!("{}:{label}", it.name) }
+        }
+    },
+}
+
+#[elwindui::component]
+impl InheritingRows {}
+
+#[test]
+fn rows_read_and_follow_an_inherited_property() {
+    let view = InheritingRows::new();
+    assert_eq!(texts(&*view), ["base", "a:base"]);
+    keeping_rows(&*view, || view.set_label("new".to_string()));
+    assert_eq!(texts(&*view), ["new", "a:new"]);
+}
+
+#[elwindui::component(inherits Control)]
+struct TemplatedRows {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = String::from("t"))]
+    title: String,
+    template: template_view!(|this: Self| {
+        VerticalLayout {
+            for it in this.items {
+                TextBlock { text: this.title }
+                TextBlock { text: format!("{}-{}", it.name, this.title) }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplatedRows {}
+
+#[test]
+fn template_rows_read_and_follow_the_templated_parent() {
+    let view = TemplatedRows::new();
+    elwindui::core::ui::layout_root(
+        &(view.clone() as Rc<dyn UIElementExt>),
+        elwindui::core::base::Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    assert_eq!(texts(&*view), ["t", "a-t"]);
+    keeping_rows(&*view, || view.set_title("T".to_string()));
+    assert_eq!(texts(&*view), ["T", "a-T"]);
+    let (weak, item) = (Rc::downgrade(&view), view.items().remove(0));
+    unmount_subtree(&(view.clone() as Rc<dyn UIElementExt>));
+    drop(view);
+    assert!(
+        weak.upgrade().is_none(),
+        "the rows kept the templated parent"
+    );
+    assert_eq!(Rc::strong_count(&item), 1);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct ShadowRows {
+    #[bindable]
+    vm: Rc<ListModel>,
+    #[prop(default = String::from("field"))]
+    name: String,
+    #[prop(default = Vec::new())]
+    names: Vec<String>,
+    body: view! {
+        TextBlock { text: name }
+        for name in names {
+            TextBlock { text: name }
+            TextBlock { text: format!("<{name}>") }
+        }
+        for vm in vm.items {
+            TextBlock { text: vm.name }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ShadowRows {}
+
+#[test]
+fn an_item_wins_over_a_field_of_the_same_name() {
+    let vm = ListModel::new();
+    let a = item("a");
+    vm.set_items(vec![Rc::clone(&a)]);
+    let view = elwindui::new!(ShadowRows(vm: vm));
+    view.set_names(vec!["n".to_string()]);
+    assert_eq!(texts(&*view), ["field", "n", "<n>", "a"]);
+    view.set_name("changed".to_string());
+    a.set_name("A".to_string());
+    assert_eq!(texts(&*view), ["changed", "n", "<n>", "A"]);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct NestedRows {
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 1)]
+    count: i32,
+    body: view! {
+        for it in items {
+            VerticalLayout {
+                for sub in it.subs {
+                    TextBlock { text: format!("{}/{}/{count}", it.name, sub.name) }
+                }
+                for tag in it.tags {
+                    TextBlock { text: format!("{}#{tag}#{count}", it.name) }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl NestedRows {}
+
+#[test]
+fn nested_rows_read_and_follow_the_outer_item() {
+    let view = NestedRows::new();
+    let (a, x) = (item("a"), item("x"));
+    a.set_subs(vec![Rc::clone(&x)]);
+    a.set_tags(vec!["p".to_string()]);
+    view.set_items(vec![Rc::clone(&a)]);
+    assert_eq!(texts(&*view), ["a/x/1", "a#p#1"]);
+
+    let sub_row = blocks(&*view).remove(0);
+    x.set_name("X".to_string());
+    a.set_name("A".to_string());
+    view.set_count(2);
+    assert_eq!(texts(&*view), ["A/X/2", "A#p#2"]);
+    assert!(
+        Rc::ptr_eq(&sub_row, &blocks(&*view)[0]),
+        "an `Rc` row was rebuilt"
+    );
+
+    a.set_subs(vec![Rc::clone(&x), item("y")]);
+    a.set_tags(vec!["p".to_string(), "q".to_string()]);
+    assert_eq!(texts(&*view), ["A/X/2", "A/y/2", "A#p#2", "A#q#2"]);
+    x.set_name("z".to_string());
+    assert_eq!(texts(&*view)[0], "A/z/2");
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct PlainRows {
+    #[prop(default = Vec::new())]
+    names: Vec<String>,
+    #[prop(default = 1)]
+    count: i32,
+    body: view! {
+        for name in names {
+            TextBlock { text: format!("{name}x{count}") }
+        }
+    },
+}
+
+#[elwindui::component]
+impl PlainRows {}
+
+#[test]
+fn rows_of_items_without_identity_follow_by_being_rebuilt() {
+    let view = PlainRows::new();
+    view.set_names(vec!["a".to_string()]);
+    assert_eq!(texts(&*view), ["ax1"]);
+    view.set_count(3);
+    assert_eq!(texts(&*view), ["ax3"]);
+}
+
+/// Counts evaluations of the row's value through `Display`.
+#[derive(Clone, PartialEq)]
+struct Probe(Rc<Cell<usize>>);
+
+impl std::fmt::Display for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.set(self.0.get() + 1);
+        f.write_str("p")
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct ProbeRows {
+    #[param]
+    probe: Probe,
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 0)]
+    count: i32,
+    #[prop(default = 0)]
+    other: i32,
+    body: view! {
+        for it in items {
+            TextBlock { text: format!("{}{probe}{count}", it.name) }
+            TextBlock { text: format!("{other}") }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ProbeRows {}
+
+#[test]
+fn a_change_reaches_only_what_reads_it_and_only_live_rows() {
+    let evaluations = Rc::new(Cell::new(0));
+    let view = elwindui::new!(ProbeRows(probe: Probe(Rc::clone(&evaluations))));
+    let (a, b) = (item("a"), item("b"));
+    view.set_items(vec![Rc::clone(&a), Rc::clone(&b)]);
+
+    evaluations.set(0);
+    view.set_other(1);
+    assert_eq!(evaluations.get(), 0, "an unrelated change");
+    view.set_count(1);
+    assert_eq!(evaluations.get(), 2, "one evaluation per row");
+
+    // The removed row's subscriptions, its hold on the item included, end with it.
+    let held = Rc::strong_count(&b);
+    view.set_items(vec![Rc::clone(&a)]);
+    assert!(Rc::strong_count(&b) < held);
+    assert_eq!(Rc::strong_count(&b), 1);
+    evaluations.set(0);
+    view.set_count(2);
+    b.set_name("B".to_string());
+    assert_eq!(evaluations.get(), 1);
+
+    // No cycle: rows never keep the component.
+    let weak = Rc::downgrade(&view);
+    drop(view);
+    assert!(weak.upgrade().is_none(), "the rows kept the component");
+    assert_eq!(Rc::strong_count(&a), 1);
+    evaluations.set(0);
+    a.set_name("late".to_string());
+    assert_eq!(evaluations.get(), 0);
+}
+
+/// Built from constructor inputs that come from outside the row.
+#[elwindui::component(inherits VerticalLayout)]
+struct Tag {
+    #[param]
+    fixed: String,
+    #[bindable]
+    page: Rc<ListModel>,
+    #[prop(default = String::new())]
+    live: String,
+    body: view! {
+        TextBlock { text: format!("{fixed}|{live}|{}", page.title) }
+    },
+}
+
+#[elwindui::component]
+impl Tag {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct ConstructorRows {
+    #[bindable]
+    vm: Rc<ListModel>,
+    #[prop(default = String::from("one"))]
+    label: String,
+    #[prop(default = false)]
+    shown: bool,
+    body: view! {
+        if shown {
+            VerticalLayout {
+                for it in vm.items {
+                    Tag { fixed: label, page: vm, live: label }
+                }
+            }
+        } else {
+            TextBlock { text: "off" }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ConstructorRows {}
+
+#[test]
+fn rows_in_a_branch_pass_outside_values_to_constructors() {
+    let vm = ListModel::new();
+    vm.set_items(vec![item("a")]);
+    let view = elwindui::new!(ConstructorRows(vm: Rc::clone(&vm)));
+    assert_eq!(texts(&*view), ["off"]);
+    view.set_label("two".to_string());
+    view.set_shown(true);
+    assert_eq!(texts(&*view), ["two|two|t"]);
+    keeping_rows(&*view, || {
+        view.set_label("three".to_string());
+        vm.set_title("T".to_string());
+    });
+    // A `#[param]` keeps the value the row was built with.
+    assert_eq!(texts(&*view), ["two|three|T"]);
+    view.set_shown(false);
+    view.set_label("four".to_string());
+    view.set_shown(true);
+    assert_eq!(texts(&*view), ["four|four|T"]);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct BoundRows {
+    #[prop(default = None)]
+    page: Option<Rc<ListModel>>,
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    body: view! {
+        if let Some(open) = page {
+            for it in items {
+                TextBlock { text: open.title }
+                TextBlock { text: format!("{}-{}", it.name, open.detail.label) }
+            }
+        } else {
+            TextBlock { text: "none" }
+        }
+    },
+}
+
+#[elwindui::component]
+impl BoundRows {}
+
+#[test]
+fn rows_read_and_follow_a_branch_binding() {
+    let view = BoundRows::new();
+    assert_eq!(texts(&*view), ["none"]);
+    let (first, second) = (ListModel::new(), ListModel::new());
+    second.set_title("second".to_string());
+    view.set_page(Some(Rc::clone(&first)));
+    assert_eq!(texts(&*view), ["t", "a-d"]);
+    keeping_rows(&*view, || {
+        first.set_title("T".to_string());
+        first.detail().set_label("D".to_string());
+    });
+    assert_eq!(texts(&*view), ["T", "a-D"]);
+    view.set_page(Some(Rc::clone(&second)));
+    first.set_title("stale".to_string());
+    assert_eq!(texts(&*view), ["second", "a-d"]);
+    view.set_page(None);
+    second.set_title("late".to_string());
+    assert_eq!(texts(&*view), ["none"]);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct HandlerRows {
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[state(default = 0)]
+    taps: i32,
+    body: view! {
+        for it in items {
+            VerticalLayout {
+                for sub in it.subs {
+                    TextBlock {
+                        text: format!("{}{taps}", sub.name)
+                        on_tapped: |_event| { taps += 1; }
+                    }
+                }
+                for it in it.subs {
+                    TextBlock { text: it.name }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl HandlerRows {}
+
+#[test]
+fn a_nested_row_follows_its_own_handler_and_an_inner_item_hides_an_outer_one() {
+    let view = HandlerRows::new();
+    let (a, x) = (item("a"), item("x"));
+    a.set_subs(vec![Rc::clone(&x)]);
+    view.set_items(vec![a]);
+    assert_eq!(texts(&*view), ["x0", "x"]);
+    let row = blocks(&*view).remove(0);
+    elwindui::core::ui::dispatch_routed(
+        &row,
+        "on_tapped",
+        &elwindui::core::input::TappedEventArgs {
+            position: elwindui::core::base::Point { x: 0.0, y: 0.0 },
+            modifiers: Default::default(),
+        },
+        &elwindui::core::input::RoutedEventArgs::default(),
+    );
+    assert_eq!(texts(&*view), ["x1", "x"]);
+    x.set_name("X".to_string());
+    assert_eq!(texts(&*view), ["X1", "X"]);
+}
+
+/// An item without identity, whose own collection has one.
+#[derive(Clone, Default)]
+struct Group {
+    name: String,
+    items: Vec<Rc<Item>>,
+}
+
+impl Group {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+    fn items(&self) -> Vec<Rc<Item>> {
+        self.items.clone()
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct GroupRows {
+    #[prop(default = Vec::new())]
+    groups: Vec<Group>,
+    #[prop(default = 1)]
+    count: i32,
+    body: view! {
+        for group in groups {
+            VerticalLayout {
+                for it in group.items {
+                    TextBlock { text: format!("{}/{}/{count}", group.name, it.name) }
+                    TextBlock { text: format!("{}/{count}", it.name) }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl GroupRows {}
+
+#[test]
+fn nested_rows_follow_under_an_outer_item_without_identity() {
+    let view = GroupRows::new();
+    view.set_groups(vec![Group {
+        name: "g".to_string(),
+        items: vec![item("x")],
+    }]);
+    assert_eq!(texts(&*view), ["g/x/1", "x/1"]);
+    view.set_count(2);
+    assert_eq!(texts(&*view), ["g/x/2", "x/2"]);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct PopupRows {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 1)]
+    count: i32,
+    #[bindable]
+    vm: Rc<ListModel>,
+    body: view! {
+        TextBlock {
+            text: "target"
+            context_popup: view! {
+                VerticalLayout {
+                    for it in items {
+                        TextBlock { text: format!("{}{count}{}", it.name, vm.title) }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl PopupRows {}
+
+#[test]
+fn rows_of_a_deferred_view_read_and_follow_the_component() {
+    let vm = ListModel::new();
+    let view = elwindui::new!(PopupRows(vm: Rc::clone(&vm)));
+    let target = blocks(&*view).remove(0);
+    let factory = target.context_popup().expect("a popup");
+    let owner = Rc::downgrade(&target);
+    let root = factory
+        .build(elwindui::core::ui::ViewBuildContext {
+            owner,
+            environment: elwindui::core::environment::application_environment(),
+        })
+        .expect("the popup is built");
+    assert_eq!(texts(&*root), ["a1t"]);
+    view.set_count(2);
+    vm.set_title("T".to_string());
+    assert_eq!(texts(&*root), ["a2T"]);
+    let weak = Rc::downgrade(&view);
+    drop((target, view));
+    assert!(
+        weak.upgrade().is_none(),
+        "the popup's rows kept the component"
+    );
+}
+
+#[elwindui::component(inherits Window)]
+struct WindowRows {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 1)]
+    count: i32,
+    body: view! {
+        VerticalLayout {
+            for it in items {
+                TextBlock { text: format!("{}{count}", it.name) }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl WindowRows {}
+
+/// Type-checked only: a native window needs the main thread.
+#[allow(dead_code)]
+fn window_rows() {
+    WindowRows::new().set_count(2);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct BaseRows {
+    #[prop(default = vec![item("b")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 1)]
+    count: i32,
+    body: view! {
+        for it in items {
+            TextBlock { text: format!("{}={count}", it.name) }
+        }
+    },
+}
+
+#[elwindui::component]
+impl BaseRows {}
+
+#[elwindui::component(inherits crate::BaseRows)]
+struct DerivedRows {
+    #[prop(default = vec![item("d")])]
+    extra: Vec<Rc<Item>>,
+    body: view! {
+        for it in extra {
+            TextBlock { text: format!("{}={count}", it.name) }
+        }
+    },
+}
+
+#[elwindui::component]
+impl DerivedRows {}
+
+#[test]
+fn rows_of_a_derived_view_and_of_its_base_follow_the_same_property() {
+    let view = DerivedRows::new();
+    assert_eq!(texts(&*view), ["b=1", "d=1"]);
+    keeping_rows(&*view, || view.set_count(5));
+    assert_eq!(texts(&*view), ["b=5", "d=5"]);
+}

@@ -66,6 +66,9 @@ Every class also emits a `__elwindui_props_{Name}!` declarative macro carrying i
 - `@content_shape` — selects one of caller-supplied scalar/collection lowering blocks from the
   effective content property's declared shape. Codegen uses this only when an external class has no
   local field table; the decision still comes from `#[content(..)]` metadata and field type.
+- `@content_lazy` — selects the first of two caller-supplied blocks when the effective content
+  property is declared `#[content(name, lazy)]`, else the second. A class's own `#[content(..)]`
+  decides; otherwise the query is forwarded to its parent.
 - `@content_slot_type` — the type-position companion to `@content_shape`, selecting `()` for an
   external scalar content destination and `DynamicChildSlot<T>` for a collection destination. It
   keeps generated storage metadata-driven when the declaring class is outside the codegen crate.

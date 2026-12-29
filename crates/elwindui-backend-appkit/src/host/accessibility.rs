@@ -170,6 +170,14 @@ define_class!(
             current_node(self).is_some_and(|node| !node.semantics.state.disabled)
         }
 
+        #[unsafe(method(isAccessibilitySelected))]
+        fn is_accessibility_selected(&self) -> bool {
+            current_node(self).is_some_and(|node| {
+                node.semantics.role == AccessibilityRole::ListItem
+                    && node.semantics.state.selected == Some(true)
+            })
+        }
+
         #[unsafe(method(setAccessibilityFocused:))]
         fn set_accessibility_focused(&self, focused: bool) {
             if focused {
@@ -272,6 +280,9 @@ fn role_name(role: AccessibilityRole) -> &'static str {
         AccessibilityRole::Group => "AXGroup",
         // AppKit's own tab buttons are radio buttons with the AXTabButton subrole (Issue #359).
         AccessibilityRole::Tab => "AXRadioButton",
+        AccessibilityRole::List => "AXList",
+        // macOS has no list-item role; the items of an AXList are groups with AXSelected.
+        AccessibilityRole::ListItem => "AXGroup",
     }
 }
 
@@ -496,6 +507,8 @@ mod tests {
         assert_eq!(role_name(AccessibilityRole::Tab), "AXRadioButton");
         assert_eq!(subrole_name(AccessibilityRole::Tab), Some("AXTabButton"));
         assert_eq!(subrole_name(AccessibilityRole::RadioButton), None);
+        assert_eq!(role_name(AccessibilityRole::List), "AXList");
+        assert_eq!(role_name(AccessibilityRole::ListItem), "AXGroup");
     }
 
     #[test]

@@ -160,6 +160,10 @@ pub struct ComponentDef {
     /// convention at all (a bare child anywhere in its `view` usage is then a hard codegen error,
     /// see `build_component_args`'s trailing check).
     pub content_field: Option<String>,
+    /// `#[content(field_name, lazy)]` (Issue #416): a `for` region placed in this component's
+    /// content hands the component its items and a per-item builder instead of one element per
+    /// item. Consumers learn it through the props macro's `@content_lazy` query.
+    pub content_lazy: bool,
 }
 
 /// `#[virtual] fn name(&self, params) -> RetTy { body }` / `#[override] fn name(...) { body }`.

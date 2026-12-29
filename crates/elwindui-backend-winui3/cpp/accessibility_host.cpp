@@ -108,6 +108,8 @@ AutomationControlType control_type(std::uint32_t role) {
         case 8: return AutomationControlType::Slider;
         case 9: return AutomationControlType::ComboBox;
         case 11: return AutomationControlType::TabItem;
+        case 12: return AutomationControlType::List;
+        case 13: return AutomationControlType::ListItem;
         default: return AutomationControlType::Group;
     }
 }

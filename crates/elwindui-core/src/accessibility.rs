@@ -51,6 +51,10 @@ pub enum AccessibilityRole {
     /// One tab of a tab list: `state.selected` tells whether it is the shown one and `Activate`
     /// selects it.
     Tab,
+    /// A list whose rows are [`Self::ListItem`]s.
+    List,
+    /// One row of a list. `state.selected` is `Some` when rows can be selected.
+    ListItem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

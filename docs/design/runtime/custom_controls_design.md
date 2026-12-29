@@ -289,6 +289,50 @@ behavior, indices, and increments are frozen per transaction; pointer deltas
 are baseline-derived cumulative values, while keyboard input uses the same
 engine. Grid mutation or rollback and session clear precede notifications.
 
+## CustomListView virtualization
+
+Three layers (Issue #416); only the last is public.
+
+1. **Lazy `for`** (codegen and Core, doc-hidden). `#[content(children, lazy)]` makes the generated
+   code hand the list a `LazyItemsSource` (the items and a builder for one item) instead of built
+   elements. It arrives as one `LazyItems` placeholder in `children`, so order, fixed elements and
+   `if`/`match` regions work as in any other container. See
+   [`../tools/codegen_design.md`](../tools/codegen_design.md).
+2. **Row window** (`row_window.rs`, private, no elements). `RowHeights` keeps measured heights and
+   estimates the rest with their average; `row_window` turns a scroll position into the rows to
+   show. The position is "row index plus offset into that row", not a pixel offset, so replacing an
+   estimate with a measured height above the viewport does not move what is on screen.
+3. **`CustomListView`** (`custom_list_view.rs`, with the private visuals in `list_rows.rs`).
+
+```text
+CustomListView -> template Grid -> ListViewport (clips) -> ListRow* , ListScrollBar
+                                                            `-> item content
+```
+
+Rows are realized in the viewport's Measure and only there. A change of the items, the scroll
+position or a height only invalidates that Measure; Core ignores an invalidation an element makes
+while it is being measured, so `measure_again` repeats the pass (bounded) when a selection callback
+changes the list. If Arrange gives another height than Measure assumed, that height is kept for the
+next Measure.
+
+`Segments` maps row numbers to children and items. When the items change, the old and the new
+`Segments` are compared: a row is followed by its child element, or by the `Rc` of its item, and
+realized rows are re-filed rather than rebuilt. Input settles pending changes first, so a number
+reported to the application always means the current items. Until the next layout a realized row may
+stand for an item that has moved or left, so every input that names a realized row (tap, `Activate`,
+`Select`) resolves it with `resolve_row`: remember the item (`RowTarget`), settle, look the item up
+again. A callback that changes the items makes later reports of the same input look it up again too.
+
+Application code (a row builder or a callback) runs with no `RefCell` of the list borrowed. A fixed
+element out of range is parked: its row is detached, not unmounted, because its owner may place it
+again. Parked and never-shown fixed elements are unmounted by the list's own unmount hook,
+which also drops the realized items' records and so their subscriptions. Before a row is detached or
+parked, `release_input_in_subtree` cancels its pointer gesture and releases its focus: Core finds
+both hosts through the Visual ancestry, so it must run while the row is still in the tree.
+
+A row's logical parent is the list, so the accessibility tree is `List -> ListItem`; the scrollbar
+and the template Grid stay private chrome.
+
 ## Scope boundary
 
 Common pointer cancellation/capture-loss semantics are owned by Issue #179/PR

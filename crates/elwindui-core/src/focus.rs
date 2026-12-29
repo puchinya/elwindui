@@ -26,7 +26,8 @@ pub enum FocusDirection {
 /// participates_in_layout` — currently `Visibility::Collapsed`) prunes its whole subtree from tab
 /// order, the same way it's pruned from `build_render_group`/hit-testing: `tab_order` is
 /// recomputed fresh on every `Tab` press (there's no cached order to go stale), so this stays
-/// correct across visibility changes without any extra invalidation plumbing.
+/// correct across visibility changes without any extra invalidation plumbing. An element with
+/// `skips_descendant_tab_stops` keeps its own place and leaves out its descendants.
 fn tab_order(scope: &Rc<dyn UIElementExt>) -> Vec<Rc<dyn UIElementExt>> {
     fn walk(elem: &Rc<dyn UIElementExt>, out: &mut Vec<Rc<dyn UIElementExt>>) {
         if !elem.participates_in_layout() {
@@ -34,6 +35,9 @@ fn tab_order(scope: &Rc<dyn UIElementExt>) -> Vec<Rc<dyn UIElementExt>> {
         }
         if elem.is_tab_stop() {
             out.push(Rc::clone(elem));
+        }
+        if elem.as_ui_element().skips_descendant_tab_stops.get() {
+            return;
         }
         for child in elem.visual_children() {
             walk(&child, out);
@@ -43,6 +47,20 @@ fn tab_order(scope: &Rc<dyn UIElementExt>) -> Vec<Rc<dyn UIElementExt>> {
     walk(scope, &mut out);
     out.sort_by_key(|e| e.focus_order().unwrap_or(i32::MAX));
     out
+}
+
+/// The element `Tab` moves on from while `focused` has focus: the outermost ancestor whose
+/// descendants the tab order leaves out, or `focused` itself.
+fn tab_origin(focused: Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
+    let mut origin = Rc::clone(&focused);
+    let mut current = focused.visual_parent();
+    while let Some(node) = current {
+        if node.as_ui_element().skips_descendant_tab_stops.get() {
+            origin = Rc::clone(&node);
+        }
+        current = node.visual_parent();
+    }
+    origin
 }
 
 /// Whether `elem` and every visual ancestor participate in layout (none is
@@ -190,7 +208,17 @@ impl FocusTracker {
         if order.is_empty() {
             return false;
         }
-        let current = self.focused.borrow().clone();
+        let focused = self.focused();
+        let current = focused.clone().map(tab_origin);
+        // `Shift+Tab` from inside such an element goes to the element itself, which precedes its
+        // content.
+        if direction == FocusDirection::Previous
+            && let (Some(focused), Some(origin)) = (&focused, &current)
+            && !Rc::ptr_eq(focused, origin)
+            && order.iter().any(|stop| Rc::ptr_eq(stop, origin))
+        {
+            return self.set_focus(origin, FocusState::Keyboard);
+        }
         let next = match direction {
             FocusDirection::Next => {
                 let index = current
@@ -282,6 +310,38 @@ mod tests {
         let focused = tracker.focused().expect("should be focused");
         assert!(Rc::ptr_eq(&focused, &target));
         assert_eq!(target.focus_state(), FocusState::Programmatic);
+    }
+
+    #[test]
+    fn an_element_can_leave_its_descendants_out_of_the_tab_order() {
+        let (before, list, inner, after) = (tab_stop(), tab_stop(), tab_stop(), tab_stop());
+        let root = VerticalLayout::new();
+        list.children().add(inner.clone());
+        for child in [&before, &list, &after] {
+            root.children().add(child.clone());
+        }
+        let root: Rc<dyn UIElementExt> = root;
+        let tracker = FocusTracker::new();
+        let moved = |direction, expected: &Rc<VerticalLayout>| {
+            assert!(tracker.move_focus(&root, direction));
+            let expected: Rc<dyn UIElementExt> = expected.clone();
+            assert!(Rc::ptr_eq(&tracker.focused().unwrap(), &expected));
+        };
+        for stop in [&before, &list, &inner, &after] {
+            moved(FocusDirection::Next, stop);
+        }
+        list.as_ui_element().skips_descendant_tab_stops.set(true);
+        for stop in [&before, &list, &after] {
+            moved(FocusDirection::Next, stop);
+        }
+        for stop in [&list, &before] {
+            moved(FocusDirection::Previous, stop);
+        }
+        let inner: Rc<dyn UIElementExt> = inner;
+        assert!(tracker.set_focus(&inner, FocusState::Pointer));
+        moved(FocusDirection::Next, &after);
+        assert!(tracker.set_focus(&inner, FocusState::Pointer));
+        moved(FocusDirection::Previous, &list);
     }
 
     #[test]

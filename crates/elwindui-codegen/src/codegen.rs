@@ -1162,6 +1162,23 @@ fn generated_constructor_value(ty: &syn::Type, value: TokenStream) -> TokenStrea
     }
 }
 
+/// Converts the value a `view!` declares for a Prop of a Component in another crate. An
+/// `Option<T>` Prop takes both a plain `T` (`item_height: 20.0`) and an `Option<T>`
+/// (`selected_index <=> vm.selected`); which one it is depends on the value's type, which a macro
+/// cannot see, so `From` decides. `String`/`Vec`/trait-object targets need a conversion or an
+/// unsizing coercion `From` does not do and keep taking the plain value.
+fn generated_declared_prop_value(ty: &syn::Type, value: TokenStream) -> TokenStream {
+    let accepts_both = constructor_option_inner(ty).is_some_and(|inner| {
+        constructor_type_last_ident(inner).is_some_and(|ident| ident != "String" && ident != "Vec")
+            && !contains_ident(&quote! { #inner }, "dyn")
+    });
+    if accepts_both {
+        quote! { ::core::convert::From::from(#value) }
+    } else {
+        generated_constructor_value(ty, value)
+    }
+}
+
 /// Converts a `new!` initial value for an ordinary Prop.  Unlike a constructor Param, a Prop's
 /// declared type is the setter type itself: in particular `Option<T>` remains an `Option<T>` and a
 /// caller-provided `None`/`Some(..)` is never wrapped in another `Some`.  String/Vec literals keep
@@ -1450,7 +1467,11 @@ fn build_constructor_macro(
         .chain(shape.props.iter().map(|field| (field, false)))
     {
         let name = format_ident!("{}", field.name);
-        let converted = generated_constructor_value(&field.ty, quote! { $value });
+        let converted = if is_param {
+            generated_constructor_value(&field.ty, quote! { $value })
+        } else {
+            generated_declared_prop_value(&field.ty, quote! { $value })
+        };
         let setter_name = if is_param {
             format_ident!("__set_initial_param_{}", field.name)
         } else {
@@ -4158,6 +4179,7 @@ pub fn generate_module(module: &Module, table: &SymbolTable) -> TokenStream {
                     is_abstract: false,
                     text_style: false,
                     content_field: None,
+                    content_lazy: false,
                 };
                 match &info.effective_view {
                     Some(view) => generate_view(view, c, &synthetic, module, table),
@@ -9429,7 +9451,11 @@ fn generate_view(
     let generated_class_content_decl = if is_shape_composition || is_inherited_view_composition {
         source_component.content_field.as_ref().map(|field| {
             let field = format_ident!("{}", field);
-            quote! { #[content(#field)] }
+            if source_component.content_lazy {
+                quote! { #[content(#field, lazy)] }
+            } else {
+                quote! { #[content(#field)] }
+            }
         })
     } else {
         None
@@ -12220,7 +12246,19 @@ enum DynamicPlan {
         collection: ViewExpr,
         renderer: TokenStream,
         rc_identity: bool,
+        lazy_host: Option<LazyForHost>,
     },
+}
+
+/// What a `for` region needs to also support a lazy content host (Issue #416,
+/// `#[content(.., lazy)]`). Whether the host really is lazy is answered by its props macro.
+#[derive(Clone)]
+struct LazyForHost {
+    props_macro: TokenStream,
+    /// Children one item produces: the number of literal elements in the `for` body.
+    children_per_item: usize,
+    /// The enclosing EnvironmentScope the renderer reads, when it is a lexical local.
+    lexical_scope: Option<syn::Ident>,
 }
 
 /// Plans one `if`/`match` branch for lazy materialization: the branch's inline elements are built
@@ -13822,6 +13860,147 @@ fn emit_for_renderer(
             #dynamic_item
         }
     }
+}
+
+/// The lazy-host half of a `for` region's plan, for a parent whose content may be lazy. Framework
+/// builtins never declare lazy content, so their generated code does not even ask.
+fn lazy_for_host(
+    parent_type_path: &str,
+    children_per_item: usize,
+    environment_scope: Option<&syn::Ident>,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> Option<LazyForHost> {
+    let info = resolve_context_info(ctx, from, table, parent_type_path);
+    match dsl_type_origin(parent_type_path, info) {
+        DslTypeOrigin::Builtin | DslTypeOrigin::UnresolvedUnqualified => return None,
+        DslTypeOrigin::Local | DslTypeOrigin::ExternalQualified { .. } => {}
+    }
+    Some(LazyForHost {
+        props_macro: dynamic_content_props_macro_path(parent_type_path, info),
+        children_per_item,
+        lexical_scope: environment_scope
+            .filter(|_| ctx.is_template_storage() || ctx.environment_scope_bindings_are_lexical)
+            .cloned(),
+    })
+}
+
+/// Turns a `for` renderer, which borrows the scope its refresh runs in, into one a lazy host can
+/// keep and call later (Issue #416): the owning Component is captured weakly and upgraded for each
+/// call (`None` once it is gone), and the lexical values the renderer reads are cloned in. Inside,
+/// every name has the type it has for an eager host.
+fn emit_lazy_for_renderer(
+    renderer: &TokenStream,
+    lazy_host: &LazyForHost,
+    ctx: &ViewCtx,
+) -> TokenStream {
+    let mut captures = TokenStream::new();
+    let mut rebinds = TokenStream::new();
+    let mut capture_weak = |name: &syn::Ident, owner: TokenStream| {
+        let weak = format_ident!("__elwindui_lazy_weak_{name}");
+        captures.extend(quote! {
+            let #weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&#owner);
+        });
+        rebinds.extend(quote! {
+            let #name = elwindui::core::reactive::WiringWeak::upgrade_wiring(&#weak)?;
+        });
+    };
+    let mut body = renderer.clone();
+    if ctx.is_template_storage() {
+        for name in std::iter::once(format_ident!("this")).chain(ctx.template_parent.clone()) {
+            if contains_ident(renderer, &name.to_string()) {
+                capture_weak(&name, quote! { #name });
+            }
+        }
+    } else if contains_ident(renderer, "self") {
+        let owner = format_ident!("__elwindui_lazy_owner");
+        let strong = if ctx.uses_weak_wiring() {
+            quote! {
+                self.__elwindui_self_handle()
+                    .expect("lazy `for`: the component must already be Rc-constructed")
+            }
+        } else {
+            let target = &ctx.target;
+            quote! {
+                self.__self_weak
+                    .borrow()
+                    .upgrade()
+                    .and_then(|owner| owner.downcast::<#target>().ok())
+                    .expect("lazy `for`: the component must already be Rc-constructed")
+            }
+        };
+        capture_weak(&owner, strong);
+        let receiver = format_ident!("__elwindui_lazy_self");
+        rebinds.extend(quote! { let #receiver = &*#owner; });
+        body = replace_ident(body, "self", &quote! { #receiver });
+    }
+    if let Some(parameter) = ctx
+        .closure_param
+        .as_deref()
+        .map(|name| format_ident!("{name}"))
+        && contains_ident(renderer, &parameter.to_string())
+    {
+        // An enclosing `for`'s item, `&T` in the renderer.
+        let captured = format_ident!("__elwindui_lazy_{parameter}");
+        captures.extend(quote! { let #captured = ::core::clone::Clone::clone(#parameter); });
+        rebinds.extend(quote! { let #parameter = &#captured; });
+    }
+    let mut capture_owned = |name: &syn::Ident| {
+        if !contains_ident(renderer, &name.to_string()) {
+            return;
+        }
+        let captured = format_ident!("__elwindui_lazy_{name}");
+        captures.extend(quote! { let #captured = ::core::clone::Clone::clone(&#name); });
+        rebinds.extend(quote! { let #name = ::core::clone::Clone::clone(&#captured); });
+    };
+    for name in lazy_host
+        .lexical_scope
+        .iter()
+        .chain(ctx.template_environment().iter())
+        .chain(ctx.template_refresh_cell().iter())
+    {
+        capture_owned(name);
+    }
+    quote! {
+        {
+            #captures
+            move |__elwindui_lazy_item: &_| {
+                #rebinds
+                ::core::option::Option::Some(elwindui::core::ui::render_lazy_item(
+                    __elwindui_lazy_item,
+                    #body,
+                ))
+            }
+        }
+    }
+}
+
+fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
+    tokens.clone().into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => ident == name,
+        proc_macro2::TokenTree::Group(group) => contains_ident(&group.stream(), name),
+        _ => false,
+    })
+}
+
+/// Replaces every occurrence of the identifier `name` with `replacement`, at any depth.
+fn replace_ident(tokens: TokenStream, name: &str, replacement: &TokenStream) -> TokenStream {
+    tokens
+        .into_iter()
+        .flat_map(|token| match token {
+            proc_macro2::TokenTree::Ident(ident) if ident == name => replacement.clone(),
+            proc_macro2::TokenTree::Group(group) => {
+                let mut replaced = proc_macro2::Group::new(
+                    group.delimiter(),
+                    replace_ident(group.stream(), name, replacement),
+                );
+                replaced.set_span(group.span());
+                proc_macro2::TokenTree::Group(replaced).into()
+            }
+            other => other.into(),
+        })
+        .collect()
 }
 
 /// Declares the `DynamicChildSlot` values needed by dynamic regions whose real host is built in a
@@ -15654,11 +15833,11 @@ fn emit_dynamic_node_refresh(
             collection,
             renderer,
             rc_identity,
-            ..
+            lazy_host,
         } => {
             let receiver = ctx.semantic_receiver();
             let collection = emit_expr(collection, ctx, &EmitMode::WithSelf(receiver.clone()));
-            if *rc_identity {
+            let eager = if *rc_identity {
                 quote! {
                     #slot.replace_rc_items(#host_ref, #start, &(#collection), #renderer);
                 }
@@ -15666,6 +15845,32 @@ fn emit_dynamic_node_refresh(
                 quote! {
                     #slot.replace_items(#host_ref, #start, #collection, #renderer);
                 }
+            };
+            let Some(lazy_host) = lazy_host else {
+                return eager;
+            };
+            let props_macro = &lazy_host.props_macro;
+            let render = emit_lazy_for_renderer(renderer, lazy_host, ctx);
+            let children_per_item = lazy_host.children_per_item;
+            let source = if *rc_identity {
+                quote! {
+                    elwindui::core::ui::LazyItemsSource::from_rc_items(
+                        &(#collection), #children_per_item, #render,
+                    )
+                }
+            } else {
+                quote! {
+                    elwindui::core::ui::LazyItemsSource::from_items(
+                        #collection, #children_per_item, #render,
+                    )
+                }
+            };
+            quote! {
+                #props_macro!(@content_lazy {
+                    #slot.replace_lazy_items(#host_ref, #start, #source);
+                } {
+                    #eager
+                });
             }
         }
         DynamicPlan::If {
@@ -16255,6 +16460,14 @@ fn plan_dynamic_entry(
                     collection: collection.clone(),
                     renderer,
                     rc_identity,
+                    lazy_host: lazy_for_host(
+                        parent_type_path,
+                        body.len(),
+                        environment_scope,
+                        ctx,
+                        from,
+                        table,
+                    ),
                 }),
                 environment_scope: None,
             });
@@ -24789,6 +25002,7 @@ mod tests {
             is_abstract: false,
             text_style: false,
             content_field: None,
+            content_lazy: false,
         }
     }
 
@@ -25185,6 +25399,7 @@ mod tests {
                 is_abstract: false,
                 text_style: false,
                 content_field: None,
+                content_lazy: false,
             }
         }
         let module = Module {

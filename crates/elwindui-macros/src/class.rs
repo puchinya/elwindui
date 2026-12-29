@@ -1274,6 +1274,8 @@ struct PropDecls {
     /// a property an *ancestor* declares (`VerticalLayout`'s content is `Layout`'s `children`), so
     /// it is validated by the deferred `@assert_declared` probe rather than locally.
     content_field: Option<Ident>,
+    /// `#[content(.., lazy)]` (Issue #416): answers `@content_lazy`.
+    content_lazy: bool,
     /// `#[text_style]` — this class owns text styling (`TextStyleOwner`) for the font-inheritance
     /// walk. Not derivable: the real `impl TextStyleOwner for ..` lives in a separate block this
     /// macro never sees.
@@ -1313,7 +1315,20 @@ fn take_prop_decls(attrs: &[syn::Attribute]) -> syn::Result<(PropDecls, Vec<syn:
                      to receive nested child elements",
                 ));
             }
-            shape.content_field = Some(attr.parse_args::<Ident>()?);
+            let (field, lazy) = attr.parse_args_with(|input: syn::parse::ParseStream| {
+                let field: Ident = input.parse()?;
+                if input.is_empty() {
+                    return Ok((field, false));
+                }
+                input.parse::<syn::Token![,]>()?;
+                let marker: Ident = input.parse()?;
+                if marker != "lazy" {
+                    return Err(syn::Error::new(marker.span(), "expected `lazy`"));
+                }
+                Ok((field, true))
+            })?;
+            shape.content_field = Some(field);
+            shape.content_lazy = lazy;
         } else if attr.path().is_ident("fixed") {
             // `#[fixed(name)]`, `#[fixed(name: Type)]`, optionally followed by `, default`.
             let (name, ty, defaulted) =
@@ -2315,6 +2330,27 @@ fn build_props_macro(
         }
     });
 
+    // `@content_lazy { .. } { .. }` (Issue #416) selects the first block when the effective content
+    // property is declared `lazy`: a `for` region then hands its items to the host instead of
+    // building one element per item. The class that designates the content decides.
+    let content_lazy_arm = match (shape.content_field(), parent) {
+        (Some(_), _) if shape.content_lazy => quote! {
+            (@content_lazy { $($lazy:tt)* } { $($eager:tt)* }) => { $($lazy)* };
+        },
+        (None, Some((parent_bare, parent_ty))) => {
+            let parent_macro =
+                inherit_macro_self_ref_path(parent_bare, parent_ty, props_macro_ident(parent_bare));
+            quote! {
+                (@content_lazy { $($lazy:tt)* } { $($eager:tt)* }) => {
+                    #parent_macro!(@content_lazy { $($lazy)* } { $($eager)* })
+                };
+            }
+        }
+        _ => quote! {
+            (@content_lazy { $($lazy:tt)* } { $($eager:tt)* }) => { $($eager)* };
+        },
+    };
+
     // `@content_item_dyn` expands to `dyn TraitExt` for the content-collection's element type
     // (`TabView`'s `children: Vec<Rc<dyn TabViewItemExt>>` -> `dyn TabViewItemExt`, `Layout`'s
     // `children: UIElementCollection` -> `dyn UIElementExt`) — used in *type* position
@@ -2924,6 +2960,7 @@ fn build_props_macro(
             #content_slot_type_entry
             #(#content_slot_type_into_arms)*
             #content_slot_type_fallback
+            #content_lazy_arm
             #content_item_dyn_entry
             #(#content_item_dyn_into_arms)*
             #content_item_dyn_fallback

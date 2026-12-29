@@ -103,6 +103,7 @@ mod controls;
 mod collections;
 mod engine;
 mod layout_cache;
+mod lazy_items;
 pub mod native;
 pub mod popup;
 mod text_style;
@@ -126,6 +127,7 @@ pub(crate) use layout_cache::LayoutCacheState;
 pub use layout_cache::{
     LayoutOverrideCounts, invalidate_all_layout_caches, layout_override_counts,
 };
+pub use lazy_items::*;
 pub use popup::*;
 pub use text_style::*;
 pub use view_factory::*;

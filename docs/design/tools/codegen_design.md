@@ -336,6 +336,8 @@ reconciliation を使う。dynamic な template child も同じ shape resolver �
 active branch を setter で置換し、collection なら effective getter に対する
 `DynamicChildSlot` で reconcile する。`LayoutExt` の有無は host shape の判定には使わない。
 
+親の `#[content(field, lazy)]` は、直下の `for` を遅延させる。親が外部 crate の要素でも判定できるよう、refresh の生成コードは親の props macro の `@content_lazy { 遅延 } { 通常 }` に両方の lowering を渡して選ばせる。遅延側は item の renderer を `LazyItemsSource` に包んで `DynamicChildSlot::replace_lazy_items` へ渡し、host の children には代理要素 `LazyItems` を 1 つだけ置いて使い回す。renderer は後から何度も呼ばれるので、component と template の owner は `WiringWeak` で捕捉し（host が component を生かし続けない）、外側の `for` の item・Environment scope は clone で捕捉する。builtin の親は `lazy` を宣言しないため、生成コードは変わらない。
+
 `for` の Rc item 購読は、TypeInfo を持たない要素（組込み要素と外部 generated component）でも構築時と同じ props macro 経路で値を再適用する。item が通知を持つかは `ItemObservation` の autoref dispatch が item 型の確定後に判定し、`ObservableExt` を持たない plain `Rc<T>` には購読しない。外部 generated component の field が runtime-writable かは定義側 ctor macro の `@resync_item_set` が判定し、固定 `#[param]` は何も展開しない。
 `Control` は内部 scalar `visual_root` content destination を宣言し、
 setter が private `template_root` replacement path へ委譲するが、この runtime 実装は generic

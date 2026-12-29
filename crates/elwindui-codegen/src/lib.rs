@@ -1675,8 +1675,18 @@ pub(crate) fn emit_compiled_template_factory(
             #capture_clones
             #let_statements
             let __root: std::rc::Rc<dyn elwindui::core::ui::UIElementExt> = #root;
+            // Handlers of the elements a refresh builds need the cell; the callback inside it must
+            // not own it.
+            let __elwindui_template_refresh_cell_weak =
+                std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
             let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
                 std::rc::Rc::new(move || {
+                    let Some(__elwindui_template_refresh_cell) =
+                        __elwindui_template_refresh_cell_weak.upgrade()
+                    else {
+                        return;
+                    };
+                    let _ = &__elwindui_template_refresh_cell;
                         let __elwindui_template_parent: std::rc::Rc<#target_type> =
                             __elwindui_template_refresh_parent.clone();
                         let this: std::rc::Rc<#target_type> = __elwindui_template_parent.clone();
@@ -1686,6 +1696,12 @@ pub(crate) fn emit_compiled_template_factory(
                 });
             *__elwindui_template_refresh_cell_for_callback.borrow_mut() =
                 Some(__elwindui_template_refresh_callback);
+            // The instance keeps the cell until it is unmounted; its handlers hold it weakly.
+            __subscriptions
+                .borrow_mut()
+                .push(elwindui::core::reactive::Subscription::new(move || {
+                    drop(__elwindui_template_refresh_cell_for_callback);
+                }));
     };
     template_body.extend(property_subscriptions);
     append_tokens(&mut template_body, &on_mount_hook);
@@ -1909,8 +1925,18 @@ fn emit_view_factory(
                 #capture_clones
                 #let_statements
                 let __root: std::rc::Rc<dyn elwindui::core::ui::UIElementExt> = #root;
+                // Handlers of the elements a refresh builds need the cell; the callback inside it must
+                // not own it.
+                let __elwindui_template_refresh_cell_weak =
+                    std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
                 let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
                     std::rc::Rc::new(move || {
+                        let Some(__elwindui_template_refresh_cell) =
+                            __elwindui_template_refresh_cell_weak.upgrade()
+                        else {
+                            return;
+                        };
+                        let _ = &__elwindui_template_refresh_cell;
                         let __elwindui_template_parent: std::rc::Rc<#target_type> =
                             __elwindui_template_refresh_parent.clone();
                         let this: std::rc::Rc<#target_type> = __elwindui_template_parent.clone();
@@ -1920,6 +1946,12 @@ fn emit_view_factory(
                     });
                 *__elwindui_template_refresh_cell_for_callback.borrow_mut() =
                     Some(__elwindui_template_refresh_callback);
+                // The instance keeps the cell until it is unmounted; its handlers hold it weakly.
+                __subscriptions
+                    .borrow_mut()
+                    .push(elwindui::core::reactive::Subscription::new(move || {
+                        drop(__elwindui_template_refresh_cell_for_callback);
+                    }));
     };
     view_body.extend(property_subscriptions);
     append_tokens(&mut view_body, &on_mount_hook);

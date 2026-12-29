@@ -350,6 +350,10 @@ active branch を setter で置換し、collection なら effective getter に�
 - `Rc` でない item を読む値は、observer が item を保持できない。`rebuilding_row` が、作り直すべき最も外側の領域を求める。それが component 直下の領域なら component の refresh が、入れ子の領域ならそれを含む行の observer が、その領域を refresh する。
 
 入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
+
+行の `on_*` ハンドラは、分岐の要素と同じく共通の `emit_wiring_with_widget` で配線する（#425）。行の item は借用なので、`bind_row_items` / `capture_row_items` が、本体で使われている item だけを登録前に複製し、本体の中で同じ名前と型の参照として束縛し直す。
+
+template のハンドラは、templated parent と refresh cell を弱参照で捕捉する（`wiring_capture` / `refresh_capture`）。要素は templated parent が所有し、cell は refresh callback を通じて templated parent に届くため、強参照では循環する。cell はテンプレート instance の `__subscriptions` が保持し、unmount で解放する。refresh callback 自身も cell を弱参照で持つ。
 `Control` は内部 scalar `visual_root` content destination を宣言し、
 setter が private `template_root` replacement path へ委譲するが、この runtime 実装は generic
 lowering からは見えない。`Layout` の `children`、`ContentControl` の `content`、将来の

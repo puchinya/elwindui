@@ -950,6 +950,18 @@ itemの名前はcomponentのフィールドより優先される。外側と内�
 
 これらの値が変わると、表示中の行のうち、その値を読む属性だけが更新される。`Rc` identityを持つitemの行は作り直されない。itemに`Rc` identityが無い場合(collectionの型をビルド時に`Vec<Rc<T>>`と判定できない場合を含む。例: deferred viewからenclosing componentのcollectionを参照する`for`)は、値が変わるたびに行が作り直される。行が破棄されると、行の外の値に対する購読も破棄される。`<=>`の書き込み先にできるのは、その行のitemのpropertyだけである(§9)。
 
+#### 行のイベントハンドラ
+
+行の要素の`on_*`ハンドラの本体では、その行のitemと、外側の`for`のitemを使える。書き方は§4「コールバック型フィールドへのクロージャ値構文」と同じ素のRustで、propertyは`it.name()`、`it.set_name(..)`のように読み書きする。
+
+```rust
+for it in items {
+    TextBlock { text: it.name on_tapped: |_e| { selected = it.name(); } }
+}
+```
+
+`Rc<T>`のitemは同じ実体を指す。それ以外のitemは、行を作った時点の値の複製である。名前が重なったときは、ハンドラの引数、内側のitem、外側のitem、componentのフィールドの順に優先される。ハンドラが保持するitemは、行が破棄されると解放される。
+
 #### 遅延`for`
 
 子要素の格納先が`#[content(field, lazy)]`(付録A)を宣言した要素(現在は`CustomListView`)の直下に置いた`for`は、itemのUI要素をまとめて生成しない。要素の側が、必要になったitemだけを生成し、不要になったら破棄する。書き方と、固定要素・`if`/`match`の分岐との混在、子の並び順は通常の`for`と同じである。違いは次のとおり:

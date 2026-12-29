@@ -56,6 +56,8 @@ mod item_model {
         subs: Vec<std::rc::Rc<crate::Item>>,
         #[observable(default = Vec::new())]
         tags: Vec<String>,
+        #[observable(default = String::new())]
+        note: String,
     }
 }
 
@@ -78,6 +80,8 @@ mod list_model {
     pub struct ListModel {
         #[observable(default = Vec::new())]
         items: Vec<std::rc::Rc<crate::Item>>,
+        #[observable(default = Vec::new())]
+        tags: Vec<String>,
         #[observable(default = String::from("t"))]
         title: String,
         #[observable(default = crate::Detail::new())]
@@ -365,15 +369,12 @@ fn nested_rows_read_and_follow_the_outer_item() {
     view.set_items(vec![Rc::clone(&a)]);
     assert_eq!(texts(&*view), ["a/x/1", "a#p#1"]);
 
-    let sub_row = blocks(&*view).remove(0);
-    x.set_name("X".to_string());
-    a.set_name("A".to_string());
-    view.set_count(2);
+    keeping_rows(&*view, || {
+        x.set_name("X".to_string());
+        a.set_name("A".to_string());
+        view.set_count(2);
+    });
     assert_eq!(texts(&*view), ["A/X/2", "A#p#2"]);
-    assert!(
-        Rc::ptr_eq(&sub_row, &blocks(&*view)[0]),
-        "an `Rc` row was rebuilt"
-    );
 
     a.set_subs(vec![Rc::clone(&x), item("y")]);
     a.set_tags(vec!["p".to_string(), "q".to_string()]);
@@ -382,15 +383,60 @@ fn nested_rows_read_and_follow_the_outer_item() {
     assert_eq!(texts(&*view)[0], "A/z/2");
 }
 
+/// An item that can be neither compared nor cloned by a row.
+struct Note {
+    text: String,
+}
+
+impl Note {
+    fn text(&self) -> String {
+        self.text.clone()
+    }
+}
+
+/// `Vec` getters clone the collection.
+impl Clone for Note {
+    fn clone(&self) -> Self {
+        Note {
+            text: self.text.clone(),
+        }
+    }
+}
+
 #[elwindui::component(inherits VerticalLayout)]
 struct PlainRows {
     #[prop(default = Vec::new())]
     names: Vec<String>,
+    #[prop(default = Vec::new())]
+    notes: Vec<Note>,
     #[prop(default = 1)]
     count: i32,
+    #[prop(default = None)]
+    page: Option<Rc<ListModel>>,
+    #[computed(expr = count > 100)]
+    many: bool,
+    #[computed(expr = names.iter().rev().cloned().collect::<Vec<String>>())]
+    reversed: Vec<String>,
     body: view! {
+        if many {
+            TextBlock { text: "many" }
+        }
         for name in names {
-            TextBlock { text: format!("{name}x{count}") }
+            TextBlock {
+                text: format!("{name}x{count}")
+                on_tapped: |_event| { count += 1; }
+            }
+        }
+        for note in notes {
+            TextBlock { text: format!("{}x{count}", note.text) }
+        }
+        for name in reversed {
+            TextBlock { text: format!("{name}-{count}") }
+        }
+        if let Some(open) = page {
+            for tag in open.tags {
+                TextBlock { text: format!("{tag}@{}@{count}", open.title) }
+            }
         }
     },
 }
@@ -399,17 +445,61 @@ struct PlainRows {
 impl PlainRows {}
 
 #[test]
-fn rows_of_items_without_identity_follow_by_being_rebuilt() {
+fn rows_of_items_without_identity_stay_while_their_collection_does() {
     let view = PlainRows::new();
-    view.set_names(vec!["a".to_string()]);
-    assert_eq!(texts(&*view), ["ax1"]);
-    view.set_count(3);
-    assert_eq!(texts(&*view), ["ax3"]);
+    let page = ListModel::new();
+    page.set_tags(vec!["p".to_string()]);
+    view.set_page(Some(Rc::clone(&page)));
+    view.set_names(vec!["a".to_string(), "b".to_string()]);
+    view.set_notes(vec![Note {
+        text: "n".to_string(),
+    }]);
+    assert_eq!(texts(&*view), ["ax1", "bx1", "nx1", "b-1", "a-1", "p@t@1"]);
+    keeping_rows(&*view, || {
+        view.set_count(3);
+        page.set_title("T".to_string());
+    });
+    assert_eq!(texts(&*view), ["ax3", "bx3", "nx3", "b-3", "a-3", "p@T@3"]);
+    // A handler refreshes the view after its body.
+    keeping_rows(&*view, || tap(&blocks(&*view)[0]));
+    assert_eq!(texts(&*view)[0], "ax4");
+
+    // Another region changes, and rows after it move.
+    let rows = blocks(&*view);
+    view.set_count(200);
+    assert_eq!(texts(&*view)[..2], ["many", "ax200"]);
+    assert!(Rc::ptr_eq(&rows[0], &blocks(&*view)[1]));
+
+    // The collections themselves, through every kind of dependency.
+    view.set_count(1);
+    view.set_names(vec!["c".to_string()]);
+    page.set_tags(vec!["q".to_string(), "r".to_string()]);
+    assert_eq!(texts(&*view), ["cx1", "nx1", "c-1", "q@T@1", "r@T@1"]);
+    let other = ListModel::new();
+    other.set_tags(vec!["s".to_string()]);
+    view.set_page(Some(other));
+    assert_eq!(texts(&*view)[3..], ["s@t@1"]);
+    view.set_page(None);
+    view.set_page(Some(page));
+    view.set_count(2);
+    assert_eq!(texts(&*view)[3..], ["q@T@2", "r@T@2"]);
+}
+
+fn tap(node: &Rc<dyn UIElementExt>) {
+    elwindui::core::ui::dispatch_routed(
+        node,
+        "on_tapped",
+        &elwindui::core::input::TappedEventArgs {
+            position: elwindui::core::base::Point { x: 0.0, y: 0.0 },
+            modifiers: Default::default(),
+        },
+        &elwindui::core::input::RoutedEventArgs::default(),
+    );
 }
 
 /// Counts evaluations of the row's value through `Display`.
 #[derive(Clone, PartialEq)]
-struct Probe(Rc<Cell<usize>>);
+pub struct Probe(Rc<Cell<usize>>);
 
 impl std::fmt::Display for Probe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -610,15 +700,7 @@ fn a_nested_row_follows_its_own_handler_and_an_inner_item_hides_an_outer_one() {
     view.set_items(vec![a]);
     assert_eq!(texts(&*view), ["x0", "x"]);
     let row = blocks(&*view).remove(0);
-    elwindui::core::ui::dispatch_routed(
-        &row,
-        "on_tapped",
-        &elwindui::core::input::TappedEventArgs {
-            position: elwindui::core::base::Point { x: 0.0, y: 0.0 },
-            modifiers: Default::default(),
-        },
-        &elwindui::core::input::RoutedEventArgs::default(),
-    );
+    tap(&row);
     assert_eq!(texts(&*view), ["x1", "x"]);
     x.set_name("X".to_string());
     assert_eq!(texts(&*view), ["X1", "X"]);
@@ -669,7 +751,7 @@ fn nested_rows_follow_under_an_outer_item_without_identity() {
         items: vec![item("x")],
     }]);
     assert_eq!(texts(&*view), ["g/x/1", "x/1"]);
-    view.set_count(2);
+    keeping_rows(&*view, || view.set_count(2));
     assert_eq!(texts(&*view), ["g/x/2", "x/2"]);
 }
 
@@ -689,6 +771,9 @@ struct PopupRows {
                     for it in items {
                         TextBlock { text: format!("{}{count}{}", it.name, vm.title) }
                     }
+                    for tag in vm.tags {
+                        TextBlock { text: format!("{tag}{count}") }
+                    }
                 }
             }
         }
@@ -701,6 +786,7 @@ impl PopupRows {}
 #[test]
 fn rows_of_a_deferred_view_read_and_follow_the_component() {
     let vm = ListModel::new();
+    vm.set_tags(vec!["p".to_string()]);
     let view = elwindui::new!(PopupRows(vm: Rc::clone(&vm)));
     let target = blocks(&*view).remove(0);
     let factory = target.context_popup().expect("a popup");
@@ -711,10 +797,17 @@ fn rows_of_a_deferred_view_read_and_follow_the_component() {
             environment: elwindui::core::environment::application_environment(),
         })
         .expect("the popup is built");
-    assert_eq!(texts(&*root), ["a1t"]);
-    view.set_count(2);
-    vm.set_title("T".to_string());
-    assert_eq!(texts(&*root), ["a2T"]);
+    assert_eq!(texts(&*root), ["a1t", "p1"]);
+    let a = view.items().remove(0);
+    keeping_rows(&*root, || {
+        view.set_count(2);
+        vm.set_title("T".to_string());
+        a.set_name("A".to_string());
+    });
+    assert_eq!(texts(&*root), ["A2T", "p2"]);
+    vm.set_tags(vec!["q".to_string(), "r".to_string()]);
+    view.set_items(vec![item("b"), a]);
+    assert_eq!(texts(&*root), ["b2T", "A2T", "q2", "r2"]);
     let weak = Rc::downgrade(&view);
     drop((target, view));
     assert!(
@@ -777,10 +870,274 @@ struct DerivedRows {
 #[elwindui::component]
 impl DerivedRows {}
 
+/// The type of an inherited collection is not known when the view is generated.
+#[elwindui::component(inherits crate::BaseRows)]
+struct InheritedCollectionRows {
+    #[prop(default = 1)]
+    more: i32,
+    body: view! {
+        for it in items {
+            TextBlock { text: it.name }
+            TextBlock { text: format!("{}+{more}", it.name) }
+        }
+    },
+}
+
+#[elwindui::component]
+impl InheritedCollectionRows {}
+
+#[test]
+fn rows_of_a_collection_of_unknown_type_follow_their_items_and_stay() {
+    let view = InheritedCollectionRows::new();
+    let a = item("a");
+    view.set_items(vec![Rc::clone(&a)]);
+    assert_eq!(texts(&*view), ["a=1", "a", "a+1"]);
+    keeping_rows(&*view, || {
+        view.set_more(2);
+        view.set_count(3);
+        a.set_name("A".to_string());
+    });
+    assert_eq!(texts(&*view), ["A=3", "A", "A+2"]);
+    view.set_items(Vec::new());
+    assert!(texts(&*view).is_empty());
+    assert_eq!(Rc::strong_count(&a), 1);
+}
+
 #[test]
 fn rows_of_a_derived_view_and_of_its_base_follow_the_same_property() {
     let view = DerivedRows::new();
     assert_eq!(texts(&*view), ["b=1", "d=1"]);
     keeping_rows(&*view, || view.set_count(5));
     assert_eq!(texts(&*view), ["b=5", "d=5"]);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct NestedProbeRows {
+    #[param]
+    probe: Probe,
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 0)]
+    count: i32,
+    #[prop(default = 0)]
+    other: i32,
+    body: view! {
+        for it in items {
+            TextBlock { text: format!("{}{probe}", it.name) }
+            TextBlock { text: format!("{}{other}", it.tags.len()) }
+            VerticalLayout {
+                for sub in it.subs {
+                    TextBlock { text: format!("{}{probe}{}{count}", it.name, sub.name) }
+                }
+                for tag in it.tags {
+                    TextBlock { text: format!("{tag}{probe}{}{count}", it.name) }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl NestedProbeRows {}
+
+/// The changes that concern none, and each of the probed values of a view of `a` (with `x` below
+/// it) as `[a.name, x.name, count]`.
+fn check_evaluations(
+    evaluations: &Cell<usize>,
+    root: &dyn UIElementExt,
+    [a, x]: [&Rc<Item>; 2],
+    set: [&dyn Fn(i32); 2],
+    expected: [usize; 3],
+) {
+    let evaluated = |change: &dyn Fn()| {
+        evaluations.set(0);
+        keeping_rows(root, change);
+        evaluations.get()
+    };
+    let [set_count, set_other] = set;
+    assert_eq!(evaluated(&|| set_other(1)), 0, "an unrelated value");
+    assert_eq!(evaluated(&|| x.set_tags(vec!["z".into()])), 0, "inner item");
+    assert_eq!(evaluated(&|| a.set_note("n".into())), 0, "outer item");
+    let related = [
+        evaluated(&|| a.set_name("A".into())),
+        evaluated(&|| x.set_name("X".into())),
+        evaluated(&|| set_count(1)),
+    ];
+    assert_eq!(related, expected);
+}
+
+#[test]
+fn a_change_of_an_item_reaches_only_the_expressions_that_read_the_property() {
+    let evaluations = Rc::new(Cell::new(0));
+    let view = elwindui::new!(NestedProbeRows(probe: Probe(Rc::clone(&evaluations))));
+    let (a, x) = (item("a"), item("x"));
+    a.set_subs(vec![Rc::clone(&x)]);
+    a.set_tags(vec!["p".to_string()]);
+    view.set_items(vec![Rc::clone(&a)]);
+    check_evaluations(
+        &evaluations,
+        &*view,
+        [&a, &x],
+        [&|n| view.set_count(n), &|n| view.set_other(n)],
+        [3, 1, 2],
+    );
+    assert_eq!(texts(&*view), ["Ap", "11", "ApX1", "ppA1"]);
+}
+
+#[elwindui::component(inherits Control)]
+struct TemplatedProbeRows {
+    #[param]
+    probe: Probe,
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[prop(default = Vec::new())]
+    names: Vec<String>,
+    #[prop(default = None)]
+    page: Option<Rc<ListModel>>,
+    #[bindable]
+    vm: Rc<ListModel>,
+    #[prop(default = 0)]
+    count: i32,
+    #[prop(default = 0)]
+    other: i32,
+    template: template_view!(|this: Self| {
+        VerticalLayout {
+            TextBlock { text: format!("{}", this.other) }
+            for it in this.items {
+                VerticalLayout {
+                    for sub in it.subs {
+                        TextBlock {
+                            text: format!("{}{}{}{}", it.name, this.probe, sub.name, this.count)
+                        }
+                    }
+                }
+            }
+            for name in this.names {
+                TextBlock { text: format!("{name}{}{}", this.count, this.vm.title) }
+            }
+            for tag in this.vm.tags {
+                TextBlock { text: format!("{tag}") }
+            }
+            if let Some(open) = this.page {
+                for tag in open.tags {
+                    TextBlock { text: format!("{tag}{}", open.title) }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplatedProbeRows {}
+
+#[test]
+fn a_template_updates_only_the_row_values_a_change_concerns() {
+    let evaluations = Rc::new(Cell::new(0));
+    let vm = ListModel::new();
+    vm.set_tags(vec!["v".to_string()]);
+    let view = elwindui::new!(
+        TemplatedProbeRows(probe: Probe(Rc::clone(&evaluations)), vm: Rc::clone(&vm))
+    );
+    let (a, x) = (item("a"), item("x"));
+    a.set_subs(vec![Rc::clone(&x)]);
+    view.set_items(vec![Rc::clone(&a)]);
+    view.set_names(vec!["n".to_string()]);
+    let page = ListModel::new();
+    page.set_tags(vec!["g".to_string()]);
+    view.set_page(Some(Rc::clone(&page)));
+    elwindui::core::ui::layout_root(
+        &(view.clone() as Rc<dyn UIElementExt>),
+        elwindui::core::base::Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    assert_eq!(texts(&*view), ["0", "apx0", "n0t", "v", "gt"]);
+    check_evaluations(
+        &evaluations,
+        &*view,
+        [&a, &x],
+        [&|n| view.set_count(n), &|n| view.set_other(n)],
+        [1, 1, 1],
+    );
+    evaluations.set(0);
+    keeping_rows(&*view, || {
+        vm.set_title("T".to_string());
+        page.set_title("G".to_string());
+    });
+    assert_eq!(evaluations.get(), 0);
+    assert_eq!(texts(&*view), ["1", "ApX1", "n1T", "v", "gG"]);
+
+    view.set_names(vec!["m".to_string()]);
+    vm.set_tags(vec!["w".to_string()]);
+    page.set_tags(vec!["h".to_string()]);
+    assert_eq!(texts(&*view), ["1", "ApX1", "m1T", "w", "hG"]);
+    view.set_page(None);
+    let other = ListModel::new();
+    other.set_tags(vec!["i".to_string()]);
+    view.set_page(Some(other));
+    assert_eq!(texts(&*view)[4..], ["it"]);
+}
+
+#[elwindui::component(inherits Control)]
+struct TemplatedBase {
+    #[prop(default = 0)]
+    shown: i32,
+    #[prop(default = 0)]
+    hidden: i32,
+    template: template_view!(|this: Self| { VerticalLayout {} }),
+}
+
+#[elwindui::component]
+impl TemplatedBase {}
+
+#[elwindui::component(inherits crate::TemplatedBase)]
+struct TemplatedDerived {
+    #[param]
+    probe: Probe,
+    #[prop(default = ListModel::new())]
+    own: Rc<ListModel>,
+    #[prop(default = vec!["n".to_string()])]
+    names: Vec<String>,
+    template: template_view!(|this: Self| {
+        VerticalLayout {
+            for name in this.names {
+                TextBlock { text: format!("{name}{}{}", this.probe, this.shown) }
+                TextBlock { text: format!("{}{}", this.probe, this.own.detail.label) }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplatedDerived {}
+
+#[test]
+fn a_template_follows_an_inherited_property_and_a_replaced_owner() {
+    let evaluations = Rc::new(Cell::new(0));
+    let view = elwindui::new!(TemplatedDerived(probe: Probe(Rc::clone(&evaluations))));
+    elwindui::core::ui::layout_root(
+        &(view.clone() as Rc<dyn UIElementExt>),
+        elwindui::core::base::Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    assert_eq!(texts(&*view), ["np0", "pd"]);
+    evaluations.set(0);
+    view.set_hidden(1);
+    view.own().set_title("unread".to_string());
+    assert_eq!(evaluations.get(), 0);
+    keeping_rows(&*view, || view.set_shown(1));
+    assert_eq!(evaluations.replace(0), 1);
+    let old = view.own();
+    let model = ListModel::new();
+    model.detail().set_label("e".to_string());
+    keeping_rows(&*view, || view.set_own(Rc::clone(&model)));
+    assert_eq!(evaluations.replace(0), 1);
+    assert_eq!(texts(&*view), ["np1", "pe"]);
+    old.detail().set_label("stale".to_string());
+    assert_eq!(evaluations.get(), 0);
+    keeping_rows(&*view, || model.detail().set_label("f".to_string()));
+    assert_eq!(texts(&*view), ["np1", "pf"]);
 }

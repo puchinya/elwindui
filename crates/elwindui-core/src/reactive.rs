@@ -90,6 +90,9 @@ type RowCallbacks = std::collections::BTreeMap<(usize, u64), std::rc::Rc<dyn Fn(
 pub struct RowObservers {
     callbacks: std::rc::Rc<std::cell::RefCell<RowCallbacks>>,
     next_key: std::cell::Cell<u64>,
+    revisions: std::cell::RefCell<std::collections::BTreeMap<usize, u64>>,
+    /// Counts the changes that concerned every read.
+    all_revision: std::cell::Cell<u64>,
 }
 
 impl RowObservers {
@@ -107,12 +110,27 @@ impl RowObservers {
         })
     }
 
+    /// A number that grows whenever `read` is notified. A region compares it to tell whether its
+    /// collection may have changed since its rows were built.
+    pub fn revision(&self, read: usize) -> u64 {
+        let own = self.revisions.borrow().get(&read).copied().unwrap_or(0);
+        self.all_revision.get() + own
+    }
+
     /// Updates every row that reads one of `reads`.
     pub fn notify(&self, reads: &[usize]) {
+        {
+            let mut revisions = self.revisions.borrow_mut();
+            for read in reads {
+                *revisions.entry(*read).or_default() += 1;
+            }
+        }
         self.run(|read| reads.contains(&read));
     }
 
+    /// For a view that may have missed changes.
     pub fn notify_all(&self) {
+        self.all_revision.set(self.all_revision.get() + 1);
         self.run(|_| true);
     }
 
@@ -591,6 +609,7 @@ mod tests {
         assert_eq!(log.take(), ["first"]);
         rows.notify_all();
         assert_eq!(log.take(), ["first", "other"]);
+        assert_eq!((rows.revision(1), rows.revision(2)), (2, 1));
 
         // A callback that removes a later row and adds one: neither runs in this pass.
         let later = Rc::new(RefCell::new(None));

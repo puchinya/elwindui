@@ -343,15 +343,16 @@ active branch を setter で置換し、collection なら effective getter に�
 
 `for` の行は `ViewCtx::rows`（外側からの item の列）を持つ文脈で生成する（#422）。item 名は component のフィールド・owner・束縛を隠す。行の構築は領域の refresh から後で実行され、`__build_view` のローカルは使えないため、component では値を receiver から読む（`ViewCtx::construction_mode`）。template はローカルを保持したままなので従来どおりである。
 
-行の外の値（component の値、または外側の item）を読む属性は `emit_row_outside_observers` が属性ごとに更新関数を1つ作る。更新関数は `capture_scope` で owner と要素を弱参照、item を clone で捕捉する（遅延 `for` の renderer と共通）。
+行の外の値（component の値、または外側の item）を読む属性は `emit_row_outside_observers` が属性ごとに更新関数を1つ作る。更新関数は `capture_scope` で owner と要素を弱参照、item を共有所有で捕捉する（遅延 `for` の renderer と共通）。`Rc` でない item は slot が `Rc` に包んで renderer へ渡し（`row_item_ident`）、行の中では従来どおり `&T` として見える。
 
-- component の値は、読み取り箇所ごとに計画時に番号（`RowRead::id`）を振り、行が `elwindui_core::reactive::RowObservers` にその番号で登録する。`__resync_<property>` 系のメソッドは、その property に依存する番号だけを通知する。template では instance ごとの `RowObservers` を refresh の末尾で全件通知する。行の外を読まない view には、この登録簿も通知も生成しない。
-- 外側の `Rc` item は、自分の item と同じ `ItemObservation` で購読する。
-- `Rc` でない item を読む値は、observer が item を保持できない。`rebuilding_row` が、作り直すべき最も外側の領域を求める。それが component 直下の領域なら component の refresh が、入れ子の領域ならそれを含む行の observer が、その領域を refresh する。
+- component の値は、読み取り箇所ごとに計画時に番号（`RowRead::id`）を振り、行が `elwindui_core::reactive::RowObservers` にその番号で登録する。`__resync_<property>` 系のメソッドは、その property に依存する番号だけを通知する。行の外を読まず、下記の revision も使わない view には、この登録簿も通知も生成しない。
+- template では、どの番号がどの templated parent property・owner property に依存するかを `template_row_dependencies` が求め、該当する購読だけが通知する。`#[bindable]` の parent property は内部のどの変更でも通知するため、それを owner として読む箇所には owner が入れ替わったときだけ通知する。refresh 自体は行へ通知しない。
+- `Rc` item は、自分の item も外側の item も `ItemObservation` で購読し、式が読む property（`item_properties`）以外の通知を無視する。型が生成時に分からない item は、実行時に observable な `Rc` かどうかを `BindingValue` で判定して購読する。
+- `Rc` identity の無い collection は、それ自体も番号を持つ（`DynamicPlan::For::revision`）。`RowObservers` は番号ごとに通知回数を数え、slot は行を作ったときの回数を覚える。回数が同じなら、view の refresh は行に触れない。
 
 入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
 
-行の `on_*` ハンドラは、分岐の要素と同じく共通の `emit_wiring_with_widget` で配線する（#425）。行の item は借用なので、`bind_row_items` / `capture_row_items` が、本体で使われている item だけを登録前に複製し、本体の中で同じ名前と型の参照として束縛し直す。
+行の `on_*` ハンドラは、分岐の要素と同じく共通の `emit_wiring_with_widget` で配線する（#425）。行の item は借用なので、`bind_row_items` / `capture_row_items` が、本体で使われている item だけの `Rc`（`Rc` でない item は `row_item_ident`）を登録前に clone し、本体の中で同じ名前と型の参照として束縛し直す。
 
 template のハンドラは、templated parent と refresh cell を弱参照で捕捉する（`wiring_capture` / `refresh_capture`）。要素は templated parent が所有し、cell は refresh callback を通じて templated parent に届くため、強参照では循環する。cell はテンプレート instance の `__subscriptions` が保持し、unmount で解放する。refresh callback 自身も cell を弱参照で持つ。
 `Control` は内部 scalar `visual_root` content destination を宣言し、

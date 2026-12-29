@@ -19,7 +19,6 @@ pub struct IdBadge {
 #[elwindui::component]
 impl IdBadge {}
 
-/// A component of this crate with the name of a builtin element.
 #[elwindui::component(inherits VerticalLayout)]
 pub struct Border {
     #[prop(default = String::new())]
@@ -30,6 +29,17 @@ pub struct Border {
 #[elwindui::component]
 impl Border {}
 
+/// A component with the name of a builtin element. It can have no view of its own, and only a path
+/// names it: real generation cannot build an unqualified `Slider` next to it.
+#[elwindui::component(inherits VerticalLayout)]
+pub struct Slider {
+    #[prop(default = String::new())]
+    local_caption: String,
+}
+
+#[elwindui::component]
+impl Slider {}
+
 #[elwindui::component(inherits VerticalLayout)]
 pub struct IdHost {
     body: view! {
@@ -38,7 +48,7 @@ pub struct IdHost {
         #[id("local")]
         let local = IdBadge { caption: "local" };
         #[id("same_name")]
-        let same_name = Border { local_caption: "same name" };
+        let same_name = self::Slider { local_caption: "same name" };
         #[id("external")]
         let external = elwindui_external_component_fixture::ExternalProbeItem { title: "external" };
 
@@ -60,7 +70,7 @@ fn local(host: &IdHost) -> Rc<IdBadge> {
     host.local()
 }
 
-fn same_name(host: &IdHost) -> Rc<Border> {
+fn same_name(host: &IdHost) -> Rc<Slider> {
     host.same_name()
 }
 
@@ -68,11 +78,14 @@ fn external(host: &IdHost) -> Rc<ExternalProbeItem> {
     host.external()
 }
 
-/// Other types with a builtin's name are not elements: the accessor returns the builtin. A
-/// component imported from another module is one.
+/// An unqualified element with a builtin's name is the builtin, whatever else has that name in the
+/// module: an ordinary type, an external component, or another component's alias. Any other name is
+/// what the module imports.
 mod names_in_scope {
     #[allow(unused_imports)]
-    use super::{IdBadge, IdBadgeExt as _};
+    use super::{
+        Border, BorderExt as _, IdBadge, IdBadge as Grid, IdBadgeExt as _, Slider, SliderExt as _,
+    };
     use elwindui_external_component_fixture::ExternalProbeItem as HorizontalLayout;
     use std::rc::Rc;
 
@@ -85,12 +98,21 @@ mod names_in_scope {
             let label = TextBlock { text: "builtin" };
             #[id("row")]
             let row = HorizontalLayout { spacing: 4.0 };
+            #[id("grid")]
+            let grid = Grid { width: 10.0 };
             #[id("imported")]
             let imported = IdBadge { caption: "imported" };
+            #[id("imported_border")]
+            let imported_border = Border { local_caption: "imported border" };
+            #[id("local_slider")]
+            let local_slider = super::Slider { local_caption: "local slider" };
 
             label
             row
+            grid
             imported
+            imported_border
+            local_slider
         },
     }
 
@@ -109,8 +131,25 @@ mod names_in_scope {
         host.imported()
     }
 
-    pub fn plain_types() -> (TextBlock, Option<Rc<HorizontalLayout>>) {
-        (TextBlock, None)
+    pub fn grid(host: &CollidingHost) -> Rc<elwindui::ui::Grid> {
+        host.grid()
+    }
+
+    pub fn imported_border(host: &CollidingHost) -> Rc<super::Border> {
+        host.imported_border()
+    }
+
+    pub fn local_slider(host: &CollidingHost) -> Rc<super::Slider> {
+        host.local_slider()
+    }
+
+    pub fn plain_types() -> (
+        TextBlock,
+        Option<Rc<HorizontalLayout>>,
+        Option<Rc<Grid>>,
+        Option<Rc<Slider>>,
+    ) {
+        (TextBlock, None, None, None)
     }
 }
 
@@ -119,13 +158,16 @@ fn other_types_with_a_builtin_name_do_not_change_an_accessor() {
     use names_in_scope::*;
     let host = CollidingHost::new();
     let children = host.visual_children();
-    assert_eq!(children.len(), 3);
+    assert_eq!(children.len(), 6);
     assert_eq!(
         label(&host).render_group_id(),
         children[0].render_group_id()
     );
     assert_eq!(row(&host).render_group_id(), children[1].render_group_id());
+    assert_eq!(grid(&host).render_group_id(), children[2].render_group_id());
     assert_eq!(imported(&host).caption(), "imported");
+    assert_eq!(imported_border(&host).local_caption(), "imported border");
+    assert_eq!(local_slider(&host).local_caption(), "local slider");
     let _ = plain_types();
 }
 

@@ -560,16 +560,11 @@ pub(crate) fn build_component_struct_shadow(
         });
 
     let id_accessors = id_accessor_shadow(ident, view)?;
-    let element_marker = element_marker_ident(&ident.to_string());
 
     gate_shadow_items(quote! {
         pub struct #ident {
             #base_field
         }
-
-        #[doc(hidden)]
-        #[allow(non_camel_case_types)]
-        pub type #element_marker = #ident;
 
         impl #ident {
             #methods
@@ -587,28 +582,19 @@ pub(crate) fn build_component_struct_shadow(
     })
 }
 
-/// The name a generated component's shadow gives its type, next to the type itself. Only generated
-/// components have one, which is how `id_accessor_shadow` tells them from any other type.
-fn element_marker_ident(name: &str) -> syn::Ident {
-    format_ident!("__ElwinduiElement_{name}")
-}
-
 /// The `#[id("name")]` accessors `codegen::generate_view` emits for a component's `let` elements
 /// (Issue #421). A template's elements get none, because real generation gives them none.
 ///
-/// Real generation reads an unqualified element type as a component of this crate if there is one
-/// and as a builtin otherwise, whatever else has that name in the module. Without the registry,
-/// scopes decide it: the inner block takes the marker of a component in this module, and only
-/// without one the outer block's marker, which prefers the builtin. What the struct alone cannot
-/// show is a component that shares a builtin's name and is imported from another module: it reads
-/// as the builtin here, and `crate::path::Name` names it.
+/// Real generation builds an unqualified element inside a block that imports `elwindui::ui::*`, so
+/// a name found there is that type whatever else has the name in the module, and any other name is
+/// the module's. The same block gives the accessors the same types. A component that shares such a
+/// name cannot be built unqualified at all; `self::Name` names it.
 fn id_accessor_shadow(
     ident: &syn::Ident,
     view: Option<&ast::ViewDef>,
 ) -> Result<TokenStream, String> {
     let mut unqualified = TokenStream::new();
     let mut qualified = TokenStream::new();
-    let mut markers = std::collections::BTreeSet::new();
     for binding in view
         .filter(|view| !view.is_template)
         .iter()
@@ -616,13 +602,11 @@ fn id_accessor_shadow(
     {
         let Some(id) = &binding.id else { continue };
         let accessor = format_ident!("{id}");
-        let type_path = &binding.element.type_path;
-        let (accessors, ty) = if type_path.contains("::") {
-            (&mut qualified, parse_type(type_path)?)
+        let ty = parse_type(&binding.element.type_path)?;
+        let accessors = if binding.element.type_path.contains("::") {
+            &mut qualified
         } else {
-            markers.insert(type_path);
-            let marker = element_marker_ident(type_path);
-            (&mut unqualified, syn::parse_quote! { #marker })
+            &mut unqualified
         };
         accessors.extend(quote! {
             pub fn #accessor(&self) -> std::rc::Rc<#ty> { unreachable!() }
@@ -630,24 +614,11 @@ fn id_accessor_shadow(
     }
     let qualified = (!qualified.is_empty()).then(|| quote! { impl #ident { #qualified } });
     let unqualified = (!unqualified.is_empty()).then(|| {
-        let fallbacks = markers.iter().map(|name| {
-            let marker = element_marker_ident(name);
-            let element = format_ident!("{name}");
-            quote! {
-                #[allow(dead_code, non_camel_case_types)]
-                type #marker = #element;
-            }
-        });
         quote! {
             const _: () = {
                 #[allow(unused_imports)]
                 use elwindui::ui::*;
-                #(#fallbacks)*
-                const _: () = {
-                    #[allow(unused_imports)]
-                    use self::*;
-                    impl #ident { #unqualified }
-                };
+                impl #ident { #unqualified }
             };
         }
     });
@@ -1073,7 +1044,7 @@ mod tests {
         parses_as_items(&shadow);
         let s = shadow.to_string();
         assert!(
-            s.contains("pub fn title (& self) -> std :: rc :: Rc < __ElwinduiElement_TextBlock >"),
+            s.contains("pub fn title (& self) -> std :: rc :: Rc < TextBlock >"),
             "{s}"
         );
         assert!(

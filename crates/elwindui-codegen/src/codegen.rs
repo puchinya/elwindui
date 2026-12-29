@@ -11608,12 +11608,13 @@ impl ViewCtx {
     }
 
     /// The local that denotes the owner (`self`, or the templated parent) in the wiring of stored
-    /// callbacks: `this`, unless a row's item is called that.
+    /// callbacks. A row's has a name of its own, so that an item, a handler's parameter and a local
+    /// in its body may all be called `this`.
     fn wiring_receiver(&self) -> TokenStream {
-        if self.has_item_named_this() {
-            quote! { __elwindui_wiring_owner }
-        } else {
+        if self.rows.is_empty() {
             quote! { this }
+        } else {
+            quote! { __elwindui_wiring_owner }
         }
     }
 

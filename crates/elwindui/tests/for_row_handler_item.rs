@@ -730,3 +730,124 @@ fn a_routed_event_given_as_a_value_or_a_closure_uses_the_item() {
     fire(3);
     assert_eq!(taps(), (0, 2));
 }
+
+/// A handler's parameter and a local in its body may be called `this` too.
+#[elwindui::component(inherits VerticalLayout)]
+struct ThisHandlers {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = String::from("!"))]
+    suffix: String,
+    #[state(default = String::new())]
+    log: String,
+    body: view! {
+        for it in items {
+            TextBlock {
+                text: it.name
+                on_tapped: |this| {
+                    log = format!("{}:{}{}", it.name(), this.position.x, suffix);
+                    suffix = "?".to_string();
+                }
+            }
+            TextBlock {
+                text: it.name
+                on_tapped: |event| {
+                    let this = format!("{}/{}", it.name(), event.position.x);
+                    log = format!("{this}{}", suffix);
+                    suffix = this;
+                }
+            }
+            Source {
+                on_pick: |this| { log = format!("{}{this}{}", it.name(), suffix); }
+                on_done: || { let this = it.name(); log = this; }
+            }
+            RoutedSource { on_fire: || { let this = it.name(); suffix = format!("{this}."); } }
+        }
+        TextBlock {
+            text: "target"
+            context_popup: view! {
+                VerticalLayout {
+                    for it in items {
+                        TextBlock {
+                            text: it.name
+                            on_tapped: |this| {
+                                log = format!("popup {}:{}{}", it.name(), this.position.x, suffix);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ThisHandlers {}
+
+#[elwindui::component(inherits Control)]
+struct ThisHandlersTemplate {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = String::from("!"))]
+    suffix: String,
+    template: template_view!(|parent: Self| {
+        VerticalLayout {
+            for it in parent.items {
+                TextBlock {
+                    text: it.name
+                    on_tapped: |this| {
+                        parent.set_suffix(format!("{}:{}{}", it.name(), this.position.x, parent.suffix()));
+                    }
+                }
+                TextBlock {
+                    text: it.name
+                    on_tapped: |_event| { let this = it.name(); parent.set_suffix(this); }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl ThisHandlersTemplate {}
+
+#[test]
+fn a_parameter_and_a_local_may_be_called_like_the_generated_owner() {
+    let view = ThisHandlers::new();
+    tap(&view, 0);
+    assert_eq!((view.log(), view.suffix()), ("a:7!".into(), "?".into()));
+    tap(&view, 1);
+    assert_eq!((view.log(), view.suffix()), ("a/7?".into(), "a/7".into()));
+    let source = view.visual_children().remove(2);
+    let source = source.as_any().downcast_ref::<Source>().expect("a Source");
+    source.pick().expect("wired")(3);
+    assert_eq!(view.log(), "a3a/7");
+    source.done().expect("wired")();
+    assert_eq!(view.log(), "a");
+    elwindui::core::ui::dispatch_routed(
+        &view.visual_children()[3],
+        "on_fire",
+        &(),
+        &RoutedEventArgs::default(),
+    );
+    assert_eq!(view.suffix(), "a.");
+    let popup = build_popup(&view.visual_children()[4]);
+    let mut rows = Vec::new();
+    blocks(&popup, &mut rows);
+    tap_element(&rows[0]);
+    assert_eq!(view.log(), "popup a:7a.");
+
+    let view = ThisHandlersTemplate::new();
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    tap(&view, 0);
+    assert_eq!(view.suffix(), "a:7!");
+    tap(&view, 1);
+    assert_eq!(view.suffix(), "a");
+}

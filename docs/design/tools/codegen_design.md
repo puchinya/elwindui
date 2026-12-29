@@ -353,7 +353,7 @@ active branch を setter で置換し、collection なら effective getter に�
 
 入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
 
-行の `on_*` ハンドラは、分岐の要素と同じく共通の `emit_wiring_with_widget` で配線する（#425）。行の item は借用なので、`bind_row_items` / `capture_row_items` が、本体が読む item だけの `Rc`（`Rc` でない item は `row_item_ident`）を登録前に clone し、本体の中で同じ名前と型の参照として束縛し直す。どの item を読むかは `ViewClosureRewriter` が字句スコープに従って集める（`row_items`）。ローカル変数に隠された名前や、メソッド名・フィールド名は数えない。構文の分からない macro の中だけは、token に名前があれば読むとみなす。配線の receiver は `this` という local だが、item の名前が `this` の行では別名を使う（`wiring_receiver` / `semantic_receiver`）。
+行の `on_*` ハンドラは、分岐の要素と同じく共通の `emit_wiring_with_widget` で配線する（#425）。行の item は借用なので、`bind_row_items` / `capture_row_items` が、本体が読む item だけの `Rc`（`Rc` でない item は `row_item_ident`）を登録前に clone し、本体の中で同じ名前と型の参照として束縛し直す。どの item を読むかは `ViewClosureRewriter` が字句スコープに従って集める（`row_items`）。ローカル変数に隠された名前や、メソッド名・フィールド名は数えない。構文の分からない macro の中だけは、token に名前があれば読むとみなす。行の配線の receiver は常に内部専用の名前（`wiring_receiver`）なので、item、ハンドラの引数、本体のローカル変数を `this` と名付けてもよい。
 
 template のハンドラは、templated parent と refresh cell を弱参照で捕捉する（`wiring_capture` / `refresh_capture`）。要素は templated parent が所有し、cell は refresh callback を通じて templated parent に届くため、強参照では循環する。cell はテンプレート instance の `__subscriptions` が保持し、unmount で解放する。refresh callback 自身も、cell、templated parent、root 要素を弱参照で持つ（`weak_refreshed_root`）。`let` を root に置くと、要素の binding と `let` の別名が同じ要素を指すため、その全部を弱参照にする（`LoweredTemplateBody::refreshed_root`）。instance を所有するのは templated parent（deferred view では root）の hook なので、強参照では unmount せずに drop したときに解放されない。
 `Control` は内部 scalar `visual_root` content destination を宣言し、

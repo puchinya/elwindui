@@ -1852,23 +1852,15 @@ impl TreeHost {
             // unconstrained, rather than staying clamped to `frame`'s (possibly stale, possibly
             // zero-on-first-layout) size — every other host has both axes `false` and this is a no-op.
             if unconstrained_width || unconstrained_height {
-                let natural_width = tree.arranged_width().unwrap_or(0.0) as f64;
-                let natural_height = tree.arranged_height().unwrap_or(0.0) as f64;
-                let new_width = if unconstrained_width {
-                    natural_width
-                } else {
-                    frame.size.width
-                };
-                let new_height = if unconstrained_height {
-                    natural_height
-                } else {
-                    frame.size.height
-                };
-                if new_width != frame.size.width || new_height != frame.size.height {
-                    self.setFrame(NSRect::new(
-                        frame.origin,
-                        objc2_foundation::NSSize::new(new_width, new_height),
-                    ));
+                let new_size = resolve_unconstrained_host_size(
+                    frame.size,
+                    (unconstrained_width, unconstrained_height),
+                    tree.measured_size(),
+                    tree.arranged_width(),
+                    tree.arranged_height(),
+                );
+                if new_size.width != frame.size.width || new_size.height != frame.size.height {
+                    self.setFrame(NSRect::new(frame.origin, new_size));
                 }
             }
         }
@@ -2629,5 +2621,149 @@ mod close_active_popup_slot_tests {
             "the reentrant call must find the slot already empty and close nothing a second time"
         );
         assert!(slot.borrow().is_none());
+    }
+}
+
+/// Computes the presentation frame size for a `TreeHost` with at least one unconstrained axis
+/// (such as `InnerScrollView`'s document view).
+///
+/// The natural size of an unconstrained axis is the root's measured (desired) size, which includes
+/// its outer margin; `arranged_width`/`arranged_height` excludes margin and would otherwise leave
+/// the root's bottom/right extent outside `TreeHost.frame`, breaking AppKit `NSView::hitTest:` and
+/// clipping the trailing margin from the scrollable document bounds (Issue #417). Constrained axes
+/// preserve `frame_size` unchanged.
+fn resolve_unconstrained_host_size(
+    frame_size: objc2_foundation::NSSize,
+    unconstrained: (bool, bool),
+    measured: Option<elwindui_core::base::Size>,
+    arranged_width: Option<f32>,
+    arranged_height: Option<f32>,
+) -> objc2_foundation::NSSize {
+    let clamp_natural = |value: f64| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let new_width = if unconstrained.0 {
+        let raw = measured
+            .map(|size| size.width)
+            .or(arranged_width)
+            .unwrap_or(0.0) as f64;
+        clamp_natural(raw)
+    } else {
+        frame_size.width
+    };
+    let new_height = if unconstrained.1 {
+        let raw = measured
+            .map(|size| size.height)
+            .or(arranged_height)
+            .unwrap_or(0.0) as f64;
+        clamp_natural(raw)
+    } else {
+        frame_size.height
+    };
+    objc2_foundation::NSSize::new(new_width, new_height)
+}
+
+#[cfg(test)]
+mod unconstrained_host_size_tests {
+    use super::resolve_unconstrained_host_size;
+    use elwindui_core::base::Size;
+    use objc2_foundation::NSSize;
+
+    #[test]
+    fn unconstrained_axes_use_measured_size_including_margin() {
+        let frame = NSSize::new(300.0, 120.0);
+        // Root content 200x180 with margin 12.0 -> measured 224x204, arranged 200x180.
+        let measured = Some(Size {
+            width: 224.0,
+            height: 204.0,
+        });
+
+        let vertical_only = resolve_unconstrained_host_size(
+            frame,
+            (false, true),
+            measured,
+            Some(200.0),
+            Some(180.0),
+        );
+        assert_eq!(vertical_only, NSSize::new(300.0, 204.0));
+
+        let horizontal_only = resolve_unconstrained_host_size(
+            frame,
+            (true, false),
+            measured,
+            Some(200.0),
+            Some(180.0),
+        );
+        assert_eq!(horizontal_only, NSSize::new(224.0, 120.0));
+
+        let both = resolve_unconstrained_host_size(
+            frame,
+            (true, true),
+            measured,
+            Some(200.0),
+            Some(180.0),
+        );
+        assert_eq!(both, NSSize::new(224.0, 204.0));
+    }
+
+    #[test]
+    fn missing_measured_size_falls_back_to_arranged_size_then_zero() {
+        let frame = NSSize::new(300.0, 120.0);
+
+        let fallback_arranged =
+            resolve_unconstrained_host_size(frame, (true, true), None, Some(150.0), Some(260.0));
+        assert_eq!(fallback_arranged, NSSize::new(150.0, 260.0));
+
+        let fallback_zero = resolve_unconstrained_host_size(frame, (true, true), None, None, None);
+        assert_eq!(fallback_zero, NSSize::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn non_finite_and_negative_natural_sizes_clamp_to_zero() {
+        let frame = NSSize::new(300.0, 120.0);
+
+        let nan_and_inf = resolve_unconstrained_host_size(
+            frame,
+            (true, true),
+            Some(Size {
+                width: f32::NAN,
+                height: f32::INFINITY,
+            }),
+            Some(200.0),
+            Some(180.0),
+        );
+        assert_eq!(nan_and_inf, NSSize::new(0.0, 0.0));
+
+        let negative = resolve_unconstrained_host_size(
+            frame,
+            (true, true),
+            Some(Size {
+                width: -10.0,
+                height: f32::NEG_INFINITY,
+            }),
+            None,
+            None,
+        );
+        assert_eq!(negative, NSSize::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn constrained_axes_preserve_existing_frame_size() {
+        let frame = NSSize::new(320.0, 240.0);
+        let kept = resolve_unconstrained_host_size(
+            frame,
+            (false, false),
+            Some(Size {
+                width: 999.0,
+                height: 888.0,
+            }),
+            Some(10.0),
+            Some(20.0),
+        );
+        assert_eq!(kept, frame);
     }
 }

@@ -2111,7 +2111,7 @@ fn check_child_vm_references(
             check_vm_expr(collection, from, component_name, vm_fields, table, errors);
             // Issue #422: in a row, the item hides a field of the same name.
             let mut row_fields = vm_fields.clone();
-            row_fields.remove(binding.as_str());
+            row_fields.insert(binding.as_str(), FOR_ITEM);
             for child in body {
                 check_child_vm_references(
                     child,
@@ -2161,7 +2161,9 @@ fn check_vm_expr(
     match expr {
         ViewExpr::Path(path) => match path.as_slice() {
             [vm_name, field] => {
-                if let Some(&ty) = vm_fields.get(vm_name.as_str()) {
+                if let Some(&ty) = vm_fields.get(vm_name.as_str())
+                    && ty != FOR_ITEM
+                {
                     let has_field = table
                         .resolve(from, ty)
                         .is_some_and(|info| info.fields.contains_key(field.as_str()));
@@ -2333,6 +2335,10 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
         ));
     }
 }
+
+/// The entry of a `for` item in `vm_fields`: a name that is in scope, of a type that validation
+/// does not know. A real entry is never empty.
+const FOR_ITEM: &str = "";
 
 /// Checks a closure body (`for item in …`'s item-local expression): a reference is
 /// valid if its first segment is the closure's own bound parameter (the parameter isn't a `vm_fields`-tracked

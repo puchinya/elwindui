@@ -1,5 +1,6 @@
 //! Issue #422: rows a virtualized list builds on demand read and follow the values of the component
-//! around the `for`, as eager rows do (`elwindui/tests/for_row_component_state.rs`).
+//! around the `for`, as eager rows do (`elwindui/tests/for_row_component_state.rs`). Issue #425:
+//! their handlers use the item.
 
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
@@ -271,6 +272,58 @@ fn realized_rows_of_items_without_identity_stay_while_their_collection_does() {
     view.set_names(vec!["c".to_string()]);
     layout(&view, 60.0);
     assert_eq!(texts(&view), ["c:2"]);
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct TapList {
+    #[prop(default = Vec::new())]
+    entries: Vec<Rc<Entry>>,
+    #[state(default = String::new())]
+    log: String,
+    body: view! {
+        elwindui_custom_controls::CustomListView {
+            item_height: 20.0
+            show_separators: false
+            for it in entries {
+                Row { text: it.name on_tapped: |_event| { log = it.name(); } }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl TapList {}
+
+#[test]
+fn a_realized_row_handler_uses_its_item() {
+    fn find_rows(node: &Rc<dyn UIElementExt>, out: &mut Vec<Rc<dyn UIElementExt>>) {
+        if node.as_any().downcast_ref::<Row>().is_some() {
+            out.push(Rc::clone(node));
+        }
+        for child in node.visual_children() {
+            find_rows(&child, out);
+        }
+    }
+    let view = TapList::new();
+    let entries = vec![entry("a"), entry("b")];
+    view.set_entries(entries.clone());
+    layout(&view, 60.0);
+    let mut rows = Vec::new();
+    find_rows(&(view.clone() as Rc<dyn UIElementExt>), &mut rows);
+    elwindui::core::ui::dispatch_routed(
+        &rows[1],
+        "on_tapped",
+        &elwindui::core::input::TappedEventArgs {
+            position: elwindui::core::base::Point { x: 0.0, y: 0.0 },
+            modifiers: Default::default(),
+        },
+        &elwindui::core::input::RoutedEventArgs::default(),
+    );
+    assert_eq!(view.log(), "b");
+    rows.clear();
+    view.set_entries(Vec::new());
+    layout(&view, 60.0);
+    assert_eq!(Rc::strong_count(&entries[1]), 1);
 }
 
 #[elwindui::component(inherits VerticalLayout)]

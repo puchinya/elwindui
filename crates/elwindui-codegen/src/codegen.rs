@@ -11353,6 +11353,15 @@ impl ViewCtx {
         ctx
     }
 
+    /// The `row_item_ident` of the item called `name`, if it is one without `Rc` identity.
+    fn shared_row_item(&self, name: &str) -> Option<syn::Ident> {
+        self.rows
+            .iter()
+            .rfind(|row| row.name == name)
+            .filter(|row| !row.rc)
+            .map(|row| row_item_ident(&row.name))
+    }
+
     fn next_row_index(&self) -> usize {
         let index = self.row_serial.get();
         self.row_serial.set(index + 1);
@@ -11497,7 +11506,11 @@ impl ViewCtx {
 
     fn semantic_receiver(&self) -> TokenStream {
         if self.is_template_storage() {
-            quote! { this }
+            // Both names denote the templated parent; a row's item may hide the first.
+            match &self.template_parent {
+                Some(parent) if self.has_item_named_this() => quote! { #parent },
+                _ => quote! { this },
+            }
         } else {
             quote! { self }
         }
@@ -11590,26 +11603,58 @@ impl ViewCtx {
         quote! { <#target as #target_ext>::__refresh_dynamic_regions(&*#receiver); }
     }
 
+    fn has_item_named_this(&self) -> bool {
+        self.rows.iter().any(|row| row.name == "this")
+    }
+
+    /// The local that denotes the owner (`self`, or the templated parent) inside a stored callback.
+    /// It is never a name the user can write, so that an item, a handler's parameter and a local in
+    /// its body may all be called `this`.
+    fn wiring_receiver(&self) -> TokenStream {
+        quote! { __elwindui_wiring_owner }
+    }
+
+    /// The local `wiring_capture` captures the owner from. A row's item may hide `this` there.
+    fn wiring_source(&self) -> TokenStream {
+        if self.rows.is_empty() {
+            quote! { this }
+        } else {
+            self.wiring_receiver()
+        }
+    }
+
     /// Whether stored view callbacks capture the owner weakly (see `ViewCtx::weak_wiring`).
     /// Template factories keep their own capture rules.
     fn uses_weak_wiring(&self) -> bool {
         self.weak_wiring && !self.is_template_storage()
     }
 
-    /// Re-binds `receiver` for capture by a stored callback: the weak owner under weak wiring,
-    /// otherwise a strong clone.
+    /// Re-binds the owner for capture by a stored callback: the weak owner under weak wiring and in
+    /// a template, whose elements the templated parent owns; otherwise a strong clone.
     fn wiring_capture(&self, receiver: &TokenStream) -> TokenStream {
-        if self.uses_weak_wiring() {
-            quote! { let #receiver = elwindui::core::reactive::WiringOwner::downgrade_wiring(&#receiver); }
+        let source = self.wiring_source();
+        if let Some(parent) = &self.template_parent {
+            quote! { let #parent = std::rc::Rc::downgrade(&#parent); }
+        } else if self.uses_weak_wiring() {
+            quote! { let #receiver = elwindui::core::reactive::WiringOwner::downgrade_wiring(&#source); }
         } else {
-            quote! { let #receiver = ::core::clone::Clone::clone(&#receiver); }
+            quote! { let #receiver = ::core::clone::Clone::clone(&#source); }
         }
     }
 
     /// Wraps a stored callback's body so it re-acquires the owner captured by `wiring_capture`,
     /// doing nothing once the owner is gone.
     fn wiring_guard(&self, receiver: &TokenStream, body: TokenStream) -> TokenStream {
-        if self.uses_weak_wiring() {
+        if let Some(parent) = &self.template_parent {
+            // Both names denote the templated parent.
+            quote! {
+                if let Some(#parent) = #parent.upgrade() {
+                    let #receiver = &#parent;
+                    let _ = #receiver;
+                    #body
+                }
+            }
+        } else if self.uses_weak_wiring() {
             quote! {
                 if let Some(#receiver) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&#receiver) {
                     #body
@@ -11624,24 +11669,24 @@ impl ViewCtx {
         if let Some(cell) = self.template_refresh_cell() {
             quote! {
                 if let Some(__elwindui_template_refresh_callback) =
-                    #cell.borrow().as_ref().cloned()
+                    #cell.upgrade().and_then(|cell| cell.borrow().as_ref().cloned())
                 {
                     __elwindui_template_refresh_callback();
                 }
             }
         } else {
-            self.refresh_call(quote! { this })
+            self.refresh_call(self.wiring_receiver())
         }
     }
 
-    /// A `move` callback that uses the template refresh cell must own a clone, otherwise the first
-    /// emitted event would move the factory's single `Rc` out of scope.  Each shared callback
-    /// emitter places this shadowing statement immediately before its closure.
+    /// Re-binds the template refresh cell for a `move` callback, placed immediately before it and
+    /// paired with `refresh_statement`. The handle is weak: the cell reaches the templated parent,
+    /// which owns the element the callback is stored on. The template instance keeps the cell.
     fn refresh_capture(&self) -> TokenStream {
         let Some(cell) = self.template_refresh_cell() else {
             return TokenStream::new();
         };
-        quote! { let #cell = std::rc::Rc::clone(&#cell); }
+        quote! { let #cell = std::rc::Rc::downgrade(&#cell); }
     }
 }
 
@@ -11683,6 +11728,9 @@ fn resolve_template_info<'a>(
 /// an ordinary `view!`.
 pub(crate) struct LoweredTemplateBody {
     pub(crate) root: TokenStream,
+    /// Every local that holds the root element and that `refresh` uses. A root placed by a `let`
+    /// has two: the element's own and the `let`'s.
+    pub(crate) refreshed_root: Vec<syn::Ident>,
     pub(crate) let_statements: TokenStream,
     pub(crate) refresh: TokenStream,
     pub(crate) property_bounds: Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
@@ -11787,6 +11835,8 @@ pub(crate) fn lower_template_body(
     let mut prelude = TokenStream::new();
     let mut statements = TokenStream::new();
     let mut let_aliases: Vec<syn::Ident> = Vec::new();
+    // The element each alias is another handle of.
+    let mut let_elements: HashMap<syn::Ident, syn::Ident> = HashMap::new();
 
     // Keep `let` construction in source order.  The aliases are lexical values used by later
     // `ChildEntry::Ref` nodes, while the planned nodes themselves remain in the shared flat plan
@@ -11812,6 +11862,7 @@ pub(crate) fn lower_template_body(
         prelude.extend(quote! {
             let #alias = #root_binding.clone();
         });
+        let_elements.insert(alias.clone(), root_binding.clone());
         let_aliases.push(alias.clone());
         lets_map.insert(binding.name.clone(), (alias, resolved.1));
     }
@@ -12075,8 +12126,23 @@ pub(crate) fn lower_template_body(
     );
     let has_deferred_views = template_body_has_deferred_views(body, lets);
     let requires_parent = !wiring.is_empty() || root_is_dynamic;
+    let refreshed_root = if root_is_dynamic {
+        Vec::new()
+    } else {
+        let element = let_elements.get(&root_binding).unwrap_or(&root_binding);
+        std::iter::once(element)
+            .chain(
+                let_aliases
+                    .iter()
+                    .filter(|alias| let_elements.get(*alias) == Some(element)),
+            )
+            .filter(|name| contains_ident(&refresh, &name.to_string()))
+            .cloned()
+            .collect()
+    };
     Ok(LoweredTemplateBody {
         root: root_value,
+        refreshed_root,
         let_statements: statements,
         refresh,
         property_bounds,
@@ -13699,6 +13765,7 @@ fn collect_lazy_leaves(plan: &[PlannedNode]) -> Vec<(syn::Ident, &PlannedNode)> 
 /// other, always-eager `#[id(...)]`-bound `let` that this branch merely borrows).
 /// A lazily materialized leaf's wiring, run against the component's own handle.
 fn lazy_leaf_wiring(wiring: TokenStream, ctx: &ViewCtx) -> TokenStream {
+    let receiver = ctx.wiring_source();
     if wiring.is_empty() {
         TokenStream::new()
     } else if ctx.is_template_storage() {
@@ -13706,14 +13773,14 @@ fn lazy_leaf_wiring(wiring: TokenStream, ctx: &ViewCtx) -> TokenStream {
     } else if ctx.uses_weak_wiring() {
         // Issue #166: also valid when this Component is embedded as another one's `base`.
         quote! {
-            if let Some(this) = self.__elwindui_self_handle() {
+            if let Some(#receiver) = self.__elwindui_self_handle() {
                 #wiring
             }
         }
     } else {
         let target = &ctx.target;
         quote! {
-            if let Some(this) = self
+            if let Some(#receiver) = self
                 .__self_weak
                 .borrow()
                 .upgrade()
@@ -14212,7 +14279,8 @@ fn capture_scope(
     };
     let mut body = tokens.clone();
     if ctx.is_template_storage() {
-        for name in std::iter::once(format_ident!("this")).chain(ctx.template_parent.clone()) {
+        let this = (!ctx.has_item_named_this()).then(|| format_ident!("this"));
+        for name in this.into_iter().chain(ctx.template_parent.clone()) {
             if contains_ident(tokens, &name.to_string()) {
                 capture_weak(&name, quote! { #name });
             }
@@ -14255,12 +14323,7 @@ fn capture_scope(
         .collect();
     for name in items {
         let item = format_ident!("{name}");
-        let shared = ctx
-            .rows
-            .iter()
-            .rfind(|row| row.name == name)
-            .filter(|row| !row.rc)
-            .map(|row| row_item_ident(&row.name));
+        let shared = ctx.shared_row_item(name);
         if !contains_ident(tokens, name)
             && !shared
                 .as_ref()
@@ -14491,7 +14554,9 @@ impl RowDependencies {
     fn of(expr: &ViewExpr, ctx: &ViewCtx) -> Self {
         let value = emit_expr(expr, ctx, &EmitMode::WithSelf(ctx.semantic_receiver()));
         let view = contains_ident(&value, "self")
-            || (ctx.is_template_storage() && contains_ident(&value, "this"))
+            || (ctx.is_template_storage()
+                && !ctx.has_item_named_this()
+                && contains_ident(&value, "this"))
             || ctx
                 .template_parent
                 .as_ref()
@@ -14836,6 +14901,23 @@ fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
     })
 }
 
+/// `contains_ident`, except where `name` follows a single `.`: a method or a field.
+fn reads_ident(tokens: &TokenStream, name: &str) -> bool {
+    let mut dots = 0;
+    tokens.clone().into_iter().any(|token| {
+        let member = dots == 1;
+        dots = match &token {
+            proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '.' => dots + 1,
+            _ => 0,
+        };
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => !member && ident == name,
+            proc_macro2::TokenTree::Group(group) => reads_ident(&group.stream(), name),
+            token => contains_ident(&token.into(), name),
+        }
+    })
+}
+
 /// Replaces every occurrence of the identifier `name` with `replacement`, at any depth.
 fn replace_ident(tokens: TokenStream, name: &str, replacement: &TokenStream) -> TokenStream {
     tokens
@@ -15094,8 +15176,8 @@ fn emit_renderer_local_dynamic_subscriptions(
 /// this template. Unlike `emit_for_item_subscriptions` (which deliberately never reaches back into
 /// the enclosing view's dynamic-range refresh cycle — it only updates the already-created child's
 /// own properties in response to *that item's own* observable changes), firing an item's `on_*`
-/// callback *does* call `this.__refresh_dynamic_regions()` afterward, exactly like `emit_wiring`'s
-/// own top-level callbacks do: the callback body is arbitrary user code (e.g. `vm.close_active_tab`
+/// callback *does* call `this.__refresh_dynamic_regions()` afterward, through the wiring every other
+/// element uses (`emit_wiring_with_widget`): the callback body is arbitrary user code (e.g. `vm.close_active_tab`
 /// removing this very item from the `Vec` the enclosing `for` loop iterates), and nothing else
 /// would otherwise re-run that loop's own diff — the mutated collection's own `#[observable]`
 /// setter publishes a property-changed notification, but nothing subscribes to it on this specific
@@ -15112,51 +15194,7 @@ fn emit_for_item_wiring(
     from: &Module,
     table: &SymbolTable,
 ) -> TokenStream {
-    let has_event_wiring = plan.iter().any(|node| {
-        node.stored
-            && node
-                .attributes
-                .iter()
-                .any(|attribute| attribute.name.starts_with("on_"))
-    });
-    let has_two_way_wiring = plan.iter().any(|node| {
-        node.stored
-            && node.attributes.iter().any(|attribute| {
-                attribute.kind == AssignmentKind::TwoWay
-                    && table.resolve(from, &node.type_path).is_some_and(|info| {
-                        info.two_way_fields.contains(&attribute.name)
-                            || !type_info_declares(info, &attribute.name)
-                    })
-            })
-    });
-    if !has_event_wiring && !has_two_way_wiring {
-        return TokenStream::new();
-    }
-    let self_mode = EmitMode::WithSelf(quote! { __elwindui_for_item_this });
     let mut out = TokenStream::new();
-    let for_item_refresh = ctx.refresh_call(quote! { __elwindui_for_item_this });
-    let for_receiver = quote! { __elwindui_for_item_this };
-    let for_capture = ctx.wiring_capture(&for_receiver);
-    if has_event_wiring && ctx.uses_weak_wiring() {
-        // Issue #166: also valid when this Component is embedded as another one's `base` (its
-        // `__self_weak` then names the outermost Component).
-        out.extend(quote! {
-            let __elwindui_for_item_this = self
-                .__elwindui_self_handle()
-                .expect("for-loop item wiring: object must already be Rc-constructed");
-        });
-    } else if has_event_wiring {
-        let target = &ctx.target;
-        out.extend(quote! {
-            let __elwindui_for_item_this: std::rc::Rc<#target> = self
-                .__self_weak
-                .borrow()
-                .upgrade()
-                .expect("for-loop item wiring: object must already be Rc-constructed")
-                .downcast::<#target>()
-                .expect("for-loop item wiring: most-derived object must be this component");
-        });
-    }
     for node in plan {
         if !node.stored {
             continue;
@@ -15164,253 +15202,81 @@ fn emit_for_item_wiring(
         let binding = &node.binding;
         let info = resolve_context_info(ctx, from, table, &node.type_path);
         let widget_binding = quote! { #binding.clone() };
+        // A handler is wired as on any element built after the view's own (`emit_lazy_leaf_value`).
+        let mut handlers = node.clone();
+        handlers
+            .attributes
+            .retain(|attribute| attribute.name.starts_with("on_"));
+        let mut wiring = TokenStream::new();
+        emit_wiring_with_widget(
+            &handlers,
+            ctx,
+            from,
+            table,
+            &mut wiring,
+            false,
+            Some(widget_binding.clone()),
+        );
+        out.extend(lazy_leaf_wiring(wiring, ctx));
         for attribute in &node.attributes {
             let name = &attribute.name;
             let expr = &attribute.value;
-            if attribute.kind == AssignmentKind::TwoWay {
-                let Some(path) = (match expr {
-                    ViewExpr::Path(path) => Some(path),
-                    _ => None,
-                }) else {
-                    continue;
-                };
-                let [owner, field] = path.as_slice() else {
-                    continue;
-                };
-                if !ctx.is_item(owner) {
-                    continue;
-                }
-                let Some(target_info) = info else {
-                    continue;
-                };
-                // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
-                // from an ancestor this expansion cannot resolve. Its declaring class's props
-                // macro registers the change callback, or rejects a property that does not
-                // support two-way binding (as on an ordinary element).
-                if !type_info_declares(target_info, name) {
-                    let source = format_ident!("{owner}");
-                    let source_setter = format_ident!("set_{field}");
-                    let name_ident = format_ident!("{name}");
-                    let props_macro = dsl_props_macro_path(&node.type_path, Some(target_info));
-                    out.extend(quote! {
+            if attribute.kind != AssignmentKind::TwoWay {
+                continue;
+            }
+            let Some(path) = (match expr {
+                ViewExpr::Path(path) => Some(path),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let [owner, field] = path.as_slice() else {
+                continue;
+            };
+            if !ctx.is_item(owner) {
+                continue;
+            }
+            let Some(target_info) = info else {
+                continue;
+            };
+            // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
+            // from an ancestor this expansion cannot resolve. Its declaring class's props
+            // macro registers the change callback, or rejects a property that does not
+            // support two-way binding (as on an ordinary element).
+            if !type_info_declares(target_info, name) {
+                let source = format_ident!("{owner}");
+                let source_setter = format_ident!("set_{field}");
+                let name_ident = format_ident!("{name}");
+                let props_macro = dsl_props_macro_path(&node.type_path, Some(target_info));
+                out.extend(quote! {
                         {
                             #[allow(unused_imports)]
                             use elwindui::ui::*;
-                            let widget = #widget_binding;
                             let source = std::rc::Rc::clone(#source);
+                            let widget = #widget_binding;
                             #props_macro!(@set_on_change #name_ident, widget, Box::new(move |new_value| {
                                 source.#source_setter(new_value);
                             }));
                         }
                     });
-                    continue;
+                continue;
+            }
+            if !target_info.two_way_fields.contains(name) {
+                continue;
+            }
+            let source = format_ident!("{owner}");
+            let source_setter = format_ident!("set_{field}");
+            let change_setter = format_ident!("set_on_{name}_change");
+            out.extend(builtin_trait_use(&node.type_path, Some(target_info)));
+            out.extend(quote! {
+                {
+                    let source = std::rc::Rc::clone(#source);
+                    let widget = #widget_binding;
+                    widget.#change_setter(Box::new(move |new_value| {
+                        source.#source_setter(new_value);
+                    }));
                 }
-                if !target_info.two_way_fields.contains(name) {
-                    continue;
-                }
-                let source = format_ident!("{owner}");
-                let source_setter = format_ident!("set_{field}");
-                let change_setter = format_ident!("set_on_{name}_change");
-                out.extend(builtin_trait_use(&node.type_path, Some(target_info)));
-                out.extend(quote! {
-                    {
-                        let widget = #widget_binding;
-                        let source = std::rc::Rc::clone(#source);
-                        widget.#change_setter(Box::new(move |new_value| {
-                            source.#source_setter(new_value);
-                        }));
-                    }
-                });
-                continue;
-            }
-            if name.strip_prefix("on_").is_none() {
-                continue;
-            }
-            // Issue #362: an event the resolved `TypeInfo` does not declare is deferred to the
-            // props macro too. A generated component's `TypeInfo` knows only the ancestors this
-            // expansion can resolve, so an event inherited from an unresolved (builtin/external)
-            // ancestor, e.g. `on_got_focus` on a derived component's composed root over a sibling
-            // generated base, must reach its declaring ancestor through the macro chain.
-            if info.is_none_or(|info| !info.field_types.contains_key(name.as_str())) {
-                let name_ident = format_ident!("{name}");
-                let props_macro = dsl_props_macro_path(&node.type_path, info);
-                let ext_path = dsl_ext_path(&node.type_path, info);
-                // `#[shortcut(..)]` on this attribute is declared on the element itself, whichever
-                // protocol registers the handler (see the `is_routed` branch below).
-                let shortcut_registration = node
-                    .attribute_shortcuts
-                    .get(name)
-                    .map(|(chords, scope)| {
-                        let registration = emit_shortcut_registration(
-                            name,
-                            expr,
-                            &[],
-                            chords,
-                            *scope,
-                            &quote! { widget },
-                        );
-                        quote! {
-                            #[allow(unused_imports)]
-                            use elwindui::core::ui::UIElementExt as _;
-                            #registration
-                        }
-                    })
-                    .unwrap_or_default();
-                let call = match expr {
-                    ViewExpr::Closure { params, body } => {
-                        emit_on_event_closure_body(body, params, ctx, &self_mode)
-                    }
-                    other => emit_expr(other, ctx, &self_mode),
-                };
-                let closure_params = match expr {
-                    ViewExpr::Closure { params, .. } => params
-                        .iter()
-                        .map(|p| format_ident!("{p}"))
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
-                };
-                let annotated_params: Vec<TokenStream> = closure_params
-                    .iter()
-                    .map(|p| match common_routed_payload_type(name) {
-                        Some(ty) if closure_params.len() == 1 => quote! { #p: #ty },
-                        _ => quote! { #p },
-                    })
-                    .collect();
-                let guarded = ctx.wiring_guard(
-                    &for_receiver,
-                    quote! {
-                        #call;
-                        #for_item_refresh
-                    },
-                );
-                out.extend(quote! {
-                    {
-                        #[allow(unused_imports)]
-                        use elwindui::ui::*;
-                        #[allow(unused_imports)]
-                        use #ext_path as _;
-                        let widget = #widget_binding;
-                        #for_capture
-                        #props_macro!(@set widget, #name_ident, move |#(#annotated_params),*| {
-                            #guarded
-                        });
-                        #shortcut_registration
-                    }
-                });
-                continue;
-            }
-            let info = info.expect("checked above");
-            out.extend(builtin_trait_use(&node.type_path, Some(info)));
-            let setter = format_ident!("set_{name}");
-            let is_routed = info.routed_fields.contains(name);
-            if is_routed {
-                let param_types = info
-                    .field_types
-                    .get(name)
-                    .map(|ty| callback_param_types(ty))
-                    .unwrap_or_default();
-                let registration = emit_routed_registration(
-                    name,
-                    expr,
-                    &param_types,
-                    ctx,
-                    &self_mode,
-                    &quote! { widget.as_ui_element() },
-                    &for_receiver,
-                );
-                let shortcut_registration = node
-                    .attribute_shortcuts
-                    .get(name)
-                    .map(|(chords, scope)| {
-                        emit_shortcut_registration(
-                            name,
-                            expr,
-                            &param_types,
-                            chords,
-                            *scope,
-                            &quote! { widget.as_ui_element() },
-                        )
-                    })
-                    .unwrap_or_default();
-                out.extend(quote! {
-                    {
-                        use elwindui::core::ui::UIElementExt as _;
-                        let widget = #widget_binding;
-                        #for_capture
-                        #registration
-                        #shortcut_registration
-                    }
-                });
-                continue;
-            }
-            let param_types = info
-                .field_types
-                .get(name)
-                .map(|ty| callback_param_types(ty))
-                .unwrap_or_default();
-            if param_types.is_empty() {
-                let call = match expr {
-                    ViewExpr::Closure { params, body } if params.is_empty() => {
-                        emit_on_event_closure_body(body, params, ctx, &self_mode)
-                    }
-                    ViewExpr::Closure { params, .. } => panic!(
-                        "`{name}` takes no parameters, but a closure with {} parameter(s) was given",
-                        params.len()
-                    ),
-                    other => emit_expr(other, ctx, &self_mode),
-                };
-                let guarded = ctx.wiring_guard(
-                    &for_receiver,
-                    quote! {
-                        #call;
-                        #for_item_refresh
-                    },
-                );
-                out.extend(quote! {
-                    {
-                        let widget = #widget_binding;
-                        #for_capture
-                        widget.#setter(Box::new(move || {
-                            #guarded
-                        }));
-                    }
-                });
-            } else {
-                let ViewExpr::Closure { params, body } = expr else {
-                    panic!(
-                        "`{name}` needs {} parameter(s); write an explicit closure, e.g. `{name}: |x| ...`",
-                        param_types.len()
-                    );
-                };
-                if params.len() != param_types.len() {
-                    panic!(
-                        "`{name}`'s closure takes {} parameter(s) but the callback field declares {}",
-                        params.len(),
-                        param_types.len()
-                    );
-                }
-                let param_decls = params.iter().zip(&param_types).map(|(name, ty)| {
-                    let ident = format_ident!("{}", name);
-                    quote! { #ident: #ty }
-                });
-                let call = emit_on_event_closure_body(body, params, ctx, &self_mode);
-                let guarded = ctx.wiring_guard(
-                    &for_receiver,
-                    quote! {
-                        #call;
-                        #for_item_refresh
-                    },
-                );
-                out.extend(quote! {
-                    {
-                        let widget = #widget_binding;
-                        #for_capture
-                        widget.#setter(Box::new(move |#(#param_decls),*| {
-                            #guarded
-                        }));
-                    }
-                });
-            }
+            });
         }
     }
     out
@@ -15654,7 +15520,7 @@ fn emit_external_for_item_subscriptions(
                 .find(|value| value.name == attribute.name.as_str())?;
             Some((value, item_properties(&attribute.value, &parameter_name)))
         })
-        .filter(|(value, _)| !value.synthesized && !tokens_reference_receiver(&value.value))
+        .filter(|(value, _)| !value.synthesized && !tokens_reference_receiver(&value.value, ctx))
         .collect();
     let binding = &node.binding;
     let ext_path = dsl_ext_path(&node.type_path, None);
@@ -15745,12 +15611,10 @@ fn external_item_set(node: &PlannedNode, name: &syn::Ident, value: &TokenStream)
 }
 
 /// Whether emitted value tokens read a non-item receiver (`self` or a template's `this`).
-fn tokens_reference_receiver(tokens: &TokenStream) -> bool {
-    tokens.clone().into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Ident(ident) => ident == "self" || ident == "this",
-        proc_macro2::TokenTree::Group(group) => tokens_reference_receiver(&group.stream()),
-        _ => false,
-    })
+fn tokens_reference_receiver(tokens: &TokenStream, ctx: &ViewCtx) -> bool {
+    contains_ident(tokens, "self")
+        || contains_ident(tokens, &ctx.semantic_receiver().to_string())
+        || (!ctx.has_item_named_this() && contains_ident(tokens, "this"))
 }
 
 fn view_expr_references_closure_parameter(expr: &ViewExpr, parameter: &str) -> bool {
@@ -18673,11 +18537,7 @@ fn emit_environment_scope_resync(
                 .expect("EnvironmentScope resync: scope is not yet mounted")
         }
     };
-    let self_mode = if ctx.is_template_storage() {
-        EmitMode::WithSelf(quote! { this })
-    } else {
-        EmitMode::WithSelf(quote! { self })
-    };
+    let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
     for attribute in &node.attributes {
         // Writable resolver — see `emit_environment_scope_construction`'s matching call for why
         // (this is the same `EnvironmentScope` write path, just re-run on resync).
@@ -20219,7 +20079,7 @@ fn emit_routed_registration(
                      parameter(s) was given",
                     params.len()
                 ),
-                other => emit_expr(other, ctx, mode),
+                other => emit_handler_value(other, &[], ctx, mode),
             };
             let call = ctx.wiring_guard(receiver, quote! { #call; });
             quote! {
@@ -20686,7 +20546,8 @@ fn emit_wiring_with_widget(
         return;
     }
     let binding = &node.binding;
-    let self_mode = EmitMode::WithSelf(quote! { this });
+    let this_receiver = ctx.wiring_receiver();
+    let self_mode = EmitMode::WithSelf(this_receiver.clone());
     let info = resolve_context_info(ctx, from, table, &node.type_path);
     // A shape/host-composition root (`generate_view`'s `is_shape_composition`/`is_host_composition`
     // — `node.binding == root_binding`) has no separately-stored `self.#binding` field of its own:
@@ -20728,7 +20589,6 @@ fn emit_wiring_with_widget(
     }
     let refresh_capture = ctx.refresh_capture();
     let refresh_statement = ctx.refresh_statement();
-    let this_receiver = quote! { this };
     let this_capture = ctx.wiring_capture(&this_receiver);
     // `emit_wiring`'s own output lands in `NotepadWindowImpl::new()`, a *different* function from
     // wherever `emit_construction` ran (for a composed/host-composed target, that's the separate
@@ -20788,7 +20648,7 @@ fn emit_wiring_with_widget(
                     ViewExpr::Closure { params, body } => {
                         emit_on_event_closure_body(body, params, ctx, &self_mode)
                     }
-                    other => emit_expr(other, ctx, &self_mode),
+                    other => emit_handler_value(other, &[], ctx, &self_mode),
                 };
                 let closure_params = match expr {
                     ViewExpr::Closure { params, .. } => params
@@ -20823,12 +20683,14 @@ fn emit_wiring_with_widget(
                         #refresh_statement
                     },
                 );
+                let row_items = capture_row_items(&guarded, ctx);
                 out.extend(quote! {
                     {
                         #[allow(unused_imports)]
                         use elwindui::ui::*;
                         #[allow(unused_imports)]
                         use #ext_path as _;
+                        #row_items
                         let widget = #widget_binding;
                         #refresh_capture
                         #this_capture
@@ -20890,9 +20752,11 @@ fn emit_wiring_with_widget(
                         )
                     })
                     .unwrap_or_default();
+                let row_items = capture_row_items(&registration, ctx);
                 out.extend(quote! {
                     {
                         use elwindui::core::ui::UIElementExt as _;
+                        #row_items
                         let widget = #widget_binding;
                         #refresh_capture
                         #this_capture
@@ -20918,7 +20782,7 @@ fn emit_wiring_with_widget(
                         "`{name}` takes no parameters, but a closure with {} parameter(s) was given",
                         params.len()
                     ),
-                    other => emit_expr(other, ctx, &self_mode),
+                    other => emit_handler_value(other, &[], ctx, &self_mode),
                 };
                 // An action can mutate a collection used by a dynamic child range. Observable
                 // collection helpers normally publish that change too, but the event callback is
@@ -20933,8 +20797,10 @@ fn emit_wiring_with_widget(
                         #refresh_statement
                     },
                 );
+                let row_items = capture_row_items(&call, ctx);
                 out.extend(quote! {
                     {
+                        #row_items
                         let widget = #widget_binding;
                         #refresh_capture
                         #this_capture
@@ -20962,9 +20828,12 @@ fn emit_wiring_with_widget(
                     quote! { #ident: #ty }
                 });
                 let call = emit_on_event_closure_body(body, params, ctx, &self_mode);
-                let call = ctx.wiring_guard(&this_receiver, quote! { #call; });
+                let row_refresh = (!ctx.rows.is_empty()).then(|| &refresh_statement);
+                let call = ctx.wiring_guard(&this_receiver, quote! { #call; #row_refresh });
+                let row_items = capture_row_items(&call, ctx);
                 out.extend(quote! {
                     {
+                        #row_items
                         let widget = #widget_binding;
                         #refresh_capture
                         #this_capture
@@ -20997,7 +20866,7 @@ fn emit_wiring_with_widget(
             _ if owner_path_setter.is_some() => owner_path_setter.expect("checked above"),
             [field] if ctx.mutable_own_fields.contains(field) => {
                 let setter = format_ident!("set_{}", field);
-                quote! { this.#setter(new_value); }
+                quote! { #this_receiver.#setter(new_value); }
             }
             [field]
                 if ctx.template_parent.is_some()
@@ -21180,20 +21049,131 @@ fn emit_on_event_closure_body(
     mode: &EmitMode,
 ) -> TokenStream {
     match body {
-        ClosureBody::Expr(inner) => match inner.as_ref() {
-            ViewExpr::Expr(raw) => {
-                rewrite_view_closure_expr(raw.clone(), closure_params, ctx, mode)
-            }
-            other => emit_expr(other, ctx, mode),
-        },
+        ClosureBody::Expr(inner) => emit_handler_value(inner, closure_params, ctx, mode),
         ClosureBody::Block(block) => {
-            rewrite_view_closure_block(block.clone(), closure_params, ctx, mode)
+            let mut block = block.clone();
+            let mut rewriter = ViewClosureRewriter::new(closure_params, ctx, mode);
+            rewriter.visit_block_mut(&mut block);
+            bind_row_items(quote! { #block }, &rewriter.row_items, ctx, mode)
         }
         ClosureBody::Element(_) => panic!(
             "an `on_*` event handler's closure body must be an expression or `{{ .. }}` block, \
              not a nested element"
         ),
     }
+}
+
+/// A stored handler given as an expression, or whose closure's body is one.
+fn emit_handler_value(
+    value: &ViewExpr,
+    closure_params: &[String],
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+) -> TokenStream {
+    let mut items = BTreeSet::new();
+    let body = match value {
+        ViewExpr::Expr(expr) => {
+            let mut expr = expr.clone();
+            let mut rewriter = ViewClosureRewriter::new(closure_params, ctx, mode);
+            rewriter.visit_expr_mut(&mut expr);
+            items = rewriter.row_items;
+            quote! { #expr }
+        }
+        other => {
+            collect_handler_row_items(other, closure_params, ctx, mode, &mut items);
+            emit_expr(other, ctx, mode)
+        }
+    };
+    bind_row_items(body, &items, ctx, mode)
+}
+
+/// The items of enclosing `for`s a handler written in the DSL's own shapes (`it.save`, `t!(..)`)
+/// reads.
+fn collect_handler_row_items(
+    value: &ViewExpr,
+    closure_params: &[String],
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+    items: &mut BTreeSet<String>,
+) {
+    let mut rewriter = ViewClosureRewriter::new(closure_params, ctx, mode);
+    match value {
+        ViewExpr::Path(path) => {
+            if let Some(root) = path.first() {
+                rewriter.record_row_item(root);
+            }
+        }
+        ViewExpr::Expr(expr) => rewriter.visit_expr_mut(&mut expr.clone()),
+        ViewExpr::TFluent(_, args) => {
+            for (_, value) in args {
+                collect_handler_row_items(value, closure_params, ctx, mode, items);
+            }
+        }
+        ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_) => {}
+    }
+    items.extend(rewriter.row_items);
+}
+
+fn handler_item_ident(name: &str) -> syn::Ident {
+    format_ident!("__elwindui_handler_item_{name}")
+}
+
+/// Issue #425: gives the body of a stored handler in a `for` row the `items` it reads, each a
+/// reference as everywhere else in the row, from the handler's own copies (`capture_row_items`).
+/// `this` is the component unless an item is called that.
+fn bind_row_items(
+    body: TokenStream,
+    items: &BTreeSet<String>,
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+) -> TokenStream {
+    let mut items = items.clone();
+    if matches!(mode, EmitMode::Construction) && !ctx.has_item_named_this() {
+        // A lifecycle hook of a template: its caller declares `this`.
+        items.remove("this");
+    }
+    if items.is_empty() {
+        return body;
+    }
+    let bindings = items.iter().map(|name| {
+        let item = format_ident!("{name}");
+        if name == "this" && !ctx.has_item_named_this() {
+            let owner = ctx.wiring_receiver();
+            return quote! {
+                #[allow(unused_variables)]
+                let #item = #owner.clone();
+            };
+        }
+        let captured = handler_item_ident(name);
+        let value = match ctx.shared_row_item(name) {
+            Some(_) => quote! { &*#captured },
+            None => quote! { &#captured },
+        };
+        // A macro may name an item without reading it (`record_row_items_in_tokens`).
+        quote! {
+            #[allow(unused_variables)]
+            let #item = #value;
+        }
+    });
+    quote! { { #(#bindings)* #body } }
+}
+
+/// Declares the copies of the row's items that `handler` moves in (`bind_row_items`).
+fn capture_row_items(handler: &TokenStream, ctx: &ViewCtx) -> TokenStream {
+    ctx.rows
+        .iter()
+        .map(|row| row.name.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let captured = handler_item_ident(name);
+            let item = format_ident!("{name}");
+            // An item without `Rc` identity is shared with its row.
+            let source = ctx.shared_row_item(name).unwrap_or(item);
+            contains_ident(handler, &captured.to_string())
+                .then(|| quote! { let #captured = ::core::clone::Clone::clone(#source); })
+        })
+        .collect()
 }
 
 /// Rewrites bare references to one of this component's own fields (for example `vm`) inside an
@@ -21223,6 +21203,10 @@ fn emit_on_event_closure_body(
 /// the flat-set collector helper that revision relied on no longer exists.
 struct ViewClosureRewriter<'a> {
     scopes: Vec<HashSet<String>>,
+    /// Issue #425: the items of enclosing `for`s the code reads. A name a local binding hides at
+    /// that point, or that is only a method's or a field's, is not a read. Also `this`, which a
+    /// stored handler may use for the component.
+    row_items: BTreeSet<String>,
     ctx: &'a ViewCtx,
     mode: &'a EmitMode,
 }
@@ -21231,8 +21215,33 @@ impl<'a> ViewClosureRewriter<'a> {
     fn new(closure_params: &[String], ctx: &'a ViewCtx, mode: &'a EmitMode) -> Self {
         Self {
             scopes: vec![closure_params.iter().cloned().collect()],
+            row_items: BTreeSet::new(),
             ctx,
             mode,
+        }
+    }
+
+    fn record_row_item(&mut self, name: &str) {
+        let readable = self.ctx.rows.iter().any(|row| row.name == name)
+            || (name == "this" && !self.ctx.is_template_parent_alias(name));
+        if readable && !self.is_shadowed(name) {
+            self.row_items.insert(name.to_string());
+        }
+    }
+
+    /// The items a macro's unparsed tokens may read. Its grammar is unknown, so a local binding
+    /// inside the tokens counts as a read.
+    fn record_row_items_in_tokens(&mut self, tokens: &TokenStream) {
+        for name in self
+            .ctx
+            .rows
+            .iter()
+            .map(|row| row.name.as_str())
+            .chain(["this"])
+        {
+            if reads_ident(tokens, name) {
+                self.record_row_item(name);
+            }
         }
     }
 
@@ -21517,6 +21526,9 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                     _ => resolve_owner_path(&path, self.ctx),
                 };
                 if let Some(resolved) = resolved {
+                    if let Some(root) = path.root_name() {
+                        self.record_row_item(root);
+                    }
                     let value = emit_owner_path_get(&resolved, self.ctx, self.mode);
                     *node =
                         syn::parse2(quote! { (#value) }).expect("generated owner-path read parses");
@@ -21756,6 +21768,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
             if let syn::Expr::Path(p) = call.func.as_ref() {
                 if let Some(ident) = p.path.get_ident() {
                     let name = ident.to_string();
+                    self.record_row_item(&name);
                     if !self.is_shadowed(&name) {
                         if let Some(value) = self.resolved_mutable_field_read(&name) {
                             *call.func = syn::parse_quote! { #value };
@@ -21879,6 +21892,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                 if self.is_shadowed(only) {
                     return;
                 }
+                self.record_row_item(only);
                 if p.qself.is_none() {
                     if let Some(value) = self.resolved_binding_read(only) {
                         *node = syn::parse_quote! { (#value) };
@@ -21941,12 +21955,18 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         syn::visit_mut::visit_expr_mut(self, node);
     }
 
+    /// A macro in statement position (`println!("{it}");`), which is left as written.
+    fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
+        self.record_row_items_in_tokens(&node.tokens);
+    }
+
     fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
         // Issue #138: an opaque macro's owner-path token sequences read through their owner
         // chain like any other owner path (the rest of its tokens are left untouched).
         if supported_macro_expr_arguments(node).is_none()
             && !crate::owner_path::is_owner_path_marker(node)
         {
+            self.record_row_items_in_tokens(&node.mac.tokens);
             let mut found = Vec::new();
             let ctx = self.ctx;
             let mode = self.mode;
@@ -22001,6 +22021,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                         if already_named.contains(&name) {
                             continue;
                         }
+                        self.record_row_item(&name);
                         let Some(value) = self
                             .resolved_binding_read(&name)
                             .or_else(|| self.resolved_mutable_field_read(&name))
@@ -22805,11 +22826,7 @@ fn emit_resync(
         _ => None,
     };
     if let Some(animation) = animation {
-        let self_mode = if ctx.is_template_storage() {
-            EmitMode::WithSelf(quote! { this })
-        } else {
-            EmitMode::WithSelf(quote! { self })
-        };
+        let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
         let animation = emit_expr(animation, ctx, &self_mode);
         out.extend(quote! {
             elwindui::core::ui::with_animation(#animation, || {
@@ -22845,11 +22862,7 @@ fn emit_resync_with_receiver(
         return;
     }
     let binding = &node.binding;
-    let self_mode = if ctx.is_template_storage() {
-        EmitMode::WithSelf(quote! { this })
-    } else {
-        EmitMode::WithSelf(quote! { self })
-    };
+    let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
     let info = resolve_context_info(ctx, from, table, &node.type_path);
     // See `emit_wiring`'s matching `widget_binding`/`self_is_node` doc comment — a shape/host-
     // composition root has no separately-stored `self.#binding` field; `self` itself already *is*
@@ -27232,6 +27245,137 @@ struct NotepadWindow {
         assert_eq!(count("__row_observers . subscribe"), 1);
     }
 
+    /// Issue #425: a row handler owns a copy of exactly the items its body names.
+    #[test]
+    fn a_row_handler_copies_only_the_items_it_names() {
+        let generate = |body: &str| {
+            let module = viewmodel_and_component_module(
+                r#"
+                mod dynamic_view_model_mod {
+                    struct DynamicViewModel {
+                        #[observable(default = String::new())]
+                        name: String,
+                    }
+                }
+                "#,
+                None,
+                &format!(
+                    r#"
+                    struct DynamicHost {{
+                        #[prop(default = Vec::new())]
+                        items: Vec<std::rc::Rc<DynamicViewModel>>,
+                        #[prop(default = 0)]
+                        count: i32,
+
+                        body: view! {{
+                            VerticalLayout {{
+                                for it in items {{
+                                    Button {{ text: it.name on_click: || {{ {body} }} }}
+                                }}
+                            }}
+                        }},
+                    }}
+                    "#
+                ),
+            );
+            let table = build_symbol_table_with_builtins(&[module.clone()]);
+            let generated = generate_module(&module, &table);
+            assert_valid_rust("row_handler_items", &generated);
+            generated.to_string()
+        };
+        for unused in [
+            "count += 1;",
+            "let it = 123; count += it;",
+            "{ let it = 1; count += it; } count += 1;",
+            "if let Some(it) = Some(1) { count += it; }",
+            "match Some(1) { Some(it) if it > 0 => count += it, _ => {} }",
+            "for it in 0..3 { count += it; }",
+            "let add = |it: i32| it + 1; count += add(1);",
+            "Counter::new().it();",
+            "let shown = Counter::new().it; count += shown;",
+            r#"let it = 1; let text = format!("{it}");"#,
+            r#"let it = 1; println!("{it}");"#,
+            r#"println!("{}", Counter::new().it());"#,
+        ] {
+            assert!(
+                !generate(unused).contains("__elwindui_handler_item_"),
+                "`{unused}` does not read the item"
+            );
+        }
+        for used in [
+            "let it = it.name(); drop(it);",
+            "{ let it = 1; count += it; } drop(it);",
+            "if let Some(it) = Some(1) { count += it; } else { drop(it); }",
+            "for it in it.name().chars() { drop(it); }",
+            "let show = || it.name(); drop(show());",
+            r#"let text = format!("{it}");"#,
+            r#"println!("{it:?}");"#,
+            r#"println!("{}", it.name());"#,
+        ] {
+            assert!(
+                generate(used).contains("let __elwindui_handler_item_it ="),
+                "`{used}` reads the item"
+            );
+        }
+        assert!(
+            generate(r#"it.set_name(String::new());"#).contains(
+                "let __elwindui_handler_item_it = :: core :: clone :: Clone :: clone (it)"
+            )
+        );
+    }
+
+    /// Issue #425: a known `#[routed] fn()` given as a bare value is the closure `|| value`, and an
+    /// item called `this` does not meet the generated receiver.
+    #[test]
+    fn a_routed_row_handler_given_as_a_value_keeps_its_item() {
+        let generate = |item: &str, handler: &str| {
+            let module = viewmodel_and_component_module(
+                r#"
+                mod dynamic_view_model_mod {
+                    struct DynamicViewModel {
+                        #[observable(default = String::new())]
+                        name: String,
+                    }
+                }
+                "#,
+                None,
+                &format!(
+                    r#"
+                    struct DynamicHost {{
+                        #[prop(default = Vec::new())]
+                        items: Vec<std::rc::Rc<DynamicViewModel>>,
+
+                        body: view! {{
+                            VerticalLayout {{
+                                for {item} in items {{
+                                    Button {{ text: {item}.name on_click: {handler} }}
+                                }}
+                            }}
+                        }},
+                    }}
+                    "#
+                ),
+            );
+            let table = build_symbol_table_with_builtins(&[module.clone()]);
+            let generated = generate_module(&module, &table);
+            assert_valid_rust("routed_row_handler", &generated);
+            generated.to_string()
+        };
+        for item in ["it", "this"] {
+            let bare = generate(item, &format!("{item}.save"));
+            assert!(bare.contains("register_routed_handler"));
+            assert!(bare.contains(&format!(
+                "let __elwindui_handler_item_{item} = :: core :: clone :: Clone :: clone ({item})"
+            )));
+            assert!(bare.contains(&format!("let {item} = & __elwindui_handler_item_{item}")));
+            assert_eq!(bare, generate(item, &format!("|| {item}.save")));
+        }
+        assert!(
+            generate("this", "this.save")
+                .contains("let __elwindui_wiring_owner = :: core :: clone :: Clone :: clone")
+        );
+    }
+
     /// Phase 1 (memory/elwindui_dynamic_controls_progress.md's "known unaddressed" item): `else if`
     /// (`parser.rs`'s `parse_control_child` already parses this as a `ChildEntry::If` nested in the
     /// outer `If`'s own `else_branch`, line 645-651) used to panic in `plan_child_entry` — this is
@@ -27931,7 +28075,8 @@ struct NotepadWindow {
             "reads evaluate the chain from the root: {rendered}"
         );
         assert!(
-            rendered.contains("this . shell . document () . set_title (new_value)"),
+            rendered
+                .contains("__elwindui_wiring_owner . shell . document () . set_title (new_value)"),
             "TwoWay writes through the chain at write time: {rendered}"
         );
         assert!(
@@ -28275,8 +28420,13 @@ struct NotepadWindow {
         assert_valid_rust("on_star_block_body_window", &window_code);
         let window_str = window_code.to_string();
         assert!(window_str.contains("register_routed_handler"));
-        // Both statements' bare `vm` reference must have been rewritten to `this . vm`.
-        assert_eq!(window_str.matches("this . vm . save ()").count(), 2);
+        // Both statements' bare `vm` reference must have been rewritten to `__elwindui_wiring_owner . vm`.
+        assert_eq!(
+            window_str
+                .matches("__elwindui_wiring_owner . vm . save ()")
+                .count(),
+            2
+        );
     }
 
     /// The pointer/tap `#[routed]` fields added to the common `UIElement` component
@@ -28315,7 +28465,12 @@ struct NotepadWindow {
             "register_routed_handler :: < elwindui :: core :: input :: TappedEventArgs >"
         ));
         assert_eq!(window_str.matches("\"on_tapped\"").count(), 1);
-        assert_eq!(window_str.matches("this . vm . save ()").count(), 1);
+        assert_eq!(
+            window_str
+                .matches("__elwindui_wiring_owner . vm . save ()")
+                .count(),
+            1
+        );
         // `VerticalLayout` (a virtual builtin, unlike `Button`) has no *inherent*
         // `register_routed_handler` of its own — only `UIElementExt`'s default method, reachable
         // via `.as_ui_element()` with that trait explicitly in scope. `assert_valid_rust` only
@@ -29141,7 +29296,10 @@ struct NotepadWindow {
         assert!(!rendered.contains("pub fn query"), "{rendered}");
         assert!(rendered.contains("fn set_query"), "{rendered}");
         assert!(rendered.contains("set_on_text_change"), "{rendered}");
-        assert!(rendered.contains("this . set_query"), "{rendered}");
+        assert!(
+            rendered.contains("__elwindui_wiring_owner . set_query"),
+            "{rendered}"
+        );
         assert!(rendered.contains("format ! (\"Live: {}\""), "{rendered}");
         assert!(rendered.contains("Rc :: downgrade"), "{rendered}");
         assert!(rendered.contains("retain"), "{rendered}");
@@ -31174,11 +31332,13 @@ struct NotepadWindow {
             "the base notification dispatches by property name, not to a full resync()"
         );
         assert!(
-            derived_src.contains("@ inherited_set this . base , heading ,"),
+            derived_src.contains("@ inherited_set __elwindui_wiring_owner . base , heading ,"),
             "inherited Prop write goes through the declaring ancestor's setter on `base`"
         );
         assert!(
-            derived_src.contains("@ inherited_op_assign this . base , heading , += , \"!\""),
+            derived_src.contains(
+                "@ inherited_op_assign __elwindui_wiring_owner . base , heading , += , \"!\""
+            ),
             "compound assignment on an inherited Prop keeps the authored `+=` operator"
         );
         assert!(
@@ -31186,7 +31346,9 @@ struct NotepadWindow {
             "compound assignment must never be rewritten into a binary `+`"
         );
         assert!(
-            derived_src.contains("@ inherited_op_assign this . base , undeclared_total , += , 1"),
+            derived_src.contains(
+                "@ inherited_op_assign __elwindui_wiring_owner . base , undeclared_total , += , 1"
+            ),
             "a name not known as inherited keeps its authored operator through the shape macro"
         );
         assert!(

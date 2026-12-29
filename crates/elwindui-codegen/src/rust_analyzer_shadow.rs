@@ -559,6 +559,8 @@ pub(crate) fn build_component_struct_shadow(
             }
         });
 
+    let id_accessors = id_accessor_shadow(ident, view)?;
+
     gate_shadow_items(quote! {
         pub struct #ident {
             #base_field
@@ -576,6 +578,46 @@ pub(crate) fn build_component_struct_shadow(
         #component_inherit_macro
         #capability_gated_impls
         #capability_macro
+        #id_accessors
+    })
+}
+
+/// The `#[id("name")]` accessors `codegen::generate_view` emits for a component's `let` elements
+/// (Issue #421). A template's elements get none, because real generation gives them none.
+///
+/// An unqualified element type is a component of this module or else a builtin, and which one is
+/// not source-local. The scopes decide it the way real generation does: the inner block sees the
+/// module's own names, and only a name missing there reaches the builtins of the outer block.
+fn id_accessor_shadow(
+    ident: &syn::Ident,
+    view: Option<&ast::ViewDef>,
+) -> Result<TokenStream, String> {
+    let mut accessors = TokenStream::new();
+    for binding in view
+        .filter(|view| !view.is_template)
+        .iter()
+        .flat_map(|view| &view.lets)
+    {
+        let Some(id) = &binding.id else { continue };
+        let accessor = format_ident!("{id}");
+        let ty = parse_type(&binding.element.type_path)?;
+        accessors.extend(quote! {
+            pub fn #accessor(&self) -> std::rc::Rc<#ty> { unreachable!() }
+        });
+    }
+    if accessors.is_empty() {
+        return Ok(accessors);
+    }
+    Ok(quote! {
+        const _: () = {
+            #[allow(unused_imports)]
+            use elwindui::ui::*;
+            const _: () = {
+                #[allow(unused_imports)]
+                use self::*;
+                impl #ident { #accessors }
+            };
+        };
     })
 }
 
@@ -968,6 +1010,47 @@ mod tests {
             !s.contains("__view_owner"),
             "shadow must not fake runtime state: {s}"
         );
+    }
+
+    /// Issue #421: the struct shadow has the accessors real generation emits for `#[id]` elements,
+    /// and nothing more for a view without one or for a template.
+    #[test]
+    fn struct_shadow_exposes_id_accessors() {
+        let ident = quote::format_ident!("ShadowDemo");
+        let named = |id: Option<&str>, name: &str, type_path: &str| ast::LetBinding {
+            id: id.map(str::to_string),
+            name: name.to_string(),
+            element: ast::ElementNode {
+                type_path: type_path.to_string(),
+                modifiers: Vec::new(),
+                attributes: Vec::new(),
+                attached: Vec::new(),
+                attribute_shortcuts: Vec::new(),
+                children: Vec::new(),
+            },
+        };
+        let mut view = empty_view("ShadowDemo");
+        view.lets = vec![named(None, "plain", "TextBlock")];
+        assert!(id_accessor_shadow(&ident, Some(&view)).unwrap().is_empty());
+        assert!(id_accessor_shadow(&ident, None).unwrap().is_empty());
+
+        view.lets.push(named(Some("title"), "text", "TextBlock"));
+        view.lets.push(named(Some("card"), "other", "cards::Card"));
+        let shadow = id_accessor_shadow(&ident, Some(&view)).unwrap();
+        parses_as_items(&shadow);
+        let s = shadow.to_string();
+        assert!(
+            s.contains("pub fn title (& self) -> std :: rc :: Rc < TextBlock >"),
+            "{s}"
+        );
+        assert!(
+            s.contains("pub fn card (& self) -> std :: rc :: Rc < cards :: Card >"),
+            "{s}"
+        );
+        assert!(!s.contains("fn plain"), "{s}");
+
+        view.is_template = true;
+        assert!(id_accessor_shadow(&ident, Some(&view)).unwrap().is_empty());
     }
 
     #[test]

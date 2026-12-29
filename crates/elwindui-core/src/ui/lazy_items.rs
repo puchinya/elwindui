@@ -61,11 +61,14 @@ impl<U: 'static, F: Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>>> LazySo
 }
 
 struct PlainItems<U, F> {
-    items: Vec<U>,
+    /// Shared, so that a row can keep its item.
+    items: Vec<Rc<U>>,
     render: F,
 }
 
-impl<U, F: Fn(&U) -> Option<DynamicChild<dyn UIElementExt>>> LazySourceItems for PlainItems<U, F> {
+impl<U, F: Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>>> LazySourceItems
+    for PlainItems<U, F>
+{
     fn len(&self) -> usize {
         self.items.len()
     }
@@ -100,11 +103,11 @@ impl LazyItemsSource {
     pub fn from_items<U: 'static>(
         items: impl IntoIterator<Item = U>,
         children_per_item: usize,
-        render: impl Fn(&U) -> Option<DynamicChild<dyn UIElementExt>> + 'static,
+        render: impl Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>> + 'static,
     ) -> Self {
         Self {
             items: Rc::new(PlainItems {
-                items: items.into_iter().collect(),
+                items: items.into_iter().map(Rc::new).collect(),
                 render,
             }),
             children_per_item,

@@ -322,7 +322,7 @@ pub fn generate_template_view_expression(input: TokenStream) -> Result<TokenStre
 /// quietly implementing a second property/dynamic/lifecycle compiler.
 pub(crate) struct CompiledTemplateBody {
     root: TokenStream,
-    refreshed_root: Option<syn::Ident>,
+    refreshed_root: Vec<syn::Ident>,
     let_statements: TokenStream,
     captured_names: Vec<syn::Ident>,
     refresh: TokenStream,
@@ -1755,16 +1755,18 @@ pub(crate) fn emit_compiled_template_factory(
 /// Declares a weak handle of the root element for the refresh callback, and upgrades it inside.
 /// The root's hooks own the subscriptions, which own the callback.
 fn weak_refreshed_root(body: &CompiledTemplateBody) -> (TokenStream, TokenStream) {
-    let Some(root) = &body.refreshed_root else {
+    let names = &body.refreshed_root;
+    let Some(root) = names.first() else {
         return (TokenStream::new(), TokenStream::new());
     };
     let weak = format_ident!("__elwindui_template_refresh_root");
     (
         quote! { let #weak = std::rc::Rc::downgrade(&#root); },
         quote! {
-            let ::core::option::Option::Some(#root) = #weak.upgrade() else {
+            let ::core::option::Option::Some(#weak) = #weak.upgrade() else {
                 return;
             };
+            #( let #names = std::rc::Rc::clone(&#weak); )*
         },
     )
 }

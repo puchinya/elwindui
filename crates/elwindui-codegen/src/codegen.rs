@@ -11506,7 +11506,11 @@ impl ViewCtx {
 
     fn semantic_receiver(&self) -> TokenStream {
         if self.is_template_storage() {
-            quote! { this }
+            // Both names denote the templated parent; a row's item may hide the first.
+            match &self.template_parent {
+                Some(parent) if self.has_item_named_this() => quote! { #parent },
+                _ => quote! { this },
+            }
         } else {
             quote! { self }
         }
@@ -11599,6 +11603,20 @@ impl ViewCtx {
         quote! { <#target as #target_ext>::__refresh_dynamic_regions(&*#receiver); }
     }
 
+    fn has_item_named_this(&self) -> bool {
+        self.rows.iter().any(|row| row.name == "this")
+    }
+
+    /// The local that denotes the owner (`self`, or the templated parent) in the wiring of stored
+    /// callbacks: `this`, unless a row's item is called that.
+    fn wiring_receiver(&self) -> TokenStream {
+        if self.has_item_named_this() {
+            quote! { __elwindui_wiring_owner }
+        } else {
+            quote! { this }
+        }
+    }
+
     /// Whether stored view callbacks capture the owner weakly (see `ViewCtx::weak_wiring`).
     /// Template factories keep their own capture rules.
     fn uses_weak_wiring(&self) -> bool {
@@ -11650,7 +11668,7 @@ impl ViewCtx {
                 }
             }
         } else {
-            self.refresh_call(quote! { this })
+            self.refresh_call(self.wiring_receiver())
         }
     }
 
@@ -11703,8 +11721,9 @@ fn resolve_template_info<'a>(
 /// an ordinary `view!`.
 pub(crate) struct LoweredTemplateBody {
     pub(crate) root: TokenStream,
-    /// The local that holds the root element, if `refresh` uses it and the root is not dynamic.
-    pub(crate) refreshed_root: Option<syn::Ident>,
+    /// Every local that holds the root element and that `refresh` uses. A root placed by a `let`
+    /// has two: the element's own and the `let`'s.
+    pub(crate) refreshed_root: Vec<syn::Ident>,
     pub(crate) let_statements: TokenStream,
     pub(crate) refresh: TokenStream,
     pub(crate) property_bounds: Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
@@ -11809,6 +11828,8 @@ pub(crate) fn lower_template_body(
     let mut prelude = TokenStream::new();
     let mut statements = TokenStream::new();
     let mut let_aliases: Vec<syn::Ident> = Vec::new();
+    // The element each alias is another handle of.
+    let mut let_elements: HashMap<syn::Ident, syn::Ident> = HashMap::new();
 
     // Keep `let` construction in source order.  The aliases are lexical values used by later
     // `ChildEntry::Ref` nodes, while the planned nodes themselves remain in the shared flat plan
@@ -11834,6 +11855,7 @@ pub(crate) fn lower_template_body(
         prelude.extend(quote! {
             let #alias = #root_binding.clone();
         });
+        let_elements.insert(alias.clone(), root_binding.clone());
         let_aliases.push(alias.clone());
         lets_map.insert(binding.name.clone(), (alias, resolved.1));
     }
@@ -12097,8 +12119,20 @@ pub(crate) fn lower_template_body(
     );
     let has_deferred_views = template_body_has_deferred_views(body, lets);
     let requires_parent = !wiring.is_empty() || root_is_dynamic;
-    let refreshed_root = (!root_is_dynamic && contains_ident(&refresh, &root_binding.to_string()))
-        .then_some(root_binding);
+    let refreshed_root = if root_is_dynamic {
+        Vec::new()
+    } else {
+        let element = let_elements.get(&root_binding).unwrap_or(&root_binding);
+        std::iter::once(element)
+            .chain(
+                let_aliases
+                    .iter()
+                    .filter(|alias| let_elements.get(*alias) == Some(element)),
+            )
+            .filter(|name| contains_ident(&refresh, &name.to_string()))
+            .cloned()
+            .collect()
+    };
     Ok(LoweredTemplateBody {
         root: root_value,
         refreshed_root,
@@ -13724,6 +13758,7 @@ fn collect_lazy_leaves(plan: &[PlannedNode]) -> Vec<(syn::Ident, &PlannedNode)> 
 /// other, always-eager `#[id(...)]`-bound `let` that this branch merely borrows).
 /// A lazily materialized leaf's wiring, run against the component's own handle.
 fn lazy_leaf_wiring(wiring: TokenStream, ctx: &ViewCtx) -> TokenStream {
+    let receiver = ctx.wiring_receiver();
     if wiring.is_empty() {
         TokenStream::new()
     } else if ctx.is_template_storage() {
@@ -13731,14 +13766,14 @@ fn lazy_leaf_wiring(wiring: TokenStream, ctx: &ViewCtx) -> TokenStream {
     } else if ctx.uses_weak_wiring() {
         // Issue #166: also valid when this Component is embedded as another one's `base`.
         quote! {
-            if let Some(this) = self.__elwindui_self_handle() {
+            if let Some(#receiver) = self.__elwindui_self_handle() {
                 #wiring
             }
         }
     } else {
         let target = &ctx.target;
         quote! {
-            if let Some(this) = self
+            if let Some(#receiver) = self
                 .__self_weak
                 .borrow()
                 .upgrade()
@@ -14237,7 +14272,8 @@ fn capture_scope(
     };
     let mut body = tokens.clone();
     if ctx.is_template_storage() {
-        for name in std::iter::once(format_ident!("this")).chain(ctx.template_parent.clone()) {
+        let this = (!ctx.has_item_named_this()).then(|| format_ident!("this"));
+        for name in this.into_iter().chain(ctx.template_parent.clone()) {
             if contains_ident(tokens, &name.to_string()) {
                 capture_weak(&name, quote! { #name });
             }
@@ -14511,7 +14547,9 @@ impl RowDependencies {
     fn of(expr: &ViewExpr, ctx: &ViewCtx) -> Self {
         let value = emit_expr(expr, ctx, &EmitMode::WithSelf(ctx.semantic_receiver()));
         let view = contains_ident(&value, "self")
-            || (ctx.is_template_storage() && contains_ident(&value, "this"))
+            || (ctx.is_template_storage()
+                && !ctx.has_item_named_this()
+                && contains_ident(&value, "this"))
             || ctx
                 .template_parent
                 .as_ref()
@@ -15207,8 +15245,8 @@ fn emit_for_item_wiring(
                         {
                             #[allow(unused_imports)]
                             use elwindui::ui::*;
-                            let widget = #widget_binding;
                             let source = std::rc::Rc::clone(#source);
+                            let widget = #widget_binding;
                             #props_macro!(@set_on_change #name_ident, widget, Box::new(move |new_value| {
                                 source.#source_setter(new_value);
                             }));
@@ -15225,8 +15263,8 @@ fn emit_for_item_wiring(
             out.extend(builtin_trait_use(&node.type_path, Some(target_info)));
             out.extend(quote! {
                 {
-                    let widget = #widget_binding;
                     let source = std::rc::Rc::clone(#source);
+                    let widget = #widget_binding;
                     widget.#change_setter(Box::new(move |new_value| {
                         source.#source_setter(new_value);
                     }));
@@ -15475,7 +15513,7 @@ fn emit_external_for_item_subscriptions(
                 .find(|value| value.name == attribute.name.as_str())?;
             Some((value, item_properties(&attribute.value, &parameter_name)))
         })
-        .filter(|(value, _)| !value.synthesized && !tokens_reference_receiver(&value.value))
+        .filter(|(value, _)| !value.synthesized && !tokens_reference_receiver(&value.value, ctx))
         .collect();
     let binding = &node.binding;
     let ext_path = dsl_ext_path(&node.type_path, None);
@@ -15566,12 +15604,10 @@ fn external_item_set(node: &PlannedNode, name: &syn::Ident, value: &TokenStream)
 }
 
 /// Whether emitted value tokens read a non-item receiver (`self` or a template's `this`).
-fn tokens_reference_receiver(tokens: &TokenStream) -> bool {
-    tokens.clone().into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Ident(ident) => ident == "self" || ident == "this",
-        proc_macro2::TokenTree::Group(group) => tokens_reference_receiver(&group.stream()),
-        _ => false,
-    })
+fn tokens_reference_receiver(tokens: &TokenStream, ctx: &ViewCtx) -> bool {
+    contains_ident(tokens, "self")
+        || contains_ident(tokens, &ctx.semantic_receiver().to_string())
+        || (!ctx.has_item_named_this() && contains_ident(tokens, "this"))
 }
 
 fn view_expr_references_closure_parameter(expr: &ViewExpr, parameter: &str) -> bool {
@@ -18494,11 +18530,7 @@ fn emit_environment_scope_resync(
                 .expect("EnvironmentScope resync: scope is not yet mounted")
         }
     };
-    let self_mode = if ctx.is_template_storage() {
-        EmitMode::WithSelf(quote! { this })
-    } else {
-        EmitMode::WithSelf(quote! { self })
-    };
+    let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
     for attribute in &node.attributes {
         // Writable resolver — see `emit_environment_scope_construction`'s matching call for why
         // (this is the same `EnvironmentScope` write path, just re-run on resync).
@@ -20040,7 +20072,7 @@ fn emit_routed_registration(
                      parameter(s) was given",
                     params.len()
                 ),
-                other => emit_expr(other, ctx, mode),
+                other => emit_handler_value(other, &[], ctx, mode),
             };
             let call = ctx.wiring_guard(receiver, quote! { #call; });
             quote! {
@@ -20507,7 +20539,8 @@ fn emit_wiring_with_widget(
         return;
     }
     let binding = &node.binding;
-    let self_mode = EmitMode::WithSelf(quote! { this });
+    let this_receiver = ctx.wiring_receiver();
+    let self_mode = EmitMode::WithSelf(this_receiver.clone());
     let info = resolve_context_info(ctx, from, table, &node.type_path);
     // A shape/host-composition root (`generate_view`'s `is_shape_composition`/`is_host_composition`
     // — `node.binding == root_binding`) has no separately-stored `self.#binding` field of its own:
@@ -20549,7 +20582,6 @@ fn emit_wiring_with_widget(
     }
     let refresh_capture = ctx.refresh_capture();
     let refresh_statement = ctx.refresh_statement();
-    let this_receiver = quote! { this };
     let this_capture = ctx.wiring_capture(&this_receiver);
     // `emit_wiring`'s own output lands in `NotepadWindowImpl::new()`, a *different* function from
     // wherever `emit_construction` ran (for a composed/host-composed target, that's the separate
@@ -20827,7 +20859,7 @@ fn emit_wiring_with_widget(
             _ if owner_path_setter.is_some() => owner_path_setter.expect("checked above"),
             [field] if ctx.mutable_own_fields.contains(field) => {
                 let setter = format_ident!("set_{}", field);
-                quote! { this.#setter(new_value); }
+                quote! { #this_receiver.#setter(new_value); }
             }
             [field]
                 if ctx.template_parent.is_some()
@@ -22760,11 +22792,7 @@ fn emit_resync(
         _ => None,
     };
     if let Some(animation) = animation {
-        let self_mode = if ctx.is_template_storage() {
-            EmitMode::WithSelf(quote! { this })
-        } else {
-            EmitMode::WithSelf(quote! { self })
-        };
+        let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
         let animation = emit_expr(animation, ctx, &self_mode);
         out.extend(quote! {
             elwindui::core::ui::with_animation(#animation, || {
@@ -22800,11 +22828,7 @@ fn emit_resync_with_receiver(
         return;
     }
     let binding = &node.binding;
-    let self_mode = if ctx.is_template_storage() {
-        EmitMode::WithSelf(quote! { this })
-    } else {
-        EmitMode::WithSelf(quote! { self })
-    };
+    let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
     let info = resolve_context_info(ctx, from, table, &node.type_path);
     // See `emit_wiring`'s matching `widget_binding`/`self_is_node` doc comment — a shape/host-
     // composition root has no separately-stored `self.#binding` field; `self` itself already *is*
@@ -27263,6 +27287,58 @@ struct NotepadWindow {
             generate(r#"it.set_name(String::new());"#).contains(
                 "let __elwindui_handler_item_it = :: core :: clone :: Clone :: clone (it)"
             )
+        );
+    }
+
+    /// Issue #425: a known `#[routed] fn()` given as a bare value is the closure `|| value`, and an
+    /// item called `this` does not meet the generated receiver.
+    #[test]
+    fn a_routed_row_handler_given_as_a_value_keeps_its_item() {
+        let generate = |item: &str, handler: &str| {
+            let module = viewmodel_and_component_module(
+                r#"
+                mod dynamic_view_model_mod {
+                    struct DynamicViewModel {
+                        #[observable(default = String::new())]
+                        name: String,
+                    }
+                }
+                "#,
+                None,
+                &format!(
+                    r#"
+                    struct DynamicHost {{
+                        #[prop(default = Vec::new())]
+                        items: Vec<std::rc::Rc<DynamicViewModel>>,
+
+                        body: view! {{
+                            VerticalLayout {{
+                                for {item} in items {{
+                                    Button {{ text: {item}.name on_click: {handler} }}
+                                }}
+                            }}
+                        }},
+                    }}
+                    "#
+                ),
+            );
+            let table = build_symbol_table_with_builtins(&[module.clone()]);
+            let generated = generate_module(&module, &table);
+            assert_valid_rust("routed_row_handler", &generated);
+            generated.to_string()
+        };
+        for item in ["it", "this"] {
+            let bare = generate(item, &format!("{item}.save"));
+            assert!(bare.contains("register_routed_handler"));
+            assert!(bare.contains(&format!(
+                "let __elwindui_handler_item_{item} = :: core :: clone :: Clone :: clone ({item})"
+            )));
+            assert!(bare.contains(&format!("let {item} = & __elwindui_handler_item_{item}")));
+            assert_eq!(bare, generate(item, &format!("|| {item}.save")));
+        }
+        assert!(
+            generate("this", "this.save")
+                .contains("let __elwindui_wiring_owner = :: core :: clone :: Clone :: clone")
         );
     }
 

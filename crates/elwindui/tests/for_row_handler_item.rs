@@ -509,3 +509,224 @@ fn a_dropped_popup_of_a_component_is_released_without_an_unmount() {
     assert!(weak_view.upgrade().is_none());
     assert_eq!(Rc::strong_count(&item), 1);
 }
+
+/// A root placed by a `let` is reachable under two names.
+#[test]
+fn a_dropped_popup_whose_root_is_a_let_is_released_without_an_unmount() {
+    let template: elwindui::core::ui::ControlTemplate<OwnedTemplate> = elwindui::template_view!(|this: OwnedTemplate| {
+        let frame = VerticalLayout {
+            min_width: this.gap
+            TextBlock {
+                text: "target"
+                context_popup: view! {
+                    let panel = VerticalLayout {
+                        min_width: this.gap
+                        for it in this.items {
+                            TextBlock {
+                                text: it.name
+                                on_tapped: |_event| { it.set_taps(it.taps() + 1); }
+                            }
+                        }
+                    };
+                    panel
+                }
+            }
+        };
+        frame
+    });
+    let min_width = |element: &Rc<dyn UIElementExt>| element.min_width();
+    let a = item("a");
+    let view = OwnedTemplate::__new_unmounted();
+    view.set_items(vec![Rc::clone(&a)]);
+    let root = template.__build(elwindui::core::ui::ControlTemplateContext {
+        control: view.clone(),
+        environment: elwindui::core::environment::application_environment(),
+    });
+    let target = root.visual_children().remove(0);
+    let popup = build_popup(&target);
+    view.set_gap(6.0);
+    view.set_items(vec![item("b"), Rc::clone(&a)]);
+    assert_eq!(
+        (min_width(&root), min_width(&popup)),
+        (Some(6.0), Some(6.0))
+    );
+    tap_element(&popup.visual_children()[1]);
+    assert_eq!(a.taps(), 1);
+
+    let weak_popup = Rc::downgrade(&popup);
+    drop(popup);
+    assert!(weak_popup.upgrade().is_none(), "the popup kept itself");
+    view.set_gap(7.0);
+    assert_eq!(
+        min_width(&root),
+        Some(7.0),
+        "the template still follows its parent"
+    );
+    let (weak_root, weak_view) = (Rc::downgrade(&root), Rc::downgrade(&view));
+    drop((target, root));
+    assert!(weak_root.upgrade().is_none(), "the root kept itself");
+    drop(view);
+    assert!(weak_view.upgrade().is_none());
+    assert_eq!(Rc::strong_count(&a), 1);
+}
+
+/// Generated wiring calls the component `this`; an item may have the same name.
+#[elwindui::component(inherits VerticalLayout)]
+struct ThisRows {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = vec!["s".to_string()])]
+    names: Vec<String>,
+    #[prop(default = String::from("!"))]
+    suffix: String,
+    #[state(default = String::new())]
+    log: String,
+    body: view! {
+        for this in items {
+            TextBlock {
+                text: format!("{}{suffix}", this.name)
+                on_tapped: |_event| { log = format!("{}{}", this.name(), suffix); }
+            }
+            Source {
+                on_pick: |index| { log = format!("{}{index}{}", this.name(), suffix); }
+                on_done: || { log = this.name(); }
+            }
+        }
+        for this in names {
+            TextBlock { text: this on_tapped: |_event| { log = format!("{this}{}", suffix); } }
+        }
+        TextBlock {
+            text: "target"
+            context_popup: view! {
+                VerticalLayout {
+                    for this in items {
+                        TextBlock {
+                            text: this.name
+                            on_tapped: |_event| { log = format!("popup {}{}", this.name(), suffix); }
+                        }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ThisRows {}
+
+#[elwindui::component(inherits Control)]
+struct ThisTemplate {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = String::from("!"))]
+    suffix: String,
+    template: template_view!(|parent: Self| {
+        VerticalLayout {
+            for this in parent.items {
+                TextBlock {
+                    text: format!("{}{}", this.name, parent.suffix)
+                    on_tapped: |_event| { parent.set_suffix(this.name()); }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl ThisTemplate {}
+
+#[test]
+fn an_item_may_be_called_like_the_generated_owner() {
+    let view = ThisRows::new();
+    tap(&view, 0);
+    assert_eq!(view.log(), "a!");
+    let source = view.visual_children().remove(1);
+    let source = source.as_any().downcast_ref::<Source>().expect("a Source");
+    source.pick().expect("wired")(3);
+    assert_eq!(view.log(), "a3!");
+    source.done().expect("wired")();
+    assert_eq!(view.log(), "a");
+    tap(&view, 2);
+    assert_eq!(view.log(), "s!");
+    let popup = build_popup(&view.visual_children()[3]);
+    let mut rows = Vec::new();
+    blocks(&popup, &mut rows);
+    tap_element(&rows[0]);
+    assert_eq!(view.log(), "popup a!");
+    view.set_suffix("?".to_string());
+    let mut found = Vec::new();
+    blocks(&(view.clone() as Rc<dyn UIElementExt>), &mut found);
+    let first = found[0].as_any().downcast_ref::<TextBlock>().expect("text");
+    assert_eq!(first.text.borrow().as_str(), "a?");
+    view.items()[0].set_name("c".to_string());
+    assert_eq!(first.text.borrow().as_str(), "c?");
+
+    let view = ThisTemplate::new();
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    let mut found = Vec::new();
+    blocks(&root, &mut found);
+    let text = found[0].as_any().downcast_ref::<TextBlock>().expect("text");
+    view.set_suffix("?".to_string());
+    assert_eq!(text.text.borrow().as_str(), "a?");
+    view.items()[0].set_name("c".to_string());
+    assert_eq!(text.text.borrow().as_str(), "c?");
+    tap(&view, 0);
+    assert_eq!(view.suffix(), "c");
+}
+
+impl Item {
+    pub fn bump(&self) {
+        self.set_taps(self.taps() + 1);
+    }
+}
+
+/// Declares a routed event without arguments.
+#[elwindui::component(inherits VerticalLayout)]
+struct RoutedSource {
+    #[routed]
+    on_fire: fn(),
+    body: view! { TextBlock { text: "routed" } },
+}
+
+#[elwindui::component]
+impl RoutedSource {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct RoutedRows {
+    #[prop(default = vec![item("a"), item("b")])]
+    items: Vec<Rc<Item>>,
+    body: view! {
+        for it in items {
+            RoutedSource { on_fire: it.bump }
+            RoutedSource { on_fire: || it.bump }
+        }
+    },
+}
+
+#[elwindui::component]
+impl RoutedRows {}
+
+#[test]
+fn a_routed_event_given_as_a_value_or_a_closure_uses_the_item() {
+    let view = RoutedRows::new();
+    let fire = |index: usize| {
+        elwindui::core::ui::dispatch_routed(
+            &view.visual_children()[index],
+            "on_fire",
+            &(),
+            &RoutedEventArgs::default(),
+        );
+    };
+    let taps = || (view.items()[0].taps(), view.items()[1].taps());
+    fire(2);
+    assert_eq!(taps(), (0, 1));
+    fire(3);
+    assert_eq!(taps(), (0, 2));
+}

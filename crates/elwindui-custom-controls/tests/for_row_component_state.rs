@@ -325,3 +325,45 @@ fn a_realized_row_handler_uses_its_item() {
     layout(&view, 60.0);
     assert_eq!(Rc::strong_count(&entries[1]), 1);
 }
+
+#[elwindui::component(inherits VerticalLayout)]
+struct BoundEntryList {
+    #[prop(default = vec![entry("a")])]
+    entries: Vec<Rc<Entry>>,
+    #[prop(default = Some("x".to_string()))]
+    label: Option<String>,
+    #[prop(default = 1)]
+    other: i32,
+    body: view! {
+        elwindui_custom_controls::CustomListView {
+            item_height: 20.0
+            show_separators: false
+            if let Some(shown) = label {
+                for it in entries {
+                    Row { text: format!("{}{shown}{}", it.name, probe()) }
+                }
+            }
+            Row { text: format!("{other}") }
+        }
+    },
+}
+
+#[elwindui::component]
+impl BoundEntryList {}
+
+#[test]
+fn realized_rows_follow_a_plain_binding_only_when_its_subject_changes() {
+    let view = BoundEntryList::new();
+    layout(&view, 60.0);
+    assert_eq!(texts(&view), ["ax", "1"]);
+    built();
+    evaluated();
+    view.set_other(2);
+    layout(&view, 60.0);
+    assert_eq!(evaluated(), 0, "an unrelated change");
+    view.set_label(Some("y".to_string()));
+    layout(&view, 60.0);
+    assert_eq!(evaluated(), 1);
+    assert_eq!(built(), 0);
+    assert_eq!(texts(&view), ["ay", "2"]);
+}

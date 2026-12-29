@@ -1566,6 +1566,7 @@ pub(crate) fn run_all() {
     one_update_checks_its_corrected_native_sizes();
     collapsed_page_hides_its_native_editor_in_place();
     refused_focus_keeps_the_native_focus();
+    scroll_view_root_margin_included_in_content_host_frame_and_hit_test();
 }
 
 /// The sRGB foreground of every unset-or-set `CATextLayer` this host's replay produced.
@@ -3552,5 +3553,219 @@ fn idle_relayout_measures_only_the_invalidated_path() {
     window.close();
     eprintln!(
         "native_peer_runtime: PASS idle_relayout_measures_only_the_invalidated_path (measure, arrange: idle {idle:?}, leaf with the same size {same_size:?}, leaf with a new size {new_size:?}, idle {idle_again:?})"
+    );
+}
+
+/// Issue #417: when a `ScrollView`'s root content has `margin > 0`, AppKit's `documentView`
+/// (`TreeHost`) must size its unconstrained axis to `measured_size()` (including the root margin),
+/// not `arranged_width()`/`arranged_height()`. Otherwise the trailing edge of the bottom/right
+/// control protrudes past `content_host.frame` and `NSView::hitTest:` returns `nil`.
+fn scroll_view_root_margin_included_in_content_host_frame_and_hit_test() {
+    use objc2_app_kit::{NSButton, NSView};
+    use objc2_foundation::NSPoint;
+
+    let run_layout = |scroll_ns: &NSScrollView| {
+        let ns_window = scroll_ns
+            .window()
+            .expect("the ScrollView is in the Window's view tree");
+        for _ in 0..3 {
+            if let Some(content) = ns_window.contentView() {
+                content.setNeedsLayout(true);
+                content.layoutSubtreeIfNeeded();
+            }
+            if let Some(document) = scroll_ns.documentView() {
+                document.setNeedsLayout(true);
+                document.layoutSubtreeIfNeeded();
+            }
+        }
+    };
+
+    let assert_hits_button = |document: &NSView,
+                              button_ns: &NSButton,
+                              probe_in_doc: NSPoint,
+                              label: &str| {
+        let superview = unsafe { document.superview() }
+            .expect("documentView must have an enclosing NSClipView superview");
+        let point_in_superview = superview.convertPoint_fromView(probe_in_doc, Some(document));
+        let hit = document.hitTest(point_in_superview);
+        let hit = hit.unwrap_or_else(|| {
+            panic!(
+                "{label}: documentView.hitTest({point_in_superview:?}) returned nil for doc point {probe_in_doc:?} (doc frame = {:?})",
+                document.frame()
+            )
+        });
+        let button_view: &NSView = button_ns;
+        let matches = std::ptr::eq(Retained::as_ptr(&hit), button_view as *const NSView)
+            || hit.isDescendantOf(button_view);
+        assert!(
+            matches,
+            "{label}: expected hitTest at doc point {probe_in_doc:?} to hit button {button_view:?}, got {hit:?}"
+        );
+    };
+
+    // Case 1: vertical ScrollView (default) with root margin 12.0.
+    {
+        let margin = 12.0_f32;
+        let spacer = Rectangle::new();
+        spacer.set_width(140.0);
+        spacer.set_height(90.0);
+        let bottom_button = Button::new();
+        bottom_button.set_text("Bottom Action");
+        bottom_button.set_width(140.0);
+        bottom_button.set_height(32.0);
+
+        let content_root = VerticalLayout::new();
+        content_root.set_margin(margin);
+        content_root.children().add(spacer as Rc<dyn UIElementExt>);
+        content_root
+            .children()
+            .add(bottom_button.clone() as Rc<dyn UIElementExt>);
+
+        let scroll = ScrollView::new();
+        scroll.set_width(240.0);
+        scroll.set_height(100.0);
+        scroll.set_content(content_root.clone() as Rc<dyn UIElementExt>);
+
+        let window = Window::new();
+        window.set_width(320.0);
+        window.set_height(200.0);
+        window.set_content(scroll.clone() as Rc<dyn UIElementExt>);
+        window.__window_peer();
+
+        let scroll_ns: Retained<NSScrollView> = native(&scroll);
+        run_layout(&scroll_ns);
+
+        let document = scroll_ns
+            .documentView()
+            .expect("ScrollView has a documentView");
+        let clip_view = scroll_ns.contentView();
+        let arranged_h = content_root
+            .arranged_height()
+            .expect("content_root arranged_height");
+        let measured_h = content_root
+            .measured_size()
+            .expect("content_root measured_size")
+            .height;
+        assert!(
+            (measured_h - (arranged_h + 2.0 * margin)).abs() < 0.5,
+            "vertical root measured_h ({measured_h}) should equal arranged_h ({arranged_h}) + 2*margin"
+        );
+
+        let doc_frame = document.frame();
+        assert!(
+            (doc_frame.size.height - measured_h as f64).abs() < 0.5,
+            "vertical documentView frame height ({}) must match measured height ({measured_h}) including margins",
+            doc_frame.size.height
+        );
+        assert!(
+            (doc_frame.size.width - clip_view.bounds().size.width).abs() < 0.5,
+            "constrained horizontal axis ({}) must keep clip view width ({})",
+            doc_frame.size.width,
+            clip_view.bounds().size.width
+        );
+
+        let button_ns: Retained<NSButton> = native(&bottom_button);
+        let btn_in_doc = document.convertRect_fromView(button_ns.bounds(), Some(&button_ns));
+        let btn_bottom = btn_in_doc.origin.y + btn_in_doc.size.height;
+        let probe_y = arranged_h as f64 + (margin as f64 * 0.5);
+        assert!(
+            probe_y > arranged_h as f64 && probe_y < btn_bottom,
+            "probe_y ({probe_y}) must lie beyond margin-excluded arranged_h ({arranged_h}) and inside bottom_button (..{btn_bottom})"
+        );
+        let probe_x = btn_in_doc.origin.x + btn_in_doc.size.width * 0.5;
+        assert_hits_button(
+            &document,
+            &button_ns,
+            NSPoint::new(probe_x, probe_y),
+            "vertical ScrollView bottom-edge button",
+        );
+
+        window.close();
+    }
+
+    // Case 2: horizontal ScrollView (`horizontal_scroll_enabled: true`) with root margin 12.0.
+    {
+        let margin = 12.0_f32;
+        let spacer = Rectangle::new();
+        spacer.set_width(120.0);
+        spacer.set_height(32.0);
+        let right_button = Button::new();
+        right_button.set_text("Right Action");
+        right_button.set_width(110.0);
+        right_button.set_height(32.0);
+
+        let content_root = HorizontalLayout::new();
+        content_root.set_margin(margin);
+        content_root.children().add(spacer as Rc<dyn UIElementExt>);
+        content_root
+            .children()
+            .add(right_button.clone() as Rc<dyn UIElementExt>);
+
+        let scroll = ScrollView::new();
+        scroll.set_width(160.0);
+        scroll.set_height(90.0);
+        scroll.set_horizontal_scroll_enabled(true);
+        scroll.set_vertical_scroll_enabled(false);
+        scroll.set_content(content_root.clone() as Rc<dyn UIElementExt>);
+
+        let window = Window::new();
+        window.set_width(320.0);
+        window.set_height(200.0);
+        window.set_content(scroll.clone() as Rc<dyn UIElementExt>);
+        window.__window_peer();
+
+        let scroll_ns: Retained<NSScrollView> = native(&scroll);
+        run_layout(&scroll_ns);
+
+        let document = scroll_ns
+            .documentView()
+            .expect("ScrollView has a documentView");
+        let clip_view = scroll_ns.contentView();
+        let arranged_w = content_root
+            .arranged_width()
+            .expect("content_root arranged_width");
+        let measured_w = content_root
+            .measured_size()
+            .expect("content_root measured_size")
+            .width;
+        assert!(
+            (measured_w - (arranged_w + 2.0 * margin)).abs() < 0.5,
+            "horizontal root measured_w ({measured_w}) should equal arranged_w ({arranged_w}) + 2*margin"
+        );
+
+        let doc_frame = document.frame();
+        assert!(
+            (doc_frame.size.width - measured_w as f64).abs() < 0.5,
+            "horizontal documentView frame width ({}) must match measured width ({measured_w}) including margins",
+            doc_frame.size.width
+        );
+        assert!(
+            (doc_frame.size.height - clip_view.bounds().size.height).abs() < 0.5,
+            "constrained vertical axis ({}) must keep clip view height ({})",
+            doc_frame.size.height,
+            clip_view.bounds().size.height
+        );
+
+        let button_ns: Retained<NSButton> = native(&right_button);
+        let btn_in_doc = document.convertRect_fromView(button_ns.bounds(), Some(&button_ns));
+        let btn_right = btn_in_doc.origin.x + btn_in_doc.size.width;
+        let probe_x = arranged_w as f64 + (margin as f64 * 0.5);
+        assert!(
+            probe_x > arranged_w as f64 && probe_x < btn_right,
+            "probe_x ({probe_x}) must lie beyond margin-excluded arranged_w ({arranged_w}) and inside right_button (..{btn_right})"
+        );
+        let probe_y = btn_in_doc.origin.y + btn_in_doc.size.height * 0.5;
+        assert_hits_button(
+            &document,
+            &button_ns,
+            NSPoint::new(probe_x, probe_y),
+            "horizontal ScrollView right-edge button",
+        );
+
+        window.close();
+    }
+
+    eprintln!(
+        "native_peer_runtime: PASS scroll_view_root_margin_included_in_content_host_frame_and_hit_test"
     );
 }

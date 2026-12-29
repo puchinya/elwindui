@@ -480,6 +480,9 @@ fn role_code(role: AccessibilityRole) -> u32 {
         AccessibilityRole::Group => 10,
         // `cpp/accessibility_host.cpp` maps 11 to the UIA TabItem control type (Issue #364).
         AccessibilityRole::Tab => 11,
+        // 12 and 13 are the UIA List and ListItem control types (Issue #416).
+        AccessibilityRole::List => 12,
+        AccessibilityRole::ListItem => 13,
     }
 }
 
@@ -547,7 +550,7 @@ fn patterns_mask(
     }
     if matches!(
         role,
-        AccessibilityRole::RadioButton | AccessibilityRole::Tab
+        AccessibilityRole::RadioButton | AccessibilityRole::Tab | AccessibilityRole::ListItem
     ) && selected.is_some()
         && action_is_present(actions_mask, AccessibilityActionKind::Select)
     {
@@ -1085,6 +1088,8 @@ mod tests {
             (AccessibilityRole::ComboBox, 9),
             (AccessibilityRole::Group, 10),
             (AccessibilityRole::Tab, 11),
+            (AccessibilityRole::List, 12),
+            (AccessibilityRole::ListItem, 13),
         ];
         for (role, code) in expected {
             assert_eq!(role_code(role), code, "{role:?}");
@@ -1101,6 +1106,12 @@ mod tests {
         fill_record(&mut record, &tab);
         assert_eq!(record.role, 11);
         // A tab is selected through SelectionItem; Invoke stays Button-only.
+        assert_eq!(record.patterns_mask, PATTERN_SELECTION_ITEM);
+
+        let mut item = tab.clone();
+        item.semantics.role = AccessibilityRole::ListItem;
+        fill_record(&mut record, &item);
+        assert_eq!(record.role, 13);
         assert_eq!(record.patterns_mask, PATTERN_SELECTION_ITEM);
 
         let mut no_select = tab.clone();

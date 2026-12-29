@@ -23,6 +23,23 @@ use std::rc::Rc;
 use syn::visit::Visit as _;
 use type_resolution::ResolvedTypeRef;
 
+/// Parses `#[content(..)]`'s arguments: the content field, optionally followed by `lazy`
+/// (Issue #416).
+pub(crate) fn parse_content_args(
+    input: syn::parse::ParseStream,
+) -> syn::Result<(syn::Ident, bool)> {
+    let field: syn::Ident = input.parse()?;
+    if input.is_empty() {
+        return Ok((field, false));
+    }
+    input.parse::<syn::Token![,]>()?;
+    let marker: syn::Ident = input.parse()?;
+    if marker != "lazy" {
+        return Err(syn::Error::new(marker.span(), "expected `lazy`"));
+    }
+    Ok((field, true))
+}
+
 fn append_tokens<T: quote::ToTokens>(out: &mut TokenStream, value: &T) {
     quote::ToTokens::to_tokens(value, out);
 }
@@ -4365,6 +4382,42 @@ mod user_base_inherits_tests {
         assert!(
             out.contains("inherits = elwindui :: ui :: ContentControl"),
             "builtin base should stay fully-qualified via the existing `elwindui::ui::` rule: {out}"
+        );
+    }
+
+    #[test]
+    fn content_attribute_accepts_only_the_lazy_marker() {
+        use syn::parse::Parser as _;
+        let parse = |source: &str| {
+            crate::parse_content_args
+                .parse_str(source)
+                .map(|(field, lazy)| (field.to_string(), lazy))
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(parse("children"), Ok(("children".to_string(), false)));
+        assert_eq!(parse("children, lazy"), Ok(("children".to_string(), true)));
+        assert_eq!(parse("children, eager"), Err("expected `lazy`".to_string()));
+        assert!(parse("children, lazy, lazy").is_err());
+    }
+
+    /// Issue #416: a builtin container never takes the lazy path, so its `for` output is what it
+    /// was before lazy regions existed.
+    #[test]
+    fn a_for_region_in_a_builtin_container_stays_eager() {
+        declare(
+            Some("VerticalLayout"),
+            r#"struct UbEagerRows {
+                #[prop(default = Vec::new())] names: Vec<String>,
+                body: view! { HorizontalLayout { for name in names { TextBlock { text: name } } } },
+            }"#,
+        )
+        .expect("struct");
+        let out = build(r#"impl UbEagerRows { }"#)
+            .expect("impl should generate")
+            .to_string();
+        assert!(
+            !out.contains("content_lazy") && !out.contains("LazyItemsSource"),
+            "{out}"
         );
     }
 }

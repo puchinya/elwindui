@@ -61,6 +61,21 @@ pub(crate) enum ClipRelation {
     Partial(elwindui_core::base::Rect),
 }
 
+/// The overlap of two clips. Clips that do not overlap leave an empty clip, which hides everything
+/// below it — not `None`, which means "not clipped" (Issue #416: rows scrolled out of a clipping
+/// viewport, each with its own disjoint clip, were drawn over the content around it).
+fn combine_clips(
+    outer: elwindui_core::base::Rect,
+    inner: elwindui_core::base::Rect,
+) -> elwindui_core::base::Rect {
+    outer.intersect(inner).unwrap_or(elwindui_core::base::Rect {
+        x: inner.x,
+        y: inner.y,
+        width: 0.0,
+        height: 0.0,
+    })
+}
+
 impl ClipRelation {
     /// `local_clip` is the inherited clip already converted to this group's own local space
     /// (`inherited_clip - origin`); `None` means no ancestor clip at all.
@@ -524,7 +539,7 @@ fn replay_group_with_input(
     // Absolute space — this is what descendant groups need as their own `inherited_clip`, so it
     // is computed and threaded down exactly as before Step 6.
     let effective_clip = match (inherited_clip, group_clip) {
-        (Some(a), Some(b)) => a.intersect(b),
+        (Some(a), Some(b)) => Some(combine_clips(a, b)),
         (Some(clip), None) | (None, Some(clip)) => Some(clip),
         (None, None) => None,
     };
@@ -582,6 +597,16 @@ fn replay_group_with_input(
 
     let visible = clip_relation != ClipRelation::Outside;
     crate::render::set_hidden_if_changed(&container, !visible);
+    // Leaves are only culled by their bounding box, so a group across the clip's edge (a row half
+    // scrolled out) also needs its pixels cut off. The clip is known in layout space only; under a
+    // presentation transform the bounding-box culling stays the approximation.
+    let mask = match clip_relation {
+        ClipRelation::Partial(_) if transform == elwindui_core::base::AffineTransform::IDENTITY => {
+            local_clip
+        }
+        _ => None,
+    };
+    crate::render::set_clip_mask_if_changed(&container, mask);
 
     let key = GroupCacheKey {
         clip: clip_relation,
@@ -803,7 +828,7 @@ pub(crate) fn replay_commands(
             RenderCommand::PushClip { clip: pushed } => {
                 let pushed_rect = clip_bounds(pushed, origin);
                 let new_clip = match (clip, pushed_rect) {
-                    (Some(a), Some(b)) => a.intersect(b),
+                    (Some(a), Some(b)) => Some(combine_clips(a, b)),
                     (Some(c), None) | (None, Some(c)) => Some(c),
                     (None, None) => None,
                 };
@@ -906,9 +931,7 @@ pub(crate) fn replay_commands(
                     width: rect.width,
                     height: rect.height,
                 };
-                let visible_local = clip
-                    .and_then(|clip| local_rect.intersect(clip))
-                    .unwrap_or(local_rect);
+                let visible_local = clip.map_or(local_rect, |clip| combine_clips(clip, local_rect));
                 if visible_local.width <= 0.0 || visible_local.height <= 0.0 {
                     // A wholly culled control (e.g. an unselected `CustomTabView` page arranged
                     // to `0 x 0`) is not live this pass. Counting it live without updating its
@@ -1807,6 +1830,57 @@ mod tests {
             container.isHidden(),
             "an Outside group's container must be hidden"
         );
+    }
+
+    /// Issue #416: a child with its own clip, scrolled out of a clipping parent, is hidden, and
+    /// one across the parent's edge is cut at that edge.
+    #[test]
+    fn children_of_a_clipping_group_are_hidden_or_cut_at_its_edge() {
+        let root_layer = CALayer::new();
+        let clip = |width, height| {
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            })
+        };
+        let mut parent = RenderGroup::new(1, Point { x: 0.0, y: 0.0 }, clip(10.0, 25.0));
+        parent.size = Size {
+            width: 10.0,
+            height: 25.0,
+        };
+        parent.children = (0..4)
+            .map(|index| {
+                let mut row = solid_fill_rect_group(index + 2);
+                row.offset = Point {
+                    x: 0.0,
+                    y: index as f32 * 10.0,
+                };
+                row.size = Size {
+                    width: 10.0,
+                    height: 10.0,
+                };
+                row.clip = clip(10.0, 10.0);
+                row
+            })
+            .collect();
+        let mut state = ReplayState::default();
+        replay_once(&root_layer, &parent, &mut state);
+        let layer = |state: &ReplayState, id: u64| state.group_layers[&id].clone();
+        let hidden: Vec<bool> = (2..6).map(|id| layer(&state, id).isHidden()).collect();
+        assert_eq!(hidden, [false, false, false, true]);
+        assert!(layer(&state, 3).mask().is_none(), "fully inside");
+        let mask = layer(&state, 4).mask().expect("cut at the parent's edge");
+        assert_eq!(mask.frame().size.height, 5.0);
+
+        // Scrolled so that the row is fully visible again.
+        for row in &mut parent.children {
+            row.offset.y -= 10.0;
+        }
+        replay_once(&root_layer, &parent, &mut state);
+        assert!(layer(&state, 2).isHidden());
+        assert!(layer(&state, 4).mask().is_none());
     }
 
     #[test]

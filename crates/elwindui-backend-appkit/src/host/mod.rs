@@ -803,24 +803,27 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            // Unlike `mouseDown:`/`mouseUp:`/etc. above, this one must call `super` — `dispatch_pointer`
-            // is elwindui's own internal wheel-event path (for a self-drawn element that wants raw wheel
-            // deltas), but AppKit's own default `NSView.scrollWheel:` is what walks the view hierarchy
-            // to find and scroll an *enclosing* `NSScrollView` (see `InnerScrollView`'s own doc comment:
-            // "letting the enclosing NSScrollView's native scroll physics do the rest"). This view is the
-            // one that actually receives the event first — as `Window`'s own content host, as a `TabView`
-            // tab's content host, and as `InnerScrollView`'s `content_host` (its `NSScrollView`'s document
-            // view) alike — so without forwarding to `super` here, a `ScrollView`'s content never scrolls.
-            unsafe {
-                let _: () = msg_send![super(self), scrollWheel: event];
-            }
-            self.dispatch_pointer(
+            // The tree comes first. Only when nothing in it scrolled does the event go on to
+            // `super`: AppKit's own `NSView.scrollWheel:` walks up to an *enclosing* `NSScrollView`
+            // (see `InnerScrollView`'s own doc comment), so passing on a handled event would scroll
+            // both a self-drawn list and the native scroll view around it.
+            let scale = if event.hasPreciseScrollingDeltas() {
+                1.0
+            } else {
+                WHEEL_LINE_PX
+            };
+            let handled = self.dispatch_pointer(
                 event,
                 RawPointerEventKind::WheelChanged {
-                    delta_x: event.scrollingDeltaX() as f32,
-                    delta_y: event.scrollingDeltaY() as f32,
+                    delta_x: event.scrollingDeltaX() as f32 * scale,
+                    delta_y: event.scrollingDeltaY() as f32 * scale,
                 },
             );
+            if !handled {
+                unsafe {
+                    let _: () = msg_send![super(self), scrollWheel: event];
+                }
+            }
         }
 
         #[unsafe(method(menuForEvent:))]
@@ -829,6 +832,10 @@ define_class!(
         }
     }
 );
+
+/// Logical pixels per line of a mouse wheel that reports line deltas
+/// (`NSEvent.hasPreciseScrollingDeltas == false`).
+const WHEEL_LINE_PX: f32 = 16.0;
 
 fn is_pointer_cancel_key(key: Option<Key>) -> bool {
     key == Some(Key::Escape)
@@ -1133,8 +1140,9 @@ impl TreeHost {
     /// Converts `event`'s own position/modifiers/timestamp and feeds it, together with `kind`, to
     /// `PointerDispatcher::handle` against whatever tree this view currently hosts — the single
     /// entry point every `mouseDown:`/`mouseUp:`/`mouseMoved:`/... override above funnels through.
-    /// A no-op if no tree is hosted yet.
-    fn dispatch_pointer(&self, event: &NSEvent, kind: RawPointerEventKind) {
+    /// A no-op if no tree is hosted yet. Returns `PointerDispatcher::handle`'s result: whether a
+    /// wheel event was handled.
+    fn dispatch_pointer(&self, event: &NSEvent, kind: RawPointerEventKind) -> bool {
         // `isFlipped` is `true` (see that override above), so this is already this view's own
         // top-left-origin local space — the same space `elwindui_core::ui::hit_test`'s `at`
         // expects, matching `elwindui_core::ui::layout_root`'s own coordinate convention.
@@ -1149,7 +1157,7 @@ impl TreeHost {
             nsevent_modifiers(event),
             kind,
             event.timestamp(),
-        );
+        )
     }
 
     fn dispatch_pointer_at(
@@ -1159,9 +1167,9 @@ impl TreeHost {
         modifiers: KeyModifiers,
         kind: RawPointerEventKind,
         timestamp: f64,
-    ) {
+    ) -> bool {
         let tree = self.ivars().tree.borrow().clone();
-        let Some(tree) = tree else { return };
+        let Some(tree) = tree else { return false };
         self.ivars().pointer.handle(
             &tree,
             &self.ivars().keyboard.focus,
@@ -1172,7 +1180,7 @@ impl TreeHost {
                 modifiers,
                 timestamp_ms: timestamp * 1000.0,
             },
-        );
+        )
     }
 
     /// Converts `event`'s own key/modifiers/repeat and feeds it, together with `is_down`, to

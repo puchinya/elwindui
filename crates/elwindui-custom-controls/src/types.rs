@@ -149,3 +149,13 @@ pub struct GridSplitterResizeCompletedEventArgs {
     pub screen_position: Option<Point>,
     pub canceled: bool,
 }
+
+/// How rows of a [`crate::CustomListView`] are selected.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ListSelectionMode {
+    /// Rows cannot be selected. `on_item_click` is still called.
+    None,
+    /// At most one row is selected.
+    #[default]
+    Single,
+}

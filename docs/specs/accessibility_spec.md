@@ -8,8 +8,8 @@ names, values, state, bounds, children, and supported actions. AppKit AX and Win
 projections of that immutable semantic state; native widget hierarchies are never an authoritative
 accessibility tree.
 
-The contract covers individual semantic controls and presentational traversal. Composite
-Menu/Tab/tree/grid/list semantics are not required by this first slice.
+The contract covers individual semantic controls, presentational traversal, and the `List`/`ListItem`
+pair. Other composite Menu/Tab/tree/grid semantics are not required by this first slice.
 
 ## 2. Public identity and data model
 
@@ -26,6 +26,7 @@ pub struct AccessibilityId(u64);
 pub enum AccessibilityRole {
     Button, StaticText, TextInput, SecureTextInput, CheckBox,
     RadioButton, Switch, Slider, ComboBox, Group, Tab,
+    List, ListItem,
 }
 
 pub enum AccessibilityCheckState { Off, On, Mixed }
@@ -169,6 +170,11 @@ The minimum 0.1.0 mapping is:
 [`custom_controls_spec.md`](custom_controls_spec.md)): its label is the tab's header, `selected`
 tells whether it is the shown tab, and `Activate`/`Select` select it.
 
+`List` is a list of rows and `ListItem` one of its rows (`CustomListView`). A row's label is the text
+its content exposes; `Activate` does what a tap does, and with selection enabled `selected` tells
+whether it is the selected row and `Select` selects it. Only rows that exist (the visible ones and a
+few around them) are in the tree.
+
 Accessibility actions do not introduce a second clamp, state, or event policy. Intrinsic actions
 must call the same public Core mutation/event paths used by ordinary input.
 
@@ -206,6 +212,12 @@ AppKit exposes `Tab` as `AXRadioButton` with the `AXTabButton` subrole and `AXVa
 selected tab, 0 otherwise. WinUI 3 exposes `Tab` with the UIA `TabItem` control type and the
 SelectionItem pattern (`IsSelected` follows `state.selected`, `Select` runs the Core `Select`
 action).
+
+AppKit exposes `List` as `AXList` and `ListItem` as `AXGroup` with
+`AXSelected`, macOS having no list-item role. WinUI 3
+exposes them with the UIA `List` and `ListItem` control types, `ListItem` with the SelectionItem
+pattern on the same terms as `Tab`. The UIA selection container and item position (`PositionInSet`,
+`ItemContainer`) are not provided.
 
 ## 9. Host lifecycle
 

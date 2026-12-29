@@ -17,6 +17,9 @@ pub struct CustomTabViewItem { /* ... */ }
 
 #[elwindui::component(inherits Control)]
 pub struct CustomGridSplitter { /* ... */ }
+
+#[elwindui::component(inherits Control)]
+pub struct CustomListView { /* ... */ }
 ```
 
 They use the existing `#[component]` and `template_view!` composition
@@ -24,7 +27,9 @@ mechanisms. Their appearance is authored as a default template subtree made
 from ordinary visual primitives; the template frontend shares the ordinary
 `view!` grammar. They do not introduce new `#[class]` controls, native
 TabView/SplitView wrappers, or backend-native public types, and these controls
-do not emit chrome directly from a `render()` override.
+do not emit chrome directly from a `render()` override. `CustomListView` is the exception: its
+private row and scrollbar elements paint their own surface, so that a row costs one element besides
+its content.
 
 The generated class shape of a composed custom control carries its own public
 `#[prop]` and `#[content]` metadata across crate boundaries. Consequently,
@@ -257,6 +262,73 @@ uses the control strong fill with a 2-pixel radius; pointer-over fills the whole
 subtle secondary fill and pressed/dragging with the subtle tertiary fill, each with a 4-pixel
 corner radius, while the grip stays visible in the control strong fill. Colors use the Fluent light
 and dark values of those roles. The control does not draw chrome through a `RenderContext` override.
+
+## CustomListView
+
+`CustomListView` is a vertically scrolling list that builds only the rows it shows (Issue #416).
+
+```rust
+CustomListView {
+    selected_index <=> vm.selected
+    TextBlock { text: "Plugins" }
+    for plugin in vm.plugins {
+        PluginRow { name: plugin.name }
+    }
+}
+```
+
+| Item | Type, default | Contract |
+|---|---|---|
+| bare children | `for` regions and other elements, mixed | One element is one row. A row's index counts every row, fixed ones included |
+| `item_height` | `Option<f32>`, `None` | `None` sizes each row to its content; `Some` fixes every row's height |
+| `show_separators` | `bool`, `true` | A separator line between rows |
+| `selection_mode` | `ListSelectionMode` (`None` / `Single`), `Single` | |
+| `selected_index` | `Option<usize>`, `None` | TwoWay |
+| `on_item_click` | `fn(usize)` | A row was tapped, or Enter was pressed on the current row |
+| `on_selection_changed` | `fn(Option<usize>)` | The control changed the selection |
+| `scroll_to_index(usize)` | method | Scrolls as little as possible to show the whole row; past the end means the last row |
+
+### Rows
+
+- Only the visible rows and four rows on each side exist. A `for` item's row that leaves that range
+  is unmounted and discarded together with its subscriptions, and built again when it comes back:
+  state kept only inside a row is lost, so keep it in the item.
+- A fixed element (anything not produced by `for`) belongs to the application. Out of range it is
+  only taken out of the tree, and it is unmounted with the list or with its `if`/`match` branch.
+- A `for` body with several elements makes one row of each; they are built and discarded together.
+- Row heights are measured when a row is built. The heights of rows not built yet are estimated from
+  the measured ones, so the scrollbar settles as the list is scrolled.
+- With an unconstrained height the list asks for its first ten rows (fewer if it has fewer) and
+  scrolls inside that height; it never builds every row.
+- Transition modifiers on a `for` body have no effect here: rows also come and go by scrolling.
+
+### Selection and items
+
+- Assigning `selected_index` shows the selection and calls no callback. When the control changes the
+  selection it writes the TwoWay source and calls `on_selection_changed`, once per actual change.
+- When the items of a `Vec<Rc<T>>` `for` are reordered, filtered or replaced, the selection, the
+  current row and the scroll position follow the same `Rc`. If the selected item is gone the
+  selection becomes `None`. Both are reported like a user change. An assignment made together with
+  the new items wins.
+- Items without `Rc` have no identity: the selected number stays, and shows nothing while it is out
+  of range.
+- `ListSelectionMode::None` never changes `selected_index`; clicks are still reported.
+
+### Input
+
+- The list is one tab stop. Up/Down, Page Up/Down and Home/End move the current row, scroll it into
+  view and select it; Space selects it; Enter reports a click. A tap selects, then reports a click.
+- The focus rectangle is drawn on the current row after keyboard focus or keyboard use only.
+- A wheel event is handled only when it scrolled the list, so an enclosing scroll view takes over at
+  either end.
+- The scrollbar shows only while the rows overflow. Its thumb drags and its track pages; neither
+  selects a row.
+
+### Appearance
+
+Hover, pressed and selected surfaces, the accent bar and the focus rectangle use the WinUI
+`ListViewItem` look in light and dark, chosen the same way as the `CustomTabView` palette. The accent
+and separator come from the `accent` and `separator` styles.
 
 ## Ownership and input
 

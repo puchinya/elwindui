@@ -101,6 +101,7 @@ fn builtin_component(
         is_abstract,
         text_style,
         content_field: content_field.map(str::to_string),
+        content_lazy: false,
     }
 }
 

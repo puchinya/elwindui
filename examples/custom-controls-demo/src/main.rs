@@ -246,8 +246,127 @@ struct ActivityPage {
 #[elwindui::component]
 impl ActivityPage {}
 
+#[elwindui::viewmodel]
+mod demo_plugin {
+    pub struct DemoPlugin {
+        #[observable(default = String::new())]
+        name: String,
+        #[observable(default = String::new())]
+        vendor: String,
+    }
+}
+
+#[elwindui::viewmodel]
+mod list_demo_model {
+    pub struct ListDemoModel {
+        #[observable(default = Vec::new())]
+        plugins: Vec<std::rc::Rc<crate::DemoPlugin>>,
+        #[observable(default = None)]
+        selected: Option<usize>,
+    }
+}
+
+/// `count` plugins; every fifth name is long enough to need a taller row.
+fn demo_plugins(count: usize) -> Vec<Rc<DemoPlugin>> {
+    (1..=count)
+        .map(|number| {
+            let plugin = DemoPlugin::new();
+            plugin.set_name(format!("Plugin {number}"));
+            plugin.set_vendor(if number % 5 == 0 {
+                format!("Vendor {}\nA second line makes this row taller", number % 7)
+            } else {
+                format!("Vendor {}", number % 7)
+            });
+            plugin
+        })
+        .collect()
+}
+
+/// Issue #416: 1,000 rows, of which only the visible ones (plus four on each side) exist.
+#[elwindui::component(inherits VerticalLayout)]
+struct ListPage {
+    #[bindable]
+    model: Rc<ListDemoModel>,
+    body: view! {
+        on_mount {
+            this.model().set_plugins(demo_plugins(1_000));
+        }
+        #[id("list_status")]
+        let list_status = TextBlock { text: "Nothing selected" };
+        #[id("list")]
+        let list = elwindui_custom_controls::CustomListView {
+            height: 230.0
+            selected_index <=> model.selected
+            on_item_click: |index| {
+                this.list_status().set_text(&format!("Clicked row {index}"));
+            }
+            on_selection_changed: |index| {
+                this.list_status().set_text(&match index {
+                    Some(index) => format!("Selected row {index}"),
+                    None => "Nothing selected".to_string(),
+                });
+            }
+            TextBlock { text: "Installed plugins" }
+            for plugin in model.plugins {
+                VerticalLayout {
+                    TextBlock { text: plugin.name }
+                    TextBlock { text: plugin.vendor  font_size: 11.0 }
+                }
+            }
+        };
+
+        spacing: 8.0
+        margin: 12.0
+        HorizontalLayout {
+            spacing: 8.0
+            Button {
+                text: "Reverse"
+                on_click: || {
+                    let mut plugins = this.model().plugins();
+                    plugins.reverse();
+                    this.model().set_plugins(plugins);
+                }
+            }
+            Button {
+                text: "Jump to 900"
+                on_click: || { this.list().scroll_to_index(900); }
+            }
+        }
+        list_status
+        list
+    },
+}
+
+#[elwindui::component]
+impl ListPage {}
+
+/// `--list`: the list alone, in the system appearance, inside a native scroll view that takes
+/// the wheel once the list cannot scroll further.
+#[elwindui::component(inherits Window)]
+struct ListDemoWindow {
+    #[bindable]
+    list_model: Rc<ListDemoModel>,
+    body: view! {
+        title: "CustomListView Demo"
+        width: 420.0
+        height: 420.0
+        content: ScrollView {
+            VerticalLayout {
+                ListPage { model: list_model }
+                TextBlock { text: "Below the list"  margin: 12.0  height: 120.0 }
+                TextBlock { text: "End of the page"  margin: 12.0 }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ListDemoWindow {}
+
 #[elwindui::component(inherits VerticalLayout)]
 struct CustomControlsDemoSurface {
+    #[bindable]
+    list_model: Rc<ListDemoModel>,
     body: view! {
         on_mount {
             let tabs = this.tabs();
@@ -265,6 +384,7 @@ struct CustomControlsDemoSurface {
                     0 => "Overview",
                     1 => "Inspector",
                     2 => "Activity",
+                    3 => "List",
                     _ => "Unknown",
                 };
                 status_for_selection.set_text(&format!(
@@ -456,6 +576,10 @@ struct CustomControlsDemoSurface {
                 header: "Activity"
                 ActivityPage {}
             }
+            elwindui_custom_controls::CustomTabViewItem {
+                header: "List"
+                ListPage { model: list_model }
+            }
         };
 
         #[id("splitter")]
@@ -585,12 +709,14 @@ impl CustomControlsDemoSurface {}
 
 #[elwindui::component(inherits Window)]
 struct CustomControlsDemoWindow {
+    #[bindable]
+    list_model: Rc<ListDemoModel>,
     body: view! {
         title: "elwindui Custom Controls Demo"
         width: 980.0
         height: 620.0
         content: VerticalLayout {
-            CustomControlsDemoSurface {}
+            CustomControlsDemoSurface { list_model: list_model }
         }
     },
 }
@@ -612,7 +738,11 @@ struct DemoSurfaceTheme {
 #[elwindui::main]
 fn main() {
     use elwindui::core::theme::Theme;
+    if std::env::args().any(|argument| argument == "--list") {
+        ListDemoWindow::new(ListDemoModel::new()).show();
+        return;
+    }
     DemoSurfaceTheme.apply(&elwindui::core::environment::application_environment());
-    let window = CustomControlsDemoWindow::new();
+    let window = CustomControlsDemoWindow::new(ListDemoModel::new());
     window.show();
 }

@@ -53,9 +53,14 @@ pub struct PointerEventArgs {
     pub modifiers: KeyModifiers,
 }
 
-/// Payload for `on_pointer_wheel_changed`. `delta_x`/`delta_y` are platform-reported scroll deltas,
-/// forwarded unscaled — a backend's own units (AppKit's `NSEvent.scrollingDeltaX/Y`, say) pass
-/// through as-is rather than being normalized to some fixed "lines" unit.
+/// Payload for `on_pointer_wheel_changed`. `delta_x`/`delta_y` are how far the content should move,
+/// in logical pixels: a positive `delta_y` moves it down (towards its start), a positive `delta_x`
+/// moves it right. Every backend converts its own units (wheel notches, lines) to logical pixels
+/// before dispatch.
+///
+/// A handler that scrolls sets `RoutedEventArgs::handled`; the backend then keeps the same wheel
+/// input from also scrolling an enclosing native scroll view. Leave it unset when there is nothing
+/// left to scroll in that direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerWheelEventArgs {
     pub position: Point,
@@ -218,12 +223,16 @@ impl PointerDispatcher {
     /// receive the OS pointer event directly via ordinary native hit-testing — see
     /// `TreeHostIvars::pointer`'s own doc comment), so their own focus-on-click is handled entirely
     /// separately (`elwindui_core::focus::native_focus_gained`).
+    ///
+    /// Returns whether a handler marked a wheel event handled; `false` for every other event. A
+    /// backend passes an unhandled wheel event on to its native scrolling.
     pub fn handle(
         &self,
         root: &Rc<dyn UIElementExt>,
         focus: &crate::focus::FocusTracker,
         event: RawPointerEvent,
-    ) {
+    ) -> bool {
+        let routed = RoutedEventArgs::default();
         match event.kind {
             RawPointerEventKind::Moved => {
                 let hit = crate::ui::hit_test(root, event.position);
@@ -319,11 +328,12 @@ impl PointerDispatcher {
                         &target,
                         "on_pointer_wheel_changed",
                         &payload,
-                        &RoutedEventArgs::default(),
+                        &routed,
                     );
                 }
             }
         }
+        routed.handled.get()
     }
 
     /// The currently-captured target, if any button is held; otherwise `hit` (the fresh

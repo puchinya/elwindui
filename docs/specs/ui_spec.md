@@ -209,7 +209,7 @@ ElwindUI は、キーボード入力およびアクセシビリティ操作の�
 | `on_pointer_canceled` | `fn(PointerEventArgs)` | Bubbling | 暗黙capture中の操作が正常なreleaseなしで中止された際に一度だけ発火 |
 | `on_pointer_entered` | `fn(PointerEventArgs)` | Direct | ポインタが要素領域内に進入した際に発火 |
 | `on_pointer_exited` | `fn(PointerEventArgs)` | Direct | ポインタが要素領域外へ退出した際に発火 |
-| `on_pointer_wheel_changed` | `fn(PointerWheelEventArgs)` | Bubbling | マウスホイール操作時に発火 |
+| `on_pointer_wheel_changed` | `fn(PointerWheelEventArgs)` | Bubbling | マウスホイール操作時に発火。`delta_x`/`delta_y` は内容を動かす量（論理ピクセル、正で右/下）。スクロールしたハンドラは `handled` を設定し、その場合だけ外側の native スクロールへは渡らない |
 | `on_tapped` | `fn(TappedEventArgs)` | Bubbling | タップ/クリック操作時に発火 |
 | `on_double_tapped` | `fn(TappedEventArgs)` | Bubbling | ダブルタップ操作時に発火 |
 

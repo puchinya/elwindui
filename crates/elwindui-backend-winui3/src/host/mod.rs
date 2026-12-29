@@ -1639,6 +1639,43 @@ impl TreeHost {
             let callback_id = this
                 .callback_owner
                 .register_pointer_event(Rc::new(move |args| {
+                    let Some(kind) = Self::pointer_wheel_kind(args, &canvas_for_callback) else {
+                        return;
+                    };
+                    if Self::dispatch_pointer_routed(
+                        &tree,
+                        &pointer,
+                        &keyboard,
+                        &canvas_for_callback,
+                        &input_surface_for_callback,
+                        &captured_pointer_id,
+                        args,
+                        kind,
+                        &pointer_trace,
+                        "PointerWheelChanged",
+                    ) {
+                        let _ = args.SetHandled(true);
+                    }
+                }));
+            let _ = canvas.PointerWheelChanged(&PointerEventHandler::new(move |_sender, args| {
+                if let Some(args) = args.as_ref() {
+                    invoke_ui_pointer_event_callback(callback_id, args);
+                }
+                Ok(())
+            }));
+        }
+        {
+            let tree = Rc::downgrade(&this.tree);
+            let pointer = Rc::downgrade(&this.pointer);
+            let keyboard = Rc::downgrade(&this.keyboard);
+            let canvas = this.canvas.clone();
+            let canvas_for_callback = canvas.clone();
+            let input_surface_for_callback = this.input_surface.clone();
+            let pointer_trace = pointer_trace.clone();
+            let captured_pointer_id = captured_pointer_id.clone();
+            let callback_id = this
+                .callback_owner
+                .register_pointer_event(Rc::new(move |args| {
                     if Self::dispatch_pointer_routed(
                         &tree,
                         &pointer,
@@ -1938,6 +1975,27 @@ impl TreeHost {
         })
     }
 
+    /// The wheel movement in logical pixels, or `None` when it cannot be read. WinUI reports
+    /// multiples of `WHEEL_DELTA` (120) per notch, positive away from the user (vertical) or to
+    /// the right (horizontal); Core's deltas say how the content moves.
+    fn pointer_wheel_kind(
+        args: &PointerRoutedEventArgs,
+        canvas: &Canvas,
+    ) -> Option<RawPointerEventKind> {
+        const WHEEL_DELTA: f32 = 120.0;
+        const NOTCH_PX: f32 = 48.0;
+        let properties = args.GetCurrentPoint(canvas).ok()?.Properties().ok()?;
+        let pixels = properties.MouseWheelDelta().ok()? as f32 / WHEEL_DELTA * NOTCH_PX;
+        let (delta_x, delta_y) = if properties.IsHorizontalMouseWheel().ok()? {
+            (-pixels, 0.0)
+        } else {
+            (0.0, pixels)
+        };
+        Some(RawPointerEventKind::WheelChanged { delta_x, delta_y })
+    }
+
+    /// Feeds a native pointer event to Core. Returns whether the native event is to be marked
+    /// handled.
     fn dispatch_pointer_routed(
         tree: &Weak<RefCell<Option<Rc<dyn elwindui_core::ui::UIElementExt>>>>,
         pointer: &Weak<PointerDispatcher>,
@@ -1997,7 +2055,8 @@ impl TreeHost {
             .unwrap_or(0) as f64
             / 1000.0;
         let focus = &keyboard.as_ref().focus;
-        pointer.handle(
+        let is_wheel = matches!(kind, RawPointerEventKind::WheelChanged { .. });
+        let handled = pointer.handle(
             &tree,
             focus,
             RawPointerEvent {
@@ -2008,7 +2067,9 @@ impl TreeHost {
                 timestamp_ms,
             },
         );
-        true
+        // Core owns every other forwarded event; a wheel event only when something scrolled, so
+        // that an enclosing native ScrollViewer still gets the rest.
+        handled || !is_wheel
     }
 
     pub(crate) fn as_element(&self) -> FrameworkElement {

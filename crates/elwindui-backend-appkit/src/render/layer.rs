@@ -152,6 +152,42 @@ pub(crate) fn set_hidden_if_changed(layer: &CALayer, hidden: bool) {
     }
 }
 
+/// Cuts a group container's content at `clip` (in the container's own coordinates), or stops
+/// cutting it. Only a group across its clip's edge has a mask.
+pub(crate) fn set_clip_mask_if_changed(layer: &CALayer, clip: Option<elwindui_core::base::Rect>) {
+    let current = layer.mask();
+    let Some(clip) = clip else {
+        if current.is_some() {
+            crate::render::stats::bump(|s| s.setter_calls += 1);
+            unsafe { layer.setMask(None) };
+        }
+        return;
+    };
+    let frame = objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(clip.x as f64, clip.y as f64),
+        objc2_core_foundation::CGSize::new(clip.width as f64, clip.height as f64),
+    );
+    match current {
+        Some(mask) if mask.frame() == frame => {
+            crate::render::stats::bump(|s| s.setter_calls_skipped += 1);
+        }
+        Some(mask) => {
+            crate::render::stats::bump(|s| s.setter_calls += 1);
+            mask.setFrame(frame);
+        }
+        None => {
+            crate::render::stats::bump(|s| s.layers_created += 1);
+            let mask = CALayer::new();
+            mask.setName(Some(&paint_layer_name()));
+            mask.setBackgroundColor(Some(&super::color_to_cgcolor(
+                elwindui_core::graphics::Color::rgb(0, 0, 0),
+            )));
+            mask.setFrame(frame);
+            set_mask_scaled(layer, &mask);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

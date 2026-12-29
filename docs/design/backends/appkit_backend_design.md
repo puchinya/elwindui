@@ -47,7 +47,7 @@ AppKit `TabView` is a standard `NSTabView` with the embedded top-tab bezel appea
 
 ## Rendering and cache lifetime
 
-Render groups replay into Core Graphics/layers with balanced clip, transform, and opacity state. Layer/image resources are owned by the corresponding render node and pruned when reconciliation removes or deactivates it.
+Render groups replay into Core Graphics/layers with balanced clip, transform, and opacity state. Layer/image resources are owned by the corresponding render node and pruned when reconciliation removes or deactivates it. A group outside its inherited `clip_to_bounds` clip is hidden, and one across the clip's edge gets a rectangular layer mask at that edge; clips that do not overlap combine to an empty clip. Under a presentation transform a crossing group is only culled by bounding box, because clips are kept in layout space.
 
 Memory measurement reports are Issue evidence, not durable architecture. Durable cache ownership decisions belong here; current measured results belong in backend status.
 

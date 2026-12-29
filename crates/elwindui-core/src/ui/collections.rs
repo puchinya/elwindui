@@ -861,6 +861,31 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
     }
 }
 
+impl DynamicChildSlot<dyn UIElementExt> {
+    /// The lazy-host form of [`Self::replace_rc_items`] / [`Self::replace_items`]
+    /// (`#[content(.., lazy)]`): the slot keeps one [`LazyItems`] in the host and only hands it the
+    /// new items.
+    #[doc(hidden)]
+    pub fn replace_lazy_items<H: DynamicChildHost<dyn UIElementExt> + ?Sized>(
+        &self,
+        host: &H,
+        start: usize,
+        source: LazyItemsSource,
+    ) {
+        let current = match self.items.borrow().as_slice() {
+            [item] if as_lazy_items(&item.child).is_some() => Some(Rc::clone(&item.child)),
+            _ => None,
+        };
+        if let Some(items) = current.as_ref().and_then(as_lazy_items) {
+            items.set_source(source);
+            return;
+        }
+        let items = LazyItems::new();
+        items.set_source(source);
+        self.replace_children(host, start, vec![items]);
+    }
+}
+
 fn child_identity<T: ?Sized>(child: &Rc<T>) -> *const () {
     Rc::as_ptr(child) as *const ()
 }

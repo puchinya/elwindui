@@ -48,7 +48,7 @@ pub fn component_and_view_from_item_struct(
     // already expects, and `ComponentDef::base_path`, the qualified spelling `codegen::generate_view`
     // needs to emit) come together.
     let (base, base_path) = split_base_path(base);
-    let (sealed, is_abstract, text_style, content_field) =
+    let (sealed, is_abstract, text_style, content_field, content_lazy) =
         component_item_attrs(&item_struct.attrs)?;
 
     let syn::Fields::Named(named) = &item_struct.fields else {
@@ -235,6 +235,7 @@ pub fn component_and_view_from_item_struct(
         is_abstract,
         text_style,
         content_field,
+        content_lazy,
     };
 
     Ok((component_def, view_def))
@@ -289,11 +290,12 @@ fn split_base_path(base: Option<String>) -> (Option<String>, Option<String>) {
 /// internal-sounding rejection message.
 fn component_item_attrs(
     attrs: &[syn::Attribute],
-) -> Result<(bool, bool, bool, Option<String>), String> {
+) -> Result<(bool, bool, bool, Option<String>, bool), String> {
     let mut sealed = false;
     let mut is_abstract = false;
     let mut text_style = false;
     let mut content_field = None;
+    let mut content_lazy = false;
     for attr in attrs {
         let Some(attr_name) = attr.path().get_ident().map(|i| i.to_string()) else {
             continue;
@@ -303,15 +305,16 @@ fn component_item_attrs(
             "abstract_" => is_abstract = true,
             "text_style" => text_style = true,
             "content" => {
-                let field: syn::Ident = attr
-                    .parse_args()
+                let (field, lazy) = attr
+                    .parse_args_with(crate::parse_content_args)
                     .map_err(|e| format!("invalid #[content(field_name)] arguments: {e}"))?;
                 content_field = Some(field.to_string());
+                content_lazy = lazy;
             }
             _ => continue,
         }
     }
-    Ok((sealed, is_abstract, text_style, content_field))
+    Ok((sealed, is_abstract, text_style, content_field, content_lazy))
 }
 
 /// Issue #362 R1: the compile error for top-level settings written in a `template_view!` body.
@@ -419,6 +422,7 @@ pub(crate) fn hidden_view_factory_component(
         is_abstract: false,
         text_style: false,
         content_field: None,
+        content_lazy: false,
     };
     let view_def = ViewDef {
         target: hidden_name.to_string(),

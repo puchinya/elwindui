@@ -931,6 +931,7 @@ mod tests {
             is_abstract: false,
             text_style: false,
             content_field: None,
+            content_lazy: false,
         }
     }
 

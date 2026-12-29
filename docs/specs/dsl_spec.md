@@ -938,6 +938,15 @@ impl ItemList {}
 - **`collection`が`Vec<Rc<T>>`型の場合**(またはbodyがitemを子componentの`#[bindable]`へ束縛している場合)、`Rc` identityをitem identityとして使う。同じ`Rc`実体は対応するUI要素・購読を再利用し、削除されたitemの要素は破棄する
 - **それ以外の(`Rc`でラップされていない)コレクションの場合**、識別可能な安定したidが無いため、`for`が再評価されるたびにその範囲のUI要素を丸ごと作り直す(既存の要素は再利用されない)
 
+#### 遅延`for`
+
+子要素の格納先が`#[content(field, lazy)]`(付録A)を宣言した要素(現在は`CustomListView`)の直下に置いた`for`は、itemのUI要素をまとめて生成しない。要素の側が、必要になったitemだけを生成し、不要になったら破棄する。書き方と、固定要素・`if`/`match`の分岐との混在、子の並び順は通常の`for`と同じである。違いは次のとおり:
+
+- itemの要素は、表示のために必要になったときに生成・mountされ、範囲から外れるとunmountされて購読ごと破棄される。要素の中だけにある状態は残らない。
+- 生成のたびに、その時点のitemとcomponentの値を読む。生成済みの要素は、通常の`for`と同じくitemの変更通知に追従する。
+- ownerのcomponentが破棄された後は、componentを参照するitemは生成されない。
+- itemのテンプレートに付けた`transition`は効かない。
+
 ### `if`/`match`:条件分岐
 
 `match` は列挙体の全メンバーを網羅していれば `_ =>` を省略できる。網羅されていない場合はコンパイルエラーとなる(Rustの`match`と同じ挙動)。
@@ -1596,7 +1605,7 @@ impl VolumeControl {}
 - **`#[sealed]`** — このコンポーネントを`component X inherits Y`の`Y`(継承元)として指定できないようにする。具象的な末端形状(`Rectangle`/`Ellipse` — 継承したければ合成可能な`Shape`を使う)や、そもそも継承先を持たないネイティブ末端要素(`Button`/`TextArea`/`TabView`/`TabViewItem`)に付与する。
 - **`#[abstract]`(Rust形式:`#[abstract_]`)** — componentを`view`内で直接instantiateできなくする。`inherits`先には指定できる。唯一の例外として、descendant自身が名指ししたabstract baseを、そのdescendantの`view`ルートとして構築する形を許可する。abstract componentには公開constructorを生成しない。
 - **`#[text_style]`**([`text_style_spec.md`](text_style_spec.md)) — 共通text-style propertyをcomponentへ追加する。同名fieldを自前で宣言したcomponentへの付与は静的エラーとなる。共有基底で宣言したpropertyはdescendantから利用できる。
-- **`#[content(field_name)]`** — WinUI3の`ContentPropertyAttribute`相当。ある要素の`view`本体に「属性名を書かない裸のネスト子要素」(`Type { .. }`を`name: value`形式でなく直接`{}`内に書く)を渡した際、それがどのフィールドに束縛されるかを明示する。実効 metadata と field 型により lowering が決まり、scalar field はちょうど一つの child を `set_<field>(child)` へ、collection field は宣言された collection surface へ順序を保って渡す。例:`MenuBarItem`は`#[content(submenu)]`を宣言しており、`MenuBarItem { text: "File", Menu { .. } }`の`Menu { .. }`は`submenu`フィールドに束縛される(`Window`/`ContentControl`/`TabViewItem`の`content`フィールドも同様に`#[content(content)]`を宣言している)。`Control`は内部 scalar `#[content(visual_root)]` destinationを持つが、これは公開 collectionではなくprivate template-root ownershipへ委譲するためのDSL/codegen surfaceである。派生component自身の`#[content(...)]`は継承した destination を置き換えるため、将来の typed `CustomTabView::children` は`Control::visual_root`と衝突しない。lowering は型名`Control`を特別扱いせず、実効metadataとfield型だけから決まる。`field_name`は実在するフィールド名でなければならず(静的検証)、componentにつき最大1個。裸のネスト子要素があるのに実効`#[content(..)]`(または専用の children/items surface)が無いcomponentにそれを渡すのは静的診断になる。この属性はビルトイン限定ではなく、ユーザー定義コンポーネントでも使える。
+- **`#[content(field_name)]`** — WinUI3の`ContentPropertyAttribute`相当。ある要素の`view`本体に「属性名を書かない裸のネスト子要素」(`Type { .. }`を`name: value`形式でなく直接`{}`内に書く)を渡した際、それがどのフィールドに束縛されるかを明示する。実効 metadata と field 型により lowering が決まり、scalar field はちょうど一つの child を `set_<field>(child)` へ、collection field は宣言された collection surface へ順序を保って渡す。例:`MenuBarItem`は`#[content(submenu)]`を宣言しており、`MenuBarItem { text: "File", Menu { .. } }`の`Menu { .. }`は`submenu`フィールドに束縛される(`Window`/`ContentControl`/`TabViewItem`の`content`フィールドも同様に`#[content(content)]`を宣言している)。`Control`は内部 scalar `#[content(visual_root)]` destinationを持つが、これは公開 collectionではなくprivate template-root ownershipへ委譲するためのDSL/codegen surfaceである。派生component自身の`#[content(...)]`は継承した destination を置き換えるため、将来の typed `CustomTabView::children` は`Control::visual_root`と衝突しない。lowering は型名`Control`を特別扱いせず、実効metadataとfield型だけから決まる。`field_name`は実在するフィールド名でなければならず(静的検証)、componentにつき最大1個。裸のネスト子要素があるのに実効`#[content(..)]`(または専用の children/items surface)が無いcomponentにそれを渡すのは静的診断になる。この属性はビルトイン限定ではなく、ユーザー定義コンポーネントでも使える。`#[content(field_name, lazy)]`と書くと、直下の`for`を遅延させる(§5「遅延`for`」)。`Vec<Rc<dyn UIElementExt>>`のcollection fieldにだけ指定でき、fieldには`for`1つにつき1つの代理要素が入る。受け側が使う`LazyItemsSource`は内部APIであり、公開契約ではない。
 
 `#[sealed]`/`#[abstract_]`はユーザー定義componentでも利用できる。`#[text_style]`はtext-style owner contractを実装するcomponentで利用する。
 

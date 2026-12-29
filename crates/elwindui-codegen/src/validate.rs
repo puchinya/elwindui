@@ -4164,6 +4164,7 @@ mod tests {
             is_abstract: false,
             text_style: false,
             content_field: None,
+            content_lazy: false,
         };
         let modules: Vec<_> = std::iter::once(module_with_component(component, None))
             .chain(crate::test_builtin_modules())
@@ -4192,6 +4193,7 @@ mod tests {
             is_abstract: false,
             text_style: false,
             content_field: None,
+            content_lazy: false,
         };
         let (on_mount, on_unmount, on_update, lets, root) =
             crate::parser::parse_view_body("VerticalLayout { }").expect("view body should parse");
@@ -4279,6 +4281,7 @@ mod tests {
             is_abstract: false,
             text_style: false,
             content_field: None,
+            content_lazy: false,
         };
         let modules: Vec<_> = std::iter::once(module_with_component(component, None))
             .chain(crate::test_builtin_modules())
@@ -4336,6 +4339,7 @@ mod tests {
             is_abstract: false,
             text_style: true,
             content_field: None,
+            content_lazy: false,
         };
         let mut module = module_with_component(component, None);
         module.is_builtin = true;

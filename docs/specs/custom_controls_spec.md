@@ -312,12 +312,17 @@ CustomListView {
   the new items wins.
 - Items without `Rc` have no identity: the selected number stays, and shows nothing while it is out
   of range.
-- `ListSelectionMode::None` never changes `selected_index`; clicks are still reported.
+- `ListSelectionMode::None` never changes `selected_index`, also when items move or disappear;
+  clicks are still reported.
 
 ### Input
 
-- The list is one tab stop. Up/Down, Page Up/Down and Home/End move the current row, scroll it into
-  view and select it; Space selects it; Enter reports a click. A tap selects, then reports a click.
+- The list is one tab stop, whatever its rows contain. Row content can take focus from a press or
+  from code; Tab then leaves the list, and Shift+Tab goes to the list itself.
+- Up/Down, Page Up/Down and Home/End move the current row, scroll it into view and select it; Space
+  selects it; Enter reports a click. A tap selects, then reports a click. When the selection callback changed the items, the click reports the same item's current row, or
+  nothing if the item is gone. Items without identity keep their number.
+- A pressed row that leaves the list (removed or scrolled away) is canceled with its press.
 - The focus rectangle is drawn on the current row after keyboard focus or keyboard use only.
 - A wheel event is handled only when it scrolled the list, so an enclosing scroll view takes over at
   either end.

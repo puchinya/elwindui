@@ -314,6 +314,11 @@ pub struct UIElement {
     /// and `#[focus(order: ..)]` forces it `true` on whatever field it's declared on
     /// (`elwindui-codegen`'s `emit_wiring`). See `UIElementExt::is_tab_stop`.
     pub tab_stop: Cell<bool>,
+    /// `Tab` never stops inside this element: only the element itself can be in the tab order
+    /// (WinUI's `TabNavigation="Once"`). Its content can still take focus from a pointer or from
+    /// code; `Tab` then continues from this element. `false` by default.
+    #[doc(hidden)]
+    pub skips_descendant_tab_stops: Cell<bool>,
     /// WinUI3's `Control.TabIndex` — `None` (default) falls back to tree/declaration order, the
     /// same way an unset `TabIndex` does in real WinUI3. See `UIElementExt::focus_order`.
     pub focus_order: Cell<Option<i32>>,
@@ -550,6 +555,7 @@ impl UIElement {
             pointer_gesture_host: RefCell::new(None),
             animation_frame_host: RefCell::new(None),
             tab_stop: Cell::new(false),
+            skips_descendant_tab_stops: Cell::new(false),
             focus_order: Cell::new(None),
             focus_state: Cell::new(FocusState::Unfocused),
             focus_host: RefCell::new(None),
@@ -2485,6 +2491,17 @@ thread_local! {
     static REGION_TEARDOWN_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// The elements whose unmount is in progress, outermost first (Issue #360).
     static UNMOUNT_PATH: RefCell<Vec<*const ()>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Cancels the pointer gesture and releases the focus held inside `node`'s subtree. Both hosts are
+/// found through the Visual ancestry, so a control that takes an element out of the tree calls this
+/// while the element is still in it.
+#[doc(hidden)]
+pub fn release_input_in_subtree(node: &Rc<dyn UIElementExt>) {
+    if let Some(host) = pointer_gesture_host(node.as_ui_element()) {
+        host.cancel_pointer_gesture_in_subtree(node);
+    }
+    clear_focus_in_subtree(node);
 }
 
 /// Tears down the content a dynamic region (`if`/`match`/`for`) removed. Unlike

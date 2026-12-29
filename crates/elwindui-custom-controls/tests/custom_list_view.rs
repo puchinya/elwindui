@@ -12,9 +12,11 @@ use std::rc::Rc;
 
 use elwindui::core::accessibility::{AccessibilityAction, AccessibilityRole};
 use elwindui::core::base::{Point, Size};
-use elwindui::core::focus::FocusTracker;
+use elwindui::core::focus::{FocusDirection, FocusTracker};
 use elwindui::core::input::*;
-use elwindui::core::ui::{FocusHost, TextBlock, UIElementExt, layout_root, unmount_subtree};
+use elwindui::core::ui::{
+    FocusHost, PointerGestureHost, TextBlock, UIElementExt, layout_root, unmount_subtree,
+};
 use elwindui_custom_controls::{CustomListView, CustomListViewExt, ListSelectionMode};
 
 thread_local! {
@@ -131,6 +133,42 @@ struct NameList {
 #[elwindui::component]
 impl NameList {}
 
+/// A focusable control, as a button in a row is.
+#[elwindui::component(inherits VerticalLayout)]
+struct Stop {
+    #[prop(default = String::new())]
+    name: String,
+    body: view! {
+        tab_stop: true
+        height: 20.0
+        TextBlock { text: name }
+    },
+}
+
+#[elwindui::component]
+impl Stop {}
+
+/// Focusable rows between two other focusable controls.
+#[elwindui::component(inherits VerticalLayout)]
+struct StopPage {
+    #[prop(default = Vec::new())]
+    names: Vec<String>,
+    body: view! {
+        Stop { name: "before" }
+        elwindui_custom_controls::CustomListView {
+            height: 100.0
+            Stop { name: "fixed" }
+            for name in names {
+                Stop { name: name }
+            }
+        }
+        Stop { name: "after" }
+    },
+}
+
+#[elwindui::component]
+impl StopPage {}
+
 /// The same `for` in a ControlTemplate.
 #[elwindui::component(inherits Control)]
 struct TemplatedList {
@@ -176,8 +214,16 @@ impl FocusHost for TestFocus {
     fn request_focus(&self, target: &Rc<dyn UIElementExt>) -> bool {
         self.0.set_focus(target, FocusState::Programmatic)
     }
-    fn clear_focus_in_subtree(&self, _subtree: &Rc<dyn UIElementExt>) -> bool {
-        false
+    fn clear_focus_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool {
+        self.0.clear_focus_in_subtree(subtree)
+    }
+}
+
+struct TestGestures(Rc<PointerDispatcher>);
+
+impl PointerGestureHost for TestGestures {
+    fn cancel_pointer_gesture_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool {
+        self.0.cancel_for_subtree(subtree)
     }
 }
 
@@ -185,7 +231,7 @@ struct Host {
     root: Rc<dyn UIElementExt>,
     list: Rc<CustomListView>,
     size: Size,
-    pointer: PointerDispatcher,
+    pointer: Rc<PointerDispatcher>,
     focus: Rc<TestFocus>,
     time: Cell<f64>,
 }
@@ -196,6 +242,8 @@ impl Host {
         let root: Rc<dyn UIElementExt> = list.clone();
         let focus = Rc::new(TestFocus(FocusTracker::new()));
         root.set_focus_host(Some(focus.clone()));
+        let pointer = Rc::new(PointerDispatcher::new());
+        root.set_pointer_gesture_host(Some(Rc::new(TestGestures(pointer.clone()))));
         let host = Self {
             root,
             list,
@@ -203,7 +251,7 @@ impl Host {
                 width: 200.0,
                 height,
             },
-            pointer: PointerDispatcher::new(),
+            pointer,
             focus,
             time: Cell::new(0.0),
         };
@@ -884,4 +932,165 @@ fn item_height_fixes_every_row() {
     host.list.set_item_height(None);
     host.layout();
     assert_eq!(host.visible()[1].1, 48.0);
+}
+
+/// A press on a row that then leaves the tree is canceled with the row: the release neither
+/// selects nor clicks, whether the item was removed, scrolled away, or is a parked fixed row.
+#[test]
+fn a_pressed_row_that_leaves_the_list_takes_no_later_input() {
+    let press = RawPointerEventKind::Pressed(MouseButton::Left);
+    let release = RawPointerEventKind::Released(MouseButton::Left);
+    let removed: fn(&Library, &Host) = |library, _| library.set_plugins(Vec::new());
+    let scrolled: fn(&Library, &Host) = |_, host| host.list.scroll_to_index(80);
+    // Row 0 is the fixed header, row 1 the first item.
+    for (y, leave) in [(60.0, removed), (60.0, scrolled), (20.0, scrolled)] {
+        let (view, library, host) = plugin_list(100);
+        host.send(press, 30.0, y);
+        assert!(host.pointer.cancel(), "the press is captured");
+        host.send(press, 30.0, y);
+        leave(&library, &host);
+        host.layout();
+        assert!(!host.pointer.cancel(), "nothing is captured any more");
+        host.send(release, 30.0, y);
+        assert_eq!(library.selected(), None);
+        assert!(take_log(&view).is_empty());
+    }
+}
+
+/// The click after a selection names the same item's current row, and only while it exists.
+#[test]
+fn a_click_reports_the_row_the_item_has_after_the_selection_callback() {
+    type Change = fn(&[Rc<Plugin>]) -> Vec<Rc<Plugin>>;
+    let emptied: Change = |_| Vec::new();
+    let reversed: Change = |items| items.iter().rev().cloned().collect();
+    // Row 2 is `p1`; reversed, it is the ninth item, after the header.
+    for (change, click) in [(emptied, None), (reversed, Some("click 9"))] {
+        for from_two_way in [false, true] {
+            let (view, library, host) = plugin_list(0);
+            let items = plugins(10);
+            library.set_plugins(items.clone());
+            host.layout();
+            let changed = Cell::new(false);
+            let weak = Rc::downgrade(&library);
+            let apply = move || {
+                if let Some(library) = weak.upgrade()
+                    && !changed.replace(true)
+                {
+                    library.set_plugins(change(&items));
+                }
+            };
+            if from_two_way {
+                host.list
+                    .set_on_selected_index_change(Box::new(move |_| apply()));
+            } else {
+                host.list
+                    .set_on_selection_changed(Box::new(move |_| apply()));
+            }
+            host.tap(100.0);
+            let log = take_log(&view);
+            let clicks: Vec<_> = log.iter().filter(|e| e.starts_with("click")).collect();
+            assert_eq!(clicks, click.iter().collect::<Vec<_>>());
+            assert_eq!(host.list.selected_index(), click.map(|_| 9));
+            assert!(!log.contains(&"select Some(2)".to_string()), "{log:?}");
+        }
+    }
+}
+
+#[test]
+fn tab_passes_the_list_in_one_step_whatever_its_rows_hold() {
+    let page = StopPage::new();
+    page.set_names((0..20).map(|index| index.to_string()).collect());
+    let root: Rc<dyn UIElementExt> = page.clone();
+    let size = Size {
+        width: 200.0,
+        height: 300.0,
+    };
+    layout_root(&root, size);
+    let focus = FocusTracker::new();
+    let focused = |direction| {
+        assert!(focus.move_focus(&root, direction));
+        let element = focus.focused().expect("focused");
+        match element.as_any().downcast_ref::<Stop>() {
+            Some(stop) => stop.name(),
+            None => {
+                assert!(element.as_any().is::<CustomListView>());
+                "list".to_string()
+            }
+        }
+    };
+    use FocusDirection::{Next, Previous};
+    let forward: Vec<_> = (0..4).map(|_| focused(Next)).collect();
+    assert_eq!(forward, ["before", "list", "after", "before"]);
+    let backward: Vec<_> = (0..3).map(|_| focused(Previous)).collect();
+    assert_eq!(backward, ["after", "list", "before"]);
+
+    // Content that took the focus itself, for example from a press, is left the same way.
+    fn find(node: &Rc<dyn UIElementExt>, name: &str) -> Option<Rc<dyn UIElementExt>> {
+        if node
+            .as_any()
+            .downcast_ref::<Stop>()
+            .is_some_and(|stop| stop.name() == name)
+        {
+            return Some(node.clone());
+        }
+        node.visual_children()
+            .iter()
+            .find_map(|child| find(child, name))
+    }
+    for name in ["fixed", "1"] {
+        let content = find(&root, name).expect("a realized row");
+        assert!(focus.set_focus(&content, FocusState::Pointer));
+        assert_eq!(focused(Next), "after");
+        assert!(focus.set_focus(&content, FocusState::Pointer));
+        assert_eq!(focused(Previous), "list");
+        assert_eq!(focused(Previous), "before");
+    }
+}
+
+#[test]
+fn without_a_selection_mode_changed_items_leave_the_selected_index_alone() {
+    let (view, library, host) = plugin_list(0);
+    let items = plugins(10);
+    library.set_plugins(items.clone());
+    host.list.set_selection_mode(ListSelectionMode::None);
+    library.set_selected(Some(3));
+    host.layout();
+    let reversed = items.iter().rev().cloned().collect();
+    for changed in [reversed, vec![items[0].clone()], Vec::new()] {
+        library.set_plugins(changed);
+        host.layout();
+        assert_eq!(library.selected(), Some(3));
+        assert_eq!(host.list.selected_index(), Some(3));
+    }
+    assert!(take_log(&view).is_empty());
+}
+
+/// The application may keep an unmounted list: its rows and their subscriptions go all the same.
+#[test]
+fn an_unmounted_list_that_is_still_referenced_holds_no_rows() {
+    fn row(node: &Rc<dyn UIElementExt>, name: &str) -> Option<Rc<dyn UIElementExt>> {
+        if node
+            .as_any()
+            .downcast_ref::<PluginRow>()
+            .is_some_and(|row| row.name() == name)
+        {
+            return Some(node.clone());
+        }
+        node.visual_children()
+            .iter()
+            .find_map(|child| row(child, name))
+    }
+    let (view, library, host) = plugin_list(100);
+    let released = Rc::downgrade(&row(&host.root, "p0").expect("a realized row"));
+    let kept = row(&host.root, "p1").expect("a realized row");
+    let root: Rc<dyn UIElementExt> = view.clone();
+    unmount_subtree(&root);
+    assert!(released.upgrade().is_none());
+    library.plugins()[1].set_name("renamed".to_string());
+    let name = kept
+        .as_any()
+        .downcast_ref::<PluginRow>()
+        .map(|row| row.name());
+    assert_eq!(name.as_deref(), Some("p1"), "its subscription is gone");
+    assert_eq!(host.list.selected_index(), None);
 }

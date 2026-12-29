@@ -228,7 +228,9 @@ impl ListRow {
         let Some(list) = self.list.borrow().upgrade() else {
             return false;
         };
-        let index = self.presentation.get().index;
+        let Some(index) = list.number_of(self) else {
+            return false;
+        };
         match action {
             AccessibilityAction::Activate => list.activate_row(index),
             AccessibilityAction::Select if list.is_selectable() => list.select_row(index),
@@ -284,7 +286,9 @@ impl ListRow {
                     && !routed.handled.get()
                 {
                     routed.handled.set(true);
-                    list.activate_row(row.presentation.get().index);
+                    if let Some(index) = list.number_of(&row) {
+                        list.activate_row(index);
+                    }
                 }
             }),
         );

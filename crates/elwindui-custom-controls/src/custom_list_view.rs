@@ -4,7 +4,7 @@ use super::core::input::{
 };
 use super::core::ui::{
     ControlExt as _, DynamicChild, LayoutExt as _, LazyItemIdentity, LazyItemsSource, UIElementExt,
-    as_lazy_items, unmount_region_subtree,
+    as_lazy_items, release_input_in_subtree, unmount_region_subtree,
 };
 use super::list_rows::{ListRow, ListScrollBar, ListViewport, RowPresentation, SCROLL_BAR_WIDTH};
 use super::row_window::{RowHeights, RowWindow, ScrollPosition, row_window, thumb};
@@ -168,6 +168,14 @@ impl Segment {
     }
 }
 
+/// One row, named by what it shows rather than by its number.
+struct RowTarget {
+    key: RowKey,
+    element: usize,
+    /// Its number when the target was taken.
+    row: usize,
+}
+
 /// The realized rows of one item.
 struct BuiltItem {
     key: RowKey,
@@ -264,6 +272,7 @@ pub struct CustomListView {
     template: template_view!(|this: Self| {
         on_mount {
             this.set_tab_stop(true);
+            this.as_ui_element().skips_descendant_tab_stops.set(true);
             this.bind_input();
             this.release_with_control();
             super::support::follow_platform_appearance(this.as_ref(), CustomListView::repaint);
@@ -419,11 +428,13 @@ impl CustomListView {
         }
         let selected = self.selected_index();
         let selection = match selected {
-            Some(index) if !assigned => match segments.follow(&previous, index) {
-                Moved::To(index) => Some(index),
-                Moved::Gone => None,
-                Moved::Unknown => selected,
-            },
+            Some(index) if !assigned && self.is_selectable() => {
+                match segments.follow(&previous, index) {
+                    Moved::To(index) => Some(index),
+                    Moved::Gone => None,
+                    Moved::Unknown => selected,
+                }
+            }
             _ => selected,
         };
 
@@ -573,6 +584,9 @@ impl CustomListView {
         let viewport = state.viewport.borrow().clone();
         for row in &item.rows {
             let row: Rc<dyn UIElementExt> = row.clone();
+            // While the row can still reach its host: a press must not outlive the row's place in
+            // the tree, also when a fixed element is only parked.
+            release_input_in_subtree(&row);
             if let Some(viewport) = &viewport {
                 viewport.as_ui_element().visual_collection.remove(&row);
             }
@@ -919,19 +933,63 @@ impl CustomListView {
         self.set_selected_index(selection);
         state.selecting.set(false);
         self.present_rows();
+        let selected = selection.and_then(|row| self.target(row));
         if let Some(callback) = self.selected_index_callback() {
             callback(selection);
+        }
+        // That callback may have changed the items. The next layout then reports where the
+        // selection went, so its old number is not reported here.
+        if selection.is_some() && selected.and_then(|target| self.current_row(&target)) != selection
+        {
+            return;
         }
         if let Some(callback) = self.selection_changed_callback() {
             callback(selection);
         }
     }
 
-    /// Brings items changed since the last layout up to date before input uses row numbers.
+    /// Brings items changed since the last layout up to date before input uses row numbers. A
+    /// selection callback may change them again, hence the bounded repeat.
     fn settle(&self) {
-        if let Some(selection) = self.adopt_items() {
-            self.change_selection(selection);
+        for _ in 0..MAX_MEASURE_PASSES {
+            if let Some(selection) = self.adopt_items() {
+                self.change_selection(selection);
+            }
+            if !self.list_state().items_changed.get() {
+                break;
+            }
         }
+    }
+
+    /// What row `row` of the items as last adopted shows, to find it again with `current_row`.
+    fn target(&self, row: usize) -> Option<RowTarget> {
+        let state = self.list_state();
+        let (key, element) = state.segments.borrow().key(row)?;
+        Some(RowTarget { key, element, row })
+    }
+
+    /// The number `target` has in the current items, adopted or not; `None` once it is gone. Items
+    /// without identity keep their number, as the selection does.
+    fn current_row(&self, target: &RowTarget) -> Option<usize> {
+        let segments = Segments::new(self.children());
+        match segments.find(&target.key) {
+            Moved::To(first) => Some(first + target.element),
+            Moved::Gone => None,
+            Moved::Unknown => Some(target.row).filter(|row| *row < segments.count),
+        }
+    }
+
+    /// The number of a realized row, or `None` once the row has left the list.
+    pub(crate) fn number_of(&self, row: &ListRow) -> Option<usize> {
+        let state = self.list_state();
+        let built = state.built.borrow();
+        built.iter().find_map(|(first, item)| {
+            let element = item
+                .rows
+                .iter()
+                .position(|candidate| std::ptr::eq(&**candidate, row))?;
+            Some(first + element)
+        })
     }
 
     /// Selects `row` as the user would.
@@ -945,9 +1003,20 @@ impl CustomListView {
     }
 
     /// A tap on `row`, or its accessibility activation: selects it, then reports the click.
+    /// The selection callbacks may change the items: the click then names the same item's current
+    /// row, and is dropped when the item is gone.
     pub(crate) fn activate_row(&self, row: usize) {
+        let Some(target) = self.target(row) else {
+            return;
+        };
+        self.settle();
+        let Some(row) = self.current_row(&target) else {
+            return;
+        };
         self.select_row(row);
-        self.click_row(row);
+        if let Some(row) = self.current_row(&target) {
+            self.click_row(row);
+        }
     }
 
     fn click_row(&self, row: usize) {
@@ -1108,11 +1177,13 @@ impl CustomListView {
         grid.children().add(viewport);
     }
 
-    /// Unmounts what is outside the tree with the control: detached fixed rows, and fixed elements
-    /// that were never scrolled into view.
+    /// Releases the realized rows with their subscriptions, and unmounts what is outside the tree
+    /// with the control: detached fixed rows, and fixed elements that were never scrolled into view.
     fn release_with_control(&self) {
         let state = self.list_state();
         self.add_unmount_hook(Box::new(move || {
+            // The rows themselves are in the tree and were unmounted with it.
+            drop(state.built.take());
             for item in state.parked.take() {
                 for row in item.rows {
                     unmount_region_subtree(&(row as Rc<dyn UIElementExt>));

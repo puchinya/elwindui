@@ -318,11 +318,15 @@ next Measure.
 `Segments` maps row numbers to children and items. When the items change, the old and the new
 `Segments` are compared: a row is followed by its child element, or by the `Rc` of its item, and
 realized rows are re-filed rather than rebuilt. Input settles pending changes first, so a number
-reported to the application always means the current items.
+reported to the application always means the current items. A callback that changes the items makes
+later reports of the same input look the row up again (`RowTarget`).
 
 Application code (a row builder or a callback) runs with no `RefCell` of the list borrowed. A fixed
 element out of range is parked: its row is detached, not unmounted, because its owner may place it
-again. Parked and never-shown fixed elements are unmounted by the list's own unmount hook.
+again. Parked and never-shown fixed elements are unmounted by the list's own unmount hook,
+which also drops the realized items' records and so their subscriptions. Before a row is detached or
+parked, `release_input_in_subtree` cancels its pointer gesture and releases its focus: Core finds
+both hosts through the Visual ancestry, so it must run while the row is still in the tree.
 
 A row's logical parent is the list, so the accessibility tree is `List -> ListItem`; the scrollbar
 and the template Grid stay private chrome.

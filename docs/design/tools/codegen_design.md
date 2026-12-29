@@ -349,6 +349,7 @@ active branch を setter で置換し、collection なら effective getter に�
 - template では、どの番号がどの templated parent property・owner property に依存するかを `template_row_dependencies` が求め、該当する購読だけが通知する。`#[bindable]` の parent property は内部のどの変更でも通知するため、それを owner として読む箇所には owner が入れ替わったときだけ通知する。refresh 自体は行へ通知しない。
 - `Rc` item は、自分の item も外側の item も `ItemObservation` で購読し、式が読む property（`item_properties`）以外の通知を無視する。型が生成時に分からない item は、実行時に observable な `Rc` かどうかを `BindingValue` で判定して購読する。
 - `Rc` identity の無い collection は、それ自体も番号を持つ（`DynamicPlan::For::revision`）。`RowObservers` は番号ごとに通知回数を数え、slot は行を作ったときの回数を覚える。回数が同じなら、view の refresh は行に触れない。
+- 分岐の binding（`if let` / `match`）を読む行は、binding の subject が読む property の変更で更新する（`read_depends_on` が subject をたどる）。領域の refresh は binding を毎回束縛し直し、`Rc` でない値は変わったかを判定できないため、束縛し直しただけでは行へ通知しない。binding が指す owner 自身の変更は、その購読（`__owner_dispatch_<binding>`）から通知する。
 
 入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
 `Control` は内部 scalar `visual_root` content destination を宣言し、

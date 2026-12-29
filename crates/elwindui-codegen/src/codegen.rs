@@ -6174,6 +6174,7 @@ fn generate_view(
         closure_param: None,
         closure_param_type: None,
         rows: Vec::new(),
+        outside_rows: None,
         constructs_row: false,
         row_serial: Default::default(),
         row_reads: Default::default(),
@@ -8556,7 +8557,7 @@ fn generate_view(
     let owner_graph_subscribe_stmts = if is_inherited_view_composition {
         TokenStream::new()
     } else {
-        owner_graph_subscribe_stmts(&ctx.owner_graph)
+        owner_graph_subscribe_stmts(&ctx.owner_graph, &ctx)
     };
     let subscribe_stmts: TokenStream = quote! {
         #subscribe_stmts
@@ -11129,6 +11130,9 @@ struct ViewCtx {
     closure_param_type: Option<ResolvedTypeRef>,
     /// Issue #422: the items of every `for` enclosing the current row, outermost first.
     rows: Vec<RowItem>,
+    /// Issue #422: the context around the outermost row, where the subject of an arm binding is
+    /// evaluated: no item hides a name there.
+    outside_rows: Option<Rc<ViewCtx>>,
     /// Issue #422: set while emitting the construction of a row. It runs while the arm around the
     /// `for` is active, so an arm binding read there has no inactive case (`emit_binding_read`).
     constructs_row: bool,
@@ -11320,8 +11324,22 @@ impl ViewCtx {
             bindings.remove(name);
             ctx.bindings = Rc::new(bindings);
         }
+        ctx.outside_rows
+            .get_or_insert_with(|| Rc::new(self.clone()));
         ctx.rows.push(row);
         ctx
+    }
+
+    /// The context an arm binding's subject is evaluated in (`Self::outside_rows`).
+    fn subject_ctx(&self) -> ViewCtx {
+        let Some(outside) = &self.outside_rows else {
+            return self.clone();
+        };
+        ViewCtx {
+            constructs_row: self.constructs_row,
+            template_property_bounds: self.template_property_bounds.clone(),
+            ..(**outside).clone()
+        }
     }
 
     fn with_rows(&self, rows: &[RowItem]) -> ViewCtx {
@@ -11377,13 +11395,16 @@ impl ViewCtx {
         }
     }
 
-    /// Updates the rows that read `property` of `owner` (empty for the component's own fields).
+    /// Updates the rows that read `property` of `owner` (empty for the component's own fields),
+    /// directly or through an arm binding whose subject reads it. A region refresh re-binds every
+    /// arm binding, and a plain value cannot tell whether it changed, so re-binding itself never
+    /// updates a row.
     fn row_notification(&self, owner: &str, property: &str) -> TokenStream {
         let ids: Vec<usize> = self
             .component_row_reads()
             .iter()
             .filter(|read| {
-                view_expr_depends_on(&read.expr, &self.with_rows(&read.rows), owner, property)
+                read_depends_on(&read.expr, &self.with_rows(&read.rows), owner, property)
             })
             .map(|read| read.id)
             .collect();
@@ -11719,6 +11740,7 @@ pub(crate) fn lower_template_body(
         closure_param: None,
         closure_param_type: None,
         rows: Vec::new(),
+        outside_rows: None,
         constructs_row: false,
         row_serial: Default::default(),
         row_reads: Default::default(),
@@ -14353,6 +14375,29 @@ fn template_row_dependencies(ctx: &ViewCtx) -> TemplateRowDependencies {
     dependencies
 }
 
+/// The subjects of the arm bindings `expr` reads, as values or as owners.
+fn binding_subjects<'a>(expr: &ViewExpr, ctx: &'a ViewCtx) -> Vec<&'a ViewExpr> {
+    let mut names: BTreeSet<String> = view_expr_bare_bindings(expr, ctx).into_iter().collect();
+    for path in view_expr_owner_paths(expr, ctx) {
+        if let Some(OwnerNodeKind::Binding(name)) = path.kinds.first() {
+            names.insert(name.clone());
+        }
+    }
+    names
+        .iter()
+        .filter_map(|name| ctx.bindings.get(name))
+        .map(|binding| &binding.subject)
+        .collect()
+}
+
+/// `view_expr_depends_on`, through the subjects of arm bindings too.
+fn read_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &str) -> bool {
+    view_expr_depends_on(expr, ctx, owner, property)
+        || binding_subjects(expr, ctx)
+            .into_iter()
+            .any(|subject| read_depends_on(subject, &ctx.subject_ctx(), owner, property))
+}
+
 /// Every `(owner node, property)` `expr` depends on, and the templated parent properties it reads
 /// through, the subjects of its arm bindings included.
 fn collect_owner_reads(
@@ -14366,16 +14411,9 @@ fn collect_owner_reads(
             parents.insert(property.clone());
         }
     }
-    for (node, property) in view_expr_owner_dependencies(expr, ctx) {
-        let binding = ctx
-            .bindings
-            .iter()
-            .find(|(name, _)| binding_node_name(name) == node);
-        if out.insert((node, property)) {
-            if let Some((_, binding)) = binding {
-                collect_owner_reads(&binding.subject, ctx, out, parents);
-            }
-        }
+    out.extend(view_expr_owner_dependencies(expr, ctx));
+    for subject in binding_subjects(expr, ctx) {
+        collect_owner_reads(subject, &ctx.subject_ctx(), out, parents);
     }
 }
 
@@ -21256,6 +21294,12 @@ impl<'a> ViewClosureRewriter<'a> {
         self.scopes.iter().any(|scope| scope.contains(name))
     }
 
+    /// A bare read of an arm binding, unless a closure parameter or a row's item hides it.
+    fn resolved_binding_read(&self, name: &str) -> Option<TokenStream> {
+        (self.ctx.bindings.contains_key(name) && !self.is_shadowed(name) && !self.ctx.is_item(name))
+            .then(|| emit_binding_read(name, self.ctx, self.mode))
+    }
+
     fn resolved_owner(&self, name: &str) -> Option<TokenStream> {
         if self.is_shadowed(name) {
             return None;
@@ -21835,10 +21879,11 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                 if self.is_shadowed(only) {
                     return;
                 }
-                if p.qself.is_none() && self.ctx.bindings.contains_key(only) {
-                    let value = emit_binding_read(only, self.ctx, self.mode);
-                    *node = syn::parse_quote! { (#value) };
-                    return;
+                if p.qself.is_none() {
+                    if let Some(value) = self.resolved_binding_read(only) {
+                        *node = syn::parse_quote! { (#value) };
+                        return;
+                    }
                 }
                 if let Some(value) = self.resolved_mutable_field_read(only) {
                     *node = syn::parse_quote! { #value };
@@ -21957,7 +22002,8 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                             continue;
                         }
                         let Some(value) = self
-                            .resolved_mutable_field_read(&name)
+                            .resolved_binding_read(&name)
+                            .or_else(|| self.resolved_mutable_field_read(&name))
                             .or_else(|| self.resolved_owner(&name))
                             .or_else(|| self.resolved_implicit_owner_field(&name))
                             .or_else(|| self.resolved_inherited_read(&name))
@@ -22525,7 +22571,11 @@ fn property_resync_methods_for(
                             &mut statements,
                         );
                     }
-                    statements.extend(ctx.row_notification(&owner_name, property_name));
+                    // `__resync_<binding>` runs when the binding is bound again
+                    // (`owner_graph_subscribe_stmts` handles the owner's own changes).
+                    if !ctx.owner_graph.is_binding(&owner_name) {
+                        statements.extend(ctx.row_notification(&owner_name, property_name));
+                    }
                     let refresh = include_refresh.then(|| ctx.refresh_call(quote! { self }));
                     // Issue #138: a nested owner reached through this property may now be a
                     // different object — move its subscription before anything reads through it.
@@ -23507,6 +23557,12 @@ impl OwnerGraph {
         self.nodes.iter_mut().find(|node| node.name == name)
     }
 
+    /// Whether `name` is the node of an arm binding.
+    fn is_binding(&self, name: &str) -> bool {
+        self.node(name)
+            .is_some_and(|node| matches!(node.kind, OwnerNodeKind::Binding(_)))
+    }
+
     fn children_through(&self, owner: &str, property: &str) -> Vec<String> {
         self.node(owner)
             .map(|node| {
@@ -23700,7 +23756,7 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
         EmitMode::Construction => &self_mode,
         other => other,
     };
-    let subject = emit_expr(&info.subject, ctx, subject_mode);
+    let subject = emit_expr(&info.subject, &ctx.subject_ctx(), subject_mode);
     let pattern = &info.pattern;
     let ident = format_ident!("{}", name);
     // Construction-mode reads only happen while building a lazy arm leaf, i.e. while the arm (and
@@ -23779,7 +23835,7 @@ fn guard_binding_reads(tokens: TokenStream) -> TokenStream {
     }
 }
 
-/// Bare reads of a binding (`text: name`, `doc: doc`, `format!("{}", name)`).
+/// Bare reads of a binding (`text: name`, `doc: doc`, `format!("{}", name)`, `format!("{name}")`).
 fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
     let is_binding = |name: &str| ctx.bindings.contains_key(name) && !ctx.is_item(name);
     match expr {
@@ -23803,6 +23859,15 @@ fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
+                        if is_format_macro(node) {
+                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
+                                self.out.extend(
+                                    format_str_inline_idents(&fmt.value())
+                                        .into_iter()
+                                        .filter(|name| (self.is_binding)(name)),
+                                );
+                            }
+                        }
                         for argument in &arguments {
                             self.visit_expr(argument);
                         }
@@ -24962,7 +25027,7 @@ fn build_template_owner_graph(
 /// (`this` is the wiring owner there). Store nodes subscribe once; slot nodes install their
 /// dispatcher, then every slot node whose parent has no slot is bound (binding cascades to its
 /// children).
-fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
+fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream {
     let mut out = TokenStream::new();
     for node in &graph.nodes {
         let resync = format_ident!("__resync_{}", node.name);
@@ -24990,13 +25055,27 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
             | OwnerNodeKind::Binding(_) => {
                 let slot = format_ident!("__owner_slot_{}", node.name);
                 let dispatch = format_ident!("__owner_dispatch_{}", node.name);
+                let notifications: TokenStream = node
+                    .properties
+                    .iter()
+                    .filter(|_| matches!(node.kind, OwnerNodeKind::Binding(_)))
+                    .filter_map(|property| {
+                        let notify = ctx.row_notification(&node.name, property);
+                        (!notify.is_empty()).then(|| {
+                            let notify = replace_ident(notify, "self", &quote! { this });
+                            quote! { #property => { #notify } }
+                        })
+                    })
+                    .collect();
+                let notify_rows = (!notifications.is_empty())
+                    .then(|| quote! { match property { #notifications _ => {} } });
                 out.extend(quote! {
                     {
                         let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                         let dispatch: std::rc::Rc<dyn Fn(elwindui::core::reactive::OwnerSlotToken, &'static str)> =
                             std::rc::Rc::new(move |token, property| {
                                 if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                                    if this.#slot.is_current(token) { this.#resync(property); }
+                                    if this.#slot.is_current(token) { #notify_rows this.#resync(property); }
                                 }
                             });
                         *this.#dispatch.borrow_mut() = Some(dispatch);
@@ -25271,6 +25350,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         closure_param: None,
         closure_param_type: None,
         rows: Vec::new(),
+        outside_rows: None,
         constructs_row: false,
         row_serial: Default::default(),
         row_reads: Default::default(),

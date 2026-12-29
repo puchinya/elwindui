@@ -1141,3 +1141,178 @@ fn a_template_follows_an_inherited_property_and_a_replaced_owner() {
     keeping_rows(&*view, || model.detail().set_label("f".to_string()));
     assert_eq!(texts(&*view), ["np1", "pf"]);
 }
+
+#[elwindui::component(inherits VerticalLayout)]
+struct PlainBindingRows {
+    #[param]
+    probe: Probe,
+    #[prop(default = None)]
+    label: Option<String>,
+    #[prop(default = None)]
+    tags: Option<Vec<String>>,
+    #[prop(default = None)]
+    page: Option<Rc<ListModel>>,
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 0)]
+    other: i32,
+    body: view! {
+        TextBlock { text: format!("{other}") }
+        if let Some(shown) = label {
+            for it in items {
+                TextBlock { text: format!("{}{shown}{probe}", it.name) }
+            }
+            if let Some(open) = page {
+                for label in open.tags {
+                    TextBlock { text: format!("{label}{shown}{}{probe}", open.title) }
+                }
+            }
+        }
+        if let Some(list) = tags {
+            for tag in list {
+                TextBlock { text: format!("{tag}{probe}") }
+            }
+        }
+        TextBlock {
+            text: "target"
+            context_popup: view! {
+                VerticalLayout {
+                    if let Some(shown) = label {
+                        for it in items {
+                            TextBlock { text: format!("{}{shown}{probe}", it.name) }
+                        }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl PlainBindingRows {}
+
+#[elwindui::component(inherits Control)]
+struct TemplatedPlainBindingRows {
+    #[param]
+    probe: Probe,
+    #[prop(default = None)]
+    label: Option<String>,
+    #[prop(default = None)]
+    tags: Option<Vec<String>>,
+    #[prop(default = None)]
+    page: Option<Rc<ListModel>>,
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Item>>,
+    #[prop(default = 0)]
+    other: i32,
+    template: template_view!(|this: Self| {
+        VerticalLayout {
+            TextBlock { text: format!("{}", this.other) }
+            if let Some(shown) = this.label {
+                for it in this.items {
+                    TextBlock { text: format!("{}{shown}{}", it.name, this.probe) }
+                }
+                if let Some(open) = this.page {
+                    for label in open.tags {
+                        TextBlock { text: format!("{label}{shown}{}{}", open.title, this.probe) }
+                    }
+                }
+            }
+            if let Some(list) = this.tags {
+                for tag in list {
+                    TextBlock { text: format!("{tag}{}", this.probe) }
+                }
+            }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl TemplatedPlainBindingRows {}
+
+/// A plain arm binding has no identity to compare, so only its subject tells whether it changed.
+/// `$also` is a second view that shows the rows of the first `for`.
+macro_rules! check_plain_binding {
+    ($view:expr, $evaluations:expr, $root:expr, $also:expr) => {{
+        let (view, evaluations) = (&$view, &$evaluations);
+        let root: &dyn UIElementExt = $root;
+        let also: Option<&dyn UIElementExt> = $also;
+        let evaluated = |change: &dyn Fn()| {
+            evaluations.set(0);
+            keeping_rows(root, || match also {
+                Some(also) => keeping_rows(also, change),
+                None => change(),
+            });
+            evaluations.get()
+        };
+        let popup = usize::from(also.is_some());
+        let page = view.page().expect("a page");
+        assert_eq!(evaluated(&|| view.set_other(1)), 0, "an unrelated change");
+        assert_eq!(evaluated(&|| page.set_items(vec![item("z")])), 0);
+        assert_eq!(texts(root)[..4], ["1", "axp", "gxtp", "np"]);
+        assert_eq!(evaluated(&|| view.set_label(Some("y".into()))), 2 + popup);
+        assert_eq!(evaluated(&|| page.set_title("T".into())), 1);
+        assert_eq!(texts(root)[..4], ["1", "ayp", "gyTp", "np"]);
+        if let Some(also) = also {
+            assert_eq!(texts(also), ["ayp"]);
+        }
+
+        // Another owner, and collections reached through a binding.
+        let other = ListModel::new();
+        other.set_tags(vec!["h".to_string()]);
+        view.set_page(Some(Rc::clone(&other)));
+        view.set_tags(Some(vec!["m".to_string()]));
+        assert_eq!(texts(root)[..4], ["1", "ayp", "hytp", "mp"]);
+        assert_eq!(evaluated(&|| page.set_title("stale".into())), 0);
+        assert_eq!(evaluated(&|| other.set_title("U".into())), 1);
+        view.set_label(None);
+        view.set_label(Some("w".to_string()));
+        assert_eq!(texts(root)[..4], ["1", "awp", "hwUp", "mp"]);
+        assert_eq!(evaluated(&|| view.set_other(2)), 0);
+    }};
+}
+
+fn page_with_tag() -> Rc<ListModel> {
+    let page = ListModel::new();
+    page.set_tags(vec!["g".to_string()]);
+    page
+}
+
+#[test]
+fn a_plain_binding_updates_rows_only_when_its_subject_changes() {
+    let evaluations = Rc::new(Cell::new(0));
+    let view = elwindui::new!(PlainBindingRows(probe: Probe(Rc::clone(&evaluations))));
+    view.set_label(Some("x".to_string()));
+    view.set_tags(Some(vec!["n".to_string()]));
+    view.set_page(Some(page_with_tag()));
+    view.set_items(vec![item("a")]);
+    let target = blocks(&*view).pop().expect("the popup's target");
+    let popup = target
+        .context_popup()
+        .expect("a popup")
+        .build(elwindui::core::ui::ViewBuildContext {
+            owner: Rc::downgrade(&target),
+            environment: elwindui::core::environment::application_environment(),
+        })
+        .expect("the popup is built");
+    assert_eq!(texts(&*popup), ["axp"]);
+    check_plain_binding!(view, evaluations, &*view, Some(&*popup));
+}
+
+#[test]
+fn a_plain_binding_in_a_template_updates_rows_only_when_its_subject_changes() {
+    let evaluations = Rc::new(Cell::new(0));
+    let view = elwindui::new!(TemplatedPlainBindingRows(probe: Probe(Rc::clone(&evaluations))));
+    view.set_label(Some("x".to_string()));
+    view.set_tags(Some(vec!["n".to_string()]));
+    view.set_page(Some(page_with_tag()));
+    view.set_items(vec![item("a")]);
+    elwindui::core::ui::layout_root(
+        &(view.clone() as Rc<dyn UIElementExt>),
+        elwindui::core::base::Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    check_plain_binding!(view, evaluations, &*view, None);
+}

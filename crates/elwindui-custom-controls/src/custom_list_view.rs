@@ -992,8 +992,8 @@ impl CustomListView {
         })
     }
 
-    /// Selects `row` as the user would.
-    pub(crate) fn select_row(&self, row: usize) {
+    /// Selects `row` of the current items as the user would.
+    fn select_row(&self, row: usize) {
         let state = self.list_state();
         state.current.set(Some(row));
         if self.is_selectable() {
@@ -1002,21 +1002,42 @@ impl CustomListView {
         self.present_rows();
     }
 
+    /// What input on `row` is about, and the number it has once changed items are adopted. `None`
+    /// when the item is gone. Every input that names a realized row goes through here: until the
+    /// next layout, that row may stand for an item that has moved or left.
+    fn resolve_row(&self, row: usize) -> Option<(RowTarget, usize)> {
+        let target = self.target(row)?;
+        self.settle();
+        let row = self.current_row(&target)?;
+        Some((target, row))
+    }
+
+    /// The accessibility selection of `row`: selects it without a click. Returns whether the row
+    /// still stands for an item that can be selected.
+    pub(crate) fn select_realized_row(&self, row: usize) -> bool {
+        let Some((_, row)) = self.resolve_row(row) else {
+            return false;
+        };
+        // Adopting the items may have run a callback that turned selection off.
+        if !self.is_selectable() {
+            return false;
+        }
+        self.select_row(row);
+        true
+    }
+
     /// A tap on `row`, or its accessibility activation: selects it, then reports the click.
     /// The selection callbacks may change the items: the click then names the same item's current
-    /// row, and is dropped when the item is gone.
-    pub(crate) fn activate_row(&self, row: usize) {
-        let Some(target) = self.target(row) else {
-            return;
-        };
-        self.settle();
-        let Some(row) = self.current_row(&target) else {
-            return;
+    /// row, and is dropped when the item is gone. Returns whether the row still stood for an item.
+    pub(crate) fn activate_row(&self, row: usize) -> bool {
+        let Some((target, row)) = self.resolve_row(row) else {
+            return false;
         };
         self.select_row(row);
         if let Some(row) = self.current_row(&target) {
             self.click_row(row);
         }
+        true
     }
 
     fn click_row(&self, row: usize) {

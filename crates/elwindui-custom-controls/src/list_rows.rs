@@ -233,10 +233,9 @@ impl ListRow {
         };
         match action {
             AccessibilityAction::Activate => list.activate_row(index),
-            AccessibilityAction::Select if list.is_selectable() => list.select_row(index),
-            _ => return false,
+            AccessibilityAction::Select if list.is_selectable() => list.select_realized_row(index),
+            _ => false,
         }
-        true
     }
 
     /// Binds the row to its list and wires pointer input.

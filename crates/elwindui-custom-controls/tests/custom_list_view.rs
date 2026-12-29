@@ -7,7 +7,7 @@
 
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use elwindui::core::accessibility::{AccessibilityAction, AccessibilityRole};
@@ -993,6 +993,112 @@ fn a_click_reports_the_row_the_item_has_after_the_selection_callback() {
             assert_eq!(host.list.selected_index(), click.map(|_| 9));
             assert!(!log.contains(&"select Some(2)".to_string()), "{log:?}");
         }
+    }
+}
+
+/// Until the next layout the rows on screen still stand for the items of the last one. An
+/// accessibility action on such a row follows its item, and fails when the item is gone.
+#[test]
+fn an_accessibility_action_before_the_next_layout_follows_the_item() {
+    use elwindui::core::accessibility::{
+        AccessibilityId, AccessibilityRuntime, AccessibilitySnapshotNode,
+    };
+    type Change = fn(&mut Vec<Rc<Plugin>>);
+    fn find(nodes: &[AccessibilitySnapshotNode], label: &str) -> Option<AccessibilityId> {
+        nodes.iter().find_map(|node| {
+            (node.semantics.label.as_deref() == Some(label))
+                .then_some(node.id)
+                .or_else(|| find(&node.children, label))
+        })
+    }
+    let emptied: Change = |items| items.clear();
+    let removed: Change = |items| drop(items.remove(1));
+    let reversed: Change = |items| items.reverse();
+    let prepended: Change = |items| items.insert(0, plugin("new"));
+    // Row 2 is `p1`: the header comes first.
+    for (change, row) in [
+        (emptied, None),
+        (removed, None),
+        (reversed, Some(9)),
+        (prepended, Some(3)),
+    ] {
+        for action in [AccessibilityAction::Select, AccessibilityAction::Activate] {
+            let (view, library, host) = plugin_list(0);
+            let mut items = plugins(10);
+            library.set_plugins(items.clone());
+            host.layout();
+            let written = Rc::new(RefCell::new(Vec::new()));
+            let log = written.clone();
+            host.list
+                .set_on_selected_index_change(Box::new(move |value| log.borrow_mut().push(value)));
+            let runtime = AccessibilityRuntime::new();
+            let snapshot = runtime.rebuild(&host.root);
+            let id = find(&snapshot.roots, "p1").expect("p1 is on screen");
+
+            change(&mut items);
+            library.set_plugins(items);
+            let performed = runtime.dispatch_action(id, action.clone());
+            host.layout();
+
+            assert_eq!(performed, row.is_some());
+            assert_eq!(host.list.selected_index(), row);
+            let expected: Vec<_> = row.map(Some).into_iter().collect();
+            assert_eq!(*written.borrow(), expected, "every reported number");
+            let clicked = action == AccessibilityAction::Activate;
+            let mut events: Vec<_> = row
+                .map(|row| format!("select Some({row})"))
+                .into_iter()
+                .collect();
+            events.extend(row.filter(|_| clicked).map(|row| format!("click {row}")));
+            assert_eq!(take_log(&view), events);
+        }
+    }
+}
+
+/// A selected item that moves is reported at its new row by the same step, before the action.
+#[test]
+fn selecting_a_row_before_the_next_layout_never_reports_an_old_number() {
+    fn row(node: &Rc<dyn UIElementExt>, name: &str) -> Option<Rc<dyn UIElementExt>> {
+        let is_row = node.accessibility_semantics().is_some_and(|semantics| {
+            semantics.role == AccessibilityRole::ListItem
+                && semantics.label.as_deref() == Some(name)
+        });
+        if is_row {
+            return Some(node.clone());
+        }
+        node.visual_children()
+            .iter()
+            .find_map(|child| row(child, name))
+    }
+    for turn_off in [false, true] {
+        let (_view, library, host) = plugin_list(0);
+        let mut items = plugins(10);
+        library.set_plugins(items.clone());
+        library.set_selected(Some(1));
+        host.layout();
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let log = written.clone();
+        let list = Rc::downgrade(&host.list);
+        host.list
+            .set_on_selected_index_change(Box::new(move |value| {
+                log.borrow_mut().push(value);
+                if turn_off && let Some(list) = list.upgrade() {
+                    list.set_selection_mode(ListSelectionMode::None);
+                }
+            }));
+        let p1 = row(&host.root, "p1").expect("p1 is on screen");
+        items.reverse();
+        library.set_plugins(items);
+        // `p0`, selected, moves from row 1 to 10 and `p1` from row 2 to 9.
+        let performed = p1.perform_accessibility_action(AccessibilityAction::Select);
+        host.layout();
+        assert_eq!(performed, !turn_off);
+        let expected = if turn_off {
+            vec![Some(10)]
+        } else {
+            vec![Some(10), Some(9)]
+        };
+        assert_eq!(*written.borrow(), expected);
     }
 }
 

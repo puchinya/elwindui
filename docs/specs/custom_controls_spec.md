@@ -320,8 +320,12 @@ CustomListView {
 - The list is one tab stop, whatever its rows contain. Row content can take focus from a press or
   from code; Tab then leaves the list, and Shift+Tab goes to the list itself.
 - Up/Down, Page Up/Down and Home/End move the current row, scroll it into view and select it; Space
-  selects it; Enter reports a click. A tap selects, then reports a click. When the selection callback changed the items, the click reports the same item's current row, or
-  nothing if the item is gone. Items without identity keep their number.
+  selects it; Enter reports a click. A tap selects, then reports a click. When the selection
+  callback changed the items, the click reports the same item's current row, or nothing if the item
+  is gone. Items without identity keep their number.
+- The accessibility actions of a row, `Select` (selects without a click) and `Activate` (as a tap),
+  follow the row's item too when the items changed since the last layout. They fail, and report
+  nothing for that row, when the item is gone.
 - A pressed row that leaves the list (removed or scrolled away) is canceled with its press.
 - The focus rectangle is drawn on the current row after keyboard focus or keyboard use only.
 - A wheel event is handled only when it scrolled the list, so an enclosing scroll view takes over at

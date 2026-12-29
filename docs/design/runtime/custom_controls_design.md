@@ -318,8 +318,10 @@ next Measure.
 `Segments` maps row numbers to children and items. When the items change, the old and the new
 `Segments` are compared: a row is followed by its child element, or by the `Rc` of its item, and
 realized rows are re-filed rather than rebuilt. Input settles pending changes first, so a number
-reported to the application always means the current items. A callback that changes the items makes
-later reports of the same input look the row up again (`RowTarget`).
+reported to the application always means the current items. Until the next layout a realized row may
+stand for an item that has moved or left, so every input that names a realized row (tap, `Activate`,
+`Select`) resolves it with `resolve_row`: remember the item (`RowTarget`), settle, look the item up
+again. A callback that changes the items makes later reports of the same input look it up again too.
 
 Application code (a row builder or a callback) runs with no `RefCell` of the list borrowed. A fixed
 element out of range is parked: its row is detached, not unmounted, because its owner may place it

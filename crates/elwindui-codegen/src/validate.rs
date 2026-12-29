@@ -2104,15 +2104,20 @@ fn check_child_vm_references(
             }
         }
         ChildEntry::For {
-            collection, body, ..
+            binding,
+            collection,
+            body,
         } => {
             check_vm_expr(collection, from, component_name, vm_fields, table, errors);
+            // Issue #422: in a row, the item hides a field of the same name.
+            let mut row_fields = vm_fields.clone();
+            row_fields.remove(binding.as_str());
             for child in body {
                 check_child_vm_references(
                     child,
                     from,
                     component_name,
-                    vm_fields,
+                    &row_fields,
                     table,
                     true,
                     errors,

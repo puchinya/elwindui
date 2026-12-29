@@ -582,6 +582,8 @@ fn foreign_owner_panic(item: &str, parent: &str) -> ! {
 pub struct DynamicChildSlot<T: ?Sized> {
     keys: RefCell<Vec<usize>>,
     items: RefCell<Vec<Rc<DynamicChild<T>>>>,
+    /// The revision of the collection the items were built from (`Self::set_revision`).
+    revision: Cell<Option<u64>>,
 }
 
 /// A dynamic child together with subscriptions that must live exactly as long as that child.
@@ -653,11 +655,25 @@ impl<T: ?Sized> Default for DynamicChildSlot<T> {
         Self {
             keys: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
+            revision: Cell::new(None),
         }
     }
 }
 
 impl<T: ?Sized + 'static> DynamicChildSlot<T> {
+    /// Whether the slot still holds the items built from `revision` of their collection. A `for`
+    /// over items without `Rc` identity is rebuilt only when this is false.
+    #[doc(hidden)]
+    pub fn holds_revision(&self, revision: u64) -> bool {
+        self.revision.get() == Some(revision)
+    }
+
+    /// Records what the current items were built from, until the slot is changed again.
+    #[doc(hidden)]
+    pub fn set_revision(&self, revision: u64) {
+        self.revision.set(Some(revision));
+    }
+
     /// Number of children this slot currently occupies in its parent collection.
     pub fn len(&self) -> usize {
         self.items
@@ -699,16 +715,18 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
     /// Rebuilds only this slot for collections that do not provide stable `Rc` identity. Unlike
     /// `replace_rc_items`, no item instance is retained across calls; static siblings and other
     /// dynamic slots remain untouched.
+    ///
+    /// Each item is shared with `render`, so that a row can keep it.
     pub fn replace_items<U, H: DynamicChildHost<T> + ?Sized>(
         &self,
         host: &H,
         start: usize,
         items: impl IntoIterator<Item = U>,
-        render: impl Fn(&U) -> DynamicChild<T>,
+        render: impl Fn(&Rc<U>) -> DynamicChild<T>,
     ) {
         let items = items
             .into_iter()
-            .map(|item| Rc::new(render(&item)))
+            .map(|item| Rc::new(render(&Rc::new(item))))
             .collect();
         self.replace_at(host, start, Vec::new(), items);
     }
@@ -747,6 +765,7 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
 
     /// Clears this slot and tears down any contained dynamic child subtrees.
     pub fn clear(&self) {
+        self.revision.set(None);
         let previous = std::mem::take(&mut *self.items.borrow_mut());
         self.keys.borrow_mut().clear();
         for item in &previous {
@@ -766,6 +785,7 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
         keys: Vec<usize>,
         items: Vec<Rc<DynamicChild<T>>>,
     ) {
+        self.revision.set(None);
         let previous_children: Vec<_> = self
             .items
             .borrow()

@@ -340,6 +340,18 @@ active branch を setter で置換し、collection なら effective getter に�
 親の `#[content(field, lazy)]` は、直下の `for` を遅延させる。親が外部 crate の要素でも判定できるよう、refresh の生成コードは親の props macro の `@content_lazy { 遅延 } { 通常 }` に両方の lowering を渡して選ばせる。遅延側は item の renderer を `LazyItemsSource` に包んで `DynamicChildSlot::replace_lazy_items` へ渡し、host の children には代理要素 `LazyItems` を 1 つだけ置いて使い回す。renderer は後から何度も呼ばれるので、component と template の owner は `WiringWeak` で捕捉し（host が component を生かし続けない）、外側の `for` の item・Environment scope は clone で捕捉する。builtin の親は `lazy` を宣言しないため、生成コードは変わらない。
 
 `for` の Rc item 購読は、TypeInfo を持たない要素（組込み要素と外部 generated component）でも構築時と同じ props macro 経路で値を再適用する。item が通知を持つかは `ItemObservation` の autoref dispatch が item 型の確定後に判定し、`ObservableExt` を持たない plain `Rc<T>` には購読しない。外部 generated component の field が runtime-writable かは定義側 ctor macro の `@resync_item_set` が判定し、固定 `#[param]` は何も展開しない。
+
+`for` の行は `ViewCtx::rows`（外側からの item の列）を持つ文脈で生成する（#422）。item 名は component のフィールド・owner・束縛を隠す。行の構築は領域の refresh から後で実行され、`__build_view` のローカルは使えないため、component では値を receiver から読む（`ViewCtx::construction_mode`）。template はローカルを保持したままなので従来どおりである。
+
+行の外の値（component の値、または外側の item）を読む属性は `emit_row_outside_observers` が属性ごとに更新関数を1つ作る。更新関数は `capture_scope` で owner と要素を弱参照、item を共有所有で捕捉する（遅延 `for` の renderer と共通）。`Rc` でない item は slot が `Rc` に包んで renderer へ渡し（`row_item_ident`）、行の中では従来どおり `&T` として見える。
+
+- component の値は、読み取り箇所ごとに計画時に番号（`RowRead::id`）を振り、行が `elwindui_core::reactive::RowObservers` にその番号で登録する。`__resync_<property>` 系のメソッドは、その property に依存する番号だけを通知する。行の外を読まず、下記の revision も使わない view には、この登録簿も通知も生成しない。
+- template では、どの番号がどの templated parent property・owner property に依存するかを `template_row_dependencies` が求め、該当する購読だけが通知する。`#[bindable]` の parent property は内部のどの変更でも通知するため、それを owner として読む箇所には owner が入れ替わったときだけ通知する。refresh 自体は行へ通知しない。
+- `Rc` item は、自分の item も外側の item も `ItemObservation` で購読し、式が読む property（`item_properties`）以外の通知を無視する。型が生成時に分からない item は、実行時に observable な `Rc` かどうかを `BindingValue` で判定して購読する。
+- `Rc` identity の無い collection は、それ自体も番号を持つ（`DynamicPlan::For::revision`）。`RowObservers` は番号ごとに通知回数を数え、slot は行を作ったときの回数を覚える。回数が同じなら、view の refresh は行に触れない。
+- 分岐の binding（`if let` / `match`）を読む行は、binding の subject が読む property の変更で更新する（`read_depends_on` が subject をたどる）。領域の refresh は binding を毎回束縛し直し、`Rc` でない値は変わったかを判定できないため、束縛し直しただけでは行へ通知しない。binding が指す owner 自身の変更は、その購読（`__owner_dispatch_<binding>`）から通知する。
+
+入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
 `Control` は内部 scalar `visual_root` content destination を宣言し、
 setter が private `template_root` replacement path へ委譲するが、この runtime 実装は generic
 lowering からは見えない。`Layout` の `children`、`ContentControl` の `content`、将来の

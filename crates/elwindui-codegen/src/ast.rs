@@ -511,6 +511,9 @@ pub struct ImplicitOwnerDef {
     /// ordinary Component with its own physical `#[bindable]` field already gets — see
     /// `codegen::implicit_bind_owners`.
     pub bindable_fields: std::collections::HashSet<String>,
+    /// The declared types of the source Component's fields, so that a `for` over one of them knows
+    /// its items as it does in the source Component.
+    pub field_types: std::collections::HashMap<String, String>,
 }
 
 /// `view Name { attrs...; children... }`'s own body — the same shape as `ElementNode` minus a

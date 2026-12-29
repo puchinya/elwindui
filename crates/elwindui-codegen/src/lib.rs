@@ -326,6 +326,7 @@ pub(crate) struct CompiledTemplateBody {
     captured_names: Vec<syn::Ident>,
     refresh: TokenStream,
     property_bounds: Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
+    row_reads: BTreeMap<u64, Vec<usize>>,
     writable_properties: BTreeSet<u64>,
     iterable_properties: BTreeSet<u64>,
     on_mount: Option<TokenStream>,
@@ -496,6 +497,7 @@ pub(crate) fn compile_template_body_for(
         captured_names,
         refresh: lowered.refresh,
         property_bounds: lowered.property_bounds,
+        row_reads: lowered.row_reads,
         writable_properties: lowered.writable_properties,
         iterable_properties: lowered.iterable_properties,
         on_mount: on_mount_tokens,
@@ -1334,7 +1336,9 @@ fn template_body_uses_ident(body: &TokenStream, wanted: &str) -> bool {
 fn emit_template_property_subscriptions(
     target_type: &TokenStream,
     property_bounds: &Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
+    row_reads: &BTreeMap<u64, Vec<usize>>,
 ) -> TokenStream {
+    let notifier = codegen::template_row_notifier_ident();
     property_bounds
         .borrow()
         .keys()
@@ -1350,8 +1354,13 @@ fn emit_template_property_subscriptions(
             parent_declaration.extend(quote! { > = #weak_parent.upgrade(); });
             let mut callback_body = TokenStream::new();
             append_tokens(&mut callback_body, &parent_declaration);
+            let reads = row_reads.get(&key);
+            let notify_rows = reads.map(|reads| quote! { #notifier.notify(&[#(#reads),*]); });
+            let notifier_clone =
+                reads.map(|_| quote! { let #notifier = std::rc::Rc::clone(&#notifier); });
             callback_body.extend(quote! {
                 if parent.is_some() {
+                    #notify_rows
                     if let Some(__elwindui_template_refresh_callback) =
                         #refresh_cell.borrow().as_ref().cloned()
                     {
@@ -1382,6 +1391,7 @@ fn emit_template_property_subscriptions(
             item_body.extend(quote! {
                 = std::rc::Rc::downgrade(&__elwindui_template_parent);
                 let #refresh_cell = std::rc::Rc::clone(&__elwindui_template_refresh_cell);
+                #notifier_clone
                 __subscriptions.borrow_mut().push
             });
             item_body.extend(grouped_tokens(
@@ -1503,7 +1513,7 @@ pub(crate) fn emit_compiled_template_factory(
     let capture_clones = template_capture_clones(&body.captured_names);
     let refresh = &body.refresh;
     let property_subscriptions =
-        emit_template_property_subscriptions(&target_type, &body.property_bounds);
+        emit_template_property_subscriptions(&target_type, &body.property_bounds, &body.row_reads);
     let on_mount_hook = body
         .on_mount
         .clone()
@@ -1731,7 +1741,7 @@ fn emit_view_factory(
     let capture_clones = template_capture_clones(&body.captured_names);
     let refresh = &body.refresh;
     let property_subscriptions =
-        emit_template_property_subscriptions(&target_type, &body.property_bounds);
+        emit_template_property_subscriptions(&target_type, &body.property_bounds, &body.row_reads);
     let on_mount_hook = body
         .on_mount
         .clone()

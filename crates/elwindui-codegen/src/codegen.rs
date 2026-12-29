@@ -2202,6 +2202,7 @@ pub(crate) fn implicit_owner_schema(
         writable_fields,
         reactive_fields,
         bindable_fields: info.bindable_fields.clone(),
+        field_types: info.field_types.clone(),
     }
 }
 
@@ -6172,6 +6173,11 @@ fn generate_view(
         own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
+        rows: Vec::new(),
+        outside_rows: None,
+        constructs_row: false,
+        row_serial: Default::default(),
+        row_reads: Default::default(),
         own_fields,
         mutable_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
@@ -7221,9 +7227,17 @@ fn generate_view(
                     .is_some_and(|info| !info.is_builtin)
                 {
                     // A component-derived template reads inherited values through its composed
-                    // base.  The base's typed stream is sufficient here; the property bridge is
-                    // intentionally static and does not introduce a second runtime lookup table.
-                    quote! { self.base.subscribe_property_changed(move |_| listener()) }
+                    // base, whose stream names the properties of its whole ancestor chain.
+                    quote! {
+                        elwindui::core::reactive::ObservableExt::subscribe_property_changed(
+                            &self.base,
+                            move |property| {
+                                if property == #name {
+                                    listener();
+                                }
+                            },
+                        )
+                    }
                 } else if _notified_property_names.contains(&name) {
                     quote! {
                         self.subscribe_property_changed(move |property| {
@@ -7397,6 +7411,12 @@ fn generate_view(
         let (slot_decls, slot_inits) = owner_graph_slot_fields(&ctx.owner_graph);
         struct_fields.extend(slot_decls);
         field_inits.extend(slot_inits);
+    }
+    if !ctx.component_row_reads().is_empty() {
+        struct_fields.extend(quote! {
+            __row_observers: elwindui::core::reactive::RowObservers,
+        });
+        field_inits.extend(quote! { __row_observers: ::core::default::Default::default(), });
     }
     let mut wiring_stmts = TokenStream::new();
     let mut resync_stmts = TokenStream::new();
@@ -8537,7 +8557,7 @@ fn generate_view(
     let owner_graph_subscribe_stmts = if is_inherited_view_composition {
         TokenStream::new()
     } else {
-        owner_graph_subscribe_stmts(&ctx.owner_graph)
+        owner_graph_subscribe_stmts(&ctx.owner_graph, &ctx)
     };
     let subscribe_stmts: TokenStream = quote! {
         #subscribe_stmts
@@ -8690,8 +8710,15 @@ fn generate_view(
         })
         .collect();
     let receiver_unit_refreshes = emit_receiver_unit_refreshes(&plan, &ctx, from, table);
-    let dynamic_region_refresh_method: TokenStream =
-        quote! { #binding_rebinds #dynamic_region_refresh_method #receiver_unit_refreshes };
+    // Nothing notifies a view while it is unmounted.
+    let missed_row_changes = (!ctx.component_row_reads().is_empty())
+        .then(|| quote! { self.__row_observers.notify_all(); });
+    // Issue #362: a default template's regions belong to its template instance, which refreshes them.
+    let dynamic_region_refresh_method = if view.is_template {
+        TokenStream::new()
+    } else {
+        quote! { #binding_rebinds #dynamic_region_refresh_method #receiver_unit_refreshes }
+    };
     let dynamic_region_refresh_method = if dynamic_region_refresh_method.is_empty() {
         quote! { fn __refresh_dynamic_regions(&self) {} }
     } else {
@@ -9689,6 +9716,7 @@ fn generate_view(
                     &mut statements,
                 );
             }
+            statements.extend(ctx.row_notification("", &property_name));
             quote! {
                 fn #method(&self) {
                     #statements
@@ -9769,6 +9797,13 @@ fn generate_view(
                 None => {}
             }
         }
+        for read in ctx.component_row_reads() {
+            collect_inherited_dependency_names(
+                &read.expr,
+                &ctx.with_rows(&read.rows),
+                &mut candidates,
+            );
+        }
         candidates.into_iter().collect()
     } else {
         Vec::new()
@@ -9801,6 +9836,7 @@ fn generate_view(
                 &mut statements,
             );
         }
+        statements.extend(ctx.row_notification("", property_name));
         let unit_markers = if view.is_template {
             Vec::new()
         } else {
@@ -10562,6 +10598,7 @@ fn generate_view(
                     #unmount_hook_attach
                     #most_derived_wire_forward
                 }
+                #missed_row_changes
                 <Self as #target_ext>::__refresh_dynamic_regions(self);
                 // Most widgets already read live model state at construction time, so this is a
                 // no-op for them. A widget whose own state only ever appears in `resync()` (e.g.
@@ -10928,6 +10965,7 @@ fn generate_view(
                     }
                     #wiring_stmts
                     self.resync();
+                    #missed_row_changes
                     <Self as #target_ext>::__refresh_dynamic_regions(self);
                     #component_self_subscription
                     #inherited_base_subscription
@@ -11009,6 +11047,7 @@ struct ImplicitOwnerCtx {
     writable_fields: HashSet<String>,
     reactive_fields: HashSet<String>,
     bindable_fields: HashSet<String>,
+    field_types: HashMap<String, String>,
 }
 
 impl From<&crate::ast::ImplicitOwnerDef> for ImplicitOwnerCtx {
@@ -11019,6 +11058,7 @@ impl From<&crate::ast::ImplicitOwnerDef> for ImplicitOwnerCtx {
             writable_fields: def.writable_fields.clone(),
             reactive_fields: def.reactive_fields.clone(),
             bindable_fields: def.bindable_fields.clone(),
+            field_types: def.field_types.clone(),
         }
     }
 }
@@ -11034,6 +11074,35 @@ enum ViewStorage {
         environment: syn::Ident,
         refresh_cell: syn::Ident,
     },
+}
+
+/// Issue #422: the item of one `for` around a row.
+#[derive(Clone)]
+struct RowItem {
+    name: String,
+    ty: Option<ResolvedTypeRef>,
+    /// Items with `Rc` identity: the item is `&Rc<T>` in its row, and the row follows it. The slot
+    /// shares any other item with its row (`row_item_ident`), where it is `&T`.
+    rc: bool,
+}
+
+impl RowItem {
+    /// Not known to have `Rc` identity, but its type is unknown too, so it may turn out to be an
+    /// observable `Rc`.
+    fn may_be_owner(&self) -> bool {
+        !self.rc && self.ty.is_none()
+    }
+}
+
+/// Issue #422: a value of the view that something a refresh of the view does not reach depends on:
+/// an attribute or nested region of a `for` row, or the collection of a `for` whose items have no
+/// `Rc` identity (`DynamicPlan::For::revision`).
+#[derive(Clone)]
+struct RowRead {
+    /// The number it is notified under (`RowObservers`).
+    id: usize,
+    expr: ViewExpr,
+    rows: Vec<RowItem>,
 }
 
 #[derive(Clone)]
@@ -11059,6 +11128,18 @@ struct ViewCtx {
     /// paths resolve from this type, so an outer item's Rc representation never predicts the
     /// identity semantics of one of its fields.
     closure_param_type: Option<ResolvedTypeRef>,
+    /// Issue #422: the items of every `for` enclosing the current row, outermost first.
+    rows: Vec<RowItem>,
+    /// Issue #422: the context around the outermost row, where the subject of an arm binding is
+    /// evaluated: no item hides a name there.
+    outside_rows: Option<Rc<ViewCtx>>,
+    /// Issue #422: set while emitting the construction of a row. It runs while the arm around the
+    /// `for` is active, so an arm binding read there has no inactive case (`emit_binding_read`).
+    constructs_row: bool,
+    /// Issue #422: numbers `for` regions and row reads, shared like `binding_serial`.
+    row_serial: Rc<std::cell::Cell<usize>>,
+    /// Issue #422: what this view's rows read from outside themselves, filled while planning.
+    row_reads: Rc<RefCell<Vec<RowRead>>>,
     /// This component's own `#[param]`-shaped fields (no initializer — the same set `generate_view`
     /// turns into `new`'s positional arguments / raw struct fields, see `param_names`), mapped to
     /// each field's own declared type string. A bare 1-segment reference to one of these (e.g.
@@ -11217,6 +11298,123 @@ impl ViewCtx {
         ctx
     }
 
+    /// Enters a `for` row: its item shadows every same-named value of the view.
+    fn with_row(&self, row: RowItem) -> ViewCtx {
+        let mut ctx = self
+            .with_closure_param(&row.name)
+            .with_closure_param_type(row.ty.clone());
+        let name = row.name.as_str();
+        ctx.own_fields.remove(name);
+        ctx.mutable_own_fields.remove(name);
+        ctx.inherited_fields.remove(name);
+        ctx.forwarded_inherited_fields.remove(name);
+        ctx.bindable_owners.remove(name);
+        ctx.weak_bindable_owners.remove(name);
+        ctx.environment_fields.remove(name);
+        ctx.template_base_fields.remove(name);
+        ctx.template_bare_parent_fields.remove(name);
+        if let Some(owner) = &mut ctx.implicit_owner {
+            owner.readable_fields.remove(name);
+            owner.writable_fields.remove(name);
+            owner.bindable_fields.remove(name);
+            owner.reactive_fields.remove(name);
+        }
+        if ctx.bindings.contains_key(name) {
+            let mut bindings = (*ctx.bindings).clone();
+            bindings.remove(name);
+            ctx.bindings = Rc::new(bindings);
+        }
+        ctx.outside_rows
+            .get_or_insert_with(|| Rc::new(self.clone()));
+        ctx.rows.push(row);
+        ctx
+    }
+
+    /// The context an arm binding's subject is evaluated in (`Self::outside_rows`).
+    fn subject_ctx(&self) -> ViewCtx {
+        let Some(outside) = &self.outside_rows else {
+            return self.clone();
+        };
+        ViewCtx {
+            constructs_row: self.constructs_row,
+            template_property_bounds: self.template_property_bounds.clone(),
+            ..(**outside).clone()
+        }
+    }
+
+    fn with_rows(&self, rows: &[RowItem]) -> ViewCtx {
+        rows.iter()
+            .fold(self.clone(), |ctx, row| ctx.with_row(row.clone()))
+    }
+
+    fn constructing_row(&self) -> ViewCtx {
+        let mut ctx = self.clone();
+        ctx.constructs_row = true;
+        ctx
+    }
+
+    fn next_row_index(&self) -> usize {
+        let index = self.row_serial.get();
+        self.row_serial.set(index + 1);
+        index
+    }
+
+    /// Whether `name` is a `for` item (or a value closure's parameter) here.
+    fn is_item(&self, name: &str) -> bool {
+        self.closure_param.as_deref() == Some(name) || self.rows.iter().any(|row| row.name == name)
+    }
+
+    /// How constructing an element reads the view's values. A component's elements are built from
+    /// the locals of `__build_view`; a row is built later, from a region refresh, where only the
+    /// receiver is in scope. A template keeps its locals.
+    fn construction_mode(&self) -> EmitMode {
+        if self.rows.is_empty() || self.is_template_storage() {
+            EmitMode::Construction
+        } else {
+            EmitMode::WithSelf(self.semantic_receiver())
+        }
+    }
+
+    /// The view's `RowObservers`, from generated code that runs inside the view.
+    fn row_observers(&self) -> TokenStream {
+        if self.is_template_storage() {
+            let observers = template_row_observers_ident();
+            quote! { #observers }
+        } else {
+            quote! { self.__row_observers }
+        }
+    }
+
+    /// The row reads this component itself keeps up to date. A default template's rows belong to
+    /// its template instance.
+    fn component_row_reads(&self) -> Vec<RowRead> {
+        if self.default_template_parent {
+            Vec::new()
+        } else {
+            self.row_reads.borrow().clone()
+        }
+    }
+
+    /// Updates the rows that read `property` of `owner` (empty for the component's own fields),
+    /// directly or through an arm binding whose subject reads it. A region refresh re-binds every
+    /// arm binding, and a plain value cannot tell whether it changed, so re-binding itself never
+    /// updates a row.
+    fn row_notification(&self, owner: &str, property: &str) -> TokenStream {
+        let ids: Vec<usize> = self
+            .component_row_reads()
+            .iter()
+            .filter(|read| {
+                read_depends_on(&read.expr, &self.with_rows(&read.rows), owner, property)
+            })
+            .map(|read| read.id)
+            .collect();
+        if ids.is_empty() {
+            return TokenStream::new();
+        }
+        let observers = self.row_observers();
+        quote! { #observers.notify(&[#(#ids),*]); }
+    }
+
     fn with_receiver_unit(&self, unit: &[PlannedNode]) -> ViewCtx {
         let mut ctx = self.clone();
         ctx.receiver_unit = Some(Rc::new(unit.to_vec()));
@@ -11242,12 +11440,47 @@ impl ViewCtx {
         from: &Module,
         table: &SymbolTable,
     ) -> Result<ResolvedCollection, crate::type_resolution::ResolutionFailure> {
+        let root = match collection {
+            ViewExpr::Path(path) => path.first(),
+            _ => None,
+        };
+        let row = self
+            .rows
+            .iter()
+            .rev()
+            .find(|row| Some(&row.name) == root)
+            .map(|row| (Some(row.name.as_str()), row.ty.as_ref()));
+        let (lexical_name, lexical_type) = row.unwrap_or((
+            self.closure_param.as_deref(),
+            self.closure_param_type.as_ref(),
+        ));
+        // A deferred view reads the fields of the component around it by their bare names.
+        let own_fields: std::borrow::Cow<'_, HashMap<String, String>> =
+            match (&self.implicit_owner, collection) {
+                (Some(owner), ViewExpr::Path(path)) => {
+                    let field = path.first().filter(|name| {
+                        row.is_none()
+                            && owner.readable_fields.contains(*name)
+                            && !self.own_fields.contains_key(*name)
+                            && !self.bindings.contains_key(*name)
+                    });
+                    match field.and_then(|name| owner.field_types.get_key_value(name)) {
+                        Some((name, ty)) => {
+                            let mut fields = self.own_fields.clone();
+                            fields.insert(name.clone(), ty.clone());
+                            std::borrow::Cow::Owned(fields)
+                        }
+                        None => std::borrow::Cow::Borrowed(&self.own_fields),
+                    }
+                }
+                _ => std::borrow::Cow::Borrowed(&self.own_fields),
+            };
         let context = ResolutionContext {
             from,
             table,
-            own_fields: &self.own_fields,
-            lexical_name: self.closure_param.as_deref(),
-            lexical_type: self.closure_param_type.as_ref(),
+            own_fields: &own_fields,
+            lexical_name,
+            lexical_type,
             template_parent_alias: self.template_parent_alias.as_deref(),
             template_parent_type: self.template_parent_type.as_ref(),
         };
@@ -11453,6 +11686,8 @@ pub(crate) struct LoweredTemplateBody {
     pub(crate) let_statements: TokenStream,
     pub(crate) refresh: TokenStream,
     pub(crate) property_bounds: Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
+    /// Issue #422: the row reads (`RowRead::id`) each templated parent property concerns.
+    pub(crate) row_reads: BTreeMap<u64, Vec<usize>>,
     pub(crate) writable_properties: BTreeSet<u64>,
     pub(crate) iterable_properties: BTreeSet<u64>,
     pub(crate) has_deferred_views: bool,
@@ -11504,6 +11739,11 @@ pub(crate) fn lower_template_body(
         own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
+        rows: Vec::new(),
+        outside_rows: None,
+        constructs_row: false,
+        row_serial: Default::default(),
+        row_reads: Default::default(),
         own_fields: HashMap::new(),
         mutable_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
@@ -11661,6 +11901,19 @@ pub(crate) fn lower_template_body(
                 std::rc::Rc::new(std::cell::RefCell::new(None));
         });
     }
+    let has_row_reads = !ctx.row_reads.borrow().is_empty();
+    let row_observers = template_row_observers_ident();
+    if has_row_reads {
+        statements.extend(quote! {
+            let #row_observers =
+                std::rc::Rc::new(elwindui::core::reactive::RowObservers::default());
+        });
+    }
+    let row_dependencies = template_row_dependencies(&ctx);
+    if !row_dependencies.properties.is_empty() {
+        let notifier = template_row_notifier_ident();
+        statements.extend(quote! { let #notifier = std::rc::Rc::clone(&#row_observers); });
+    }
     statements.extend(prelude);
 
     // Construction is post-order in the plan, so every child/attribute element exists before its
@@ -11755,8 +12008,12 @@ pub(crate) fn lower_template_body(
     emit_content_presenter_wiring(&plan, &ctx, &mut wiring);
 
     let dynamic_regions = emit_template_dynamic_regions(&plan, &ctx, from, table);
-    let owner_observers =
-        template_owner_observers(&ctx.owner_graph, &ctx, &binding_lazy_rebuilds(&plan, &ctx));
+    let owner_observers = template_owner_observers(
+        &ctx.owner_graph,
+        &ctx,
+        &binding_lazy_rebuilds(&plan, &ctx),
+        &row_dependencies,
+    );
     statements.extend(owner_observers.clone().unwrap_or_default());
     statements.extend(wiring.clone());
     statements.extend(resync.clone());
@@ -11823,6 +12080,7 @@ pub(crate) fn lower_template_body(
         let_statements: statements,
         refresh,
         property_bounds,
+        row_reads: row_dependencies.properties,
         writable_properties,
         iterable_properties: collect_template_iterable_properties(&plan, &parent_alias),
         has_deferred_views,
@@ -12243,6 +12501,10 @@ enum DynamicPlan {
         arms: Vec<DynamicMatchArm>,
     },
     For {
+        /// Issue #422: the `RowRead` of a collection whose items have no `Rc` identity, in a region
+        /// the view itself refreshes. The rows stay until it is notified. A region inside a row is
+        /// refreshed by its own observer, only for its collection.
+        revision: Option<usize>,
         collection: ViewExpr,
         renderer: TokenStream,
         rc_identity: bool,
@@ -13782,8 +14044,11 @@ fn emit_for_renderer(
     // EnvironmentScope markers created while planning this renderer's item body are lexical locals
     // in this closure, so the item-body context must use the lexical policy afterward.
     let closure_ctx = ctx
-        .with_closure_param(binding)
-        .with_closure_param_type(item_type.cloned())
+        .with_row(RowItem {
+            name: binding.to_string(),
+            ty: item_type.cloned(),
+            rc: subscribe_to_item_changes,
+        })
         .with_lexical_environment_scope_bindings()
         .with_lazy_unit_planning(false);
     let mut plan = Vec::new();
@@ -13803,22 +14068,33 @@ fn emit_for_renderer(
             item_environment_scope,
         ));
     }
+    // The names an observer of this row may have to keep: everything below that is a local of the
+    // renderer rather than of the view.
+    let mut row_locals: Vec<syn::Ident> = item_environment_scope.cloned().into_iter().collect();
+    row_locals.extend(
+        plan.iter()
+            .filter(|node| node.type_path == ENVIRONMENT_SCOPE_MARKER)
+            .map(|node| node.binding.clone()),
+    );
+    let construct_ctx = closure_ctx.constructing_row();
     let mut construct = TokenStream::new();
     for planned in &plan {
         if planned.dynamic.is_none() {
-            emit_construction(planned, &closure_ctx, from, table, &mut construct, &plan);
+            emit_construction(planned, &construct_ctx, from, table, &mut construct, &plan);
         }
     }
     let renderer_local_dynamic_slot_declarations =
         emit_renderer_local_dynamic_slot_declarations(&plan, from, table);
     let renderer_local_dynamic_refreshes =
-        emit_renderer_local_dynamic_refreshes(&plan, &closure_ctx, from, table);
+        emit_renderer_local_dynamic_refreshes(&plan, &construct_ctx, from, table);
     let wiring = emit_for_item_wiring(&plan, &closure_ctx, from, table);
     let subscriptions = subscribe_to_item_changes
         .then(|| emit_for_item_subscriptions(&plan, binding, &closure_ctx, from, table))
         .unwrap_or_default();
+    let outside_subscriptions =
+        emit_row_outside_observers(&plan, &row_locals, &closure_ctx, from, table);
     let renderer_local_dynamic_subscriptions =
-        emit_renderer_local_dynamic_subscriptions(&plan, binding, &closure_ctx, from, table);
+        emit_renderer_local_dynamic_subscriptions(&plan, &row_locals, &closure_ctx, from, table);
     let children = roots.iter().map(|(binding, ty)| {
         dynamic_child_binding(quote! { #binding }, ty, item_trait, from, table)
     });
@@ -13830,7 +14106,7 @@ fn emit_for_renderer(
     });
     let transition = transition.map(|transition| {
         let receiver = closure_ctx.semantic_receiver();
-        emit_expr(transition, &closure_ctx, &EmitMode::WithSelf(receiver))
+        emit_expr(transition, &construct_ctx, &EmitMode::WithSelf(receiver))
     });
     let dynamic_item = if let Some(transition) = transition {
         quote! {
@@ -13847,8 +14123,21 @@ fn emit_for_renderer(
             )
         }
     };
+    let (parameter, item) = if subscribe_to_item_changes {
+        (quote! { #param_ident: &_ }, TokenStream::new())
+    } else {
+        let shared = row_item_ident(binding);
+        (
+            quote! { #shared: &std::rc::Rc<_> },
+            quote! {
+                #[allow(unused_variables)]
+                let #param_ident = &**#shared;
+            },
+        )
+    };
     quote! {
-        |#param_ident: &_| {
+        |#parameter| {
+            #item
             #scope_setup
             #renderer_local_dynamic_slot_declarations
             #construct
@@ -13857,6 +14146,7 @@ fn emit_for_renderer(
             let mut __dynamic_item_subscriptions = Vec::new();
             #renderer_local_dynamic_subscriptions
             #subscriptions
+            #outside_subscriptions
             #dynamic_item
         }
     }
@@ -13886,39 +14176,53 @@ fn lazy_for_host(
     })
 }
 
-/// Turns a `for` renderer, which borrows the scope its refresh runs in, into one a lazy host can
-/// keep and call later (Issue #416): the owning Component is captured weakly and upgraded for each
-/// call (`None` once it is gone), and the lexical values the renderer reads are cloned in. Inside,
-/// every name has the type it has for an eager host.
-fn emit_lazy_for_renderer(
-    renderer: &TokenStream,
-    lazy_host: &LazyForHost,
+/// Makes `tokens`, which borrow the scope of a running view refresh, usable from a stored
+/// callback (Issues #416, #422): the owning Component (or the templated parent) is captured weakly
+/// and upgraded for each call, the enclosing `for` items and the listed locals are cloned in, and
+/// `gone` runs when a weak value no longer exists. Inside, every name has the type it has outside.
+struct ScopeCapture {
+    /// Statements before the callback.
+    captures: TokenStream,
+    /// Statements at the start of its body.
+    rebinds: TokenStream,
+    body: TokenStream,
+}
+
+fn capture_scope(
+    tokens: &TokenStream,
     ctx: &ViewCtx,
-) -> TokenStream {
+    locals: &[syn::Ident],
+    weak_nodes: &[syn::Ident],
+    gone: &TokenStream,
+) -> ScopeCapture {
     let mut captures = TokenStream::new();
     let mut rebinds = TokenStream::new();
     let mut capture_weak = |name: &syn::Ident, owner: TokenStream| {
-        let weak = format_ident!("__elwindui_lazy_weak_{name}");
+        let weak = format_ident!("__elwindui_scope_weak_{name}");
         captures.extend(quote! {
             let #weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&#owner);
         });
         rebinds.extend(quote! {
-            let #name = elwindui::core::reactive::WiringWeak::upgrade_wiring(&#weak)?;
+            let ::core::option::Option::Some(#name) =
+                elwindui::core::reactive::WiringWeak::upgrade_wiring(&#weak)
+            else {
+                #gone
+            };
         });
     };
-    let mut body = renderer.clone();
+    let mut body = tokens.clone();
     if ctx.is_template_storage() {
         for name in std::iter::once(format_ident!("this")).chain(ctx.template_parent.clone()) {
-            if contains_ident(renderer, &name.to_string()) {
+            if contains_ident(tokens, &name.to_string()) {
                 capture_weak(&name, quote! { #name });
             }
         }
-    } else if contains_ident(renderer, "self") {
-        let owner = format_ident!("__elwindui_lazy_owner");
+    } else if contains_ident(tokens, "self") {
+        let owner = format_ident!("__elwindui_scope_owner");
         let strong = if ctx.uses_weak_wiring() {
             quote! {
                 self.__elwindui_self_handle()
-                    .expect("lazy `for`: the component must already be Rc-constructed")
+                    .expect("`for`: the component must already be Rc-constructed")
             }
         } else {
             let target = &ctx.target;
@@ -13927,41 +14231,216 @@ fn emit_lazy_for_renderer(
                     .borrow()
                     .upgrade()
                     .and_then(|owner| owner.downcast::<#target>().ok())
-                    .expect("lazy `for`: the component must already be Rc-constructed")
+                    .expect("`for`: the component must already be Rc-constructed")
             }
         };
         capture_weak(&owner, strong);
-        let receiver = format_ident!("__elwindui_lazy_self");
+        let receiver = format_ident!("__elwindui_scope_self");
         rebinds.extend(quote! { let #receiver = &*#owner; });
         body = replace_ident(body, "self", &quote! { #receiver });
     }
-    if let Some(parameter) = ctx
-        .closure_param
-        .as_deref()
-        .map(|name| format_ident!("{name}"))
-        && contains_ident(renderer, &parameter.to_string())
-    {
-        // An enclosing `for`'s item, `&T` in the renderer.
-        let captured = format_ident!("__elwindui_lazy_{parameter}");
-        captures.extend(quote! { let #captured = ::core::clone::Clone::clone(#parameter); });
-        rebinds.extend(quote! { let #parameter = &#captured; });
+    for node in weak_nodes {
+        let weak = format_ident!("__elwindui_scope_weak_{node}");
+        captures.extend(quote! { let #weak = std::rc::Rc::downgrade(&#node); });
+        rebinds.extend(quote! {
+            let ::core::option::Option::Some(#node) = #weak.upgrade() else { #gone };
+        });
     }
-    let mut capture_owned = |name: &syn::Ident| {
-        if !contains_ident(renderer, &name.to_string()) {
-            return;
+    // Only the innermost of several items of one name is in scope.
+    let items: BTreeSet<&str> = ctx
+        .rows
+        .iter()
+        .map(|row| row.name.as_str())
+        .chain(ctx.closure_param.as_deref())
+        .collect();
+    for name in items {
+        let item = format_ident!("{name}");
+        let shared = ctx
+            .rows
+            .iter()
+            .rfind(|row| row.name == name)
+            .filter(|row| !row.rc)
+            .map(|row| row_item_ident(&row.name));
+        if !contains_ident(tokens, name)
+            && !shared
+                .as_ref()
+                .is_some_and(|shared| contains_ident(tokens, &shared.to_string()))
+        {
+            continue;
         }
-        let captured = format_ident!("__elwindui_lazy_{name}");
-        captures.extend(quote! { let #captured = ::core::clone::Clone::clone(&#name); });
-        rebinds.extend(quote! { let #name = ::core::clone::Clone::clone(&#captured); });
-    };
-    for name in lazy_host
-        .lexical_scope
+        let captured = format_ident!("__elwindui_scope_{name}");
+        // `tokens` may name only a method the item is called like.
+        if let Some(shared) = shared {
+            captures.extend(quote! { let #captured = std::rc::Rc::clone(#shared); });
+            rebinds.extend(quote! {
+                let #shared = &#captured;
+                #[allow(unused_variables)]
+                let #item = &**#shared;
+            });
+        } else {
+            captures.extend(quote! { let #captured = ::core::clone::Clone::clone(#item); });
+            rebinds.extend(quote! {
+                #[allow(unused_variables)]
+                let #item = &#captured;
+            });
+        }
+    }
+    let observers = template_row_observers_ident();
+    for name in locals
         .iter()
         .chain(ctx.template_environment().iter())
         .chain(ctx.template_refresh_cell().iter())
+        .chain(ctx.is_template_storage().then_some(&observers))
     {
-        capture_owned(name);
+        if !contains_ident(tokens, &name.to_string()) {
+            continue;
+        }
+        let captured = format_ident!("__elwindui_scope_{name}");
+        captures.extend(quote! { let #captured = ::core::clone::Clone::clone(&#name); });
+        rebinds.extend(quote! {
+            #[allow(unused_variables)]
+            let #name = ::core::clone::Clone::clone(&#captured);
+        });
     }
+    ScopeCapture {
+        captures,
+        rebinds,
+        body,
+    }
+}
+
+/// The `&Rc<T>` a row without `Rc` identity shares its item `name` through.
+fn row_item_ident(name: &str) -> syn::Ident {
+    format_ident!("__elwindui_row_item_{name}")
+}
+
+/// The handle on a template's `RowObservers` its property subscriptions use.
+pub(crate) fn template_row_notifier_ident() -> syn::Ident {
+    format_ident!("__elwindui_template_row_notifier")
+}
+
+/// What concerns each `RowRead` of a template.
+struct TemplateRowDependencies {
+    /// By templated parent property (`crate::template_property_key`).
+    properties: BTreeMap<u64, Vec<usize>>,
+    /// By owner node and property.
+    owners: BTreeMap<(String, String), Vec<usize>>,
+    /// By templated parent property read through as an owner. A bindable one reports every change
+    /// inside it, so only a different owner concerns these (`template_owner_observers`).
+    owner_changes: BTreeMap<String, Vec<usize>>,
+}
+
+fn template_row_dependencies(ctx: &ViewCtx) -> TemplateRowDependencies {
+    let mut dependencies = TemplateRowDependencies {
+        properties: BTreeMap::new(),
+        owners: BTreeMap::new(),
+        owner_changes: BTreeMap::new(),
+    };
+    for read in ctx.row_reads.borrow().iter() {
+        // Emitting an expression records the parent properties it reads, those of the subjects of
+        // the arm bindings in it included.
+        let bounds = Rc::new(RefCell::new(BTreeMap::new()));
+        let mut read_ctx = ctx.with_rows(&read.rows);
+        read_ctx.template_property_bounds = Some(Rc::clone(&bounds));
+        emit_expr(
+            &read.expr,
+            &read_ctx,
+            &EmitMode::WithSelf(ctx.semantic_receiver()),
+        );
+        let mut owners = BTreeSet::new();
+        let mut parents = BTreeSet::new();
+        collect_owner_reads(&read.expr, &read_ctx, &mut owners, &mut parents);
+        let through: BTreeSet<u64> = parents
+            .iter()
+            .map(|property| crate::template_property_key(property))
+            .collect();
+        for key in bounds.borrow().keys().filter(|key| !through.contains(key)) {
+            dependencies
+                .properties
+                .entry(*key)
+                .or_default()
+                .push(read.id);
+        }
+        for parent in parents {
+            dependencies
+                .owner_changes
+                .entry(parent)
+                .or_default()
+                .push(read.id);
+        }
+        for owner in owners {
+            dependencies.owners.entry(owner).or_default().push(read.id);
+        }
+    }
+    dependencies
+}
+
+/// The subjects of the arm bindings `expr` reads, as values or as owners.
+fn binding_subjects<'a>(expr: &ViewExpr, ctx: &'a ViewCtx) -> Vec<&'a ViewExpr> {
+    let mut names: BTreeSet<String> = view_expr_bare_bindings(expr, ctx).into_iter().collect();
+    for path in view_expr_owner_paths(expr, ctx) {
+        if let Some(OwnerNodeKind::Binding(name)) = path.kinds.first() {
+            names.insert(name.clone());
+        }
+    }
+    names
+        .iter()
+        .filter_map(|name| ctx.bindings.get(name))
+        .map(|binding| &binding.subject)
+        .collect()
+}
+
+/// `view_expr_depends_on`, through the subjects of arm bindings too.
+fn read_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &str) -> bool {
+    view_expr_depends_on(expr, ctx, owner, property)
+        || binding_subjects(expr, ctx)
+            .into_iter()
+            .any(|subject| read_depends_on(subject, &ctx.subject_ctx(), owner, property))
+}
+
+/// Every `(owner node, property)` `expr` depends on, and the templated parent properties it reads
+/// through, the subjects of its arm bindings included.
+fn collect_owner_reads(
+    expr: &ViewExpr,
+    ctx: &ViewCtx,
+    out: &mut BTreeSet<(String, String)>,
+    parents: &mut BTreeSet<String>,
+) {
+    for path in view_expr_owner_paths(expr, ctx) {
+        if let Some(OwnerNodeKind::TemplateParent(property, _)) = path.kinds.first() {
+            parents.insert(property.clone());
+        }
+    }
+    out.extend(view_expr_owner_dependencies(expr, ctx));
+    for subject in binding_subjects(expr, ctx) {
+        collect_owner_reads(subject, &ctx.subject_ctx(), out, parents);
+    }
+}
+
+/// The name of a template instance's `RowObservers`, which a component keeps in a field instead.
+fn template_row_observers_ident() -> syn::Ident {
+    format_ident!("__elwindui_template_row_observers")
+}
+
+/// Turns a `for` renderer into one a lazy host can keep and call later (Issue #416): `None` once
+/// the owning Component is gone.
+fn emit_lazy_for_renderer(
+    renderer: &TokenStream,
+    lazy_host: &LazyForHost,
+    ctx: &ViewCtx,
+) -> TokenStream {
+    let locals: Vec<_> = lazy_host.lexical_scope.iter().cloned().collect();
+    let ScopeCapture {
+        captures,
+        rebinds,
+        body,
+    } = capture_scope(
+        renderer,
+        ctx,
+        &locals,
+        &[],
+        &quote! { return ::core::option::Option::None; },
+    );
     quote! {
         {
             #captures
@@ -13976,10 +14455,383 @@ fn emit_lazy_for_renderer(
     }
 }
 
+/// An `Rc<dyn Fn()>` a row's observers call to run `tokens` again later (`capture_scope`).
+fn emit_row_update(
+    tokens: &TokenStream,
+    ctx: &ViewCtx,
+    locals: &[syn::Ident],
+    weak_nodes: &[syn::Ident],
+) -> TokenStream {
+    let ScopeCapture {
+        captures,
+        rebinds,
+        body,
+    } = capture_scope(tokens, ctx, locals, weak_nodes, &quote! { return; });
+    quote! {
+        {
+            #captures
+            let update: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                #rebinds
+                #body
+            });
+            update
+        }
+    }
+}
+
+/// What an expression in a `for` row reads from outside the row (Issue #422).
+struct RowDependencies {
+    /// A value of the view: a field, a bindable's property, a store, an arm binding, ...
+    view: bool,
+    /// The indices in `ViewCtx::rows` of the items it reads, the row's own included.
+    items: Vec<usize>,
+}
+
+impl RowDependencies {
+    fn of(expr: &ViewExpr, ctx: &ViewCtx) -> Self {
+        let value = emit_expr(expr, ctx, &EmitMode::WithSelf(ctx.semantic_receiver()));
+        let view = contains_ident(&value, "self")
+            || (ctx.is_template_storage() && contains_ident(&value, "this"))
+            || ctx
+                .template_parent
+                .as_ref()
+                .is_some_and(|parent| contains_ident(&value, &parent.to_string()))
+            || !view_expr_bare_bindings(expr, ctx).is_empty()
+            || view_expr_owner_paths(expr, ctx)
+                .iter()
+                .any(|path| !matches!(path.kinds.first(), Some(OwnerNodeKind::Item(_))));
+        let items = (0..ctx.rows.len())
+            .filter(|index| {
+                let name = &ctx.rows[*index].name;
+                // An inner item hides an outer one of the same name.
+                ctx.rows[index + 1..].iter().all(|row| &row.name != name)
+                    && view_expr_references_closure_parameter(expr, name)
+            })
+            .collect();
+        Self { view, items }
+    }
+
+    /// Whether it reads anything but the row's own item (`emit_for_item_subscriptions` observes
+    /// that one). Items of a type unknown here are observed like outer ones.
+    fn reach_outside(&self, ctx: &ViewCtx) -> bool {
+        self.view
+            || self
+                .items
+                .iter()
+                .any(|index| index + 1 != ctx.rows.len() || ctx.rows[*index].may_be_owner())
+    }
+}
+
+/// Whether `emit_row_outside_observers`, not the row's own item observers, updates an attribute.
+/// Values that are never updated in place count too.
+fn reads_outside_row(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
+    match expr {
+        ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_) => true,
+        _ => RowDependencies::of(expr, ctx).reach_outside(ctx),
+    }
+}
+
+/// Subscribes `update` (an `Rc<dyn Fn()>` in scope) to everything `expr` reads: the view's values
+/// through its `RowObservers`, and each `Rc` item. Every handle belongs to the row.
+fn emit_row_subscriptions(expr: &ViewExpr, update: &syn::Ident, ctx: &ViewCtx) -> TokenStream {
+    let dependencies = RowDependencies::of(expr, ctx);
+    let mut out = TokenStream::new();
+    if dependencies.view {
+        let id = ctx.next_row_index();
+        ctx.row_reads.borrow_mut().push(RowRead {
+            id,
+            expr: expr.clone(),
+            rows: ctx.rows.clone(),
+        });
+        let observers = ctx.row_observers();
+        out.extend(quote! {
+            __dynamic_item_subscriptions
+                .push(#observers.subscribe(#id, std::rc::Rc::clone(&#update)));
+        });
+    }
+    let nested = for_item_nested_paths(expr, ctx);
+    for index in dependencies.items {
+        let row = &ctx.rows[index];
+        let item = format_ident!("{}", row.name);
+        let filter = item_property_filter(&item_properties(expr, &row.name));
+        if !row.rc {
+            if row.may_be_owner() {
+                out.extend(quote! {
+                    {
+                        #[allow(unused_imports)]
+                        use elwindui::core::reactive::{
+                            ObservableItem as _, PlainBinding as _, PlainItem as _, RcBinding as _,
+                        };
+                        let #update = std::rc::Rc::clone(&#update);
+                        let slot = elwindui::core::reactive::OwnerSlot::new();
+                        (&elwindui::core::reactive::BindingValue(#item)).rebind_slot(
+                            &slot,
+                            |owner, _token| {
+                                (&elwindui::core::reactive::ItemObservation(owner)).observe_item(
+                                    move |__elwindui_property| {
+                                        #filter
+                                        #update();
+                                    },
+                                )
+                            },
+                        );
+                        __dynamic_item_subscriptions
+                            .push(elwindui::core::reactive::Subscription::new(move || drop(slot)));
+                    }
+                });
+            }
+            continue;
+        }
+        let paths: Vec<_> = nested
+            .iter()
+            .filter(|path| {
+                matches!(path.kinds.first(), Some(OwnerNodeKind::Item(name)) if name == &row.name)
+            })
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            out.extend(quote! {
+                {
+                    #[allow(unused_imports)]
+                    use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                    let #update = std::rc::Rc::clone(&#update);
+                    if let Some(subscription) =
+                        (&elwindui::core::reactive::ItemObservation(&**#item))
+                            .observe_item(move |__elwindui_property| {
+                                #filter
+                                #update();
+                            })
+                    {
+                        __dynamic_item_subscriptions.push(subscription);
+                    }
+                }
+            });
+        } else {
+            let observer = for_item_nested_observer(
+                &item,
+                update,
+                TokenStream::new(),
+                quote! { #update(); },
+                &paths,
+                &item_properties(expr, &row.name),
+            );
+            out.extend(quote! {
+                {
+                    let #update = std::rc::Rc::clone(&#update);
+                    #observer
+                }
+            });
+        }
+    }
+    out
+}
+
+/// Issue #422: keeps the attributes of a row up to date that read a value from outside it — the
+/// view's own or an outer `for` item. Each such attribute is written again on its own; the row is
+/// not rebuilt. The view and the element are held weakly.
+fn emit_row_outside_observers(
+    plan: &[PlannedNode],
+    row_locals: &[syn::Ident],
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> TokenStream {
+    let mut out = TokenStream::new();
+    let update = format_ident!("__elwindui_row_update");
+    for node in plan {
+        let is_scope = node.type_path == ENVIRONMENT_SCOPE_MARKER;
+        if node.dynamic.is_some() || (!node.stored && !is_scope) {
+            continue;
+        }
+        let mut single = node.clone();
+        single.attributes.clear();
+        single.attached.clear();
+        single.modifiers.clear();
+        let attributes = node
+            .attributes
+            .iter()
+            .filter(|attribute| {
+                !attribute.name.starts_with("on_")
+                    && attribute.kind != AssignmentKind::Once
+                    && !matches!(
+                        attribute.value,
+                        ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+                    )
+            })
+            .map(|attribute| {
+                let mut single = single.clone();
+                single.attributes.push(attribute.clone());
+                (&attribute.value, Some(attribute), single)
+            });
+        // An `EnvironmentScope`'s attached values are live like its attributes.
+        let attached = node.attached.iter().filter(|_| is_scope).map(|attached| {
+            let mut single = single.clone();
+            single.attached.push(attached.clone());
+            (&attached.2, None, single)
+        });
+        for (expr, attribute, single) in attributes.chain(attached) {
+            let dependencies = RowDependencies::of(expr, ctx);
+            if !dependencies.reach_outside(ctx) {
+                continue;
+            }
+            let binding = &node.binding;
+            let widget = format_ident!("__elwindui_item_widget");
+            let mut set = TokenStream::new();
+            let info = resolve_context_info(ctx, from, table, &node.type_path);
+            let ctor_macro = attribute
+                .filter(|_| !is_scope)
+                .filter(|attribute| {
+                    info.is_none_or(|info| type_info_declares(info, &attribute.name))
+                })
+                .and_then(|_| element_ctor_macro_path(&node.type_path, info));
+            if let (Some(ctor_macro), Some(attribute)) = (ctor_macro, attribute) {
+                // A fixed `#[param]` keeps the value the row was built with.
+                let name = format_ident!("{}", attribute.name);
+                let value = emit_expr(expr, ctx, &EmitMode::WithSelf(ctx.semantic_receiver()));
+                let environment = semantic_brush_resync_environment(node, ctx);
+                set.extend(guard_binding_reads(quote! {
+                    #ctor_macro!(@resync_item_set #widget, #name, #value, #environment);
+                }));
+            } else {
+                let receiver = if is_scope {
+                    quote! { #binding }
+                } else {
+                    quote! { #widget }
+                };
+                emit_resync_with_receiver(
+                    &single,
+                    ctx,
+                    from,
+                    table,
+                    ResyncFilter::All,
+                    &mut set,
+                    false,
+                    Some(receiver),
+                );
+            }
+            let subscriptions = emit_row_subscriptions(expr, &update, ctx);
+            let (widget_binding, weak_nodes) = if is_scope {
+                (TokenStream::new(), Vec::new())
+            } else {
+                (quote! { let #widget = &#binding; }, vec![widget])
+            };
+            let action = emit_row_update(&set, ctx, row_locals, &weak_nodes);
+            out.extend(quote! {
+                {
+                    #widget_binding
+                    let #update = #action;
+                    #subscriptions
+                }
+            });
+        }
+    }
+    out
+}
+
+/// The properties of `item` that `expr` reads, or `None` if it may read any of them: it uses the
+/// item as a whole, or calls a method on it.
+fn item_properties(expr: &ViewExpr, item: &str) -> Option<BTreeSet<String>> {
+    struct Collector<'a> {
+        item: &'a str,
+        properties: BTreeSet<String>,
+        whole: bool,
+    }
+    impl<'ast> Visit<'ast> for Collector<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            self.whole |= node
+                .path
+                .segments
+                .first()
+                .is_some_and(|segment| segment.ident == self.item);
+        }
+
+        fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+            if let Some(path) = OwnerPath::from_marker(node) {
+                if path.root_name() == Some(self.item) {
+                    match path.segments.first() {
+                        Some(property) => {
+                            self.properties.insert(property.name.clone());
+                        }
+                        None => self.whole = true,
+                    }
+                }
+                return;
+            }
+            let Some(arguments) = supported_macro_expr_arguments(node) else {
+                self.whole = true;
+                return;
+            };
+            self.whole |= is_format_macro(node)
+                && arguments
+                    .first()
+                    .and_then(expr_as_lit_str)
+                    .is_some_and(|format| {
+                        format_str_inline_idents(&format.value())
+                            .iter()
+                            .any(|name| name == self.item)
+                    });
+            for argument in &arguments {
+                self.visit_expr(argument);
+            }
+        }
+    }
+    match expr {
+        ViewExpr::Path(path) if path.first().is_some_and(|root| root == item) => path
+            .get(1)
+            .map(|property| BTreeSet::from([property.clone()])),
+        ViewExpr::TFluent(_, args) => {
+            args.iter()
+                .try_fold(BTreeSet::new(), |mut all, (_, value)| {
+                    all.extend(item_properties(value, item)?);
+                    Some(all)
+                })
+        }
+        ViewExpr::Expr(expr) => {
+            let mut collector = Collector {
+                item,
+                properties: BTreeSet::new(),
+                whole: false,
+            };
+            collector.visit_expr(expr);
+            (!collector.whole).then_some(collector.properties)
+        }
+        _ => Some(BTreeSet::new()),
+    }
+}
+
+/// Whether the changed `__elwindui_property` is one of `properties` (`item_properties`).
+fn item_property_test(properties: &Option<BTreeSet<String>>) -> TokenStream {
+    match properties {
+        None => quote! { true },
+        Some(properties) if properties.is_empty() => quote! { false },
+        Some(properties) => quote! { matches!(__elwindui_property, #(#properties)|*) },
+    }
+}
+
+/// Leaves an item's observer unless `item_property_test` holds.
+fn item_property_filter(properties: &Option<BTreeSet<String>>) -> TokenStream {
+    match properties {
+        None => quote! { let _ = __elwindui_property; },
+        Some(_) => {
+            let concerned = item_property_test(properties);
+            quote! {
+                if !#concerned {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
     tokens.clone().into_iter().any(|token| match token {
         proc_macro2::TokenTree::Ident(ident) => ident == name,
         proc_macro2::TokenTree::Group(group) => contains_ident(&group.stream(), name),
+        // `format!("{name}")`
+        proc_macro2::TokenTree::Literal(literal) => {
+            let literal = literal.to_string();
+            literal.contains(&format!("{{{name}}}")) || literal.contains(&format!("{{{name}:"))
+        }
         _ => false,
     })
 }
@@ -14039,9 +14891,10 @@ fn emit_renderer_local_dynamic_slot_declarations(
             }
             Some(EffectiveContentShape::Scalar) => continue,
         };
+        // Shared, because every region refresh of this row uses it (Issue #422).
         out.extend(quote! {
-            let #slot: #slot_type =
-                <#slot_type as ::std::default::Default>::default();
+            let #slot: std::rc::Rc<#slot_type> =
+                std::rc::Rc::new(<#slot_type as ::std::default::Default>::default());
         });
     }
     out
@@ -14159,25 +15012,26 @@ fn emit_renderer_local_dynamic_refresh(
     }
 }
 
-/// A renderer-local collection whose source is a direct property of the renderer parameter needs
-/// an item-owned subscription. This is the nested `for` case: the outer item's renderer already
-/// exists when its child collection changes, so refreshing the component-main plan cannot reach
-/// it. The callback recreates only the lexical aliases needed by the shared refresh emitter.
+/// Keeps the regions inside a row up to date (`for item in outer.items`). The row already exists
+/// when such a region changes, so refreshing the view cannot reach it: the row observes what the
+/// region's collection reads and refreshes the region itself.
 fn emit_renderer_local_dynamic_subscriptions(
     plan: &[PlannedNode],
-    parameter: &str,
+    row_locals: &[syn::Ident],
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
 ) -> TokenStream {
-    let parameter_ident = format_ident!("{parameter}");
     let mut out = TokenStream::new();
-    let mut subscription_index = 0usize;
+    let slots: Vec<syn::Ident> = plan
+        .iter()
+        .filter(|node| node.dynamic.is_some())
+        .map(|node| dynamic_slot_ident(&node.binding))
+        .collect();
+    let locals: Vec<syn::Ident> = row_locals.iter().chain(&slots).cloned().collect();
+    let update = format_ident!("__elwindui_region_update");
     for node in plan {
         let Some(DynamicPlan::For { collection, .. }) = node.dynamic.as_ref() else {
-            continue;
-        };
-        let Some(property) = renderer_local_collection_property(collection, parameter) else {
             continue;
         };
         let Some(parent) = plan.iter().find(|candidate| {
@@ -14188,46 +15042,35 @@ fn emit_renderer_local_dynamic_subscriptions(
         }) else {
             continue;
         };
-        let refresh = emit_renderer_local_dynamic_refresh(plan, node, parent, ctx, from, table);
-        let source = format_ident!("__elwindui_renderer_source_{subscription_index}");
-        let source_for_callback =
-            format_ident!("__elwindui_renderer_source_for_callback_{subscription_index}");
-        let host = format_ident!("__elwindui_renderer_host_{subscription_index}");
-        let host_for_callback =
-            format_ident!("__elwindui_renderer_host_for_callback_{subscription_index}");
-        let property = syn::LitStr::new(&property, proc_macro2::Span::call_site());
+        let subscriptions = emit_row_subscriptions(collection, &update, ctx);
         let parent_binding = &parent.binding;
+        let slot = dynamic_slot_ident(&node.binding);
+        // The slot owns the region's rows and their observers, so it lives as long as this row.
+        let scalar = table
+            .resolve(from, &parent.type_path)
+            .map(effective_content_shape)
+            == Some(EffectiveContentShape::Scalar);
+        if !scalar {
+            out.extend(quote! {
+                __dynamic_item_subscriptions.push(elwindui::core::reactive::Subscription::new({
+                    let slot = std::rc::Rc::clone(&#slot);
+                    move || drop(slot)
+                }));
+            });
+        }
+        if subscriptions.is_empty() {
+            continue;
+        }
+        let refresh = emit_renderer_local_dynamic_refresh(plan, node, parent, ctx, from, table);
+        let action = emit_row_update(&refresh, ctx, &locals, std::slice::from_ref(parent_binding));
         out.extend(quote! {
             {
-                let #source = std::rc::Rc::clone(#parameter_ident);
-                let #source_for_callback = std::rc::Rc::clone(&#source);
-                let #host = std::rc::Rc::clone(&#parent_binding);
-                let #host_for_callback = std::rc::Rc::clone(&#host);
-                __dynamic_item_subscriptions.push(
-                    elwindui::core::reactive::ObservableExt::subscribe_property_changed(
-                        &*#source,
-                        move |property_name: &'static str| {
-                            if property_name == #property {
-                                let #parameter_ident = &#source_for_callback;
-                                let #parent_binding = std::rc::Rc::clone(&#host_for_callback);
-                                #refresh
-                            }
-                        },
-                    ),
-                );
+                let #update = #action;
+                #subscriptions
             }
         });
-        subscription_index += 1;
     }
     out
-}
-
-fn renderer_local_collection_property(collection: &ViewExpr, parameter: &str) -> Option<String> {
-    let ViewExpr::Path(path) = collection else {
-        return None;
-    };
-    (path.len() == 2 && path.first().is_some_and(|segment| segment == parameter))
-        .then(|| path[1].clone())
 }
 
 /// Wires every `on_*` event attribute declared on an element inside a `for` loop's own item
@@ -14334,7 +15177,7 @@ fn emit_for_item_wiring(
                 let [owner, field] = path.as_slice() else {
                     continue;
                 };
-                if ctx.closure_param.as_deref() != Some(owner.as_str()) {
+                if !ctx.is_item(owner) {
                     continue;
                 }
                 let Some(target_info) = info else {
@@ -14603,6 +15446,7 @@ fn emit_for_item_subscriptions(
             let name = &attribute.name;
             let expr = &attribute.value;
             if name.starts_with("on_")
+                || reads_outside_row(expr, ctx)
                 || !info.field_types.contains_key(name)
                 || matches!(
                     expr,
@@ -14644,16 +15488,19 @@ fn emit_for_item_subscriptions(
                     trait_use,
                     setter_call,
                     &nested_paths,
+                    &item_properties(expr, &parameter.to_string()),
                 ));
                 continue;
             }
+            let filter = item_property_filter(&item_properties(expr, &parameter.to_string()));
             out.extend(quote! {
                 {
                     #trait_use
                     let source = std::rc::Rc::clone(#parameter);
                     let subscription_source = std::rc::Rc::clone(&source);
                     let weak_item: std::rc::Weak<_> = std::rc::Rc::downgrade(&#binding);
-                    __dynamic_item_subscriptions.push(source.subscribe_property_changed(move |_| {
+                    __dynamic_item_subscriptions.push(elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*source, move |__elwindui_property| {
+                        #filter
                         if let Some(__elwindui_item_widget) = weak_item.upgrade() {
                             let #parameter = &subscription_source;
                             #setter_call
@@ -14685,18 +15532,14 @@ fn emit_inherited_for_item_subscriptions(
     let environment = semantic_brush_construction_environment(node, ctx);
     let binding = &node.binding;
     let mut direct_sets = Vec::new();
-    let mut nested_sets = Vec::new();
-    let mut nested_paths = Vec::new();
+    let mut nested = Vec::new();
     for attribute in &node.attributes {
         let name = attribute.name.as_str();
         if name.starts_with("on_")
             || name == "content"
             || attribute.kind == AssignmentKind::Once
             || type_info_declares(info, name)
-            || matches!(
-                attribute.value,
-                ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
-            )
+            || reads_outside_row(&attribute.value, ctx)
         {
             continue;
         }
@@ -14709,11 +15552,12 @@ fn emit_inherited_for_item_subscriptions(
             );
         };
         let paths = for_item_nested_paths(&attribute.value, ctx);
+        let properties = item_properties(&attribute.value, &parameter_name);
         if !paths.is_empty() {
-            nested_paths.extend(paths);
-            nested_sets.push(set);
+            nested.push((set, paths, properties));
         } else if view_expr_references_closure_parameter(&attribute.value, &parameter_name) {
-            direct_sets.push(set);
+            let concerned = item_property_test(&properties);
+            direct_sets.push(quote! { if #concerned { #set } });
         }
     }
     let prelude = quote! {
@@ -14721,16 +15565,17 @@ fn emit_inherited_for_item_subscriptions(
         use elwindui::ui::*;
         let __elwindui_item_environment = (*#environment).clone();
     };
-    let nested_observer = (!nested_sets.is_empty()).then(|| {
+    let nested_observers = nested.iter().map(|(set, paths, properties)| {
         for_item_nested_observer(
             parameter,
             binding,
             prelude.clone(),
             quote! {
                 let _ = &__elwindui_item_environment;
-                #(#nested_sets)*
+                #set
             },
-            &nested_paths,
+            paths,
+            properties,
         )
     });
     let direct_observer = (!direct_sets.is_empty()).then(|| {
@@ -14743,7 +15588,8 @@ fn emit_inherited_for_item_subscriptions(
                 let subscription_source = std::rc::Rc::clone(&source);
                 let weak_item: std::rc::Weak<_> = std::rc::Rc::downgrade(&#binding);
                 let subscription = (&elwindui::core::reactive::ItemObservation(&*source))
-                    .observe_item(move |_| {
+                    .observe_item(move |__elwindui_property| {
+                        let _ = __elwindui_property;
                         if let Some(__elwindui_item_widget) = weak_item.upgrade() {
                             let #parameter = &subscription_source;
                             let _ = (#parameter, &__elwindui_item_environment);
@@ -14756,7 +15602,7 @@ fn emit_inherited_for_item_subscriptions(
             }
         }
     });
-    quote! { #direct_observer #nested_observer }
+    quote! { #direct_observer #(#nested_observers)* }
 }
 
 /// `emit_for_item_subscriptions`' counterpart for an item-template element with no local
@@ -14800,24 +15646,27 @@ fn emit_external_for_item_subscriptions(
                 )
                 && view_expr_references_closure_parameter(&attribute.value, &parameter_name)
                 && for_item_nested_paths(&attribute.value, ctx).is_empty()
+                && !reads_outside_row(&attribute.value, ctx)
         })
         .filter_map(|attribute| {
-            values
+            let value = values
                 .iter()
-                .find(|value| value.name == attribute.name.as_str())
+                .find(|value| value.name == attribute.name.as_str())?;
+            Some((value, item_properties(&attribute.value, &parameter_name)))
         })
-        .filter(|value| !value.synthesized && !tokens_reference_receiver(&value.value))
+        .filter(|(value, _)| !value.synthesized && !tokens_reference_receiver(&value.value))
         .collect();
     let binding = &node.binding;
     let ext_path = dsl_ext_path(&node.type_path, None);
     let environment = semantic_brush_construction_environment(node, ctx);
     // Issue #138: attributes reading nested owners of the item get their own per-item observer.
-    let mut nested_paths = Vec::new();
-    let nested_sets: Vec<TokenStream> = node
+    let nested_observers: Vec<TokenStream> = node
         .attributes
         .iter()
         .filter(|attribute| {
-            !attribute.name.starts_with("on_") && attribute.kind != AssignmentKind::Once
+            !attribute.name.starts_with("on_")
+                && attribute.kind != AssignmentKind::Once
+                && !reads_outside_row(&attribute.value, ctx)
         })
         .filter_map(|attribute| {
             let paths = for_item_nested_paths(&attribute.value, ctx);
@@ -14827,34 +15676,34 @@ fn emit_external_for_item_subscriptions(
             let value = values
                 .iter()
                 .find(|value| value.name == attribute.name.as_str())?;
-            nested_paths.extend(paths);
-            Some(external_item_set(node, &value.name, &value.value))
+            let set = external_item_set(node, &value.name, &value.value);
+            Some(for_item_nested_observer(
+                parameter,
+                binding,
+                quote! {
+                    #[allow(unused_imports)]
+                    use elwindui::ui::*;
+                    #[allow(unused_imports)]
+                    use #ext_path as _;
+                    let __elwindui_item_environment = (*#environment).clone();
+                },
+                quote! {
+                    let _ = &__elwindui_item_environment;
+                    #set
+                },
+                &paths,
+                &item_properties(&attribute.value, &parameter_name),
+            ))
         })
         .collect();
-    let nested_observer = (!nested_sets.is_empty()).then(|| {
-        for_item_nested_observer(
-            parameter,
-            binding,
-            quote! {
-                #[allow(unused_imports)]
-                use elwindui::ui::*;
-                #[allow(unused_imports)]
-                use #ext_path as _;
-                let __elwindui_item_environment = (*#environment).clone();
-            },
-            quote! {
-                let _ = &__elwindui_item_environment;
-                #(#nested_sets)*
-            },
-            &nested_paths,
-        )
-    });
     if observed.is_empty() {
-        return nested_observer.unwrap_or_default();
+        return quote! { #(#nested_observers)* };
     }
-    let sets = observed
-        .iter()
-        .map(|attribute| external_item_set(node, &attribute.name, &attribute.value));
+    let sets = observed.iter().map(|(attribute, properties)| {
+        let concerned = item_property_test(properties);
+        let set = external_item_set(node, &attribute.name, &attribute.value);
+        quote! { if #concerned { #set } }
+    });
     quote! {
         {
             #[allow(unused_imports)]
@@ -14868,7 +15717,8 @@ fn emit_external_for_item_subscriptions(
             let weak_item: std::rc::Weak<_> = std::rc::Rc::downgrade(&#binding);
             let __elwindui_item_environment = (*#environment).clone();
             let subscription = (&elwindui::core::reactive::ItemObservation(&*source))
-                .observe_item(move |_| {
+                .observe_item(move |__elwindui_property| {
+                    let _ = __elwindui_property;
                     if let Some(__elwindui_item_widget) = weak_item.upgrade() {
                         let #parameter = &subscription_source;
                         let _ = (&__elwindui_item_widget, #parameter, &__elwindui_item_environment);
@@ -14879,7 +15729,7 @@ fn emit_external_for_item_subscriptions(
                 __dynamic_item_subscriptions.push(subscription);
             }
         }
-        #nested_observer
+        #(#nested_observers)*
     }
 }
 
@@ -14925,6 +15775,31 @@ fn view_expr_references_closure_parameter(expr: &ViewExpr, parameter: &str) -> b
                         self.found = true;
                     }
                     syn::visit::visit_expr_path(self, node);
+                }
+
+                fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+                    if let Some(root) = owner_path_marker_root(node) {
+                        self.visit_expr_path(&root);
+                        return;
+                    }
+                    let Some(arguments) = supported_macro_expr_arguments(node) else {
+                        return;
+                    };
+                    if is_format_macro(node)
+                        && arguments
+                            .first()
+                            .and_then(expr_as_lit_str)
+                            .is_some_and(|format| {
+                                format_str_inline_idents(&format.value())
+                                    .iter()
+                                    .any(|name| name == self.parameter)
+                            })
+                    {
+                        self.found = true;
+                    }
+                    for argument in &arguments {
+                        self.visit_expr(argument);
+                    }
                 }
             }
             let mut collector = Collector {
@@ -15834,9 +16709,35 @@ fn emit_dynamic_node_refresh(
             renderer,
             rc_identity,
             lazy_host,
+            revision,
         } => {
+            // The rows of items without identity stay while their collection does.
+            let keep_rows = |body: TokenStream| match revision {
+                Some(id) => {
+                    let observers = ctx.row_observers();
+                    quote! {
+                        let __elwindui_revision = #observers.revision(#id);
+                        if !#slot.holds_revision(__elwindui_revision) {
+                            #body
+                            #slot.set_revision(__elwindui_revision);
+                        }
+                    }
+                }
+                None => body,
+            };
             let receiver = ctx.semantic_receiver();
-            let collection = emit_expr(collection, ctx, &EmitMode::WithSelf(receiver.clone()));
+            // The view refreshes a region of an arm only while the arm is active; a row's own observer
+            // may still run while the arm is being left.
+            let collection_ctx = if ctx.rows.is_empty() {
+                ctx.constructing_row()
+            } else {
+                ctx.clone()
+            };
+            let collection = emit_expr(
+                collection,
+                &collection_ctx,
+                &EmitMode::WithSelf(receiver.clone()),
+            );
             let eager = if *rc_identity {
                 quote! {
                     #slot.replace_rc_items(#host_ref, #start, &(#collection), #renderer);
@@ -15847,7 +16748,7 @@ fn emit_dynamic_node_refresh(
                 }
             };
             let Some(lazy_host) = lazy_host else {
-                return eager;
+                return keep_rows(eager);
             };
             let props_macro = &lazy_host.props_macro;
             let render = emit_lazy_for_renderer(renderer, lazy_host, ctx);
@@ -15865,13 +16766,13 @@ fn emit_dynamic_node_refresh(
                     )
                 }
             };
-            quote! {
+            keep_rows(quote! {
                 #props_macro!(@content_lazy {
                     #slot.replace_lazy_items(#host_ref, #start, #source);
                 } {
                     #eager
                 });
-            }
+            })
         }
         DynamicPlan::If {
             condition,
@@ -16431,6 +17332,15 @@ fn plan_dynamic_entry(
                 from,
                 table,
             );
+            let revision = (!rc_identity && ctx.rows.is_empty()).then(|| {
+                let id = ctx.next_row_index();
+                ctx.row_reads.borrow_mut().push(RowRead {
+                    id,
+                    expr: collection.clone(),
+                    rows: Vec::new(),
+                });
+                id
+            });
             let renderer = emit_for_renderer(
                 binding,
                 body,
@@ -16457,6 +17367,7 @@ fn plan_dynamic_entry(
                 stored: true,
                 id: None,
                 dynamic: Some(DynamicPlan::For {
+                    revision,
                     collection: collection.clone(),
                     renderer,
                     rc_identity,
@@ -16793,7 +17704,7 @@ fn emit_closure_value(
     let param_ident = format_ident!("{}", param);
     let closure_ctx = ctx.with_closure_param(param);
     let body_expr = match body {
-        ClosureBody::Expr(expr) => emit_expr(expr, &closure_ctx, &EmitMode::Construction),
+        ClosureBody::Expr(expr) => emit_expr(expr, &closure_ctx, &closure_ctx.construction_mode()),
         ClosureBody::Block(_) => panic!(
             "a block-bodied closure (`{{ .. }}`) isn't supported for this value-computation \
              callback — use a single expression, e.g. `|item| item.file_name`"
@@ -17215,7 +18126,9 @@ fn semantic_brush_query_for(
 
 fn semantic_brush_resync_environment(node: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
     match &node.environment_scope {
-        Some(scope) if ctx.is_template_storage() => quote! { &#scope },
+        Some(scope) if ctx.is_template_storage() || ctx.environment_scope_bindings_are_lexical => {
+            quote! { &#scope }
+        }
         Some(scope) => quote! {
             self.#scope
                 .get()
@@ -17519,7 +18432,7 @@ fn external_attribute_values(
                 }
             }
             other => {
-                let value = emit_expr(other, ctx, &EmitMode::Construction);
+                let value = emit_expr(other, ctx, &ctx.construction_mode());
                 // A bare-forwarded own field (`content: fills_canvas`, `ViewExpr::Path`) — mirrors
                 // `build_component_args`/`build_virtual_value`'s identically-named branch
                 // (`bare_own_field_type`'s own doc comment): the referenced field is *also* kept on
@@ -17652,7 +18565,7 @@ fn environment_scope_write(
 }
 
 fn emit_environment_scope_construction(node: &PlannedNode, ctx: &ViewCtx, out: &mut TokenStream) {
-    emit_environment_scope_derivation(node, ctx, &EmitMode::Construction, out);
+    emit_environment_scope_derivation(node, ctx, &ctx.construction_mode(), out);
 }
 
 /// `emit_environment_scope_construction` with the override values read in `mode`: construction
@@ -17906,7 +18819,7 @@ fn emit_construction(
                             });
                         quote! { #nested_binding.clone() }
                     }
-                    _ => emit_expr(expr, ctx, &EmitMode::Construction),
+                    _ => emit_expr(expr, ctx, &ctx.construction_mode()),
                 };
                 let base_name = info.composed_shape.as_deref().expect("composed shape name");
                 let base_info = resolve_context_info(ctx, from, table, base_name);
@@ -18087,7 +19000,7 @@ fn emit_construction(
             let erased = format_ident!("{}_erased", binding);
             let erased_ts = quote! { #erased };
             let setters =
-                emit_attached_setters(node, ctx, from, table, &EmitMode::Construction, &erased_ts);
+                emit_attached_setters(node, ctx, from, table, &ctx.construction_mode(), &erased_ts);
             out.extend(quote! {
                 let #erased: std::rc::Rc<dyn elwindui::core::ui::UIElementExt> = #binding.clone().into_node();
                 #setters
@@ -18247,7 +19160,7 @@ fn build_component_args(
                         coerced
                     }
                 } else {
-                    let value = emit_expr(other, ctx, &EmitMode::Construction);
+                    let value = emit_expr(other, ctx, &ctx.construction_mode());
                     // A `String`-shaped param takes `&str` in every *hand-written* builtin (matching
                     // the shape declaration's `String`/`Option<String>` — see this crate's own
                     // `elwindui-core::ui`), so the value is wrapped in `&(..)` here regardless of
@@ -18430,7 +19343,7 @@ fn build_component_setters(
         let (inner_ty, is_option) = strip_option(ty);
         let attr = find_attr(node, name);
         if let Some(expr) = attr.filter(|_| is_semantic_brush_property(info, name)) {
-            let raw = emit_expr(expr, ctx, &EmitMode::Construction);
+            let raw = emit_expr(expr, ctx, &ctx.construction_mode());
             let environment = semantic_brush_construction_environment(node, ctx);
             let receiver = quote! { #binding };
             let set = emit_field_setter_call(
@@ -18468,7 +19381,7 @@ fn build_component_setters(
                 let value = if let Some(coerced) = coerce_color_literal(inner_ty, other) {
                     coerced
                 } else {
-                    emit_expr(other, ctx, &EmitMode::Construction)
+                    emit_expr(other, ctx, &ctx.construction_mode())
                 };
                 if is_option && is_brush_type(inner_ty) {
                     quote! { Some(#value) }
@@ -18563,7 +19476,7 @@ fn build_component_optional_setters(
         let (inner_ty, is_option) = strip_option(ty);
         if let Some(expr) = find_attr(node, name).filter(|_| is_semantic_brush_property(info, name))
         {
-            let raw = emit_expr(expr, ctx, &EmitMode::Construction);
+            let raw = emit_expr(expr, ctx, &ctx.construction_mode());
             let environment = semantic_brush_construction_environment(node, ctx);
             let receiver = quote! { #binding };
             let set = emit_field_setter_call(
@@ -18601,7 +19514,7 @@ fn build_component_optional_setters(
                 if let Some(coerced) = coerce_color_literal(inner_ty, other) {
                     coerced
                 } else {
-                    let value = emit_expr(other, ctx, &EmitMode::Construction);
+                    let value = emit_expr(other, ctx, &ctx.construction_mode());
                     // The generated `set_<field>` setter takes the field's own declared (owned) inner
                     // type, e.g. `String` — not `&str` the way a hand-written builtin's setter does
                     // (`build_component_setters`) — matching `build_component_args`'s own
@@ -19009,7 +19922,7 @@ fn emit_common_ui_element_setters(
     table: &SymbolTable,
     binding: &TokenStream,
 ) -> TokenStream {
-    let out = emit_attached_setters(node, ctx, from, table, &EmitMode::Construction, binding);
+    let out = emit_attached_setters(node, ctx, from, table, &ctx.construction_mode(), binding);
     // `.as_ui_element()` (called inside `emit_attached_setters`'s own `set_attached::<T>(..)`) is a
     // trait method (`elwindui::core::ui::UIElementExt`), not an inherent one — needs the trait in
     // scope here since `binding` is a concrete type in both of this function's callers (never a
@@ -19040,7 +19953,7 @@ fn emit_generic_on_click_routing(
 ) -> TokenStream {
     match find_attr(node, "on_click") {
         Some(expr) => {
-            let call = emit_expr(expr, ctx, &EmitMode::Construction);
+            let call = emit_expr(expr, ctx, &ctx.construction_mode());
             // `.as_ui_element()` is a trait method (`elwindui::core::ui::UIElement`) — see
             // `emit_common_ui_element_setters`'s own matching guard for why this needs its own
             // local `use`.
@@ -19525,7 +20438,7 @@ fn build_virtual_value(
             } else {
                 needs_type_trait = true;
             }
-            let raw = emit_expr(expr, ctx, &EmitMode::Construction);
+            let raw = emit_expr(expr, ctx, &ctx.construction_mode());
             let environment = semantic_brush_construction_environment(node, ctx);
             let receiver = quote! { __v };
             let set = emit_field_setter_call(
@@ -19559,7 +20472,7 @@ fn build_virtual_value(
                 coerced
             }
         } else {
-            let value = emit_expr(expr, ctx, &EmitMode::Construction);
+            let value = emit_expr(expr, ctx, &ctx.construction_mode());
             if is_option && is_brush_type(inner_ty) {
                 quote! { Some(#value) }
             } else if is_option && inner_ty == "String" {
@@ -20381,6 +21294,12 @@ impl<'a> ViewClosureRewriter<'a> {
         self.scopes.iter().any(|scope| scope.contains(name))
     }
 
+    /// A bare read of an arm binding, unless a closure parameter or a row's item hides it.
+    fn resolved_binding_read(&self, name: &str) -> Option<TokenStream> {
+        (self.ctx.bindings.contains_key(name) && !self.is_shadowed(name) && !self.ctx.is_item(name))
+            .then(|| emit_binding_read(name, self.ctx, self.mode))
+    }
+
     fn resolved_owner(&self, name: &str) -> Option<TokenStream> {
         if self.is_shadowed(name) {
             return None;
@@ -20480,7 +21399,7 @@ impl<'a> ViewClosureRewriter<'a> {
     /// constants) are never routed.
     fn is_inherited_candidate(&self, name: &str) -> bool {
         !self.is_shadowed(name)
-            && self.ctx.closure_param.as_deref() != Some(name)
+            && !self.ctx.is_item(name)
             && !matches!(name, "self" | "Self" | "crate" | "super")
             && !name.starts_with("__")
             && name
@@ -20960,10 +21879,11 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                 if self.is_shadowed(only) {
                     return;
                 }
-                if p.qself.is_none() && self.ctx.bindings.contains_key(only) {
-                    let value = emit_binding_read(only, self.ctx, self.mode);
-                    *node = syn::parse_quote! { (#value) };
-                    return;
+                if p.qself.is_none() {
+                    if let Some(value) = self.resolved_binding_read(only) {
+                        *node = syn::parse_quote! { (#value) };
+                        return;
+                    }
                 }
                 if let Some(value) = self.resolved_mutable_field_read(only) {
                     *node = syn::parse_quote! { #value };
@@ -21082,7 +22002,8 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                             continue;
                         }
                         let Some(value) = self
-                            .resolved_mutable_field_read(&name)
+                            .resolved_binding_read(&name)
+                            .or_else(|| self.resolved_mutable_field_read(&name))
                             .or_else(|| self.resolved_owner(&name))
                             .or_else(|| self.resolved_implicit_owner_field(&name))
                             .or_else(|| self.resolved_inherited_read(&name))
@@ -21177,7 +22098,7 @@ fn collect_view_expr_owner_properties(
                 }
             }
             [path_owner, path_property, ..] => {
-                if path_owner == owner {
+                if path_owner == owner && !ctx.is_item(path_owner) {
                     out.insert(path_property.clone());
                 }
             }
@@ -21197,7 +22118,10 @@ fn collect_view_expr_owner_properties(
             impl<'ast> Visit<'ast> for Collector<'_> {
                 fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
                     let segments: Vec<_> = node.path.segments.iter().collect();
-                    if segments.len() >= 2 && segments[0].ident == self.owner {
+                    if segments.len() >= 2
+                        && segments[0].ident == self.owner
+                        && !self.ctx.is_item(self.owner)
+                    {
                         self.out.insert(segments[1].ident.to_string());
                     } else if segments.len() == 1 {
                         if let Some(implicit) = implicit_owner_matches(self.ctx, self.owner) {
@@ -21397,6 +22321,7 @@ fn collect_inherited_dependency_names(
 fn is_inherited_reactive_name(ctx: &ViewCtx, name: &str) -> bool {
     ctx.inherited_fields.contains(name)
         || (ctx.inherited_props_macro.is_some()
+            && !ctx.is_item(name)
             && !ctx.own_fields.contains_key(name)
             && !name.starts_with("__")
             && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()))
@@ -21435,6 +22360,10 @@ fn owner_path_marker_root(node: &syn::ExprMacro) -> Option<syn::ExprPath> {
 fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
     if !view_expr_owner_paths(expr, ctx).is_empty()
         || !view_expr_bare_bindings(expr, ctx).is_empty()
+        || ctx
+            .rows
+            .iter()
+            .any(|row| view_expr_references_closure_parameter(expr, &row.name))
     {
         return true;
     }
@@ -21605,6 +22534,14 @@ fn property_resync_methods_for(
                     }
                 }
             }
+            for read in ctx.component_row_reads() {
+                collect_view_expr_owner_properties(
+                    &read.expr,
+                    &ctx.with_rows(&read.rows),
+                    &owner_name,
+                    &mut properties,
+                );
+            }
             let method = format_ident!("__resync_{}", owner_ident);
             let branches: TokenStream = properties
                 .iter()
@@ -21633,6 +22570,11 @@ fn property_resync_methods_for(
                             ResyncFilter::Property(&owner_name, property_name),
                             &mut statements,
                         );
+                    }
+                    // `__resync_<binding>` runs when the binding is bound again
+                    // (`owner_graph_subscribe_stmts` handles the owner's own changes).
+                    if !ctx.owner_graph.is_binding(&owner_name) {
+                        statements.extend(ctx.row_notification(&owner_name, property_name));
                     }
                     let refresh = include_refresh.then(|| ctx.refresh_call(quote! { self }));
                     // Issue #138: a nested owner reached through this property may now be a
@@ -21705,12 +22647,14 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
     match expr {
         ViewExpr::Path(path) => {
             if owner.is_empty() {
-                matches!(path.as_slice(), [path_property] if path_property == property)
+                matches!(path.as_slice(), [path_property]
+                    if path_property == property && !ctx.is_item(path_property))
                     || (ctx.default_template_parent
                         && matches!(path.as_slice(), [path_owner, path_property, ..]
                             if ctx.is_template_parent_alias(path_owner) && path_property == property))
             } else {
-                matches!(path.as_slice(), [path_owner, path_property, ..] if path_owner == owner && path_property == property)
+                matches!(path.as_slice(), [path_owner, path_property, ..]
+                    if path_owner == owner && path_property == property && !ctx.is_item(path_owner))
                     || matches!(path.as_slice(), [field] if implicit_direct_field_matches(field))
             }
         }
@@ -21728,6 +22672,12 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
             impl<'ast> Visit<'ast> for Collector<'_> {
                 fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
                     let segments: Vec<_> = node.path.segments.iter().collect();
+                    if segments
+                        .first()
+                        .is_some_and(|root| self.ctx.is_item(&root.ident.to_string()))
+                    {
+                        return;
+                    }
                     if (self.owner.is_empty()
                         && segments.len() == 1
                         && segments[0].ident == self.property)
@@ -21764,7 +22714,7 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
                             if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                                 if format_str_inline_idents(&fmt.value())
                                     .iter()
-                                    .any(|name| name == self.property)
+                                    .any(|name| name == self.property && !self.ctx.is_item(name))
                                 {
                                     self.found = true;
                                 }
@@ -22296,12 +23246,10 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
             // through — it isn't a `vm`-style field with a generated getter, so it must be
             // handled before `emit_path_get` (which has no 1-segment path shape).
             if let [only] = path {
-                if ctx.bindings.contains_key(only)
-                    && ctx.closure_param.as_deref() != Some(only.as_str())
-                {
+                if ctx.bindings.contains_key(only) && !ctx.is_item(only) {
                     return emit_binding_read(only, ctx, mode);
                 }
-                if ctx.closure_param.as_deref() == Some(only.as_str()) {
+                if ctx.is_item(only) {
                     // The closure parameter itself is always a reference (`&Rc<T>`, `&_` —
                     // `emit_closure_value`'s deliberately-typed closure param), but a passthrough
                     // like `doc: doc` needs to hand an *owned* `Rc<T>` to the target constructor —
@@ -22517,7 +23465,7 @@ fn path_owner_value_tokens(ctx: &ViewCtx, mode: &EmitMode, owner: &str) -> Token
     // component-owned fields still resolve through the component receiver. Its own item
     // parameter is the one lexical exception: `outer_item.children` must use the renderer's
     // parameter, not become `self.outer_item.children()`.
-    if ctx.closure_param.as_deref() == Some(owner) {
+    if ctx.is_item(owner) {
         let ident = format_ident!("{owner}");
         return quote! { #ident };
     }
@@ -22607,6 +23555,12 @@ impl OwnerGraph {
 
     fn node_mut(&mut self, name: &str) -> Option<&mut OwnerNode> {
         self.nodes.iter_mut().find(|node| node.name == name)
+    }
+
+    /// Whether `name` is the node of an arm binding.
+    fn is_binding(&self, name: &str) -> bool {
+        self.node(name)
+            .is_some_and(|node| matches!(node.kind, OwnerNodeKind::Binding(_)))
     }
 
     fn children_through(&self, owner: &str, property: &str) -> Vec<String> {
@@ -22802,13 +23756,13 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
         EmitMode::Construction => &self_mode,
         other => other,
     };
-    let subject = emit_expr(&info.subject, ctx, subject_mode);
+    let subject = emit_expr(&info.subject, &ctx.subject_ctx(), subject_mode);
     let pattern = &info.pattern;
     let ident = format_ident!("{}", name);
     // Construction-mode reads only happen while building a lazy arm leaf, i.e. while the arm (and
     // so the binding) is active; eager construction never reads a binding
     // (`emit_binding_free_construction`).
-    if matches!(mode, EmitMode::Construction) {
+    if ctx.constructs_row || matches!(mode, EmitMode::Construction) {
         let message = format!("arm binding `{name}` read while its arm is inactive");
         return quote! {
             match #subject {
@@ -22881,10 +23835,9 @@ fn guard_binding_reads(tokens: TokenStream) -> TokenStream {
     }
 }
 
-/// Bare reads of a binding (`text: name`, `doc: doc`, `format!("{}", name)`).
+/// Bare reads of a binding (`text: name`, `doc: doc`, `format!("{}", name)`, `format!("{name}")`).
 fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
-    let is_binding =
-        |name: &str| ctx.bindings.contains_key(name) && ctx.closure_param.as_deref() != Some(name);
+    let is_binding = |name: &str| ctx.bindings.contains_key(name) && !ctx.is_item(name);
     match expr {
         ViewExpr::Path(path) if path.len() == 1 && is_binding(&path[0]) => vec![path[0].clone()],
         ViewExpr::Expr(expr) => {
@@ -22906,6 +23859,15 @@ fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
+                        if is_format_macro(node) {
+                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
+                                self.out.extend(
+                                    format_str_inline_idents(&fmt.value())
+                                        .into_iter()
+                                        .filter(|name| (self.is_binding)(name)),
+                                );
+                            }
+                        }
                         for argument in &arguments {
                             self.visit_expr(argument);
                         }
@@ -22950,7 +23912,7 @@ fn resolve_owner_root(root: &OwnerRoot, ctx: &ViewCtx) -> Option<(String, OwnerN
     match root {
         OwnerRoot::Store(path) => Some((store_node_name(path), OwnerNodeKind::Store(path.clone()))),
         OwnerRoot::Name(name) => {
-            if ctx.closure_param.as_deref() == Some(name.as_str()) {
+            if ctx.is_item(name) {
                 return Some((format!("__item_{name}"), OwnerNodeKind::Item(name.clone())));
             }
             if ctx.is_template_parent_alias(name) {
@@ -22982,7 +23944,7 @@ fn resolve_owner_path(path: &OwnerPath, ctx: &ViewCtx) -> Option<ResolvedOwnerPa
             && !implicit.bindable_fields.contains(root)
             && !ctx.own_fields.contains_key(root)
             && !ctx.bindings.contains_key(root)
-            && ctx.closure_param.as_deref() != Some(root.as_str())
+            && !ctx.is_item(root)
         {
             let mut segments = vec![OwnerSegment {
                 name: root.clone(),
@@ -23658,7 +24620,9 @@ fn for_item_nested_observer(
     prelude: TokenStream,
     sets: TokenStream,
     paths: &[ResolvedOwnerPath],
+    properties: &Option<BTreeSet<String>>,
 ) -> TokenStream {
+    let item_filter = item_property_filter(properties);
     // Distinct intermediate nodes in parent-before-child order.
     let mut levels: Vec<(String, Option<String>, String, bool)> = Vec::new();
     for resolved in paths {
@@ -23700,6 +24664,14 @@ fn for_item_nested_observer(
             }
             None => quote! { ::core::option::Option::Some(std::rc::Rc::clone(&source)) },
         };
+        let level_filter = item_property_filter(&Some(
+            paths
+                .iter()
+                .flat_map(|path| &path.chain)
+                .filter(|(node, _)| node == name)
+                .map(|(_, segment)| segment.name.clone())
+                .collect(),
+        ));
         let getter = format_ident!("{}", segment);
         let step = if *optional {
             quote! { #parent_value.and_then(|__elwindui_parent| __elwindui_parent.#getter()) }
@@ -23712,7 +24684,8 @@ fn for_item_nested_observer(
                 let weak_cell = weak_cell.clone();
                 #[allow(unused_imports)]
                 use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
-                (&elwindui::core::reactive::ItemObservation(owner)).observe_item(move |_| {
+                (&elwindui::core::reactive::ItemObservation(owner)).observe_item(move |__elwindui_property| {
+                    #level_filter
                     let refresh = weak_cell
                         .upgrade()
                         .and_then(|cell| cell.borrow().clone());
@@ -23750,7 +24723,10 @@ fn for_item_nested_observer(
             (refresh)();
             let item_refresh = std::rc::Rc::clone(&refresh);
             if let Some(subscription) = (&elwindui::core::reactive::ItemObservation(&*source))
-                .observe_item(move |_| item_refresh())
+                .observe_item(move |__elwindui_property| {
+                    #item_filter
+                    item_refresh();
+                })
             {
                 __dynamic_item_subscriptions.push(subscription);
             }
@@ -23812,7 +24788,10 @@ fn owner_graph_visit_expr(expr: &ViewExpr, ctx: &ViewCtx, graph: &mut OwnerGraph
         ViewExpr::Element(element) => owner_graph_visit_node(element, ctx, graph),
         other => {
             for resolved in view_expr_owner_paths(other, ctx) {
-                graph.add_path(&resolved);
+                // A `for` item's owners are observed by its row, not by the view.
+                if !matches!(resolved.kinds.first(), Some(OwnerNodeKind::Item(_))) {
+                    graph.add_path(&resolved);
+                }
             }
             for name in view_expr_bare_bindings(other, ctx) {
                 graph.add_binding_value(&name);
@@ -23842,11 +24821,18 @@ fn owner_graph_visit_child(child: &ChildEntry, ctx: &ViewCtx, graph: &mut OwnerG
             }
         }
         ChildEntry::For {
-            collection, body, ..
+            binding,
+            collection,
+            body,
         } => {
             owner_graph_visit_expr(collection, ctx, graph);
+            let row_ctx = ctx.with_row(RowItem {
+                name: binding.clone(),
+                ty: None,
+                rc: false,
+            });
             for entry in body {
-                owner_graph_visit_child(entry, ctx, graph);
+                owner_graph_visit_child(entry, &row_ctx, graph);
             }
         }
         _ => {}
@@ -23865,7 +24851,11 @@ fn template_owner_observers(
     graph: &OwnerGraph,
     ctx: &ViewCtx,
     lazy_rebuilds: &HashMap<String, Vec<syn::Ident>>,
+    row_dependencies: &TemplateRowDependencies,
 ) -> Option<TokenStream> {
+    let row_observers = template_row_observers_ident();
+    let observers_clone = (!row_dependencies.owners.is_empty())
+        .then(|| quote! { let #row_observers = std::rc::Rc::clone(&#row_observers); });
     if graph.nodes.is_empty() {
         return None;
     }
@@ -23921,6 +24911,26 @@ fn template_owner_observers(
         } else {
             quote! { matches!(property, #(#properties)|*) }
         };
+        let notifications = properties.iter().filter_map(|property| {
+            let ids = row_dependencies.owners.get(&(node.name.clone(), (*property).clone()))?;
+            Some(quote! { #property => #row_observers.notify(&[#(#ids),*]), })
+        });
+        let notifications: TokenStream = notifications.collect();
+        let (notify_rows, node_observers) = if notifications.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(quote! { match property { #notifications _ => {} } }),
+                observers_clone.clone(),
+            )
+        };
+        let owner_changed = match &node.kind {
+            OwnerNodeKind::TemplateParent(property, _) => row_dependencies
+                .owner_changes
+                .get(property)
+                .map(|ids| quote! { #row_observers.notify(&[#(#ids),*]); }),
+            _ => None,
+        };
         let rebuilds = match &node.kind {
             OwnerNodeKind::Binding(binding) => lazy_rebuilds.get(binding).cloned().unwrap_or_default(),
             _ => Vec::new(),
@@ -23936,6 +24946,7 @@ fn template_owner_observers(
                         &#slot,
                         |owner, _token| {
                             let weak_cell = weak_cell.clone();
+                            #node_observers
                             #[allow(unused_imports)]
                             use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
                             (&elwindui::core::reactive::ItemObservation(owner)).observe_item(
@@ -23943,6 +24954,7 @@ fn template_owner_observers(
                                     if !(#read) {
                                         return;
                                     }
+                                    #notify_rows
                                     let refresh = weak_cell
                                         .upgrade()
                                         .and_then(|cell| cell.borrow().clone());
@@ -23958,6 +24970,7 @@ fn template_owner_observers(
             };
             if changed {
                 #( let _ = #rebuilds.borrow_mut().take(); )*
+                #owner_changed
             }
         }
     });
@@ -23968,6 +24981,7 @@ fn template_owner_observers(
             let weak_cell = std::rc::Rc::downgrade(&#refresh_cell);
             #(#slot_clones)*
             #cache_clones
+            #observers_clone
             std::rc::Rc::new(move || {
                 let Some(#parent) = weak_parent.upgrade() else { return; };
                 let _ = &#parent;
@@ -24013,7 +25027,7 @@ fn build_template_owner_graph(
 /// (`this` is the wiring owner there). Store nodes subscribe once; slot nodes install their
 /// dispatcher, then every slot node whose parent has no slot is bound (binding cascades to its
 /// children).
-fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
+fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream {
     let mut out = TokenStream::new();
     for node in &graph.nodes {
         let resync = format_ident!("__resync_{}", node.name);
@@ -24041,13 +25055,27 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph) -> TokenStream {
             | OwnerNodeKind::Binding(_) => {
                 let slot = format_ident!("__owner_slot_{}", node.name);
                 let dispatch = format_ident!("__owner_dispatch_{}", node.name);
+                let notifications: TokenStream = node
+                    .properties
+                    .iter()
+                    .filter(|_| matches!(node.kind, OwnerNodeKind::Binding(_)))
+                    .filter_map(|property| {
+                        let notify = ctx.row_notification(&node.name, property);
+                        (!notify.is_empty()).then(|| {
+                            let notify = replace_ident(notify, "self", &quote! { this });
+                            quote! { #property => { #notify } }
+                        })
+                    })
+                    .collect();
+                let notify_rows = (!notifications.is_empty())
+                    .then(|| quote! { match property { #notifications _ => {} } });
                 out.extend(quote! {
                     {
                         let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                         let dispatch: std::rc::Rc<dyn Fn(elwindui::core::reactive::OwnerSlotToken, &'static str)> =
                             std::rc::Rc::new(move |token, property| {
                                 if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                                    if this.#slot.is_current(token) { this.#resync(property); }
+                                    if this.#slot.is_current(token) { #notify_rows this.#resync(property); }
                                 }
                             });
                         *this.#dispatch.borrow_mut() = Some(dispatch);
@@ -24260,6 +25288,9 @@ fn emit_path_get(path: &[String], ctx: &ViewCtx, mode: &EmitMode) -> TokenStream
             }
             quote! { #base.#getter() }
         }
+        // A name that is nothing here, such as the parent alias of a default template while the
+        // component itself is generated: left for rustc.
+        [only] => format_ident!("{only}").into_token_stream(),
         // A 3+-segment path whose root is no owner here: the original Rust field access, left for
         // rustc to diagnose.
         [root, rest @ ..] => {
@@ -24318,6 +25349,11 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         own_field_locals: TokenStream::new(),
         closure_param: None,
         closure_param_type: None,
+        rows: Vec::new(),
+        outside_rows: None,
+        constructs_row: false,
+        row_serial: Default::default(),
+        row_reads: Default::default(),
         own_fields: HashMap::new(),
         mutable_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
@@ -26145,6 +27181,57 @@ struct NotepadWindow {
         assert!(!rendered.contains("__dynamic_child_slot"));
     }
 
+    /// Issue #422: only a view whose `for` rows read its own values keeps a `RowObservers`, and a
+    /// property notifies only the reads that depend on it.
+    #[test]
+    fn row_observers_are_generated_only_for_rows_that_read_the_component() {
+        let generate = |text: &str| {
+            let module = viewmodel_and_component_module(
+                r#"
+                mod dynamic_view_model_mod {
+                    struct DynamicViewModel {
+                        #[observable(default = String::new())]
+                        name: String,
+                    }
+                }
+                "#,
+                None,
+                &format!(
+                    r#"
+                    struct DynamicHost {{
+                        #[prop(default = Vec::new())]
+                        items: Vec<std::rc::Rc<DynamicViewModel>>,
+                        #[prop(default = 0)]
+                        count: i32,
+                        #[prop(default = 0)]
+                        other: i32,
+
+                        body: view! {{
+                            VerticalLayout {{
+                                for it in items {{
+                                    TextBlock {{ text: {text} }}
+                                }}
+                            }}
+                        }},
+                    }}
+                    "#
+                ),
+            );
+            let table = build_symbol_table_with_builtins(&[module.clone()]);
+            let generated = generate_module(&module, &table);
+            assert_valid_rust("row_observers", &generated);
+            generated.to_string()
+        };
+        let own_item_only = generate("it.name");
+        assert!(own_item_only.contains("__elwindui_item_widget"));
+        assert!(!own_item_only.contains("__row_observers"));
+
+        let reads_component = generate(r#"format!("{}{count}", it.name)"#);
+        let count = |pattern: &str| reads_component.matches(pattern).count();
+        assert_eq!(count("__row_observers . notify (&"), 1);
+        assert_eq!(count("__row_observers . subscribe"), 1);
+    }
+
     /// Phase 1 (memory/elwindui_dynamic_controls_progress.md's "known unaddressed" item): `else if`
     /// (`parser.rs`'s `parse_control_child` already parses this as a `ChildEntry::If` nested in the
     /// outer `If`'s own `else_branch`, line 645-651) used to panic in `plan_child_entry` — this is
@@ -27572,7 +28659,7 @@ struct NotepadWindow {
         assert!(window_str.contains("__refresh_dynamic_regions"));
         assert!(window_str.contains("DynamicChild :: with_children"));
         assert!(window_str.contains("__dynamic_item_subscriptions"));
-        assert!(window_str.contains("source . subscribe_property_changed"));
+        assert!(window_str.contains("ObservableExt :: subscribe_property_changed (& * source"));
         assert!(window_str.contains("__elwindui_item_widget . set_header"));
         assert!(!window_str.contains("set_items_source"));
     }

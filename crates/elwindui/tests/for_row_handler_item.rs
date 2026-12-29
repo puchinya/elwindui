@@ -851,3 +851,90 @@ fn a_parameter_and_a_local_may_be_called_like_the_generated_owner() {
     tap(&view, 1);
     assert_eq!(view.suffix(), "a");
 }
+
+/// Outside a `for` the same names are free, and `this` is the component where nothing hides it.
+#[elwindui::component(inherits VerticalLayout)]
+struct ThisElsewhere {
+    #[prop(default = vec![item("a")])]
+    items: Vec<Rc<Item>>,
+    #[prop(default = String::from("!"))]
+    suffix: String,
+    #[state(default = String::new())]
+    log: String,
+    body: view! {
+        TextBlock { text: "0" on_tapped: |this| { log = format!("{}{}", this.position.x, suffix); } }
+        TextBlock {
+            text: "1"
+            on_tapped: |event| {
+                this.note("before");
+                let this = event.position.x;
+                log = format!("{}{this}{}", log, suffix);
+            }
+        }
+        Source {
+            on_pick: |this| { log = format!("{this}{}", suffix); }
+            on_done: || this.note("done")
+        }
+        for it in items {
+            TextBlock { text: it.name on_tapped: |_event| { this.note(&it.name()); } }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ThisElsewhere {}
+
+impl ThisElsewhere {
+    fn note(&self, text: &str) {
+        self.set_log(format!("noted {text}"));
+    }
+}
+
+#[elwindui::component(inherits Control)]
+struct ThisElsewhereTemplate {
+    #[prop(default = String::from("!"))]
+    suffix: String,
+    template: template_view!(|parent: Self| {
+        VerticalLayout {
+            TextBlock {
+                text: "0"
+                on_tapped: |this| { parent.set_suffix(format!("{}{}", this.position.x, parent.suffix())); }
+            }
+            TextBlock { text: "1" on_tapped: |_event| { let this = "local"; parent.set_suffix(this.to_string()); } }
+        }
+    }),
+}
+
+#[elwindui::component]
+impl ThisElsewhereTemplate {}
+
+#[test]
+fn this_is_free_outside_a_row_and_is_the_component_where_nothing_hides_it() {
+    let view = ThisElsewhere::new();
+    tap(&view, 0);
+    assert_eq!(view.log(), "7!");
+    tap(&view, 1);
+    assert_eq!(view.log(), "noted before7!");
+    let source = view.visual_children().remove(2);
+    let source = source.as_any().downcast_ref::<Source>().expect("a Source");
+    source.pick().expect("wired")(3);
+    assert_eq!(view.log(), "3!");
+    source.done().expect("wired")();
+    assert_eq!(view.log(), "noted done");
+    tap(&view, 3);
+    assert_eq!(view.log(), "noted a");
+
+    let view = ThisElsewhereTemplate::new();
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(
+        &root,
+        Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    tap(&view, 0);
+    assert_eq!(view.suffix(), "7!");
+    tap(&view, 1);
+    assert_eq!(view.suffix(), "local");
+}

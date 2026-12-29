@@ -11607,14 +11607,19 @@ impl ViewCtx {
         self.rows.iter().any(|row| row.name == "this")
     }
 
-    /// The local that denotes the owner (`self`, or the templated parent) in the wiring of stored
-    /// callbacks. A row's has a name of its own, so that an item, a handler's parameter and a local
-    /// in its body may all be called `this`.
+    /// The local that denotes the owner (`self`, or the templated parent) inside a stored callback.
+    /// It is never a name the user can write, so that an item, a handler's parameter and a local in
+    /// its body may all be called `this`.
     fn wiring_receiver(&self) -> TokenStream {
+        quote! { __elwindui_wiring_owner }
+    }
+
+    /// The local `wiring_capture` captures the owner from. A row's item may hide `this` there.
+    fn wiring_source(&self) -> TokenStream {
         if self.rows.is_empty() {
             quote! { this }
         } else {
-            quote! { __elwindui_wiring_owner }
+            self.wiring_receiver()
         }
     }
 
@@ -11625,14 +11630,15 @@ impl ViewCtx {
     }
 
     /// Re-binds the owner for capture by a stored callback: the weak owner under weak wiring and in
-    /// a template, whose elements the templated parent owns; otherwise a strong clone of `receiver`.
+    /// a template, whose elements the templated parent owns; otherwise a strong clone.
     fn wiring_capture(&self, receiver: &TokenStream) -> TokenStream {
+        let source = self.wiring_source();
         if let Some(parent) = &self.template_parent {
             quote! { let #parent = std::rc::Rc::downgrade(&#parent); }
         } else if self.uses_weak_wiring() {
-            quote! { let #receiver = elwindui::core::reactive::WiringOwner::downgrade_wiring(&#receiver); }
+            quote! { let #receiver = elwindui::core::reactive::WiringOwner::downgrade_wiring(&#source); }
         } else {
-            quote! { let #receiver = ::core::clone::Clone::clone(&#receiver); }
+            quote! { let #receiver = ::core::clone::Clone::clone(&#source); }
         }
     }
 
@@ -13759,7 +13765,7 @@ fn collect_lazy_leaves(plan: &[PlannedNode]) -> Vec<(syn::Ident, &PlannedNode)> 
 /// other, always-eager `#[id(...)]`-bound `let` that this branch merely borrows).
 /// A lazily materialized leaf's wiring, run against the component's own handle.
 fn lazy_leaf_wiring(wiring: TokenStream, ctx: &ViewCtx) -> TokenStream {
-    let receiver = ctx.wiring_receiver();
+    let receiver = ctx.wiring_source();
     if wiring.is_empty() {
         TokenStream::new()
     } else if ctx.is_template_storage() {
@@ -21048,7 +21054,7 @@ fn emit_on_event_closure_body(
             let mut block = block.clone();
             let mut rewriter = ViewClosureRewriter::new(closure_params, ctx, mode);
             rewriter.visit_block_mut(&mut block);
-            bind_row_items(quote! { #block }, &rewriter.row_items, ctx)
+            bind_row_items(quote! { #block }, &rewriter.row_items, ctx, mode)
         }
         ClosureBody::Element(_) => panic!(
             "an `on_*` event handler's closure body must be an expression or `{{ .. }}` block, \
@@ -21078,7 +21084,7 @@ fn emit_handler_value(
             emit_expr(other, ctx, mode)
         }
     };
-    bind_row_items(body, &items, ctx)
+    bind_row_items(body, &items, ctx, mode)
 }
 
 /// The items of enclosing `for`s a handler written in the DSL's own shapes (`it.save`, `t!(..)`)
@@ -21114,12 +21120,30 @@ fn handler_item_ident(name: &str) -> syn::Ident {
 
 /// Issue #425: gives the body of a stored handler in a `for` row the `items` it reads, each a
 /// reference as everywhere else in the row, from the handler's own copies (`capture_row_items`).
-fn bind_row_items(body: TokenStream, items: &BTreeSet<String>, ctx: &ViewCtx) -> TokenStream {
+/// `this` is the component unless an item is called that.
+fn bind_row_items(
+    body: TokenStream,
+    items: &BTreeSet<String>,
+    ctx: &ViewCtx,
+    mode: &EmitMode,
+) -> TokenStream {
+    let mut items = items.clone();
+    if matches!(mode, EmitMode::Construction) && !ctx.has_item_named_this() {
+        // A lifecycle hook of a template: its caller declares `this`.
+        items.remove("this");
+    }
     if items.is_empty() {
         return body;
     }
     let bindings = items.iter().map(|name| {
         let item = format_ident!("{name}");
+        if name == "this" && !ctx.has_item_named_this() {
+            let owner = ctx.wiring_receiver();
+            return quote! {
+                #[allow(unused_variables)]
+                let #item = #owner.clone();
+            };
+        }
         let captured = handler_item_ident(name);
         let value = match ctx.shared_row_item(name) {
             Some(_) => quote! { &*#captured },
@@ -21180,7 +21204,8 @@ fn capture_row_items(handler: &TokenStream, ctx: &ViewCtx) -> TokenStream {
 struct ViewClosureRewriter<'a> {
     scopes: Vec<HashSet<String>>,
     /// Issue #425: the items of enclosing `for`s the code reads. A name a local binding hides at
-    /// that point, or that is only a method's or a field's, is not a read.
+    /// that point, or that is only a method's or a field's, is not a read. Also `this`, which a
+    /// stored handler may use for the component.
     row_items: BTreeSet<String>,
     ctx: &'a ViewCtx,
     mode: &'a EmitMode,
@@ -21197,7 +21222,9 @@ impl<'a> ViewClosureRewriter<'a> {
     }
 
     fn record_row_item(&mut self, name: &str) {
-        if self.ctx.rows.iter().any(|row| row.name == name) && !self.is_shadowed(name) {
+        let readable = self.ctx.rows.iter().any(|row| row.name == name)
+            || (name == "this" && !self.ctx.is_template_parent_alias(name));
+        if readable && !self.is_shadowed(name) {
             self.row_items.insert(name.to_string());
         }
     }
@@ -21205,9 +21232,15 @@ impl<'a> ViewClosureRewriter<'a> {
     /// The items a macro's unparsed tokens may read. Its grammar is unknown, so a local binding
     /// inside the tokens counts as a read.
     fn record_row_items_in_tokens(&mut self, tokens: &TokenStream) {
-        for row in &self.ctx.rows {
-            if reads_ident(tokens, &row.name) {
-                self.record_row_item(&row.name);
+        for name in self
+            .ctx
+            .rows
+            .iter()
+            .map(|row| row.name.as_str())
+            .chain(["this"])
+        {
+            if reads_ident(tokens, name) {
+                self.record_row_item(name);
             }
         }
     }
@@ -28042,7 +28075,8 @@ struct NotepadWindow {
             "reads evaluate the chain from the root: {rendered}"
         );
         assert!(
-            rendered.contains("this . shell . document () . set_title (new_value)"),
+            rendered
+                .contains("__elwindui_wiring_owner . shell . document () . set_title (new_value)"),
             "TwoWay writes through the chain at write time: {rendered}"
         );
         assert!(
@@ -28386,8 +28420,13 @@ struct NotepadWindow {
         assert_valid_rust("on_star_block_body_window", &window_code);
         let window_str = window_code.to_string();
         assert!(window_str.contains("register_routed_handler"));
-        // Both statements' bare `vm` reference must have been rewritten to `this . vm`.
-        assert_eq!(window_str.matches("this . vm . save ()").count(), 2);
+        // Both statements' bare `vm` reference must have been rewritten to `__elwindui_wiring_owner . vm`.
+        assert_eq!(
+            window_str
+                .matches("__elwindui_wiring_owner . vm . save ()")
+                .count(),
+            2
+        );
     }
 
     /// The pointer/tap `#[routed]` fields added to the common `UIElement` component
@@ -28426,7 +28465,12 @@ struct NotepadWindow {
             "register_routed_handler :: < elwindui :: core :: input :: TappedEventArgs >"
         ));
         assert_eq!(window_str.matches("\"on_tapped\"").count(), 1);
-        assert_eq!(window_str.matches("this . vm . save ()").count(), 1);
+        assert_eq!(
+            window_str
+                .matches("__elwindui_wiring_owner . vm . save ()")
+                .count(),
+            1
+        );
         // `VerticalLayout` (a virtual builtin, unlike `Button`) has no *inherent*
         // `register_routed_handler` of its own — only `UIElementExt`'s default method, reachable
         // via `.as_ui_element()` with that trait explicitly in scope. `assert_valid_rust` only
@@ -29252,7 +29296,10 @@ struct NotepadWindow {
         assert!(!rendered.contains("pub fn query"), "{rendered}");
         assert!(rendered.contains("fn set_query"), "{rendered}");
         assert!(rendered.contains("set_on_text_change"), "{rendered}");
-        assert!(rendered.contains("this . set_query"), "{rendered}");
+        assert!(
+            rendered.contains("__elwindui_wiring_owner . set_query"),
+            "{rendered}"
+        );
         assert!(rendered.contains("format ! (\"Live: {}\""), "{rendered}");
         assert!(rendered.contains("Rc :: downgrade"), "{rendered}");
         assert!(rendered.contains("retain"), "{rendered}");
@@ -31285,11 +31332,13 @@ struct NotepadWindow {
             "the base notification dispatches by property name, not to a full resync()"
         );
         assert!(
-            derived_src.contains("@ inherited_set this . base , heading ,"),
+            derived_src.contains("@ inherited_set __elwindui_wiring_owner . base , heading ,"),
             "inherited Prop write goes through the declaring ancestor's setter on `base`"
         );
         assert!(
-            derived_src.contains("@ inherited_op_assign this . base , heading , += , \"!\""),
+            derived_src.contains(
+                "@ inherited_op_assign __elwindui_wiring_owner . base , heading , += , \"!\""
+            ),
             "compound assignment on an inherited Prop keeps the authored `+=` operator"
         );
         assert!(
@@ -31297,7 +31346,9 @@ struct NotepadWindow {
             "compound assignment must never be rewritten into a binary `+`"
         );
         assert!(
-            derived_src.contains("@ inherited_op_assign this . base , undeclared_total , += , 1"),
+            derived_src.contains(
+                "@ inherited_op_assign __elwindui_wiring_owner . base , undeclared_total , += , 1"
+            ),
             "a name not known as inherited keeps its authored operator through the shape macro"
         );
         assert!(

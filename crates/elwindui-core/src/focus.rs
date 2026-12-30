@@ -287,13 +287,14 @@ impl FocusTracker {
         unreachable
     }
 
-    /// Moves focus to `target`, an element of this tracker's host. Returns `false` (and does nothing) if `target` cannot take focus
-    /// (`Self::can_focus`: not a tab stop, or collapsed itself or under a collapsed ancestor) —
-    /// matching WinUI3's `Control.Focus` returning `false` for a non-focusable control. On success, fires `on_lost_focus` (non-bubbling, `dispatch_direct`)
-    /// at the previously-focused element (if any) with its own `focus_state` reset to `Unfocused`
-    /// first, then `on_got_focus` at `target` with its `focus_state` set to `state` first — matching
-    /// real `GotFocus`/`LostFocus`, where the property is already updated by the time the handler
-    /// observes it. A no-op (returns `true`) if `target` is already the focused element.
+    /// Moves focus to `target`, an element of this tracker's host. Returns `false` (and does
+    /// nothing) if `target` cannot take focus (`Self::can_focus`) — matching WinUI3's
+    /// `Control.Focus` returning `false` for a non-focusable control. On success, fires
+    /// `on_lost_focus` (non-bubbling, `dispatch_direct`) at the previously-focused element (if any)
+    /// with its own `focus_state` reset to `Unfocused` first, then `on_got_focus` at `target` with
+    /// its `focus_state` set to `state` first — matching real `GotFocus`/`LostFocus`, where the
+    /// property is already updated by the time the handler observes it. A no-op (returns `true`) if
+    /// `target` is already the focused element.
     ///
     /// At most one element of a window has focus, nested hosts included: the other hosts' focus is
     /// released first. If an `on_lost_focus` handler gives focus to another element, that newer

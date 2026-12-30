@@ -1562,6 +1562,8 @@ pub(crate) fn run_all() {
     tab_crosses_nested_hosts();
     hiding_the_focused_page_moves_focus_to_the_tab_view();
     tab_onto_a_refusing_control_keeps_keys_in_its_host();
+    focus_moved_by_a_lost_handler_wins_natively();
+    replaced_and_removed_content_leaves_the_tab_order();
     native_controls_settle_on_their_final_size();
     tab_pages_keep_settled_native_sizes();
     hidden_native_controls_follow_a_backing_scale_change();
@@ -4128,5 +4130,83 @@ fn tab_onto_a_refusing_control_keeps_keys_in_its_host() {
     n.window.close();
     eprintln!(
         "native_peer_runtime: PASS refusing_control (its host is first responder, Tab goes on)"
+    );
+}
+
+/// Issue #342: an `on_lost_focus` handler that moves focus on wins over the move that fired it, and
+/// the first responder ends where Core focus does. By `focus()` and by Tab, onto a self-drawn
+/// element and onto a native control.
+fn focus_moved_by_a_lost_handler_wins_natively() {
+    for by_tab in [false, true] {
+        for to_native in [false, true] {
+            let n = NestedTabStops::new();
+            let (winner, name): (Rc<dyn UIElementExt>, _) = if to_native {
+                (n.bottom.clone(), "bottom")
+            } else {
+                (n.pad.clone(), "pad")
+            };
+            assert!(n.text.focus());
+            n.text.register_routed_handler::<()>(
+                "on_lost_focus",
+                Box::new(move |_, _| {
+                    winner.focus();
+                }),
+            );
+            let label = format!("tab={by_tab} native={to_native}");
+            if by_tab {
+                // Backward, so the move itself heads for the TabView.
+                n.tab(true);
+            } else {
+                assert!(!n.after.focus(), "{label}: the older request loses");
+            }
+            n.assert_focus(name, &label);
+            n.window.close();
+        }
+    }
+    eprintln!(
+        "native_peer_runtime: PASS lost_handler_wins (focus() and Tab, self-drawn and native)"
+    );
+}
+
+/// Issue #342: replaced `ScrollView` content and a removed `TabView` page leave the tab order at
+/// once, also when they hold focus, and what replaces them joins it.
+fn replaced_and_removed_content_leaves_the_tab_order() {
+    let n = NestedTabStops::new();
+    assert!(n.top.focus());
+    let replacement = VerticalLayout::new();
+    replacement.set_tab_stop(true);
+    replacement.set_height(20.0);
+    let content = VerticalLayout::new();
+    content
+        .children()
+        .add(replacement.clone() as Rc<dyn UIElementExt>);
+    n.scroll.set_content(content as Rc<dyn UIElementExt>);
+    n.settle();
+    assert!(n.focused().is_empty(), "the replaced content lost focus");
+    assert!(n.pad.focus());
+    n.tab(false);
+    assert!(n.focused().is_empty(), "only the replacement has focus");
+    assert_eq!(
+        replacement.focus_state(),
+        elwindui_core::input::FocusState::Keyboard
+    );
+    n.tab(false);
+    n.assert_focus("after", "Tab from the replacement");
+
+    assert!(n.text.focus());
+    ListExt::remove_at(&*n.tabs, 0);
+    n.settle();
+    assert!(
+        !n.focused().contains(&"text"),
+        "the removed page lost focus"
+    );
+    assert!(n.tabs.focus());
+    n.tab(false);
+    n.assert_focus("other", "Tab into the page left");
+    n.tab(false);
+    n.assert_focus("after", "Tab out of it");
+    n.window.close();
+    eprintln!(
+        "native_peer_runtime: PASS replaced_and_removed_content (old content left the order)"
     );
 }

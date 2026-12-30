@@ -2,15 +2,15 @@
 
 Related specification: [`../../specs/theme_environment_spec.md`](../../specs/theme_environment_spec.md).
 
-Theme and Environment are separate concerns (`theme_environment_spec.md` §2, §9, §39 and Issue #84/#96), but since #96 Theme is defined *in terms of* Environment — a Theme's only job is to call `EnvironmentContext::set` (see `## Theme`) — rather than owning any runtime state of its own. This document keeps their internals in separate sections because they have different responsibilities, not because they share no type. `docs/agents/codegen.md`/`class-model.md` invariants apply to both.
+Theme and Environment are separate concerns (`theme_environment_spec.md` §2 and §3, Issue #84/#96), but since #96 Theme is defined *in terms of* Environment — a Theme's only job is to call `EnvironmentContext::set` (see `## Theme`) — rather than owning any runtime state of its own. This document keeps their internals in separate sections because they have different responsibilities, not because they share no type. `docs/agents/codegen.md`/`class-model.md` invariants apply to both.
 
 ## Theme
 
-Issue #96 replaced the token/variant model this section used to describe (`ThemeToken`/`ThemeValue`/`ThemeHandle`/`ThemeFactory`/`ThemeController`/`ThemeContext`/`SystemTheme`/`#[elwindui::theme_definition]`, and each backend's pull-based native-control default-appearance resolution) with the Preset-over-Environment model below. There is no migration/compatibility path — the old types no longer exist in `crates/elwindui-core/src/theme.rs`.
+Theme follows the Preset-over-Environment model below (Issue #96). It replaced an earlier token/variant model with its own runtime handles, of which nothing remains.
 
 ### Theme is a Preset, not a runtime lookup system
 
-A Theme is not a second resolution mechanism alongside Environment (`theme_environment_spec.md` §9). It is a batch of `EnvironmentContext::set` calls:
+A Theme is not a second resolution mechanism alongside Environment (`theme_environment_spec.md` §3). It is a batch of `EnvironmentContext::set` calls:
 
 ```rust
 pub trait Theme {
@@ -48,9 +48,7 @@ impl elwindui::core::theme::Theme for OceanTheme {
 
 ### Application boundary — `application_environment()`
 
-At the time of #96, Environment resolution was construction-time and ambient-stack-based (this has since changed twice — see `## Environment` below for the current, mount-time mechanism, CI-5/CI-6 of Issue #80): a value only reached a component if that component was constructed while some entered `EnvironmentContext` was ambient. Before #96, nothing in the workspace ever called `EnvironmentContext::enter()` outside tests — `EnvironmentContext::current()`'s fallback (a fresh, unshared `EnvironmentContext::root()`) was the only context any real application ever observed, so a Theme applied to *some* context would not have been observable by already-constructed (or even not-yet-constructed, on a different accidental root) components.
-
-#96 closes this gap with one new piece of API, in `crates/elwindui-core/src/environment.rs`:
+A Theme must be applied to a context that the whole application observes. `EnvironmentContext::root()` always allocates an unrelated new state, so `crates/elwindui-core/src/environment.rs` provides one persistent root:
 
 ```rust
 /// The process's single persistent root `EnvironmentContext`. Lazily created once per thread,
@@ -59,15 +57,14 @@ At the time of #96, Environment resolution was construction-time and ambient-sta
 pub fn application_environment() -> EnvironmentContext;
 ```
 
-At #96's introduction, each backend's `run()` (`elwindui-backend-appkit`/`elwindui-backend-winui3`'s `app.rs`) held `application_environment().enter()` for the run loop's entire lifetime so construction anywhere observed it as ambient. **This `.enter()` call is removed as of CI-6 of Issue #80** — `EnvironmentContext::current()`/`.enter()`/the ambient thread-local stack no longer exist at all (`## Environment`, "Resolution and component integration" and "Alternatives considered", below); a generated component's `mount()` calls `application_environment()` directly, a plain deterministic function reachable from `startup()` and from any later event callback alike, with no ambient state to enter. An application applies a Theme at any point — typically once before/inside `startup()`, and again later from a click handler to switch — by calling `SomeTheme.apply(&elwindui_core::environment::application_environment())` (or the `elwindui::core::environment::application_environment()` facade path).
+A generated component's `mount()` calls `application_environment()` directly, a plain deterministic function reachable from `startup()` and from any later event callback alike; there is no ambient state to enter. An application applies a Theme at any point — typically once before/inside `startup()`, and again later from a click handler to switch — by calling `SomeTheme.apply(&elwindui_core::environment::application_environment())` (or the `elwindui::core::environment::application_environment()` facade path).
 
 ### Scope reduction relative to the old model (accepted, 2026-08-13)
 
-Two capabilities the old Theme system had are **not** carried into the Preset model by #96 — both confirmed with the user during design, not silently dropped:
+Two capabilities of the earlier Theme model are deliberately **not** part of the Preset model:
 
-- **No per-Window Theme override.** The old `Window.theme: Option<ThemeHandle>` prop is deleted, not reimplemented. Reproducing it correctly needs a Window-scoped Environment override that takes effect *before* the Window's content subtree is constructed — but `Window.content` is a `#[prop(content: Rc<dyn UIElementExt>)]` (an already-built value), so by the time `set_content`/`set_theme` could run, the content's own `#[environment(name)]` fields have already resolved against whatever was ambient at the *caller's* construction point. Doing this correctly needs the same "wrap a contiguous child range's construction in one `enter()`/drop block" codegen support `EnvironmentScope` (#100) needs — out of scope for #96. A future issue can restore per-Window override once #100 lands, by having a Window with an explicit `theme` override behave as an implicit `EnvironmentScope` around its own content.
-- **No automatic native-control default-appearance styling.** The old `SystemTheme` manifest and each backend's pull-based `sync_background`/`sync_text_style` (`native_ui/control.rs`) resolved ~85 standard tokens with a hardcoded fallback chain, so an app could restyle native buttons/text boxes/etc. through a Theme with zero extra declarations. #96 deletes this outright; native controls always render with their platform's own default appearance now. This does not regress the *default* (unthemed) appearance — an unset standard token already resolved to `PlatformDefault` ("do nothing") before #96 — it only removes the *capability* to override it through a Theme, until Semantic Style (#97) and Native Style (#98) reintroduce an Environment-driven equivalent.
-- A consequence of dropping native-control styling: the OS light/dark **appearance-changed observation** each backend's `inner/window.rs` used to translate into `ThemeHandle::set_appearance` (feeding the now-deleted `sync_background`/`sync_text_style`) has no remaining consumer and is deleted too. Native controls still follow OS light/dark mode automatically (the platform toolkit does that on its own for an unstyled control) — only Theme-driven re-styling in response to that OS change is gone, consistent with the point above.
+- **No per-Window Theme override.** `Window.content` is an already-built value, so by the time a Window-level override could be applied, the content's own `#[environment(name)]` fields may have resolved against another context. A subtree override is written with `EnvironmentScope` instead.
+- **No automatic native-control default-appearance styling.** Native controls render with their platform's own default appearance. An app selects the light/dark appearance through `appearance` (see "Native appearance") and sets individual semantic Brush properties explicitly.
 
 ### Change propagation
 
@@ -148,7 +145,7 @@ Lookup is by `EnvironmentKey::Value`'s type, resolved through the key's `TypeId`
 
 `#[environment(name)]` fields resolve from `self.__mount_environment.get().expect(..)` (never absent at this point — `mount()` always sets it before `__build_view()` runs) inside `__build_view()`, overwriting each field's already-allocated `Cell`/`RefCell` storage (seeded with `K::default_value()` in `construct()`, since a struct literal cannot leave a field unset and the real value isn't known until mount). The live-update subscription installed afterward reads the same `self.__mount_environment` to `.subscribe::<K>(..)`. There is no longer a separate, ambient-captured `__environment: EnvironmentContext` field distinct from `__mount_environment` — CI-5 deleted it; every view-bearing component already carries `__mount_environment` unconditionally (CI-3's build-idempotency guard), so reusing it for Environment resolution adds no new per-component field, only a new *reader* of an already-present one.
 
-`mount()`'s own `environment` argument is supplied by `application_environment()` (CI-6 of Issue #80, revised 2026-08-13 — `EnvironmentContext::current()`/`.enter()`/the ambient thread-local stack are removed from the codebase entirely; `on_constructed()`/`new()` call `application_environment()` directly, a plain, deterministic, non-stack function). This is not yet genuine explicit tree/parent propagation — until `EnvironmentScope` (#100/CI-7) or a Window-level override (CI-8) needs a component to receive something *other* than the single process-wide `application_environment()`, there is only one `EnvironmentContext` in play anywhere in a running application, so `application_environment()` is what every `mount()` call resolves against regardless of tree position. The *observable* resolution timing and values are unchanged from CI-5's revision of this section (the same singleton context still ends up being what `mount()` resolves against) — what CI-6 changed is *only* the mechanism by which `mount()`'s argument is obtained (a plain function call, not a thread-local stack read), which also resolves Issue #80's unresolved question #6: code inside an event callback with no natural parent Component can call `application_environment()` exactly the same way construction-time code does, with no special-casing.
+`mount()`'s own `environment` argument is supplied by `application_environment()` (`on_constructed()`/`new()` call it directly) unless the component is constructed under an explicit context: a child of an `EnvironmentScope`, popup content, or template content is constructed unmounted and mounted against that context. Code inside an event callback with no natural parent Component calls `application_environment()` exactly the same way construction-time code does.
 
 No DSL-visible API accepts or passes an `EnvironmentContext`; `#[environment(name)]` (`dsl_spec.md` §4, explicitly not a constructor argument) remains the only surface a component author writes. `#[environment(name)]` fields still subscribe using the same generated typed per-component notification path used for `#[prop]` (`{Component}Property`, `docs/design/runtime/state_management_design.md`); no generic runtime `Binding` object is introduced for Environment.
 
@@ -160,11 +157,11 @@ Making that possible required one addition beyond CI-3/CI-4/CI-6's mechanisms �
 
 `elwindui-codegen`'s child-element planning (`plan_element`/`plan_children_in_scope`) detects a bare `EnvironmentScope { .. }` child by its literal type name (`EnvironmentScope { key: value, .. }` parses as an entirely ordinary `ElementNode` — no dedicated DSL grammar was needed, unlike `if`/`match`/`for`) and plans it as a lightweight marker `PlannedNode` (`ENVIRONMENT_SCOPE_MARKER`, mirroring `DYNAMIC_CHILD_SLOT_MARKER`'s "never a real resolved type" convention) carrying the scope's own override attributes, pushed *before* any of its children — the one place this planning deliberately breaks the flat model's usual post-order (children-before-parent) convention, since the scope's own `let #binding = <outer>.derive(); ...;` statement must exist before any child construction statement that names it. Each of the scope's own children is tagged (`PlannedNode::environment_scope: Option<syn::Ident>`) with that local variable's name, consumed by `emit_construction`'s `has_view` branch to choose between the ordinary `Type::new(args)` path and the `Type::__new_unmounted(args); binding.mount(scope_var.clone());` path.
 
-**Known limitation**: only a bare literal element written directly inside `EnvironmentScope { .. }` receives scope-aware mounting today. An `if`/`match`/`for` written directly inside an `EnvironmentScope` falls back to the ordinary, non-scoped dynamic-region path for its own descendants (as if no `EnvironmentScope` were present) rather than failing to compile — `dsl_spec.md` §5 documents this as a residual gap, not a rejection.
+`if`/`match`/`for` directly inside an `EnvironmentScope` mount their elements against the scope's retained context, including elements created by later refreshes; a scope written inside a branch belongs to that branch. See `component_lifecycle_design.md` §4f and §4k.
 
 ### Change propagation
 
-Setting a value through `EnvironmentContext::set` notifies only the components that hold a live subscription to that specific key's cell — not every component under a context that shares an ancestor. This is deliberately finer-grained than `ThemeContext`'s single monotonically-increasing revision (see "Alternatives considered"); the two invalidation mechanisms are independent and Environment does not reuse or extend the Theme revision counter.
+Setting a value through `EnvironmentContext::set` notifies only the components that hold a live subscription to that specific key's cell — not every component under a context that shares an ancestor. This is deliberately finer-grained than one revision counter for the whole context (see "Alternatives considered").
 
 **Effective-value subscriptions and `clear` (Issue #138).** A subscription follows the key's *effective* value on its context, not only the cell it first resolved to:
 
@@ -181,7 +178,7 @@ Environment resolution is entirely an `elwindui-core`/`elwindui-codegen` concern
 
 ### Ownership and lifetime
 
-`EnvironmentContext` and its cells are `Rc`-owned and shared. No per-`Control` allocation happens beyond the cells an `EnvironmentScope` override (or a root default) actually creates. A component that declares no `#[environment(..)]` field subscribes to nothing and pays no cost beyond holding the cloned context handle (`theme_environment_spec.md`/spec §35–36 memory policy).
+`EnvironmentContext` and its cells are `Rc`-owned and shared. No per-`Control` allocation happens beyond the cells an `EnvironmentScope` override (or a root default) actually creates. A component that declares no `#[environment(..)]` field subscribes to nothing and pays no cost beyond holding the cloned context handle.
 
 A subscription (Issue #138) owns its registration (current cell, guard and generation) and its hook. Contexts hold the hooks only in their `topology` lists, cells hold only guards, and hooks and guards reach the subscription and context weakly. Dropping the `Subscription` deactivates it, then removes its hook from every context on its chain and its guard from its current cell. A borrowed list (a notification in progress) is skipped safely because the guard is already inactive.
 

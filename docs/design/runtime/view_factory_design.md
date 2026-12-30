@@ -219,88 +219,44 @@ Component using it end to end via the low-level `ViewFactory` API (§4's first c
 
 ## 6. What this revision changed at the `elwindui-core`/backend layer
 
-Independent of the DSL question above, this revision:
+The popup path is built on these rules, independent of the DSL question above:
 
-- Replaced `PopupContentTemplate`/`PopupContentContext` with `ViewFactory`/`ViewBuildContext`
-  (breaking rename — no compatibility shim was kept; `context_popup`'s prop type changed from
-  `Option<PopupContentTemplate>` to `Option<ViewFactory>`).
-- Made `ContextMenuService::open_custom_popup` take the owner element, derive a popup-scoped
-  `EnvironmentContext`, install a `PopupDismissAction` (also resolvable declaratively, §5), and return
-  `Option<Rc<dyn PopupSurfaceHandle>>` (`None` when the template declines to build).
-- Connected AppKit's and WinUI3's popup close paths to `unmount_subtree` (`crate::ui::unmount_subtree`,
-  PR #160's generic recursive Component/UIElement teardown). The portable, cross-backend guarantee is
-  unmount-before-ElwindUI-host-tree-detach (`TreeHost::clear_tree()`), on every dismissal path. Each
-  backend's *framework-initiated* close (AppKit's/WinUI3's `close()`, e.g. `PopupDismissAction`, item
-  selection, explicit `PopupSurfaceHandle::close()`) additionally runs unmount before the native
-  visibility/detach call it itself issues (`removeChildWindow`/`orderOut` on AppKit, `SetIsOpen(false)`
-  on WinUI3) — preserving AppKit's PR #156 deferred-`clear_tree` reentrancy workaround unchanged.
-  WinUI3 has one documented exception: its native `Popup.Closed` event (used for light-dismiss) fires
-  only *after* WinUI has already changed `Popup.IsOpen`, so that specific native-originated path
-  (`on_native_closed`, distinct from `close()`) cannot offer the stronger native-visibility ordering —
-  only the portable host-tree-detach one (Issue #161 review finding; corrected after this document's
-  own initial revision overstated the cross-backend guarantee). See `docs/design/runtime/
-  popup_context_menu_design.md` §6/§7 for the full branch-by-branch sequence and
-  `crates/elwindui-backend-appkit/src/inner/popup.rs`'s/`crates/elwindui-backend-winui3/src/inner/
-  popup.rs`'s doc comments for why unmount-before-detach is safe even when close is reentrant from a
-  popup-internal event handler — verified by `elwindui-core`'s
-  `unmount_subtree_reentrant_from_within_own_event_dispatch_does_not_panic` and
-  `unmount_hook_observes_intact_environment_before_backend_would_detach`.
-- Made both backends' `InnerPopupSurface` release their own strong reference to the popup content
-  root once `close()` completes (`content: RefCell<Option<Rc<dyn UIElementExt>>>`, taken — not a bare
-  `Rc<dyn UIElementExt>` field), so a closed-but-still-reachable `PopupSurfaceHandle` (e.g. via a
-  host's `active_popup` field before it's replaced/dropped) no longer keeps the entire
-  already-unmounted popup subtree alive. Verified by `elwindui-core`'s
-  `popup_surface_handle_releases_content_after_close_not_just_unmounted`.
-- Gave `PopupDismissAction` a private `PopupDismissState` (`Building` / `Open(Weak<..>)` /
-  `Dismissed`) inside `open_custom_popup`, so a dismiss request arriving during `ViewFactory::build`
-  (before any native surface exists — including a generated Component's own `on_mount`, both the
-  hand-authored `ViewFactory` case and, since #162, a lowered hidden Component's own `on_mount`)
-  aborts the show entirely (`unmount_subtree`'d, never displayed) instead of being silently lost.
-  Verified by `elwindui-core`'s `open_custom_popup_dismiss_during_build_prevents_the_popup_from_
-  showing`; end to end with a real `#[elwindui::component]`, `elwindui`'s
-  `popup_dismiss_during_on_mount_prevents_popup_from_showing` (low-level `ViewFactory` API) and
-  `declarative_context_popup_dismiss_during_on_mount_prevents_popup_from_showing` (declarative
-  `context_popup: view! { .. }`, #162).
-- Made `PopupHost::show_popup` fallible (`-> Option<Rc<dyn PopupSurfaceHandle>>`, previously
-  infallible) — WinUI3's `InnerPopupSurface::show` could already fail (coordinate conversion, `Popup`
-  construction), but `WinUI3PopupHost::show_popup` previously papered over it with a handle wrapping a
-  `None` inner surface, so Core believed the popup opened when nothing was shown. Backend show
-  failure now unmounts the already-built content and returns `None` from
-  `open_custom_popup`/`open_custom_menu`, rather than leaking a mounted-but-never-shown subtree.
-  Verified by `elwindui-core`'s `open_custom_popup_unmounts_and_returns_none_when_backend_show_fails`
-  and `open_custom_menu_unmounts_and_returns_none_when_backend_show_fails`.
-- Made `ViewFactory::build` itself enforce owner liveness (`context.owner.upgrade()?` before
-  invoking the factory) rather than merely documenting that a factory *should* check it — closing the
-  gap between the documented runtime contract and what the type actually did. Verified by
-  `elwindui-core`'s `build_returns_none_when_owner_dropped_and_never_invokes_the_factory`, which
-  proves the factory itself is never called (stronger than a factory that voluntarily declines).
-- Fixed `open_custom_popup`'s post-`show_popup` `PopupDismissState` transition: it previously
-  assigned `Open(Weak::downgrade(handle))` unconditionally after `host.show_popup` returned, which
-  silently overwrote a `Dismissed` state reached *during* that call (a backend's native "show" can
-  itself dispatch synchronously/reentrantly). The transition out of `Building` is now atomic (one
-  mutable borrow): `Building` → `Open`, or `Dismissed` stays `Dismissed` and the just-created handle
-  is closed immediately rather than published. Verified by `elwindui-core`'s
-  `open_custom_popup_dismiss_during_show_popup_is_not_lost_or_reopened`.
-- Rewrote WinUI3's `InnerPopupSurface::show` to defer attaching `request.content`
-  (`TreeHost::set_tree`) until every fallible structural native setup step — coordinate
-  conversion, `Popup::new()`, casts, every `FrameworkElement`/`Popup` property setter, `Closed`
-  handler registration, and `SetIsOpen(true)` itself — has already succeeded, propagating every one
-  of those failures as `None` instead of silently discarding them with `.ok()`. Previously
-  `SetIsOpen(true)`'s own failure (and several earlier steps') was discarded, so a popup could fail to
-  actually open while `show()` still returned `Some(surface)`. Also checks `is_open` immediately after
-  `SetIsOpen(true)` and again after content attachment, to detect a synchronous native `Closed` event
-  racing the open/attach sequence. Code-reviewed only — `elwindui-backend-winui3` is
-  `#![cfg(target_os = "windows")]`-gated and cannot be compiled on this project's macOS development
-  sandbox; see Issue #157 for the pending hardware verification.
-- Split `component_frontend::lookup_environment_key` (read-only resolution — `#[environment(name)]`)
-  from a new `lookup_writable_environment_key` (`EnvironmentScope`/`#[elwindui::theme]`), so the
-  framework-installed `popup_dismiss` key is readable via `#[environment(popup_dismiss)]` but cannot
-  be overwritten through either DSL write path — only `ContextMenuService::open_custom_popup` may
-  set it. Semantic Style Brush keys remain writable through both resolvers; a same-crate user key
-  named `popup_dismiss` still shadows the builtin and is fully writable, matching how any other
-  builtin name is already shadowed. See `docs/specs/dsl_spec.md` §4/§13 (rules 34–36) and
-  `docs/specs/theme_environment_spec.md` §2 for the normative contract. Verified by
-  `elwindui-codegen`'s `popup_dismiss_resolves_for_read_but_not_for_write`,
-  `semantic_style_builtin_key_resolves_for_both_read_and_write`,
-  `rejects_theme_field_writing_the_popup_dismiss_builtin_key`, and
-  `environment_scope_rejects_writing_the_popup_dismiss_builtin_key`.
+- `ViewFactory::build` enforces owner liveness itself (`context.owner.upgrade()?` before invoking the
+  factory), so a factory is never called for a dead owner.
+- `ContextMenuService::open_custom_popup` takes the owner element, derives a popup-scoped
+  `EnvironmentContext`, installs a `PopupDismissAction` (also resolvable declaratively, §5), and returns
+  `Option<Rc<dyn PopupSurfaceHandle>>`: `None` when the factory declines to build, when a dismiss
+  arrives before the popup is shown, or when the backend cannot show it.
+- `PopupDismissAction` holds a private `PopupDismissState` (`Building` / `Open(Weak<..>)` /
+  `Dismissed`). A dismiss during `Building` (including from the content's own `on_mount`) aborts the
+  show and unmounts the content. The transition out of `Building` is one mutable borrow: `Building` →
+  `Open`, or `Dismissed` stays `Dismissed` and the just-created handle is closed instead of published,
+  because a backend's native "show" can dispatch synchronously.
+- `PopupHost::show_popup` is fallible. On failure Core unmounts the already-built content and returns
+  `None`, rather than leaking a mounted-but-never-shown subtree. A backend must not return a handle
+  that wraps nothing.
+- Both backends' popup close paths call `unmount_subtree`. The portable, cross-backend guarantee is
+  unmount-before-ElwindUI-host-tree-detach (`TreeHost::clear_tree()`) on every dismissal path. Each
+  backend's *framework-initiated* close additionally unmounts before the native visibility/detach call
+  it itself issues (`removeChildWindow`/`orderOut` on AppKit, `SetIsOpen(false)` on WinUI3). WinUI3 has
+  one exception: its native `Popup.Closed` event fires only *after* WinUI has changed `Popup.IsOpen`,
+  so `on_native_closed` (distinct from `close()`) offers only the portable ordering. See
+  [`popup_context_menu_design.md`](popup_context_menu_design.md) §6/§7 for the branch-by-branch
+  sequence.
+- Both backends' `InnerPopupSurface` hold the content root as
+  `RefCell<Option<Rc<dyn UIElementExt>>>` and take it when `close()` completes, so a
+  closed-but-still-reachable `PopupSurfaceHandle` does not keep the unmounted subtree alive.
+- WinUI3's `InnerPopupSurface::show` attaches `request.content` (`TreeHost::set_tree`) only after every
+  fallible native setup step (coordinate conversion, `Popup::new()`, property setters, `Closed`
+  registration, `SetIsOpen(true)`) has succeeded, and reports any failure as `None`. It checks
+  `is_open` after `SetIsOpen(true)` and again after content attachment, to detect a synchronous native
+  `Closed` event racing the open/attach sequence.
+- `component_frontend::lookup_environment_key` (read) and `lookup_writable_environment_key`
+  (`EnvironmentScope`/`#[elwindui::theme]`) are separate, so `popup_dismiss` is readable through
+  `#[environment(popup_dismiss)]` but not writable through either DSL write path. Semantic Style Brush
+  keys resolve through both; a same-crate user key named `popup_dismiss` shadows the builtin and is
+  writable. The normative contract is `docs/specs/dsl_spec.md` §4/§13 (rules 34–36) and
+  `docs/specs/theme_environment_spec.md` §2.
+
+Regression coverage: `elwindui-core`'s popup unit tests and
+`crates/elwindui/tests/context_menu_and_popup.rs`.

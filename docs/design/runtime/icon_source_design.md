@@ -112,8 +112,6 @@ Custom presentation は backend-neutral な `UIElement` ツリーのままであ
 
 いずれの経路で得た `CanvasBitmap`/`CanvasRenderTarget` も、`canvas_bitmap_to_xaml_image_source`(`CanvasBitmap.SaveToStreamAsync` で in-memory PNG stream にエンコードし、`XamlBitmapImage.SetSource` に渡す——同じ `InMemoryRandomAccessStream` ブリッジ規約)経由で XAML image source に変換し、`xaml_image_source_to_icon_element` で `ImageIcon`/`IconElement` にラップする。encoded fast path も含め、全経路がこの同じ終端ロジックを共有する。`SaveToStreamAsync` は Win2D ABI が stream+format オーバーロードに付ける正式名であり(`SaveToFileAsync`/`SaveToFileWithBitmapFileFormatAsync`/`SaveToStreamWithQualityAsync` とは別名)、この crate 既存の `CanvasBitmap::LoadAsyncFromStream` と同じ命名規則(ABI 固有のオーバーロード名をそのまま projection する)に基づく(PR #171 第二次 review remediation §A1)。
 
-**実装状況の注記**: `CanvasRenderTarget::CreateWithWidthAndHeightAndDpi` / `CanvasBitmap::SaveToStreamAsync` の生成バインディング名は Issue #157 の Windows ビルドで確認済みで、修正は不要だった。
-
 ### `ImageData::Backend` の扱い(PR #171 review remediation の決定)
 
 元の contract では `ImageSource` を user icon に再利用するとしていたが、`ImageData::Backend` は型消去された backend-native resource であり、本質的に portable ではないという曖昧さがあった。これを次のように解決する。

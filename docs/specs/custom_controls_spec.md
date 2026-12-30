@@ -22,20 +22,12 @@ pub struct CustomGridSplitter { /* ... */ }
 pub struct CustomListView { /* ... */ }
 ```
 
-They use the existing `#[component]` and `template_view!` composition
-mechanisms. Their appearance is authored as a default template subtree made
-from ordinary visual primitives; the template frontend shares the ordinary
-`view!` grammar. They do not introduce new `#[class]` controls, native
-TabView/SplitView wrappers, or backend-native public types, and these controls
-do not emit chrome directly from a `render()` override. `CustomListView` is the exception: its
-private row and scrollbar elements paint their own surface, so that a row costs one element besides
-its content.
+They are self-drawn on every backend and expose no backend-native public types.
 
-The generated class shape of a composed custom control carries its own public
-`#[prop]` and `#[content]` metadata across crate boundaries. Consequently,
-ordinary `view!` callers can use a custom control's typed properties and bare
-children declaratively; computed/state fields remain implementation details and
-are not exposed as writable construction properties.
+Ordinary `view!` callers in any crate can use a custom control's typed
+properties and bare children declaratively; computed/state fields are not
+exposed as writable construction properties. How the controls are composed is
+described in [`custom_controls_design.md`](../design/runtime/custom_controls_design.md).
 
 ## CustomTabView
 
@@ -79,7 +71,7 @@ Accepted requests emit one `TabCloseRequestedEventArgs`/index notification;
 the control never removes a child automatically.
 
 `show_add_button = true` shows an add button after the last tab header. It is
-an independent template element, not a tab: it has no index, never changes the
+not a tab: it has no index, never changes the
 selection or the child list, is not a drag source, and is excluded from tab
 insertion positions. One completed primary click on it (press and release
 inside the button) emits one `on_add_request`; the application decides whether
@@ -103,7 +95,7 @@ the selected item; Activate or Select on a tab selects it through the user-selec
 exposed as a Button child of its tab, named "Close <header>" so each tab's close button is
 identifiable by name, and renamed when the header changes; one Activate emits one
 `on_close_request` for that index and never edits the list. Only the selected page's content is
-exposed; unselected pages are not, because their wrappers are collapsed. Tabs, their close
+exposed; unselected pages are not. Tabs, their close
 buttons, the add button and the selected page are public content of the `CustomTabView`, not
 private template chrome.
 
@@ -135,13 +127,13 @@ Titles use 12-pixel type and selected titles are semibold. Closable headers use
 join the content edge; hover and pressed actions use subtle backgrounds. Colors
 remain legible under platform light and dark themes.
 
-Docking uses a framework-internal connected presentation, preserving its
+Docking uses its own connected presentation, preserving its
 WinUI.Dock decoration. In that presentation, `TabStripPosition::Top` reserves
 a 32 logical-pixel strip above content;
 `Bottom` reserves it below, except that a Bottom view with exactly one item
 collapses the strip to zero height. Both positions use the same strip and
 header height regardless of `tab_width_mode`. Selected content occupies the remaining rectangle;
-unselected items stay attached (each page in a private page wrapper) with their state and native controls kept, and the wrapper is `Visibility::Collapsed`, so an unselected page takes no part in layout, rendering, hit testing, focus or accessibility. The presenter never writes the page content's own visibility or clip.
+unselected items stay attached with their state and native controls kept, but an unselected page takes no part in layout, rendering, hit testing, focus or accessibility. The page content's own visibility and clip are never changed.
 Header widths reserve the same close slot for `Always` and `OnPointerOver`, so
 hover does not resize a tab. Compact width measurement includes the title,
 leading/trailing insets, icon, and reserved action slot. A measured compact tab
@@ -158,8 +150,7 @@ mirrors the strip/header relationship while retaining upright text.
 The selected header joins the selected-content frame with the corresponding
 rounded outline treatment. Unselected headers retain their separator and
 bottom-line structure; pointer-over presents the tab-header hover background
-without changing selection. These visual states do not replace wrappers or page
-content.
+without changing selection. These visual states do not recreate the page content.
 
 In the connected presentation, `Equal` distributes available tab-strip width among the current items,
 with each header capped at 200 logical pixels. `SizeToContent` and `Compact` measure each
@@ -170,12 +161,9 @@ extend past it and are clipped at the tab view's edge. Compact mode changes widt
 behavior only, not strip height, header height, selection, or content
 arrangement.
 
-The default template is a `Grid` containing a private non-rendering tab-strip
-presenter and a private non-rendering content presenter. The strip uses the
-existing `HorizontalLayout` semantics. A private strip host places the leading
-rule, compact tab headers, and trailing baseline in that order. Top places the
-strip in row 0 and Bottom places it in row 1; the other row is the
-selected-content presenter and its rounded frame.
+The strip shows the leading rule, compact tab headers, and trailing baseline in
+that order. Top places the strip above the selected content and its rounded
+frame; Bottom places it below.
 
 ## CustomTabViewItem
 
@@ -189,26 +177,23 @@ selected-content presenter and its rounded frame.
 The item’s authored default template subtree is the tab header: it contains a
 `TextBlock`, an optional `IconSourceElement`, a fixed close slot, and a
 selected-frame slot. The inherited `content` is not rendered by
-the header. A private content presenter owns the visual presentation of all
-current item contents while preserving each item as the logical owner;
-selection only changes arrangement and never reparents content.
+the header; it is shown in the tab view's content area while the item stays its
+logical owner. Selection never reparents content.
 The default item uses a `32`-pixel header with no separate indicator track.
 In Docking's connected presentation, the item header tracks are `30` logical pixels for the header and `2` for the
 indicator at `Top`, and `2` for the indicator followed by `30` for the header at
 `Bottom`; the total item height remains `32` for both compact and non-compact
 presentation.
 
-The default close affordance is a private composed component using a 32×24-pixel
+The default close affordance uses a 32×24-pixel
 slot preceded by a 4-pixel gap and a vector close glyph; connected chrome uses
 a 24×24-pixel slot matching WinUI.Dock's 6-pixel action padding and 12-pixel icon box.
 `Always` and `OnPointerOver` reserve the same
-slot width; `Never` removes the slot. Close press/release is handled by that
-private visual through Core routed input and implicit capture.
+slot width; `Never` removes the slot. A close request needs the press and
+the release inside the slot.
 
-Equal `header` and `closable` assignments are no-ops. Metadata updates refresh
-the owning tab through a private weak callback. `IconSource` values are realized
-only by Core's `IconSourceElement`; user images are not recolored and no
-SystemIcon geometry is copied into this crate.
+Equal `header` and `closable` assignments are no-ops. Changing `header`,
+`icon`, or `closable` updates the shown tab. User images are not recolored.
 
 ## CustomGridSplitter
 
@@ -220,10 +205,8 @@ backend-neutral composed control. Its public properties are
 and `keyboard_increment: f32` (default `8.0`). There is no orientation
 property or compatibility alias.
 
-At the beginning of each transaction the splitter resolves and freezes the
-target visual ancestor, its parent Grid, the attached row/column index, the
-affected pair, the active direction, the exact track definitions, resolved
-track sizes, and effective track constraints. `Auto` chooses columns when
+The target Grid, the affected pair of tracks, and the direction are determined
+at the beginning of each resize and stay fixed until it ends. `Auto` chooses columns when
 horizontal alignment is not `Stretch`, rows when vertical alignment is not
 `Stretch`, then columns when arranged width is no greater than height, and
 rows otherwise. `BasedOnAlignment` maps the non-stretch edge to the adjacent
@@ -249,8 +232,8 @@ The public notifications are `GridSplitterResizeStartedEventArgs`,
 with `set_on_resize_started`, `set_on_resize_delta`, and
 `set_on_resize_completed`. Notifications identify direction, target/sibling
 indices, input kind, optional positions, and the effective cumulative delta.
-Grid mutation or rollback, session update/clear, and then notification are the
-required ordering. The default template is ordinary composed chrome with a
+A notification is sent after the Grid has been changed or
+restored. The default template has a
 centered 24-by-4 logical-pixel grip for `Rows` and a 4-by-24 grip for `Columns`.
 The grip stays inside the parent-assigned splitter hit target. Docking creates a
 12-logical-pixel inter-pane gap with `Grid.column_spacing` or `Grid.row_spacing`
@@ -261,7 +244,7 @@ the WinUI 3 CommunityToolkit Sizers `GridSplitter`: at rest the surface is trans
 uses the control strong fill with a 2-pixel radius; pointer-over fills the whole hit target with the
 subtle secondary fill and pressed/dragging with the subtle tertiary fill, each with a 4-pixel
 corner radius, while the grip stays visible in the control strong fill. Colors use the Fluent light
-and dark values of those roles. The control does not draw chrome through a `RenderContext` override.
+and dark values of those roles.
 
 ## CustomListView
 
@@ -341,19 +324,16 @@ and separator come from the `accent` and `separator` styles.
 
 ## Ownership and input
 
-Each content element has one Visual owner. Reconciliation detaches old tab items
-before attaching replacements and rejects duplicate/already-owned items rather
-than stealing them. Selection does not detach or unmount content; removal is a
-detach only. Parent callbacks and routed handlers capture `Weak` references.
+Each content element has one Visual owner. Duplicate items and items already
+owned by another tab view are rejected rather than stolen. Selection does not
+detach or unmount content; removal is a detach only. Callbacks do not keep the
+control alive.
 
-Pointer delivery uses Core's `PointerDispatcher` and routed events. The custom
-controls do not implement native pointer capture or backend coordinate
-conversion. `PointerEventArgs.position` remains root-relative and
-`screen_position` is passed through unchanged.
+Pointer input follows the ordinary routed-event rules. `PointerEventArgs.position`
+is root-relative and `screen_position` is passed through unchanged.
 
 ## Scope boundary
 
 The crate has no dependency on Docking and contains no Docking IDs, layout
-models, floating windows, or persistence format. Common cancellation/capture-loss
-semantics are owned by Issue #179/PR #181; these controls consume
-`on_pointer_canceled`.
+models, floating windows, or persistence format. Cancellation and capture loss
+follow the common `on_pointer_canceled` contract ([`ui_spec.md`](ui_spec.md) §2.6).

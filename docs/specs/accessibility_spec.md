@@ -102,8 +102,8 @@ All `UIElement`s inherit these ordinary properties and one callback surface:
 | `accessibility_children` | `Option<AccessibilityChildBehavior>` | Child projection policy |
 | `on_accessibility_action` | `fn(AccessibilityAction)` | Fallback application action callback |
 
-These properties use the existing property/event code generation and normal setter semantics. No
-accessibility-specific parser or attribute is part of the DSL contract.
+These are ordinary DSL properties and events with normal setter semantics. The DSL
+has no accessibility-specific syntax.
 
 An intrinsic semantic implementation supplies built-in behavior through overridable Core hooks:
 
@@ -183,10 +183,10 @@ must call the same public Core mutation/event paths used by ordinary input.
 `Focus` routes through the existing per-host Core focus ownership and normal backend focus
 synchronization. Accessibility does not maintain a second focus tracker.
 
-Dispatch copies or upgrades the weak owner for the ID, releases runtime/snapshot mutable borrows,
-validates current host membership and semantic participation, calls the intrinsic hook, and then
-optionally calls the user callback. Callbacks may remove the target, change focus, mutate children,
-or change values. Such reentrant mutation is valid and must not cause a `RefCell` borrow panic.
+An action is delivered only while its target is a current member of the host and participates in the
+semantic tree; the intrinsic hook runs first and then, if it returned `false`, the user callback.
+Callbacks may remove the target, change focus, mutate children, or change values. Such reentrant
+mutation is valid and must not panic.
 Unknown or stale IDs return unsupported/`false`; they never fall back to native widget actions.
 
 ## 7. Geometry
@@ -221,11 +221,10 @@ pattern on the same terms as `Tab`. The UIA selection container and item positio
 
 ## 9. Host lifecycle
 
-Each hosted root owns one Core accessibility runtime and registers one weak `AccessibilityHost`
-capability. The runtime keeps the current snapshot, weak `AccessibilityId` owners, a revision, and
-enough effective-change information for advisory backend notifications. Property/state/layout,
-focus, child-order, activation, visibility, and exit-start mutations request an update. Coalescing
-is allowed, but current semantic removal is synchronous.
+Each hosted root has its own semantic tree. Property/state/layout, focus, child-order, activation,
+visibility, and exit-start changes update it. Updates may be coalesced, but the removal of an element
+from the semantic tree is synchronous. Accessibility never extends the lifetime of an element.
 
-On teardown, platform callbacks and caches are detached before the Core host capability, snapshot,
-and owner map are released. Late platform queries return unavailable safely.
+After a host is torn down, late platform queries return unavailable safely. Runtime ownership and
+teardown order are described in
+[`accessibility_design.md`](../design/runtime/accessibility_design.md).

@@ -208,7 +208,7 @@ pub enum ImageData {
 - **`AlphaMode`**: `Straight`, `Premultiplied`, `Opaque`
 - **`ImageSampling`**: `Linear`, `Nearest`
 
-`BitmapImage` は decode-agnostic かつ安価に `Clone` 可能な resource handle（内部 `Arc` 共有）である。`elwindui::ui::Image`(UI control、[UI Specification](ui_spec.md) 参照)とは異なる型であり、混同を避けるため意図的に別名を用いている——前者はグラフィックス値型（raster pixel data の保持者）、後者は `ImageSource` を自己描画する `UIElement` である。
+`BitmapImage` は decode-agnostic かつ安価に `Clone` 可能な resource handle（clone は pixel data を共有する）である。`elwindui::ui::Image`(UI control、[UI Specification](ui_spec.md) 参照)とは異なる型であり、混同を避けるため意図的に別名を用いている——前者はグラフィックス値型（raster pixel data の保持者）、後者は `ImageSource` を自己描画する `UIElement` である。
 
 ---
 
@@ -235,7 +235,7 @@ pub enum SystemIcon {
 
 - `IconSource::Image` はユーザー定義アイコンを表し、既存の `ImageSource`(`Raster(BitmapImage)` / `Vector(VectorImage)`)をそのまま再利用する。新しい bitmap/vector resource 抽象は導入しない。
 - `SystemIcon` は意味ベース（semantic）の enum であり、backend 固有の識別子（SF Symbol 名、WinUI `Symbol` 名、GTK icon 名等）を一切公開しない。`#[non_exhaustive]` であり、将来の追加は全対応 backend で同一の意味を持つことを設計で確認してから行う。
-- `SystemIcon` の各 variant が持つ backend ごとの実際のマッピングと、Custom 表示用の canonical vector fallback（`system_icon_vector`、`elwindui-core` 内部専用）は [Icon Source Design](../design/runtime/icon_source_design.md) に記載する。`IconSource`/`SystemIcon` は Menu 固有ではないgeneric value typeであり、`IconSourceElement.icon_source` に設定して通常のVisual treeでも表示できる。UI elementとしてのlayout・foreground・ownership契約は [UI Specification](ui_spec.md) を正とする。
+- `SystemIcon` の各 variant が持つ backend ごとの実際のマッピングと、Custom 表示用の canonical vector fallback は [Icon Source Design](../design/runtime/icon_source_design.md) に記載する。`IconSource`/`SystemIcon` は Menu 固有ではないgeneric value typeであり、`IconSourceElement.icon_source` に設定して通常のVisual treeでも表示できる。UI elementとしてのlayout・foreground・ownership契約は [UI Specification](ui_spec.md) を正とする。
 
 ---
 

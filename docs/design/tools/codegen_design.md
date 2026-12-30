@@ -320,6 +320,22 @@ generatorは検証済みASTから次を組み立てる。
 
 event名とpayload型は宣言metadataから導出する。特定event名をcode generatorへ追加して意味を決める方式は採らない。
 
+#### Facadeと裸のビルトイン名
+
+`elwindui`(`crates/elwindui/src/lib.rs`)は、有効なbackend crateと`elwindui_core::ui`を1つの`elwindui::ui`へ再エクスポートする。このため正準パスはbackendに依存しない。`view!`の中の裸のビルトイン名は、生成コードの各構築blockが先頭に持つ`use elwindui::ui::*;`で解決する。DSL独自の名前解決規則ではない。
+
+#### Attached property
+
+`#[attached]`の値は、`UIElement`の`(owner, field)`をキーとする型消去された格納領域に入る。書き込みは構築直後に`emit_attached_setters`が`set_attached::<T>(..)`を出力して行う。`T`はownerの宣言から決め、同一crateのownerでは`TypeInfo::attached_field_types`、builtinのownerではそのprops macroの`@attached_set`を使う。読み出し側(例: Coreの`grid_cell_of`)は同じ型で`get_attached::<T>(..)`を呼ぶ。owner側のschemaだけで型が決まるので、新しいownerを追加しても`UIElement`とcodegenは変わらない。
+
+値を書けるのは、生成コードが構築した要素の`UIElement`へ到達できる場合だけである。`inherits NativeControl`を宣言せずにviewのrootがnativeになるユーザー定義componentにはこの経路がなく、未対応である。invalidationは[`layout_design.md`](../runtime/layout_design.md)を参照する。
+
+#### `#[id(..)]`アクセサと自分のプロパティの再同期
+
+`#[id(..)]`を付けた束縛は、構築後も値を保持するnodeとして計画する。アクセサは保持した`Rc`をcloneして返す。実行時のid検索は持たない。
+
+componentが自分で宣言したプロパティのsetterは、生成時に求めた依存関係に従い、該当する再同期を直接呼び出す。購読オブジェクトを経由するのは、祖先・ViewModel・store・Environmentなど、変更元が自分のsetterではない場合だけである([`observable_reference_design.md`](observable_reference_design.md))。
+
 #### Effective content lowering
 
 裸の子要素の格納先は、要素の実効 `#[content(field)]` metadata と、その field の型だけから

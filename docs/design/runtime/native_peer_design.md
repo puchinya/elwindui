@@ -8,8 +8,7 @@ Related designs: [`native_control_design.md`](native_control_design.md),
 [`component_lifecycle_design.md`](component_lifecycle_design.md) §4g/§4i/§4j,
 [`rendering_design.md`](rendering_design.md).
 Tracking: [#313](https://github.com/puchinya/elwindui/issues/313) (Core and WinUI3) and
-[#316](https://github.com/puchinya/elwindui/issues/316) (AppKit, see D5). Status: **approved
-architecture; the migration and its macOS host verification are complete**. Current state is in
+[#316](https://github.com/puchinya/elwindui/issues/316) (AppKit, see D5). Current state is in
 `docs/status/`, not here.
 
 ## 1. Problem and target
@@ -228,7 +227,7 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   and the native object that dispatches it alive for the duration of the call, even when `dispose()` runs
   reentrantly. WinUI3 already does this: `invoke_ui_event_callback` and the click dispatcher clone the
   `Rc` before calling it. On AppKit, `ButtonTarget::perform` retains the target for the duration of
-  its ivar callback (verified on a macOS host in #316). A permanent strong cycle to the Core owner stays forbidden.
+  its ivar callback. A permanent strong cycle to the Core owner stays forbidden.
 - **Replaced native registrations** are released when they are replaced, not only at `dispose()`. For
   example, the WinUI3 Enter accelerator's callback entry is unregistered when `is_default` toggles, so
   repeated toggling keeps the callback registry at a constant size.
@@ -328,8 +327,7 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   never-shown close, native close through the `Weak` handler (accepted, released once, reentrant
   close), a handler whose owner is gone (`false`), popup teardown before handler clearing, `dispose`
   once, and the unsupported/no-backend panics. The WinUI3 hosted XAML regression covers retention, hide,
-  re-show and close on the real AppWindow. The AppKit peer was verified on a macOS
-  host in #316 (D5).
+  re-show and close on the real AppWindow.
 
 ## 7b. Simple input controls (stage ③)
 
@@ -402,7 +400,7 @@ Created --mount (host bindings installed)--> Realized --unmount--> Realized(deta
   the length), and content-free assertion messages.
 - AppKit differences stay in the peer: `CheckBox`/`RadioButton` (`NSButton`s) re-push the text style
   on every measure (`refresh_text_style_on_measure`), and `TextArea` measures through its
-  `NSScrollView`-hosted text view. Both were verified on a macOS host in #316 (D5).
+  `NSScrollView`-hosted text view.
 
 ## 7c. Containers and menus (stage ④)
 

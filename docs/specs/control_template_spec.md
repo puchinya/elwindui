@@ -27,16 +27,12 @@ let template: ControlTemplate<MyButton> = template_view!(|button: MyButton| {
 parent alias used in the body and the exact target type `T`; there is no target
 inference from an expected result type. The alias uses the ordinary typed
 getter/event wiring when the corresponding compile-time capability is present.
-Component defaults and standalone expressions enter one shared semantic
-lowering path. A reusable template is an ordinary Rust function returning the
+A reusable template is an ordinary Rust function returning the
 appropriate `ControlTemplate<T>`, so it uses that same standalone form.
-Ordinary `view!` and both template frontends use the same planner/emitter for
-element construction,
-metadata/property and content lowering, event and lifecycle wiring,
-dynamic-region reconciliation, ContentPresenter restrictions, ownership, and
-Environment propagation. Only typed-parent acquisition, template-property
-capability bridging, factory wrapping, and template-root replacement are
-template-specific.
+Component defaults, standalone templates, and ordinary `view!` bodies share the
+same grammar and semantics for elements, properties, content, events, lifecycle
+blocks, dynamic regions, and Environment propagation. The shared lowering is
+described in [`control_template_design.md`](../design/runtime/control_template_design.md).
 
 ### 2.1 Read and write capabilities
 
@@ -45,24 +41,22 @@ Template parent property access is split into two compile-time capabilities:
 - `TemplateProperty<KEY>` provides a cloned getter and change subscription;
 - `WritableTemplateProperty<KEY>` extends it with a typed setter.
 
-Generated code implements the writable capability only for effective `#[prop]`
+The writable capability exists only for effective `#[prop]`
 and `#[state]` fields that have a real setter. Computed, environment,
 read-only, derived, and otherwise non-settable fields remain readable but do
-not implement `WritableTemplateProperty<KEY>`. A template `<=>` binding or
+not provide `WritableTemplateProperty<KEY>`. A template `<=>` binding or
 `button.set_<field>(...)` therefore fails during Rust trait
 resolution; it cannot become a runtime panic or silent no-op. Inherited
-writable fields delegate through the composed base's existing typed setter,
-without duplicating storage.
+writable fields write the declaring ancestor's own value.
 
 The `on_update(field, ...)` selector list remains an unqualified list of field
 names such as `label` or `source`; a parent alias path such as
 `on_update(button.label, ...)` is not a selector form. Alias-qualified paths
 are used inside the template body for reads, setters, and bindings.
 
-`KEY` is a compile-time 64-bit FNV-1a-style token derived from the field-name
-literal. It is not a runtime registry or string lookup. A collision is an
-explicit compile-time duplicate-implementation/associated-type error and is
-never resolved silently.
+`KEY` is a compile-time token derived from the field name. If two field names of
+one type ever produced the same token, compilation fails; a collision is never
+resolved silently.
 
 ### 2.2 Target capability boundary
 
@@ -77,17 +71,16 @@ Typed template-parent property paths are capability-gated:
   `WritableTemplateProperty<KEY>`.
 
 Generated Control-derived `#[component]` types export these capabilities from
-their effective property metadata. That metadata covers the target's own fields
+their effective properties. These cover the target's own fields
 and every property a generated component ancestor declares, whether the target
 authors its own view, a typed template, or inherits an ordinary view. As in
 WinUI, a derived control exposes its inherited properties to templates without
 re-declaring or referencing them. A generated component that authors no
 presentation of its own but derives from a generated Control is itself a
 Control (a composition over its base), whether its base authors an ordinary
-view or a typed template, and it bridges the same own and inherited properties.
-An inherited property's read, write, and
-change subscription delegate to the declaring ancestor's bridge, with no
-duplicated storage. A subscription fires only for its own property. Properties
+view or a typed template, and it exposes the same own and inherited properties.
+Reading, writing, and subscribing to an inherited property act on the declaring
+ancestor's value. A subscription fires only for its own property. Properties
 declared by raw framework/class-managed classes (for example `Control` or
 `UIElement` properties) have no per-property change notification, so they are
 bridged only for a target whose own view references them. "Control-derived" means that the target's
@@ -98,9 +91,7 @@ outside such a chain receives no automatic bridge, whatever its name, and a
 class inheriting the declaration receives the bridge once. An explicit
 `template_view!` target keeps its bridge regardless. Raw framework/class-managed `ControlExt`
 types are not required by this contract to export a template-property bridge;
-the absence of that capability is a compile-time boundary, not a runtime
-reflection or string-lookup fallback. PR #187 does not add class-wide reactive
-property notifications or fake no-op subscriptions/setters.
+using a property without that capability is a compile-time error.
 
 Inside a `#[component]` declaration, the reserved pseudo-field
 `template: template_view!(|alias: Self| { ... })` declares the component
@@ -177,28 +168,20 @@ CustomButton {
 }
 ```
 
-The template subtree is the visual root. The bare caller child is lowered by
-the effective `#[content(...)]` metadata and, for `ContentControl`, becomes its
-single logical `content`. It never becomes the template root and is never
-lowered through the template declaration.
+The template subtree is the visual root. The bare caller child goes to the
+field named by the effective `#[content(...)]` and, for `ContentControl`,
+becomes its single logical `content`. It never becomes the template root.
 
 Dynamic template children use the same effective content-shape rule. A scalar
-content destination requires one active element and replaces that value through
-its content setter; a collection destination is reconciled through the
-effective collection surface and `DynamicChildSlot`. `Layout` is only one
-collection-content implementation, not a special template host category, and
-non-`Layout` controls may provide either shape through their `#[content(...)]`
-metadata.
+content destination requires one active element; a collection destination
+accepts any number. `Layout` is not a special template host: any control may
+provide either shape through its `#[content(...)]`.
 
 For a generated component that directly declares a `Vec<Rc<T>>` content field,
-the generated dynamic-child host batches the raw collection operations and
-publishes one completed `children` property change after the slot is coherent.
-That notification follows the same computed-property, observer, and template
-resynchronization path as the component's normal setter. Inherited generated
-`Vec<Rc<T>>` content does not acquire a forwarding host in merged PR #192; dynamic
-reconciliation for that shape is a compile-time boundary and does not use a
-fake setter or no-op subscription. Framework-class reactive collection support
-is deferred to [follow-up Issue #194](https://github.com/puchinya/elwindui/issues/194).
+one dynamic update publishes one property change for that field, after the
+update is complete, with the same effect as its normal setter. Dynamic children
+in a `Vec<Rc<T>>` content field that is only inherited are a compile-time error
+([Issue #194](https://github.com/puchinya/elwindui/issues/194)).
 
 ## 4. Core API and Environment lookup
 
@@ -213,9 +196,8 @@ pub struct ControlTemplateContext<C: ControlExt + 'static> {
 }
 ```
 
-The framework provides a generic typed Environment slot equivalent to
-`ControlTemplateEnvironment<C>` with value
-`Option<ControlTemplate<C>>`, keyed by `TypeId` and not by a string.
+The framework provides one typed Environment slot per target type `C`, with value
+`Option<ControlTemplate<C>>` ([`theme_environment_spec.md`](theme_environment_spec.md) §2a).
 
 ```rust
 impl EnvironmentContext {
@@ -223,11 +205,6 @@ impl EnvironmentContext {
         &self,
         template: Option<ControlTemplate<C>>,
     );
-
-    #[doc(hidden)]
-    pub fn __control_template<C: ControlExt + 'static>(
-        &self,
-    ) -> Option<ControlTemplate<C>>;
 }
 ```
 
@@ -240,9 +217,7 @@ matches WinUI implicit styles, which are keyed by the exact type.
 A generated Control that declares no default template of its own inherits the
 nearest generated ancestor's component-declared default template, as WinUI
 derived controls inherit their base's default style. The inherited template is
-the ancestor's template body instantiated for the derived target type: every
-parent access goes through the derived target's own (delegated)
-`TemplateProperty`/`WritableTemplateProperty` bridges, so reads, writes,
+the ancestor's template body instantiated for the derived target type, so reads, writes,
 bindings, and resynchronization act on the derived instance. Only a default
 template whose body reaches the parent alias solely as `<alias>.<property>`
 reads and `<alias>.set_<property>(...)` writes can be inherited. If the nearest
@@ -267,7 +242,7 @@ or has already started or completed application does not apply a template.
 
 Selection order at that first application is:
 
-1. effective Environment `ControlTemplateEnvironment<Self>` containing `Some`;
+1. the effective Environment slot for `Self`, when it contains `Some`;
 2. otherwise the component-declared default template;
 3. otherwise the nearest generated ancestor's default template, instantiated
    for `Self`.
@@ -276,8 +251,7 @@ The selected factory receives the effective Environment. If an Environment
 override wins, the default factory is not executed.
 
 `UIElement::apply_template() -> bool` is a virtual class method whose default
-implementation returns `false`; `Control` overrides it with the Core-owned
-template state machine. It returns `true` only when that call performs
+implementation returns `false`. For a `Control` it returns `true` only when that call performs
 the first successful application. It returns `false` before mount, when no
 typed provider exists, while application is reentrant, after a successful
 application, or after a terminal application failure. A participating
@@ -298,18 +272,14 @@ logical construction
  -> target wiring and on_mount
  -> template remains Unapplied
  -> first explicit apply_template() or participating measure()
- -> __prepare_template_presentation()
  -> select Environment template or component default
  -> build ControlTemplateContext<Self>
- -> __set_template_root(root)
+ -> install the template root
  -> mount/wire template subtree
  -> on_apply_template
 ```
 
-`Control` retains one private template-root store and
-`ContentControl::__prepare_template_presentation()` remains the virtual hook.
-No second root store or hidden body-presentation protocol exists. `on_mount`
-may complete while the template root is absent; code that requires the
+`on_mount` may complete while the template root is absent; code that requires the
 realized template uses `on_apply_template` or explicit `apply_template()`.
 `on_apply_template` is an ordinary overridable method, runs exactly once after
 the root is installed and its attachment-triggered mount hooks have completed,
@@ -364,7 +334,7 @@ needed, including `EnvironmentContext::set_control_template`.
 
 ## 8. Removed and forbidden forms
 
-- `#[component_body_presentation]` and `@component_body_presentation`;
+- `#[component_body_presentation]`;
 - per-control Environment Keys used only for template selection;
 - `#[component(template = key)]`;
 - instance-level template properties or runtime re-template;

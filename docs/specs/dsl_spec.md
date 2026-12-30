@@ -37,7 +37,7 @@ ordinary body compositionは従来通り有効である。
 templateを持つcomponentのuse-siteで書かれたbare childは、templateとは独立してeffective
 `#[content(...)]`へlowerされる。`ContentControl`ではbare childがlogical `content`になり、template
 rootにはならない。`ContentPresenter`がtemplate内に静的に1つある場合だけ、そのlogical contentが
-Visual表示される。hiddenなbody-presentation metadataやtype-name依存の切替は存在しない。
+Visual表示される。
 
 ```rust
 #[elwindui::component]
@@ -78,32 +78,15 @@ struct Label {
 impl Label {}
 ```
 
-実装は`elwindui_macros::component`(`elwindui::component`として再エクスポート)。マクロの入出力と内部パイプラインは`docs/design/tools/codegen_design.md`を参照。
+マクロの内部パイプラインは[`codegen_design.md`](../design/tools/codegen_design.md)を参照。
 
 ### 名前空間:Rustのクレート名前空間規則にそのまま従う
 
-上記の`HorizontalLayout`/`TextBlock`/`Button`のような標準UI要素(ビルトイン)は、DSL専用の疑似名前空間を持たない。実体は通常のRustアイテムであり、名前解決はRustのクレート名前空間規則にそのまま従う。正準パスは常に **`elwindui::ui::<Name>`** である:
+上記の`HorizontalLayout`/`TextBlock`/`Button`のような標準UI要素(ビルトイン)は、DSL専用の疑似名前空間を持たない。実体は通常のRustアイテムであり、名前解決はRustのクレート名前空間規則にそのまま従う。正準パスは常に **`elwindui::ui::<Name>`** であり、バックエンド非依存のビルトイン(`VerticalLayout`/`TextBlock`/`Grid`ほか)でもネイティブビルトイン(`Window`/`Button`/`TabView`ほか)でも、また有効なバックエンド(`elwindui`クレートのCargoフィーチャ`backend-appkit`/`backend-winui3`/`backend-gtk4`で選択)がどれでも変わらない。
 
-- バックエンド非依存のビルトイン(`VerticalLayout`/`HorizontalLayout`/`TextBlock`/`Control`/`ContentControl`/`Grid`/`Rectangle`/`Ellipse`/`Image`ほか)は`elwindui-core`クレートの`ui`モジュールで宣言される
-- ネイティブビルトイン(`Window`/`Button`/`TextArea`/`TabView`ほか)の実体は、有効化中バックエンドのクレート(`elwindui-backend-appkit`/`-winui3`/`-gtk4`。`elwindui`クレートのCargoフィーチャ`backend-appkit`/`backend-winui3`/`backend-gtk4`で選択)にある
+`view! { .. }`の中では、ビルトインを`HorizontalLayout { .. }`のように裸の名前で書ける。ファサードの構成と裸の名前を解決する仕組みは[`codegen_design.md`](../design/tools/codegen_design.md) §3.5を参照。
 
-`elwindui`ファサードクレート(`crates/elwindui/src/lib.rs`)がこの両方を1つの`elwindui::ui`モジュールへ束ねる:
-
-```rust
-pub mod ui {
-    #[cfg(all(target_os = "macos", feature = "backend-appkit"))]
-    pub use elwindui_backend_appkit::*;
-    #[cfg(all(target_os = "windows", feature = "backend-winui3"))]
-    pub use elwindui_backend_winui3::*;
-    #[cfg(all(target_os = "linux", feature = "backend-gtk4"))]
-    pub use elwindui_backend_gtk4::*;
-    pub use elwindui_core::ui::*;
-}
-```
-
-このため**利用側から見えるパスはバックエンドに関わらず常に同一の`elwindui::ui::X`になる**。`view! { .. }`の中で`HorizontalLayout { .. }`のように裸の名前で書けるのは、コード生成器が生成コードの先頭に`use elwindui::ui::*;`を自動的に挿入するためであり(`elwindui-codegen`の実装詳細)、DSL文法が特別な名前解決規則を持っているわけではない——これも通常のRustの`use`と同じ仕組みである。
-
-ユーザー定義のcomponent・`enum`・viewmodelにはこの自動`use`は効かない。これらは通常のRustアイテムとして自分のファイル・モジュールに存在し、他のファイルから参照する場合は通常のRustの`use`/可視性規則にそのまま従う(§11参照)。同様に、`view!`の外——自分で書く通常のRustコード、例えば`main`関数やcomponentの`impl`ブロック——からビルトインの拡張トレイト(インスタンスメソッド呼び出しに必要な`WindowExt`等)を使う場合は、その都度Rustの通常の`use`で明示的にインポートする:
+裸の名前で書けるのはビルトインだけである。ユーザー定義のcomponent・`enum`・viewmodelは通常のRustアイテムとして自分のファイル・モジュールに存在し、他のファイルから参照する場合は通常のRustの`use`/可視性規則にそのまま従う(§11参照)。同様に、`view!`の外——自分で書く通常のRustコード、例えば`main`関数やcomponentの`impl`ブロック——からビルトインの拡張トレイト(インスタンスメソッド呼び出しに必要な`WindowExt`等)を使う場合は、その都度Rustの通常の`use`で明示的にインポートする:
 
 ```rust
 use elwindui::ui::WindowExt;   // .set_title(..) 等のインスタンスメソッドを呼ぶために必要
@@ -111,7 +94,7 @@ use elwindui::ui::WindowExt;   // .set_title(..) 等のインスタンスメソ�
 window.set_title("Hello");
 ```
 
-OS機能(ファイルダイアログ等)も同様に実在するモジュールパスを持つ。正準パスは**`elwindui::platform::<機能>`**で、こちらも自動`use`の対象外なので明示的にインポートする:
+OS機能(ファイルダイアログ等)も同様に実在するモジュールパスを持つ。正準パスは**`elwindui::platform::<機能>`**で、こちらも明示的にインポートする:
 
 ```rust
 use elwindui::platform;
@@ -131,17 +114,13 @@ elwindui_custom_controls::CustomTabView {
 }
 ```
 
-この形式では、構築に使うRust型pathはauthorが書いたpathそのものを保持する。生成されたDSL shape macroは
-`#[macro_export]`のRust規則に従い、pathの中間moduleではなく最初のcrate/alias segmentのcrate rootから
-解決する(`some_alias::widgets::Thing`なら
-`some_alias::__elwindui_props_Thing!`)。property、`#[content(...)]`、event、two-way、resync、dynamic
-contentも同じpath-origin判定を使う。生成componentが公開するown `#[prop]`/`#[content]` metadataは
-このcross-crate DSL surfaceに含まれるが、`#[computed]`/`#[state]`/`#[environment]`の内部値は外部構築用の
-writable property shapeにはならない。
+構築に使うRust型pathはauthorが書いたpathそのものであり、最終的な型解決と可視性は通常のRustの規則に従う。
+crateのエイリアスやネストしたmodule path(`some_alias::widgets::Thing`)も使える。property、`#[content(...)]`、
+event、two-way、変更時の再同期、dynamic contentは、同一crateのcomponentと同じように使える。別crateから設定
+できるのは、componentが自分で公開する`#[prop]`/`#[content]`であり、`#[computed]`/`#[state]`/`#[environment]`は
+外部から書き込めない。
 
-qualified pathの最終的なRust型解決と可視性は通常のRust compilerに委譲する。裸のunqualified nameについて、
-proc macroが任意の`use`先crateを推測して外部componentとして扱うことは保証しない。既存のbuiltinおよび
-unresolved unqualified nameのfallback規則は維持する。
+裸のunqualified nameを、任意の`use`先crateのcomponentとして推測して扱うことは保証しない。
 
 外部生成componentのnamed constructionは`elwindui::new!`が担当する。`new!(Type(...))`の括弧内は
 フィールド名と通常のRust式によるnamed argumentだけで構成し、引数の記述順は宣言順でなくてよい。
@@ -150,14 +129,11 @@ unresolved unqualified nameのfallback規則は維持する。
 固定owner identityとして同じconstructor shapeに含まれる。一方、通常の`#[prop]`はconstructor inputへ
 昇格せず、初期値を持つ場合も持たない場合もruntime-mutableな公開propertyのままである。
 
-`new!`の初期化は、required Param/Bindable、内部のunmounted construction、defaulted Param、named
-Prop/contentの初期値、mountの順に行われる。Paramの初期値とconstruction-timeのProp/content値はmount前に
-内部setterで格納され、通常のproperty notification・resync・ユーザーcallbackを発火しない。mount後の
-Prop setterは通常のruntime mutationとして通知と依存viewのresyncを行う。Propの型は宣言型そのものを使い、
-`Option<T>`を`T`へ縮めたり、Prop-backed contentをconstructor Paramへ変換したりしない。
+`new!`の初期化は、required Param/Bindable、defaulted Param、named Prop/contentの初期値、mountの順に行われる。
+Paramの初期値とconstruction時のProp/content値はmount前に格納され、通常のproperty notification・resync・
+ユーザーcallbackを発火しない。mount後のProp setterは通常のruntime mutationとして通知と依存viewのresyncを行う。
+Propの型は宣言型そのものを使い、`Option<T>`を`T`へ縮めたり、contentをconstructor Paramへ変換したりしない。
 
-qualifiedな外部生成componentでは、定義crateが公開するhidden constructor ABI macroへ型pathの最初の
-crate/alias segmentを通じて接続する。裸のunqualified nameを任意の外部crateへ推測して接続することはない。
 例えば次のように書ける:
 
 ```rust
@@ -170,24 +146,19 @@ let card = elwindui::new!(some_alias::widgets::Card(
 required fieldの欠落、未知field、getter-only/computed/stateなど書き込み不可field、重複fieldは静的エラー
 となる。位置引数、`=`形式、children/dynamic/binding構文は`new!`では許可しない。
 
-外部生成componentが`#[content]`に具体的な`Vec<Rc<T>>`を公開する場合、`for`/`if`/`match`のdynamic
-contentはその`T`を保持したtyped slotとして再構成される。getterの返す`Vec`を`ListExt`へ見立てたり、
-`dyn Vec<...>`を生成したりしない。live collectionを公開するframework classは従来のcollection getterを
-使う。生成componentが直接宣言したこのcontent shapeには、raw collection操作の完了後に通常のproperty
-notificationを一度だけ発行するdynamic hostが生成される。content fieldを継承するだけのderived component
-にはこのhost forwardingを保証しないため、dynamic contentは静的なcapability boundaryとなる。この制限を
-no-op setter/subscriptionやcomponent名・crate名の特別扱いで回避しない。いずれも判定はcontent metadataと
-型shapeに基づく。この継承境界は[follow-up Issue #194](https://github.com/puchinya/elwindui/issues/194)で扱う。
+外部生成componentが`#[content]`に具体的な`Vec<Rc<T>>`を公開する場合、`for`/`if`/`match`のdynamic contentを
+書ける。1回の更新による変更は、完了後に通常のproperty notificationを一度だけ発行する。ただし、このcontent
+fieldを継承するだけのderived componentでは、dynamic contentを使えずコンパイルエラーになる
+([Issue #194](https://github.com/puchinya/elwindui/issues/194))。
+
+shape macroとconstructor ABIの内部方式は[`codegen_design.md`](../design/tools/codegen_design.md) §3.2を参照。
 
 #### 生成componentのbasename identity境界（Issue #193 / C1 follow-up）
 
-現在のElwindUIでは、同一crate内のgenerated component registryとhidden shape ABIのcompile-time
-identityがcomponentのRust basenameに基づく。そのため、異なるmoduleに同じbasenameを持つgenerated
-componentを複数定義し、それらをshape resolutionへ参加させることは現時点では保証しない。これはRustの
-一般的な制約ではなく、ElwindUIの現在のcompile-time ABI/registry limitationであり、path-awareな
-generated-component identityとshape ABIの設計を[follow-up Issue #196](https://github.com/puchinya/elwindui/issues/196)
-でrequirements/designから扱う。unique-nameのsame-crate component、qualified external component、nested
-module path、Cargo alias、およびeffective inheritanceの既存の保証はこの制限によって弱められない。
+同一crate内の異なるmoduleに、同じbasename(型名)を持つ生成componentを複数定義することは、現時点では保証しない。
+Rustの一般的な制約ではなくElwindUIの現在の制限であり、[Issue #196](https://github.com/puchinya/elwindui/issues/196)
+で扱う。crate内で名前が一意なcomponent、qualifiedな外部component、ネストしたmodule path、Cargoのalias、継承に
+関する保証は、この制限によって弱められない。理由は[`codegen_design.md`](../design/tools/codegen_design.md) §3.2を参照。
 
 ---
 
@@ -202,7 +173,7 @@ module path、Cargo alias、およびeffective inheritanceの既存の保証は�
 | 書く内容 | 型・制約・初期値のみ | `if`/`for`/`match`による要素ツリーの組み立て |
 | 変更頻度 | 低い(型は安定) | 高い(レイアウト調整で頻繁に変わる) |
 
-**`body: view! { .. }` フィールドを持つcomponentは、必ず`inherits`(次項)で何らかのbaseを指定する。** これは単なる制限ではなく、`view!`の中身の書き込み先そのものがbaseに依存するためである——`view!`のトップレベルの属性設定(`padding: padding`のような`key: value`行)はbaseが持つ同名フィールドへの設定・バインディングであり、属性名を書かない裸のネスト子要素は、baseの**実効**`#[content(field_name)]` metadataが指定するフィールドへ lower される。destination の型が scalar なら `set_<field>(child)` に、collection なら collection surface への順序付き挿入になる。`Control`を継承するcomponentのvisual chromeは`body`ではなく`template: template_view!(|alias: Self| { ... })`で宣言する。`template_view!`本体にはこのトップレベル属性設定を書けず(視覚ツリーのみ)、Control自身の設定(`tab_stop`・`on_*`・`#[shortcut]`等)は`template:`と並べた、トップレベル設定だけの`body: view! { .. }`に書く([`control_template_spec.md`](control_template_spec.md) §2)。テンプレートの既定rootはtyped `ControlTemplate<Self>`としてprivateなtemplate-root経路へ接続され、これは公開`children` collectionではない。一方、`template`のuse-siteで書かれた裸の子要素は、baseの**実効**`#[content(field_name)]` metadataが指定する通常のcontent destinationへlowerされる。`inherits`で指定するbaseが無ければ、このどちらにも書き込み先が存在しない。したがってbase無しで自分自身の視覚ツリーを一から組み立てるcomponentは現状サポートされない——`view`を持つcomponentは常に何らかの合成可能なbase(`VerticalLayout`/`HorizontalLayout`等、または他のユーザー定義component)の上に構築する。子要素を並べたいだけの単純なcomponentは、`inherits VerticalLayout`/`inherits HorizontalLayout`(次項の2番目のケース、シェイプ合成)を使うのが最も基本的な書き方になる——この場合`view`の中身がそのままそのレイアウトの子要素になるため、ラッパー要素を書く必要もない。`view!`/`template_view!`を持たないcomponent(データ定義のみ、§4参照)にはこの制約はない。
+**`body: view! { .. }` フィールドを持つcomponentは、必ず`inherits`(次項)で何らかのbaseを指定する。** これは単なる制限ではなく、`view!`の中身の書き込み先そのものがbaseに依存するためである——`view!`のトップレベルの属性設定(`padding: padding`のような`key: value`行)はbaseが持つ同名フィールドへの設定・バインディングであり、属性名を書かない裸のネスト子要素は、baseの**実効**`#[content(field_name)]` metadataが指定するフィールドへ入る。フィールドの型がscalarならちょうど一つの子が設定され、collectionなら記述順に追加される。`Control`を継承するcomponentのvisual chromeは`body`ではなく`template: template_view!(|alias: Self| { ... })`で宣言する。`template_view!`本体にはこのトップレベル属性設定を書けず(視覚ツリーのみ)、Control自身の設定(`tab_stop`・`on_*`・`#[shortcut]`等)は`template:`と並べた、トップレベル設定だけの`body: view! { .. }`に書く([`control_template_spec.md`](control_template_spec.md) §2)。テンプレートのrootは公開`children` collectionには現れない。一方、`template`のuse-siteで書かれた裸の子要素は、baseの**実効**`#[content(field_name)]` metadataが指定するフィールドへ入る。`inherits`で指定するbaseが無ければ、このどちらにも書き込み先が存在しない。したがってbase無しで自分自身の視覚ツリーを一から組み立てるcomponentは現状サポートされない——`view`を持つcomponentは常に何らかの合成可能なbase(`VerticalLayout`/`HorizontalLayout`等、または他のユーザー定義component)の上に構築する。子要素を並べたいだけの単純なcomponentは、`inherits VerticalLayout`/`inherits HorizontalLayout`(次項の2番目のケース、シェイプ合成)を使うのが最も基本的な書き方になる——この場合`view`の中身がそのままそのレイアウトの子要素になるため、ラッパー要素を書く必要もない。`view!`/`template_view!`を持たないcomponent(データ定義のみ、§4参照)にはこの制約はない。
 
 ```rust
 #[elwindui::component(inherits VerticalLayout)]
@@ -296,7 +267,7 @@ impl Dashboard {}
 3. **`Base`が自前の通常`body`を持つ論理コンポーネント**(builtinでもユーザー定義でも) — フィールドと通常のcomponent compositionを既存の継承規則に従って扱う。Control-derived componentの既定の視覚ツリーはこの暗黙継承では作らず、`template: template_view!(|alias: Self| { ... })`で型付き`ControlTemplate<Self>`を明示する。基底型のControlTemplateを派生型へ共変変換したり、基底型Environment slotを派生型へ自動適用したりしない。
 4. **`Base`がネイティブ実装のみの末端要素**(例:`Button`) — 継承不可。生成されるRustコードを持たないため、委譲先が存在しない。
 
-`Base`の書き方は、それが組み込み(builtin)かユーザー定義かで異なる:組み込みは裸の名前(`inherits Control`/`inherits ContentControl`のように)、ユーザー定義コンポーネントはクレートルート起点の完全修飾パス(`inherits crate::ui::LabeledPanel`)で書く。これは`#[elwindui_macros::class]`の`inherits = ..`引数が同一クレート内でも常に完全修飾パスを要求するのと同じ理由による(`docs/specs/macro_class_spec.md`§7)——生成される`__elwindui_inherit_*!`マクロ連鎖が別モジュールから展開される可能性があるため、裸名は解決できない。ユーザー定義の`Base`を裸名で書くと静的エラーになる。あわせて、`Base`を公開するモジュールは名前を列挙した再エクスポートではなく、必ずグロブ再エクスポート(`pub use some_module::*;`)にすること——`#[class]`は`Base`と同じ位置に伴走する`__elwindui_macros_of_{Base}`エイリアスを生成するため、名前を列挙した再エクスポートではそれが取り残される。
+`Base`の書き方は、それが組み込み(builtin)かユーザー定義かで異なる:組み込みは裸の名前(`inherits Control`/`inherits ContentControl`のように)、ユーザー定義コンポーネントはクレートルート起点の完全修飾パス(`inherits crate::ui::LabeledPanel`)で書く。これは`#[elwindui_macros::class]`の`inherits = ..`引数が同一クレート内でも常に完全修飾パスを要求するのと同じ理由による(`docs/specs/macro_class_spec.md`§3、理由は[`class_macro_design.md`](../design/tools/class_macro_design.md)参照)。ユーザー定義の`Base`を裸名で書くと静的エラーになる。あわせて、`Base`を公開するモジュールは名前を列挙した再エクスポートではなく、必ずグロブ再エクスポート(`pub use some_module::*;`)にすること。名前を列挙した再エクスポートでは継承できない。
 
 ```rust
 #[elwindui::component(inherits Control)]
@@ -319,7 +290,7 @@ impl ContentWrapper {}
 
 ここで`Control`は`elwindui::ui::Control`(ビルトイン、裸名で参照)である。`template_view!(|control: ContentWrapper| { ... })`のようにtargetをヘッダーへ明記した結果は`ControlTemplate<ContentWrapper>`として型付けされ、インスタンスごとの`template`プロパティにはならない。caller側で`ContentWrapper { TextBlock { ... } }`のように書いたbare childは、templateとは独立した実効`#[content(...)]`へlowerされる。template-enabled componentの既定templateはmount時には構築されず、mount後の最初の明示的な`apply_template()`または参加する`measure()`で初めて選択・構築される。選択前のEnvironment変更はその最初の適用から参照され、適用後の変更は再テンプレート化しない。
 
-`Control`派生componentのvisual chromeは`body: view!`ではなく`template: template_view!`で宣言する。これは内部の`__prepare_template_presentation()`/`__set_template_root()`経路へ接続される型レベルの既定templateであり、hiddenなbody-presentation metadataではない。EnvironmentContextの`set_control_template::<ContentWrapper>(...)`でmount前または最初の適用前にoverrideを指定でき、lookupは対象型のTypeIdに対して完全一致する。`ContentPresenter`をtemplate内に静的に1つ置いた場合だけ、callerのlogical contentがそのvisual subtreeへpresentされる。`on_mount`はtemplate rootの実体化を保証せず、実体化後の処理は通常の`#[overridable]`/`#[overrides]`による`on_apply_template`で記述する。
+`Control`派生componentのvisual chromeは`body: view!`ではなく`template: template_view!`で宣言する。これは型レベルの既定templateである。EnvironmentContextの`set_control_template::<ContentWrapper>(...)`でmount前または最初の適用前にoverrideを指定でき、lookupは対象型に対して完全一致する。`ContentPresenter`をtemplate内に静的に1つ置いた場合だけ、callerのlogical contentがそのvisual subtreeへpresentされる。`on_mount`はtemplate rootの実体化を保証せず、実体化後の処理は通常の`#[overridable]`/`#[overrides]`による`on_apply_template`で記述する。
 
 継承したフィールドは、派生component自身の`view`のroot要素が**同名の属性へ裸の同名で転送**している場合(例:rootの`padding: padding`)のみ、派生側の実効フィールド(＝コンストラクタ引数)になる。これは従来どおりのコンストラクタ転送であり、このABIは変わらない。リテラル値で上書きしている場合(例:`Rectangle { fill: "#3a3a3c" }`)や、そもそも参照していない場合は、その基底フィールドは派生側の公開APIには現れない。root要素の同名転送以外の位置(他の要素の属性値・式・イベントハンドラ・ライフサイクルフック)での裸参照は、次段落の継承フィールドアクセスであり、派生側のコンストラクタ引数を増やさない。
 
@@ -338,7 +309,7 @@ impl ContentWrapper {}
 - 読み取り(`TextBlock { text: heading }`、`format!("{heading}")`)は、そのフィールドを**宣言した祖先**のgetterで行われる。書き込み(`heading = value`、`count += 1`のような複合代入を含む)は宣言した祖先のsetterで行われ、値の格納先・型付き通知(`{Declarer}Property`)は宣言した祖先の1か所だけにある。派生componentはそのフィールドのgetter/setter・`{Derived}Property`のvariant・コンストラクタ引数・格納領域を生成しない(前段落のroot同名転送だけは従来どおりコンストラクタ引数になる)(継承フィールドのアクセサは常に宣言元の1経路で、`E0034`の曖昧さは生じない)。多段継承(`Base -> Middle -> Derived`)でも同じである。
 - 祖先のフィールドが変更されると(派生側からの代入でも、祖先・外部からのsetter呼び出しでも)、派生`view`のそのフィールドに依存する箇所が再同期される。
 - 祖先の`#[state]`は§4のとおり宣言したcomponent専用であり、継承されない。派生側から裸の名前で参照しても祖先のフィールドとしては解決されず、通常のRustの未解決名としてコンパイルエラーになる。
-- 祖先がどのフィールドを宣言しているかは、宣言した側のクレートが生成する型情報(shape macro)とrustcに委ねて解決する。存在しない名前・書き込めないフィールドへの代入は、派生側の使用箇所でのコンパイルエラーになる。祖先のどれも宣言していない裸の名前は、ローカル変数・定数・関数など通常のRustの名前として扱われる。
+- 存在しない名前・書き込めないフィールドへの代入は、派生側の使用箇所でのコンパイルエラーになる。祖先のどれも宣言していない裸の名前は、ローカル変数・定数・関数など通常のRustの名前として扱われる。
 - DSL作者がUFCS・トレイトのimport・名前の変更などの回避策を書く必要はない。宣言元が別クレートでも、派生側で`use ..Ext as _`等の生成トレイトのimportは不要である。
 - 祖先のフィールドに依存する動的領域(`if`/`match`/`for`)も、そのフィールドの変更時にだけ再評価される。動的領域は派生`view`のroot直下に直接書いてもよい。
 - 派生`view`のroot直下の子(静的な子・動的領域とも)は、基底の`view`が置いた子の後ろに、記述した順で並ぶ(さらに派生したcomponentの子はその後ろ)。
@@ -348,7 +319,7 @@ impl ContentWrapper {}
 
 **メソッド継承とオーバーライド**(C#の`virtual`/`override`/`base.Method()`相当)。
 
-メソッド本体は`struct`定義には置けないので、`#[elwindui_macros::class]`と同じ**`struct`/`impl`ペア**(`docs/specs/macro_class_spec.md`§2.1)の形を取る。属性名も`#[class]`と揃え、`#[overridable]`(オーバーライド可能な宣言)と`#[overrides]`(上書き)を使う:
+メソッド本体は`struct`定義には置けないので、`#[elwindui_macros::class]`と同じ**`struct`/`impl`ペア**(`docs/specs/macro_class_spec.md`§2)の形を取る。属性名も`#[class]`と揃え、`#[overridable]`(オーバーライド可能な宣言)と`#[overrides]`(上書き)を使う:
 
 ```rust
 #[elwindui::component]
@@ -385,7 +356,7 @@ impl ContentControl {
 - `impl`側の`#[elwindui::component]`は**引数なし**で書く。`#[class]`と同じく、対応する`struct`が同一ソース上で先に宣言されている必要がある
 - **`impl`ブロックはメソッドが無くても必須**。型を生成するのは`impl`側であり、`struct`側は宣言を登録するだけである(`#[class]`が`struct`側で引数を保存し`impl`側で生成するのと同じ分担)。メソッドを持たないコンポーネントも`#[elwindui::component] impl Name {}`を書く
 - `fn`には`#[overridable]`か`#[overrides]`のいずれかが必須。`&self`レシーバ・プレーンな識別子引数のみで、ジェネリクス・`where`句・`async`/`unsafe`・トレイト`impl`は受け付けない(通常の`impl`ブロックに書く)
-- `#[elwindui_macros::class]`(ビルトインのRustクラス階層マクロ、`docs/specs/macro_class_spec.md`§8.3)にも同じ`#[overridable]`/`#[overrides]`がある。componentのcompanion `impl`で宣言したoverride metadataは、合成される`#[class]` implへそのまま渡され、最終的なruntime dispatchは既存のclass-managed ancestor chainが担う。したがって属性名・意味論・dispatch authorityは一つのoverride modelを共有し、component側に別のvtableや転送表を持たない
+- `#[elwindui_macros::class]`(ビルトインのRustクラス階層マクロ、`docs/specs/macro_class_spec.md`§5)にも同じ`#[overridable]`/`#[overrides]`があり、属性名と意味論は共通である。componentで宣言したoverrideは、`Rc<dyn UIElementExt>`経由の呼び出しにも反映される
 
 `#[computed]`フィールドも同様に、基底の同名フィールドを`#[overrides]`なしで再宣言するとエラーになり、`#[overrides]`を付けると上書きとして扱われる(型は基底と一致していなければならない)。
 
@@ -393,12 +364,12 @@ impl ContentControl {
 
 属性は`#[component(..)]`の一つだけである。生成されたストレージを持つcomponent(宣言的component)か、手書きのRustストレージを持つcomponentかは、ソースの形から決まる。`manual`のようなモード指定はない(未知の引数としてエラーになる)。
 
-- 次のいずれかに当たる型は手書きストレージを持つ。元のRustフィールド(`Cell`・`RefCell`・ネイティブhandleなど)はそのまま残り、既存の`#[class]`層で展開される。
+- 次のいずれかに当たる型は手書きストレージを持つ。元のRustフィールド(`Cell`・`RefCell`・ネイティブhandleなど)はそのまま残る。
   - (i) structの段に`#[class]`の形の属性(`#[prop(name: Type)]`・`#[text_style]`・`#[fixed(..)]`・`#[constructor_inputs(..)]`)がある。
   - (ii) `view!`/`template_view!`フィールドもフィールドのDSL属性もなく、companion `impl`に`fn construct(..) -> Self`がある。これは`impl`を読んだ時点で決まる。
 - それ以外は従来どおり宣言的componentである(viewを持たず無属性フィールドだけのstructと空の`impl`も、従来どおり宣言的)。
 - 引数は`inherits Path`(`=`なし)、`abstract_class`、`sealed`。
-- **削除済み(Issue #313)**: `trait_only`・`struct_only`・`abi_props`・`no_ancestor_forward`を指定するとcompile-time errorになり、そのerrorは指定されたmode名を示す。`trait`項目に`#[component]`を付けてもエラーになる。native builtinはCoreの単一concrete Component(手書きストレージ+backend Peer)で、公開型・`view!`/`new!`・継承経路は変わらない。詳細は[`macro_class_spec.md`](macro_class_spec.md) §2と[`native_peer_design.md`](../design/runtime/native_peer_design.md)を参照する。
+- **削除済み(Issue #313)**: `trait_only`・`struct_only`・`abi_props`・`no_ancestor_forward`を指定するとcompile-time errorになり、そのerrorは指定されたmode名を示す。`trait`項目に`#[component]`を付けてもエラーになる。native builtinはCoreの単一concrete Component(手書きストレージ+backend Peer)で、公開型・`view!`/`new!`・継承経路は変わらない。詳細は[`macro_class_spec.md`](macro_class_spec.md) §2を参照する。
 - 手書きストレージの形と宣言的componentの形(`view!`フィールド、フィールドのDSL属性)を混ぜるとエラーになる。
 - `construct`はcompanion `impl`の無属性の関連関数で、仮想メソッドではない。`self`レシーバ・`async`・`unsafe`・ジェネリクス・`Self`以外の戻り値・重複・`#[overridable]`/`#[overrides]`はエラーになる。手書きストレージのcomponentでは、`impl`に`#[class]`と同じメソッド(無属性のメソッド、`#[inherent]`、`#[overridable]`/`#[overrides]`、`on_constructed`)を書ける。
 - 宣言的componentも`construct`を書ける。生成されるストレージの初期化は`Self::__elwindui_generated_construct(__self_weak, <コンストラクタ入力>)`になり、`construct`はそれを呼んで`Self`を作る。`construct`の引数は、componentのコンストラクタ入力(基底の必須入力が先、自分の必須入力が後)と同じ名前・同じ順でなければならない。
@@ -471,7 +442,7 @@ mod counter_store {
 
 - `#[observable(default = expr)]`:実行時に読み書き可能な状態。setterは変更後に型付き`PropertyChanged`(§9参照)を発火する。
 - `#[computed(expr = expr)]`:`component`の`#[computed]`と同じ意味——依存する`#[observable]`/`#[computed]`フィールドの変化に同期的に追従する読み取り専用の算出値。
-- `#[async_computed(expr = expr)]`:`expr`は`Result<T, E>`(`E: std::fmt::Display`)を返す非同期式で、依存フィールドが変化するたびに`spawn_local`(`docs/design/runtime/state_management_design.md`「Async work」参照)へ再スポーンされる。生成されるgetterの戻り値型は宣言した値型`T`ではなく`elwindui::core::reactive::AsyncComputed<T>`(`Loading`/`Ready(T)`/`Failed(String)`)——フィールド宣言自体は`T`のままでよく、ラップはコード生成が行う。再スポーンは直前の実行中タスクをフィールド単位の世代カウンタで supersede するだけで、真のキャンセルではない(詳細は設計ドキュメント参照)。`viewmodel`/`store`以外への付与は§13ルール20により拒否される。
+- `#[async_computed(expr = expr)]`:`expr`は`Result<T, E>`(`E: std::fmt::Display`)を返す非同期式で、依存フィールドが変化するたびにUIスレッド上で再実行される。生成されるgetterの戻り値型は宣言した値型`T`ではなく`elwindui::core::reactive::AsyncComputed<T>`(`Loading`/`Ready(T)`/`Failed(String)`)——フィールド宣言自体は`T`のままでよい。再実行すると実行中だった古い処理の結果は捨てられるが、処理自体はキャンセルされない(内部方式は`docs/design/runtime/state_management_design.md`「Async work」参照)。`viewmodel`/`store`以外への付与は§13ルール20により拒否される。
 - `impl`ブロック内の`fn`/`async fn`はそのままaction(§13で別途言及)として自動検出され、追加の属性は不要。
 
 **`store`固有の性質——プロセス全体のシングルトン**: `store`型のインスタンスは`component`が保持する`viewmodel`(`#[bindable]`)とは異なり、どのcomponentにも所有されない。`TypeName::instance() -> Rc<TypeName>`が、初回呼び出し時に遅延構築される共有インスタンスを返す(`docs/design/runtime/state_management_design.md`「Stores」参照)。`view!`内からは所有フィールドを介さず、**`TypeName::instance().field`**(正準リアクティブ参照)で直接参照する:
@@ -485,7 +456,7 @@ body: view! {
 ```
 
 - `TypeName`は通常のRustの型パス(`use`・alias・`crate::`/外部crateパスを含む)であり、型名の大文字判定や短縮名でstoreとみなすことはない。DSLが`instance()`を特別扱いするのは「型パス`::instance()`の直後に`.field`が続く」形だけで、任意の関数呼び出し(`foo().count`、`X::new().count`)をリアクティブownerとして扱うことはない。
-- この形は`<TypeName as elwindui::core::reactive::StoreInstance>::instance()`として解決される。`#[elwindui::store]`型以外を指定すると`StoreInstance`未実装のコンパイルエラーになる。
+- `#[elwindui::store]`型以外を指定すると、`elwindui::core::reactive::StoreInstance`未実装のコンパイルエラーになる。
 - `instance()`はプロセス全体で同一の`Rc`を返す(singleton identityは差し替えられない)ため、`view!`側の購読はcomponent(または動的領域)の生存期間中固定である。storeはcomponentを強参照しない。
 - 通常のRustコード(action、`on_click`等のclosure)では従来通り`TypeName::instance().field()`/`set_field(..)`/actionメソッドを呼ぶ。closure本体はリアクティブ参照の対象ではない。
 - 旧記法`TypeName.field`(型名に対するドットアクセス)は採用しない。
@@ -530,7 +501,7 @@ component の各フィールドには、実体化時に固定されるか実行�
 
 ### `#[prop]`(既定):実行時に読み書き可能
 
-**`#[prop]`フィールドへのアクセスは、コード生成器が自動生成する`pub fn <field>(&self) -> T`(getter)/`pub fn set_<field>(&self, value: T)`(setter)を通じて行う**——フィールド自体は`struct`上に公開されず、この2メソッドが外部・内部を問わず唯一のアクセス経路になる。`#[prop]`はviewの有無やdefault値の有無に関わらずconstructor inputにはならず、初期値がない場合は`Default::default()`で初期化される。`new!`ではPropへ任意のnamed initial valueを渡せるが、これはmount前の初期格納であり、通常setterによるruntime mutationとは区別される。
+**`#[prop]`フィールドへのアクセスは、自動生成される`pub fn <field>(&self) -> T`(getter)/`pub fn set_<field>(&self, value: T)`(setter)を通じて行う**——フィールド自体は`struct`上に公開されず、この2メソッドが外部・内部を問わず唯一のアクセス経路になる。`#[prop]`はviewの有無やdefault値の有無に関わらずconstructor inputにはならず、初期値がない場合は`Default::default()`で初期化される。`new!`ではPropへ任意のnamed initial valueを渡せるが、これはmount前の初期格納であり、通常setterによるruntime mutationとは区別される。
 
 Propのsetterは値を書き換えるだけでなく、そのcomponent専用の型付き通知(`{Component}Property`、viewmodelの`PropertyChanged`と同じ設計、§9参照)を発火し、依存する`view`の該当箇所・依存する`#[computed]`フィールドだけを再同期する。宣言型が`Option<T>`ならgetter/setterも`Option<T>`を受け取り、`Some`/`None`を含むstorage全体を扱う。`Option`を理由に`T`のsetterやconstructor parameterへ変換しない。
 
@@ -557,7 +528,7 @@ impl Cart {}
 
 ### `#[bindable]`:viewmodelの保持
 
-`#[bindable]`はcomponentがviewmodelを保持するための専用アトリビュートで、**指定できる型はviewmodel(`#[elwindui::viewmodel]`で定義された型)に限られる**——viewmodel以外の型を指定すると、生成されるコードがviewmodel専用のPropertyChanged購読の仕組みを満たせずコンパイルエラーになる。実体化時に一度だけ固定される(以後差し替え不可)という点は`#[param]`と同様だが、`#[bindable]`自身が値を書き換えるわけではなく、保持しているviewmodelの中のフィールドが変化した際に依存する`view`部分を自動再同期させるための購読を張る(`docs/design/runtime/state_management_design.md`参照)。
+`#[bindable]`はcomponentがviewmodelを保持するための専用アトリビュートで、**指定できる型はviewmodel(`#[elwindui::viewmodel]`で定義された型)に限られる**——viewmodel以外の型を指定するとコンパイルエラーになる。実体化時に一度だけ固定される(以後差し替え不可)という点は`#[param]`と同様だが、`#[bindable]`自身が値を書き換えるわけではなく、保持しているviewmodelの中のフィールドが変化した際に依存する`view`部分が自動的に再同期される(§9参照)。
 
 ### `#[environment(name)]`:継承されるUI context値の参照
 
@@ -582,14 +553,14 @@ impl SettingsView {}
 
 `name`は次の2形式を取る(Issue #129):
 
-- bare識別子(`locale`): 次の優先順位で解決される(`component_frontend::lookup_environment_key`)。
+- bare識別子(`locale`): 次の優先順位で解決される。
   1. 宣言元と**同一crate内**で先に宣言された`#[elwindui::environment_key(name = locale, ..)]`のKey(従来通り、ユーザー/ライブラリ定義)。
   2. 上記に該当がなければ、**フレームワーク組み込みのEnvironment Key**——`#[elwindui::environment_key]`宣言なしに常に解決可能な固定名の集合。現在の組み込みKeyは、Semantic Style Brush Key群(`primary`/`secondary`/`tertiary`/`foreground`/`background`/`window_background`/`tint`/`selection`/`separator`/`placeholder`/`link`、`Value = BrushStyle`、`theme_environment_spec.md`§7)と、`appearance`(`Value = Appearance`、既定値`Appearance::System`、`theme_environment_spec.md`§6a)と、`popup_dismiss`(`Value = Option<PopupDismissAction>`——Keyの既定値は`None`、`ContextMenuService::open_custom_popup`がpopup-scoped Environmentへ`Some(..)`を設定する。DSL管理経路（popup機構自体）はpopup scopeの外側で`Some(..)`を設定しない。低レベルの型付きRust API（`EnvironmentContext::set`）による明示的な上書きは制限されない——詳細は`theme_environment_spec.md`§2参照)。
-  3. どちらにも該当しなければ、コード生成時の`compile_error!`(13章ルール34)。
+  3. どちらにも該当しなければ、コンパイルエラー(13章ルール34)。
   - ユーザー定義Keyと組み込みKeyの名前が衝突した場合、ユーザー定義Keyが優先される(組み込みKeyへは決してフォールバックしない、フレームワーク自身が同名を再定義することはない)。
-- 完全修飾クレートパス(`some_crate::locale`): 宣言元crateが`pub`にエクスポートしたKeyへ、**クレート境界を越えて**解決される。パスの先頭部分(最終セグメントを除く全体)は、呼び出し側で解決可能な任意のcrateパス(依存クレート名、`use`で導入したエイリアス、ネストしたモジュールパスなど)でよい——`#[elwindui::environment_key]`は宣言元クレートのルートへ常にエクスポートされるため、Key構造体自身がどのモジュールに置かれているかとは無関係である。組み込みKeyには完全修飾形式は存在しない(常にbare識別子でのみ参照する)。
+- 完全修飾クレートパス(`some_crate::locale`): 宣言元crateが`pub`にエクスポートしたKeyへ、**クレート境界を越えて**解決される。パスの先頭部分(最終セグメントを除く全体)は、呼び出し側で解決可能な任意のcrateパス(依存クレート名、`use`で導入したエイリアス、ネストしたモジュールパスなど)でよい——Key構造体自身がどのモジュールに置かれているかとは無関係である。組み込みKeyには完全修飾形式は存在しない(常にbare識別子でのみ参照する)。
 
-**読み取り（read）専用の解決規則であることに注意**: 上記の bare識別子解決順序(`component_frontend::lookup_environment_key`)は `#[environment(name)]` フィールド(値の**読み取り**)専用であり、Environment値を**書き込む**DSL構文(`EnvironmentScope { key: value }`、5章、および `#[elwindui::theme]`、`docs/specs/theme_environment_spec.md`§3/§4)は別の解決関数(`component_frontend::lookup_writable_environment_key`)を用いる。書き込み側の優先順位は次の2段階のみである。
+**読み取り（read）専用の解決規則であることに注意**: 上記の bare識別子解決順序は `#[environment(name)]` フィールド(値の**読み取り**)専用であり、Environment値を**書き込む**DSL構文(`EnvironmentScope { key: value }`、5章、および `#[elwindui::theme]`、`docs/specs/theme_environment_spec.md`§3/§4)の優先順位は次の2段階のみである。
 
 1. 宣言元と同一crate内で先に宣言された`#[elwindui::environment_key(name = ..)]`のKey(read側と同じ、ユーザー定義Keyは常に書き込み可能)。
 2. Semantic Style Brush Key群(`theme_environment_spec.md`§7)と`appearance`(同spec§6a)。
@@ -613,7 +584,7 @@ struct SettingsView {
 impl SettingsView {}
 ```
 
-両形式は排他的であり、bareで見つからない場合に完全修飾形式へフォールバックする、といった動作はしない。完全修飾形式で参照したKeyが宣言元crateに存在しない場合、`elwindui-codegen`はコード生成時点でこれを検出できない(別crateがどのマクロをエクスポートしているかはproc-macro展開からは分からない)——実際にコンパイルされた時点で`rustc`自身の「マクロが見つからない」エラーとして検出される(bare識別子形式の`compile_error!`とは異なる。13章ルール34参照)。`value`の型不一致はいずれの形式でも通常の`rustc`型エラーとして検出される。実装は`docs/design/tools/environment_key_macro_design.md`を参照。
+両形式は排他的であり、bareで見つからない場合に完全修飾形式へフォールバックする、といった動作はしない。完全修飾形式で参照したKeyが宣言元crateに存在しない場合は、ElwindUI独自の診断ではなく`rustc`の「マクロが見つからない」エラーになる(13章ルール34参照)。`value`の型不一致はいずれの形式でも通常の`rustc`型エラーになる。内部方式は`docs/design/tools/environment_key_macro_design.md`を参照。
 
 `#[environment]`フィールドは:
 
@@ -701,24 +672,13 @@ impl FormPanel {}
 - `Owner`は静的には「`field`という名前の`#[attached]`フィールドを持つ既知のcomponentか」だけを検証する。
   設定先の要素が実際に`Owner`(例:`Grid`)の子孫であるかどうかは**検証しない**——WPF同様、対応する
   コンテナの外で設定しても静的エラーにはならず、単に無視される
-- 実装は`(owner, field) -> Box<dyn Any>`の型消去された汎用バッグ(`UIElement::attached`)——
-  `Grid`の`row`/`column`もこれ経由で格納される。オーナー自身が自分の宣言した型を知っている
-  ので、書き込み側(`elwindui-codegen`の`emit_attached_setters`、`SymbolTable`の
-  `TypeInfo::attached_field_types`から宣言型を引いて`set_attached::<T>(..)`のターボフィッシュに渡す)
-  と読み出し側(例:`elwindui_core::ui::grid_cell_of`、`get_attached::<i32>(..)`)の双方が
-  そのオーナーの持つスキーマ通りにdowncastする——WPFの添付プロパティも同じ設計。将来別のcomponentが
-  独自の添付プロパティを持つ場合、`UIElement`側・`elwindui-codegen`側とも変更は一切不要で、
-  そのcomponent自身の`#[attached]`宣言と読み出しロジックを追加するだけでよい
-- 添付プロパティが実際にレイアウトへ反映されるのは、子要素が仮想ビルトインそのもの(`TextBlock`/
-  `Rectangle`/`Ellipse`/`VerticalLayout`/`HorizontalLayout`/`Control`/入れ子の`Grid`)の場合、
-  `inherits NativeControl`で各バックエンドの`NativeControl`実装を`base`として合成するネイティブ
-  リーフ(`Button`/`TextArea`/`TabView`)の場合、およびユーザー定義の`component`+`view`ペアで
-  その`view`ルートがネイティブでない場合(`into_node()`経由で`Rc<dyn UIElementExt>`として取り出せる場合)
-  ——いずれも構築直後に`elwindui-codegen`の`emit_common_ui_element_setters`/`emit_construction`が
-  `(erased).base().set_attached::<T>(..)`を呼ぶことで反映される(`docs/design/runtime/ui_tree_design.md`)。`view`ルート自身が
-  ネイティブに解決するユーザー定義component(`inherits NativeControl`を宣言せず`Button`等を
-  ラップするようなケース)への設定は、`.base()`へ到達する手段自体がまだ無く、引き続き未対応
-  ——将来の拡張課題
+- どのcomponentも`#[attached]`フィールドを宣言するだけで独自の添付プロパティを持てる。`UIElement`や
+  フレームワーク側の変更は要らない。格納と読み出しの方式は[`codegen_design.md`](../design/tools/codegen_design.md) §3.5を参照
+- 添付プロパティが実際にレイアウトへ反映されるのは、設定先の要素が仮想ビルトイン(`TextBlock`/`Rectangle`/
+  `Ellipse`/`VerticalLayout`/`HorizontalLayout`/`Control`/入れ子の`Grid`)の場合、ネイティブリーフ
+  (`Button`/`TextArea`/`TabView`)の場合、および`view`のrootがネイティブでないユーザー定義componentの場合である。
+  `inherits NativeControl`を宣言せずに`view`のrootがネイティブ要素になるユーザー定義component(`Button`等を
+  ラップするようなケース)への設定は未対応である
 
 ### コールバック型フィールド: `fn(...)` 糖衣構文
 
@@ -730,10 +690,6 @@ fn(引数型, ...)                // 戻り値なし、必須
 fn(引数型, ...) -> 戻り値型      // 戻り値あり、必須
 fn(引数型, ...)?                 // 省略可能。既定値は `= None` で明示する
 ```
-
-この糖衣構文はコード生成時、フィールドを持つ`component`のインスタンス化ごとに単相化
-(monomorphize)された具体的なクロージャ引数として展開され、`Box<dyn Fn>`/`Rc<dyn Fn>`のような
-実行時型消去は発生しない(`docs/design/runtime/state_management_design.md`の「型消去を避け専用コードを生成する」方針と同じ)。
 
 `fn(...)`型のフィールドの意味は`#[param]`の有無でそのまま決まり、コールバック専用の追加
 アトリビュートは存在しない:
@@ -845,7 +801,7 @@ VisualStateManagerは対象外である。
 
 ### `view! { .. }`を属性値とする糖衣構文(deferred view、Issue #162)
 
-`ViewFactory`または`Option<ViewFactory>`型のフィールド(`UIElement.context_popup`や`TrayIcon.popup`等、`docs/specs/ui_spec.md`参照——実際にどちらの型で受けるかは宣言側が決め、代入側は宣言された型を`elwindui::core::ui::DeferredViewAssignmentTarget::from_view_factory`経由で型主導に変換する)には、通常の式の代わりに裸の`view! { .. }`ブロックを直接書ける。これは新しい構築時ではなく**評価が遅延される**View — 実際に構築されるのは、そのフィールドの用途が定める「開かれた」時点(`context_popup`や`TrayIcon.popup`ならpopupが開かれた瞬間)である。
+`ViewFactory`または`Option<ViewFactory>`型のフィールド(`UIElement.context_popup`や`TrayIcon.popup`等、`docs/specs/ui_spec.md`参照——どちらの型で受けるかは宣言側が決め、代入側の書き方は同じである)には、通常の式の代わりに裸の`view! { .. }`ブロックを直接書ける。これは新しい構築時ではなく**評価が遅延される**View — 実際に構築されるのは、そのフィールドの用途が定める「開かれた」時点(`context_popup`や`TrayIcon.popup`ならpopupが開かれた瞬間)である。
 
 ```rust
 #[elwindui::component]
@@ -873,12 +829,12 @@ struct DocumentTabs {
 - ブロック内の裸の識別子は、そのブロックを**字句的に囲むComponent自身**の以下の範囲に対して、通常の`view!`本体と同じ名前解決規則で解決される。これはControlTemplateの宣言済みparent aliasによる明示的修飾とは別の規則である:
   - enclosing Component自身の`field`/`state`/`param`/`computed`/`environment`値(裸の一段名、例: `selected_label`)。
   - enclosing Component自身の`#[bindable]`ownerを経由した二段パス(例: `vm.selected_label`、`vm.close_tab`)。
-  - enclosing Component自身の書込み可能な(`prop`/`state`の)field/state値への代入——生成されたsetterへ経路付けられる。
+  - enclosing Component自身の書込み可能な(`prop`/`state`の)field/state値への代入。
   - 上記のいずれにも該当しない裸の名前(モジュール定数、`None`、通常の自由関数呼び出しなど)は、通常のRustの名前としてそのまま残る。
-  - enclosing Component自身の**任意のメソッド**が暗黙に`self`扱いされるわけではない——ブロック内で明示的な`self`を書いた場合、それは(ブロックがlowerされる)隠しComponent自身を指す、通常のRustの`self`のままである。
- - 評価(構築)は宣言時点ではなく、そのフィールドの用途が定める時点で行われ、その時点でのenclosing Componentの現在値を読む。enclosing Componentが既に解放されている場合は何も構築されず、フィールドの実行時型(`ViewFactory`)が`None`相当を返す。
+  - enclosing Component自身の**任意のメソッド**が暗黙に`self`扱いされるわけではない——ブロック内で明示的な`self`を書いた場合、それはenclosing Componentを指さない。
+- 評価(構築)は宣言時点ではなく、そのフィールドの用途が定める時点で行われ、その時点でのenclosing Componentの現在値を読む。enclosing Componentが既に解放されている場合は何も構築されず、popupは表示されない。
 - **ライブ更新**: ブロックが実際に開かれて(popupなら表示されて)いる間、上記のenclosing Component自身のfield/state/computed/environment値、および`#[bindable]` ownerを経由した値は、通常のComponent自身の`view!`本体が持つのと同じ購読・resync規則(`PropertyChanged`)に従ってライブ更新される——ブロックが閉じられれば、対応する購読も解放される。
-- 生成コードはmacro展開時にこのブロックを独立した隠しComponent/View pairへlowerし、既存の`view!`構築pipelineへ委譲する——実行時に新しい束縛機構は導入しない。詳細は`docs/design/tools/codegen_design.md`§3.35、`docs/design/runtime/popup_context_menu_design.md`の該当節を参照。
+- 内部方式は`docs/design/tools/codegen_design.md`§3.35、`docs/design/runtime/popup_context_menu_design.md`を参照。
 
 ---
 
@@ -1043,15 +999,15 @@ body: view! {
 }
 ```
 
-ただしこちらは`key: value`が付属プロパティ構文(`Owner::field: value`、§3)の構文をそのまま流用しているため、`#[environment(name)]`の完全修飾形式(任意の深さの`syn::Path`を受け付ける)と異なり、**必ずちょうど1個の`::`**(クレート名/エイリアス + キー名)でなければならない——多段モジュールパスは書けない(`docs/design/tools/environment_key_macro_design.md`参照)。
+ただしこちらは、任意の深さのパスを書ける`#[environment(name)]`の完全修飾形式と異なり、**必ずちょうど1個の`::`**(クレート名/エイリアス + キー名)でなければならない——多段モジュールパスは書けない(`docs/design/tools/environment_key_macro_design.md`参照)。
 
 - `key?: value`(Issue #138)と書くと、`value`は`Option<K::Value>`になり、`Some(v)`の間だけ`v`で上書きし、`None`の間は上書きせず親の値を継承する。値が`Some`から`None`に変わるとoverrideがclearされ、scope内で既に購読しているcomponentも親の値へ戻って再同期される(逆に`None`から`Some`に変わった場合も、既存の購読者は新しいoverrideへ移る)。完全修飾形式でも`crate_name::key?: value`と書ける
-- `EnvironmentScope`自身はUI要素・Render nodeを生成しない——親のEnvironmentをderiveし、指定したKeyだけを上書きした派生Environmentをchildrenの`mount`に渡すだけである(構築時ではない——`docs/design/runtime/component_lifecycle_design.md`参照)
+- `EnvironmentScope`自身はUI要素・Render nodeを生成しない——親のEnvironmentをderiveし、指定したKeyだけを上書きした派生Environmentをchildrenに渡すだけである
 - 上書きされなかったKeyは親のEnvironment値をそのまま参照する(`docs/specs/theme_environment_spec.md`の継承規則を参照)
-- `EnvironmentScope`は入れ子にできる——内側の`EnvironmentScope`は自身を囲む(外側の)`EnvironmentScope`の派生Environmentからさらにderiveする(コンポーネント自身の`__mount_environment`から直接deriveするわけではない)
-- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscope付きmountの対象になる。`EnvironmentScope`の内側の`if`/`match`分岐も、ほかの分岐と同じく選ばれたときに構築され(§5「`if`/`match`:条件分岐」)、scopeが保持するEnvironmentContextでmountされる。
+- `EnvironmentScope`は入れ子にできる——内側の`EnvironmentScope`は自身を囲む(外側の)`EnvironmentScope`の派生Environmentからさらにderiveする
+- `EnvironmentScope`の直下、または`EnvironmentScope`直下の`if`/`match`分岐内に書かれた裸の要素は、いずれもscopeのEnvironmentを受け取る。`EnvironmentScope`の内側の`if`/`match`分岐も、ほかの分岐と同じく選ばれたときに構築され(§5「`if`/`match`:条件分岐」)、scopeのEnvironmentでmountされる。
 - 逆に`if`/`match`分岐の中(分岐の直下、または分岐内の要素の子)に書いた`EnvironmentScope`は分岐のものであり、分岐が選ばれるたびにその時点の上書き値で改めてderiveされ、分岐が選ばれている間は上書き値の変化がその場で反映される(内側の要素は作り直されない)。分岐の直下に書いた場合も`EnvironmentScope`自身は要素を生成せず、その子要素が分岐の要素として親に置かれる。
-- `EnvironmentScope`の直下に`for`を直接書いた場合もscope付きmountの対象になる。初回構築時の各itemと、collectionの後続refreshで追加される各itemは、scopeがderiveした同じEnvironmentContextにmountされる。rendererはscopeの保持済みcontextを後から取得するため、scope overrideの値が変化した後に追加されたitemも現在の値を観測する
+- `EnvironmentScope`の直下に`for`を直接書いた場合も同じである。初回構築時の各itemと、collectionの後続refreshで追加される各itemは、scopeの同じEnvironmentでmountされる。scope overrideの値が変化した後に追加されたitemも現在の値を観測する
 
 ---
 
@@ -1128,7 +1084,7 @@ enum LogLevel {
 - 値の参照は `EnumName::Member` というパス形式で書く(裸の文字列リテラルの直書きは型不一致として静的エラー)。**パスの綴り方は通常のRustの`use`と同じ**——`use`で導入した短い名前をそのまま`Member`側に使ってよく、クレートを跨いだフルパスを書く必要はない。`#[elwindui::dsl_enum]`は本体を変更しない通常のRust `enum`であり、名前解決は通常のRustコンパイラ規則に従う(§11参照)
 - `EnumName::values()` で全メンバーを列挙可能(`for`との組み合わせで選択UIを自動生成できる)
 - `#[label(...)]` アトリビュートで多言語表示名を付与でき、`member.label()` で現在ロケールの文字列を取得する
-- `match` と組み合わせることで、全メンバーを処理しているかどうかの網羅性検査が働く。この検査は二層構造になっている:同一クレート内で`#[elwindui::dsl_enum]`登録済みのenumについては`elwindui-codegen`自身がマクロ展開時に早期エラーを出す(同一クレート内限定——プロセスごとに別のrustc起動になる実際の`cargo build`では、この早期検査を別クレートのenumへ拡張する手段が原理的に存在しない、`docs/design/tools/codegen_design.md`参照)。それとは独立に、生成される`match`は常に合成的な`_ =>`を持たない素のRust `match`として出力されるため、**別クレートから`use`したenumも含め、非網羅的な`match`は最終的に必ずrustc自身が`E0004`として検出する**——早期検査が効かない場合でも、コンパイルが通ってしまうことはない
+- `match` と組み合わせることで、全メンバーを処理しているかどうかの網羅性検査が働く。**別クレートから`use`したenumも含め、非網羅的な`match`は必ずコンパイルエラーになる**(検査の方式は`docs/design/tools/codegen_design.md`§3.3参照)
 
 ```rust
 #[elwindui::component(inherits VerticalLayout)]
@@ -1173,7 +1129,7 @@ struct TitleBar {
 
 ## 9. データバインディング
 
-**データバインディング**とは、UI要素の属性値をcomponentの状態(フィールド)に結び付け、状態が変化したときにUIの表示を自動的に追従させる仕組みである。手続き的に「値が変わったら該当するUI要素を書き換える」というコードを書く必要はなく、`view!`の中で属性値をフィールド参照として書くだけでよい——コード生成器が依存関係を静的に解析し、状態変化を検知して該当箇所だけを再同期するコードを生成する(§5の制御構文がどうUI要素を生成するか、後述の「変更の伝搬」も参照)。
+**データバインディング**とは、UI要素の属性値をcomponentの状態(フィールド)に結び付け、状態が変化したときにUIの表示を自動的に追従させる仕組みである。手続き的に「値が変わったら該当するUI要素を書き換える」というコードを書く必要はなく、`view!`の中で属性値をフィールド参照として書くだけでよい——状態が変化すると、それに依存する箇所だけが再同期される(§5の制御構文がどうUI要素を生成するか、後述の「変更の伝搬」も参照)。
 
 バインディングには向きがあり、componentの属性値(`property: value`の`value`部分)の**書き方**によってどの向きになるかが決まる: UIへ一方向に反映するだけのもの(OneWay)、初期値を一度だけ渡すもの(Once)、UIでの入力をcomponentの状態へ書き戻すもの(TwoWay)の3種類がある:
 
@@ -1225,15 +1181,15 @@ impl VolumeSlider {}
 - **Optional chaining**: 中間propertyが`Option<Rc<U>>`の場合はRustの`?`で連鎖する(`vm.document?.title`)。`?`を含むowner pathの値は`Option<T>`になり、その外側に通常のRust式を続けてよい(`vm.document?.title.unwrap_or_default()`、`vm.document?.title.map(|t| t.len())`)。値が`None`の間はその先を購読せず、`Some`になった時点で購読する。`?`による書き換えはowner pathの範囲だけに適用され、それ以外の`?`(`Result`等)は通常のRust式のままである。
 - 依存はowner pathごと・propertyごとに区別される。無関係なpropertyの変化では再評価しない。1つの式に複数のowner pathがあれば、そのすべてに依存する。
 - **適用範囲**: owner pathと`if let`/`match`の束縛はcomponent自身の`view!`(`if`/`match`/`if let`/`for`を含む)、deferred view(`context_popup: view! { .. }`等。enclosing componentのfieldを起点とするowner pathはenclosing component経由で追従する)、置換可能なControlTemplate(`template_view!`。templated parentのproperty(`templated_parent.shell.document.title`、既定テンプレートでは裸の`shell.document.title`)を起点にできる)で使える。ControlTemplate内では、参照しているpropertyが変化したときにだけ、テンプレート本体の通常の再同期が行われる。templated parentのproperty自体が`Option<Rc<U>>`の場合も`?`で連鎖できる(`templated_parent.selected?.title`、既定テンプレートでは`selected?.title`)。
-- 型の検証は生成コードを通じてRustの型検査に委ねる。同一コンパイル単位で宣言が見える`viewmodel`/`store`については、codegenが未知property等を先に検出する(§13ルール12)。
+- 存在しないpropertyや型の不一致はコンパイルエラーになる(§13ルール12)。
 
 ### 式の走査とマクロ
 
-この判定は式を実際に構文木として走査して行う——`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中は再帰的に見る。それ以外のマクロ呼び出し(不透明マクロ)は引数を式として解析できないため、引数のトークン列からowner pathの並び(`root . ident (. ident)*`(`?`を含む)、`型パス :: instance ( ) . ident ...`)を抽出し、それを依存として登録する。抽出したowner pathはマクロへ渡す前に現在値の読み出し(getter呼び出し)へ置き換え、それ以外のトークンは変更しない。末尾が呼び出し(`vm.save()`)の場合は呼び出しの手前までがowner pathである。ownerを指すowner pathが1つも抽出できない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。依存を黙ってOnce扱いにすることはない(§3の`#[computed(expr = ...)]`の依存検出にも同じ不透明マクロの制約がある)。
+依存解析は、式の中と、`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中を対象にする。それ以外のマクロ呼び出し(不透明マクロ)では、引数の中に書かれたowner path(`vm.count`、`vm.document?.title`、`型パス::instance().field`)だけを依存として追跡し、マクロにはその現在値が渡る。末尾が呼び出し(`vm.save()`)の場合は、呼び出しの手前までがowner pathである。owner pathが1つも見つからない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。§3の`#[computed(expr = ...)]`の依存検出にも同じ制約がある。解析の方式は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)を参照。
 
 ### `once!(expr)`:明示的なOnce
 
-`property: once!(expr)`は上記の自動分類そのものを行わず、依存収集を抑止して初期化時のスナップショットとして一度だけ評価する。`expr`の中にリアクティブな参照があっても無視される——「初期表示時の値を固定表示したいが、式の中身自体はリアクティブなフィールドを使って書きたい」場合に使う。
+`property: once!(expr)`は上記の自動分類を行わず、初期化時に一度だけ評価する。`expr`の中にリアクティブな参照があっても無視される——「初期表示時の値を固定表示したいが、式の中身自体はリアクティブなフィールドを使って書きたい」場合に使う。
 
 ### `property <=> target`:明示的なTwoWay
 
@@ -1243,23 +1199,22 @@ impl VolumeSlider {}
 - 末端が書込み可能なproperty(`#[observable]`または`#[prop]`)であるowner path(`vm.count`、`CounterStore::instance().count`、`counter.count`、`doc.title`、`vm.document.title`)。式は不可。`#[computed]`/`#[async_computed]`等の読み取り専用propertyは書けない。owner pathに`?`を含むものは書けない(SwiftUIと同じく、`if let Some(doc) = ..`で外すか、子componentの`#[bindable]`へ渡してから書く)。書き戻しは書き込み時点のowner(張り替え後の現在の参照先)に対して行う
 - 安定した`for` itemの`item.property`——ただしitemの列が明示的な`Vec<Rc<T>>`または`#[observable] Vec<T>`として生成されるviewmodel collectionである場合に限る(§5の`for`要素再利用の仕組みが安定したidを提供できることが前提)。この場合`property`は対象の`#[prop]`または`#[observable]`でなければならない
 
-`<=>`の widget→model 方向(ユーザー操作で値が変わったときの書き戻し)は、対応するsetterを呼ぶだけでよい——別途component全体の再同期を呼んではならない(setter自体が必要な範囲の再同期を担うため、二重に呼ぶと無駄な更新が発生する)。
+`<=>`の widget→model 方向(ユーザー操作で値が変わったときの書き戻し)は、`target`のsetterを1回呼ぶのと同じであり、そのpropertyに依存する箇所だけが再同期される。
 
 ### 変更の伝搬
 
-OneWayの再評価・TwoWayの model→widget 方向の反映は、参照先がどこにあるかによって次の仕組みで実現される。いずれも**componentの`view`全体を再構築せず、依存する属性・動的領域だけを更新する**という結果は同じだが、実現方法が違う:
+OneWayの再評価とTwoWayの model→widget 方向の反映は、**componentの`view`全体を再構築せず、変化したプロパティに依存する属性・動的領域だけを更新する**。参照先ごとの契約は次のとおり:
 
-1. **同一component自身の`#[prop]`/`#[state]`/`#[computed]`フィールドの変更**: これらのフィールドを変更するsetterは、コンパイル時に静的決定された、そのcomponent専用の型付き通知(`{Component}Property`——viewmodelの`PropertyChanged`と同型の設計)を直接発火し、依存する`view`の該当箇所・依存する`#[computed]`だけを再計算する。ランタイムの購読オブジェクトを経由しない——`elwindui-codegen`が`view`の式を静的解析して依存関係を洗い出し済みだからこそ、setterから直接呼び出せる
-2. **祖先componentが宣言したフィールドの変更**(§3「祖先が宣言したフィールドへの派生`view`からのアクセス」): 格納先と通知は宣言した祖先にある。派生componentは自分の`base`値の名前付き変更通知(`ObservableExt`)を購読し、変更されたプロパティに依存する`view`の属性・動的領域だけを再同期する(無関係なプロパティの変更では何も再評価しない)。生成componentの`ObservableExt::subscribe_property_changed`は、自分自身のプロパティに加えて祖先が宣言したプロパティ名の変更も通知する(派生インスタンスは祖先のプロパティも持つため)。型付きの`subscribe_property_changed({Component}Property)`は自分自身のプロパティだけを通知し、この点は変わらない
-3. **`#[bindable]`で保持しているviewmodelの変更**: viewmodel側は別の`#[elwindui::viewmodel]`マクロ展開で生成されるため、component側はコンパイル時にその内部構造を知らない。そのため`#[observable]`のsetterは代入後に型付き`PropertyChanged`を発火し、component側は`Subscription`によるランタイム購読でそれを受け取り、該当する属性・動的領域だけを更新する。表示領域が破棄されると`Subscription`はDropにより解除される。例えば`TextArea { text <=> doc.content }`の入力は、その`TextArea`と`doc.content`に依存する表示だけを更新し、親の`TabView`の`children`コレクションを再同期しない
+1. **同一component自身の`#[prop]`/`#[state]`/`#[computed]`フィールド**: 変更すると、依存する`view`の該当箇所と依存する`#[computed]`だけが更新され、そのcomponent専用の型付き通知(`{Component}Property`)が発火する。
+2. **祖先componentが宣言したフィールド**(§3「祖先が宣言したフィールドへの派生`view`からのアクセス」): 格納先と通知は宣言した祖先にある。派生`view`では、変更されたプロパティに依存する箇所だけが更新され、無関係なプロパティの変更では何も再評価しない。生成componentの`ObservableExt::subscribe_property_changed`は、自分自身のプロパティに加えて祖先が宣言したプロパティの変更も名前で通知する。型付きの`subscribe_property_changed({Component}Property)`は自分自身のプロパティだけを通知する。
+3. **`#[bindable]`で保持しているviewmodel**: `#[observable]`のsetterは代入後に型付き`PropertyChanged`を発火し、そのpropertyに依存する箇所だけが更新される。例えば`TextArea { text <=> doc.content }`の入力は、その`TextArea`と`doc.content`に依存する表示だけを更新し、親の`TabView`の`children`コレクションを再同期しない。
+4. **store・`#[environment]`・束縛・ネストを起点とするowner path**: (3)と同じ通知で更新される。参照先が交換されうるowner(`#[environment]`、`if let`/`match`の束縛、ネストの中間property)では、旧参照先の購読を解除し、新しい参照先を購読してから、依存箇所を現在値へ再同期する。交換前の参照先からの通知が交換後のUIへ影響することはない。
 
-4. **store・`#[environment]`・束縛・ネストを起点とするowner pathの変更**: (3)と同じ`PropertyChanged`のランタイム購読で受け取る。参照先が交換されうるowner(`#[environment]`、`if let`/`match`の束縛、ネストの中間property)では、購読をownerごとのスロットに保持し、交換時に「旧購読の解除→新しい参照先の購読→依存箇所の再同期」の順で張り替える。交換前に登録された通知が交換後に届いても無視される。storeは固定identityなので(3)と同様に1度だけ購読する。いずれもcomponent(または動的領域)が破棄されると解除され、Observable側がcomponentを強参照することはない
+購読は、それを使うcomponent・動的領域・`for`の行が破棄されると解除される。Observableがcomponentを、行がcomponentを延命することはない。`once!(expr)`は購読を作らない。
 
-`once!(expr)`はこれらのどの購読も生成しない。
+`for`の行が行の外の値を読む場合(§5「行から読める値」)も、その値を読む行の属性だけが更新される。`for`/`if`/`match`の構造変更(§5参照)は、親view全体ではなく対応する動的領域だけを差し替える。依存プロパティを静的に特定できない任意のRust式はビルド時エラーとなり(前述「式の走査とマクロ」)、必要な計算は`#[computed]`または解析可能なprop参照・owner pathへ分解する。
 
-`for`の行が行の外の値を読む場合(§5「行から読める値」)、上記の通知はcomponentを経由して、その値を読む行の属性へ届く。行側の登録は対応する`DynamicChild`の寿命に属し、行はcomponentを強参照しない。
-
-`for` itemのTwoWayコールバックも(2)と同じ`DynamicChild`の寿命に属し、itemが置換・削除されると購読とともに解放される。`for`/`if`/`match`の構造変更(§5参照)は親view全体ではなく対応する動的領域だけを差し替える。依存プロパティを静的に特定できない任意のRust式(不透明マクロは前述「式の走査とマクロ」の規則に従う)はビルド時エラーとなり、必要な計算は`#[computed]`または解析可能なprop参照・owner pathへ分解する。依存を黙ってOnce扱いにすることはない。
+内部の通知経路と購読の所有は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)と[`state_management_design.md`](../design/runtime/state_management_design.md)を参照。
 
 ---
 
@@ -1372,14 +1327,14 @@ use components::card::Card as ProductCard;
 | 責務 | 担当 |
 |---|---|
 | 親子構造の宣言 | DSL構文(`{}` ネスト。追加構文は不要) |
-| 動的生成された子要素(`if`/`for`/`match`の結果)をchildrenとして集約する規約 | コード生成器 |
-| 全要素が親子を辿れるという契約(`visual_children()`/`parent()`) | `UIElementExt`(`docs/design/runtime/ui_tree_design.md`、コード生成器が全要素型に自動実装) |
+| 動的生成された子要素(`if`/`for`/`match`の結果)をchildrenとして集約する規約 | DSL |
+| 全要素が親子を辿れるという契約(`visual_children()`/`parent()`) | `UIElementExt`(全要素型が実装する) |
 | 再帰探索アルゴリズム(`visual_tree::find_all` 等) | 共通ランタイムライブラリ(DSLとは独立に拡張・最適化可能) |
 | 特定要素への後からのアクセス | `#[id(...)]` アトリビュート |
 
 ### 共通トレイト(コード生成器が自動実装)
 
-`children()`/`id()`だけのための別トレイトは無い。全要素型が既に実装している`UIElementExt`(`docs/design/runtime/ui_tree_design.md`)がその役割を兼ねる:
+`children()`/`id()`だけのための別トレイトは無い。全要素型が実装している`UIElementExt`がその役割を兼ねる:
 
 ```rust
 trait UIElementExt: AsAny {
@@ -1389,8 +1344,8 @@ trait UIElementExt: AsAny {
 }
 ```
 
-- `view` 内で `{}` ネストにより宣言された子要素は、そのままコード生成器によって `visual_children()` の返り値に詰められる
-- `if` / `for` / `match` によって実行時に確定する子要素も、生成時にフラット化されて同じ `visual_children()` に集約される、という規約に統一する
+- `view` 内で `{}` ネストにより宣言された子要素は、`visual_children()` に含まれる
+- `if` / `for` / `match` によって実行時に確定する子要素も、同じ `visual_children()` に平坦に含まれる
 
 ```rust
 #[elwindui::component(inherits HorizontalLayout)]
@@ -1422,14 +1377,10 @@ pub fn get_child(element: &dyn UIElementExt, index: usize) -> Option<Rc<dyn UIEl
 pub fn get_parent(element: &dyn UIElementExt) -> Option<Rc<dyn UIElementExt>>; // UIElementExt::parentのラップ
 
 // 型による再帰探索(該当する型の要素をすべて収集。WinUI3のVisualTreeHelperには無い拡張)
-pub fn find_all<T: 'static>(root: &dyn UIElementExt) -> Vec<Rc<dyn UIElementExt>> {
-    // visual_children() を再帰的に辿り、as_any().downcast_ref::<T>()が成功するものを収集する
-    ...
-}
+pub fn find_all<T: 'static>(root: &dyn UIElementExt) -> Vec<Rc<dyn UIElementExt>>;
 ```
 
-- idによる文字列検索(`find_by_id`相当)は無い。理由は次項参照 — ランタイムidを保持する要素が存在しない
-- 探索方式(深さ優先/幅優先)やキャッシュ戦略の変更は、**DSLの構文を一切変えずに**ライブラリ側の実装更新だけで完結する
+- idによる文字列検索(`find_by_id`相当)は無い(次項参照)
 - DSL側が保証するのは「`UIElementExt` トレイトを介してツリー全体に到達可能である」という契約のみ
 
 ### 特定要素への名前付きアクセス:`#[id(...)]`
@@ -1456,9 +1407,8 @@ impl DocumentView {}
 ```
 
 - `#[id(...)]` を付けた `let` 束縛は、`{}` ネスト内で裸の識別子として(上記の`editor`のように)参照できる子要素になる
-- 実装(`elwindui-codegen`)は`#[id(...)]`ごとに、その束縛の**具象Rust型をそのまま返す名前付きアクセサメソッド**(`pub fn <id>(&self) -> Rc<ConcreteType>`)を、その`view`を持つコンポーネント自身に生成する。`#[id(...)]`が付いた束縛は暗黙的に「実体化後も保持される」扱いになり(通常の子要素同様、動的な属性を持つ場合と同じ`stored`規約)、対応するフィールドから`.clone()`して返すだけの薄いメソッドになる
-- **`#[id(...)]`は全てコンパイル時に確定している**ため、実行時に文字列で検索する仕組みは経由しない — 具象型を直接返す静的アクセサの方が`docs/design/runtime/state_management_design.md`の「型消去を避け専用コードを生成する」方針に沿っており、ダウンキャストも不要になる
-- **ランタイム文字列idによる検索は意図的に提供しない**。名前付きアクセスは`#[id(...)]`に統一し、型付きfieldとして静的に解決する
+- `#[id(...)]`ごとに、その束縛の**具象Rust型をそのまま返す名前付きアクセサメソッド**(`pub fn <id>(&self) -> Rc<ConcreteType>`)が、その`view`を持つcomponent自身に生成される。ダウンキャストは要らない
+- **ランタイム文字列idによる検索は意図的に提供しない**。名前付きアクセスは`#[id(...)]`に統一し、コンパイル時に静的に解決する
 
 ### 共通属性:`#[routed]`(ルーティングイベント、WinUI3スタイル)
 
@@ -1534,24 +1484,11 @@ Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣
 8. importの循環・未解決パス → エラー
 9. (欠番 — `native!` / `target::backend()` 構文の廃止に伴い不要)
 11. `on_mount`/`on_update`/`on_unmount`を含むあらゆる実行contextで`#[param]`フィールドの再代入相当の操作が行われている → エラー([`ui_tree_design.md`](../design/runtime/ui_tree_design.md)参照。paramの不変性は生涯を通じて保証される)
-12. owner path(§9)の検証 → エラー: 参照先の`viewmodel`/`store`に存在しないproperty、`型パス::instance()`の型が`store`でない、`<=>`のtargetが読み取り専用property(`#[computed]`/`#[async_computed]`等)・`?`を含むowner path・`Rc`でない束縛、中間propertyが`Rc<U>`/`Option<Rc<U>>`でない連鎖、`if let`/`match`の非対応パターン(§5)、束縛名の衝突。同一コンパイル単位で宣言が見える型はcodegenが`compile_error!`で検出し、見えない型(外部crate・alias経由など)は生成コードの型境界(`StoreInstance`、getter/setterの存在)によりrustcが検出する
+12. owner path(§9)の検証 → エラー: 参照先の`viewmodel`/`store`に存在しないproperty、`型パス::instance()`の型が`store`でない、`<=>`のtargetが読み取り専用property(`#[computed]`/`#[async_computed]`等)・`?`を含むowner path・`Rc`でない束縛、中間propertyが`Rc<U>`/`Option<Rc<U>>`でない連鎖、`if let`/`match`の非対応パターン(§5)、束縛名の衝突。参照先の型が外部crateやalias経由の場合は、rustcの型エラーとして検出される
 13. `store`/`viewmodel`フィールドへの`#[param]`側からの直接参照(`#[bindable]`/`#[environment]`を起点とするowner path、`型パス::instance()`形、optional chainingを含む) → エラー(`docs/design/runtime/state_management_design.md`、`docs/agents/codegen.md`参照。store/viewmodelはViewのリアクティブ属性式または明示的な`<=>`から参照する)
 14. (欠番 — 0.1.0には`NavigationHost`固有の構文がないため不要)
 15. (欠番 — `native!` / `target::backend()` 構文の廃止に伴い不要)
 16. `#[animation(animation = ..., value = ...)]` は `animation_spec.md` が定義する AST メタデータとして検証し、`value` は許可された bare trigger field のみ受理する。`#[transition(...)]` は dynamic UIElement child の supported visual collection に限り受理し、static/non-UIElement collection entry はエラー。未実装の `KeyframeAnimation` 構文は受理しない → エラー
-
-## Animation and transition modifiers
-
-`#[animation(animation = Animation::..., value = field)]` は通常の UI
-property ではなく、依存式を囲む scoped transaction metadata である。
-初期 mount は暗黙に animation せず、nested scope は innermost scope を
-優先し、無関係な sibling を再評価・animation しない。
-
-`#[transition(...)]` は `if`、`match`、`for` が所有する literal
-`UIElement` child にだけ付与できる。parser、AST、validator、planner、
-codegen はこの metadata を保持し、fake ordinary property に変換しない。
-具体的な control 名ではなく resolved content capability と
-`UIElementCollection` host で検証する。
 17. `Effect`(`docs/specs/ui_spec.md`参照)のパラメータが対応バックエンドでサポートされない組み合わせ(例:GTK4未対応のエフェクト種別)である場合 → 警告(該当バックエンドではフォールバック描画に切り替わる旨を明示)
 18. (欠番 — アクションはRustの`impl`ブロックの`fn`として自動検出されるため、対応する型検査が存在しない)
 19. `viewmodel`定義内に`view`ブロック、またはビルトイン要素(`Row`/`Text`等)への直接参照が存在する → エラー(`docs/design/runtime/state_management_design.md`参照。ViewModelは表示ロジックを持たず、MVVMのV/VM分離を静的に強制する)
@@ -1569,16 +1506,27 @@ codegen はこの metadata を保持し、fake ordinary property に変換しな
 31. templateが複数の`ContentPresenter`を含む、またはdynamic region内に`ContentPresenter`を含む → エラー
 32. `#[shortcut(...)]` が `#[routed]` でない属性に付与されている → エラー(12章「`#[shortcut(...)]`」参照。`on_click`等のコールバック属性以外に付けても意味を持たない)
 32. `#[shortcut(...)]` がイベント引数を持つイベント(`on_tapped`/`on_key_down`等、宣言型が`fn(T)`、またはハンドラーが引数を取るクロージャ)に付与されている → エラー(ショートカットはイベント引数なしでイベントを発生させるため)
-32. `#[shortcut(...)]` に指定されたキー表記(修飾キー名/キー名)が不正 → エラー(`docs/design/runtime/input_focus_design.md`参照。`codegen::parse_shortcut_spec`と同じパーサーで検査するため、ここを通れば必ずコード生成もパースに成功する)
-33. `elwindui::core::graphics::Brush`/`Color`(または`Option<..>`)型のフィールドへ文字列リテラルを代入する場合(例: `Rectangle { fill: "#3a3a3c" }`)、その文字列が`"#rrggbb"`/`"#rrggbbaa"`(`#`省略可)のいずれの形式にも一致しない → コード生成時エラー(`codegen::coerce_color_literal`。動的な`String`式には適用されない——`Brush`/`Color`型の値を直接渡す必要がある)。`foreground`/`background`/`fill`/`stroke`は`BrushStyle`も受け付け、effective Environmentから解決した後に同じsetter/clear contractへ接続する。
+32. `#[shortcut(...)]` に指定されたキー表記(修飾キー名/キー名)が不正 → エラー(`docs/design/runtime/input_focus_design.md`参照)
+33. `elwindui::core::graphics::Brush`/`Color`(または`Option<..>`)型のフィールドへ文字列リテラルを代入する場合(例: `Rectangle { fill: "#3a3a3c" }`)、その文字列が`"#rrggbb"`/`"#rrggbbaa"`(`#`省略可)のいずれの形式にも一致しない → エラー(動的な`String`式には適用されない——`Brush`/`Color`型の値を直接渡す必要がある)。`foreground`/`background`/`fill`/`stroke`は`BrushStyle`も受け付け、effective Environmentから解決する。
 34. `#[environment(...)]` が同一フィールドの `#[param]`/`#[prop]`/`#[state]`/`#[bindable]` と併用されている → エラー(4章「`#[environment(name)]`」参照)
-34. `#[environment(name)]` の `name` が、解決可能な `#[elwindui::environment_key]` 定義または組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、`appearance`、同spec§6a、または`popup_dismiss`、同spec§2)を持たない → エラー。bare識別子(同一crate内解決または組み込みKey fallback)の場合はコード生成時の`compile_error!`。完全修飾クレートパス(Issue #129、クレート境界を越えた解決)の場合は、生成コードが実際にコンパイルされた時点の`rustc`自身の「マクロが見つからない」エラー——proc-macro展開からは他クレートが何をエクスポートしているか分からないため、`elwindui-codegen`側の早期検査は原理的に行えない(`docs/design/tools/environment_key_macro_design.md`参照)。
-35. `EnvironmentScope { key: value .. }` の `key` が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、および`appearance`、同spec§6a——ルール34の読み取り専用集合とは別で、`popup_dismiss`を含まない。4章「`#[environment(name)]`」の書き込み側解決規則を参照)を持たない、または `value` の型がそのKeyの `Value` 型と一致しない → エラー(5章「`EnvironmentScope`」参照)。名前解決エラーの検出方式(コード生成時`compile_error!` vs 実コンパイル時`rustc`エラー)はルール34と同じ、bare/完全修飾の別で決まる。`value`の型不一致はどちらの形式でも常に通常の`rustc`型エラー。`popup_dismiss`を`EnvironmentScope`で上書きしようとした場合は、書き込み可能な集合に含まれないため、bare識別子の「未解決」と同じコード生成時`compile_error!`となる。
-36. `#[elwindui::theme] struct Name { #[theme(value = ..)] field: Type, .. }` の `field` の識別子が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みsemantic Key名を持たない → コード生成時エラー(`docs/specs/theme_environment_spec.md`§2/§3/§4/§7参照。ルール35の`EnvironmentScope`と同じ書き込み側解決規則——`#[environment(name)]`の読み取り側解決規則とは異なり、`popup_dismiss`は含まない)
- 37. `view! { .. }`(deferred view、本章「`view! { .. }`を属性値とする糖衣構文」参照)が代入されるフィールドが`ViewFactory`/`Option<ViewFactory>`型でない、または`TwoWay`/`once!(..)`で代入されている → エラー(deferred viewはOneWayの一方向構築のみ許可する。書き戻し先が存在せず、`once!`のような構築時一回評価とも意味的に異なる——実際の評価は宣言時ではなく用途が定める時点まで遅延される)
-38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(`docs/design/runtime/component_lifecycle_design.md`§4i参照。この2つは`Window`/`TrayIcon`等のホスト合成コンポーネントがフレームワーク内部のライフサイクルフックへ接続するために予約された名前であり、DSL作者向けのライフサイクルフックではない——同じ目的には`on_mount`/`on_unmount`を使う)
-39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱うが、診断対象のfield shapeを先に検証するため、重複fieldの検出はその式を評価する前に行う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
-40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよいので、生成コードの型境界でrustcが検出する。エラーは該当するフィールド名(`set_field`ならその`field`)または`#[id("…")]`の文字列を指す
+34. `#[environment(name)]` の `name` が、解決可能な `#[elwindui::environment_key]` 定義または組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、`appearance`、同spec§6a、または`popup_dismiss`、同spec§2)を持たない → エラー。bare識別子(同一crate内解決または組み込みKey fallback)の場合はElwindUIの`compile_error!`、完全修飾クレートパス(Issue #129、クレート境界を越えた解決)の場合は`rustc`の「マクロが見つからない」エラーになる(`docs/design/tools/environment_key_macro_design.md`参照)。
+35. `EnvironmentScope { key: value .. }` の `key` が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、および`appearance`、同spec§6a——ルール34の読み取り専用集合とは別で、`popup_dismiss`を含まない。4章「`#[environment(name)]`」の書き込み側解決規則を参照)を持たない、または `value` の型がそのKeyの `Value` 型と一致しない → エラー(5章「`EnvironmentScope`」参照)。名前解決エラーの種類はルール34と同じく、bare/完全修飾の別で決まる。`value`の型不一致はどちらの形式でも常に通常の`rustc`型エラー。`popup_dismiss`を`EnvironmentScope`で上書きしようとした場合は、書き込み可能な集合に含まれないため、bare識別子の「未解決」と同じ`compile_error!`となる。
+36. `#[elwindui::theme] struct Name { #[theme(value = ..)] field: Type, .. }` の `field` の識別子が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みKey名を持たない → エラー(`docs/specs/theme_environment_spec.md`§2/§3/§4/§7参照。ルール35の`EnvironmentScope`と同じ書き込み側解決規則——`#[environment(name)]`の読み取り側解決規則とは異なり、`popup_dismiss`は含まない)
+37. `view! { .. }`(deferred view、本章「`view! { .. }`を属性値とする糖衣構文」参照)が代入されるフィールドが`ViewFactory`/`Option<ViewFactory>`型でない、または`TwoWay`/`once!(..)`で代入されている → エラー(deferred viewはOneWayの一方向構築のみ許可する。書き戻し先が存在せず、`once!`のような構築時一回評価とも意味的に異なる——実際の評価は宣言時ではなく用途が定める時点まで遅延される)
+38. `mount_override`/`unmount_override`という名前の`fn`をユーザーが`#[overrides]`(またはそれ以外の形)で定義している → エラー(この2つはフレームワークが予約する名前である。同じ目的には`on_mount`/`on_unmount`を使う。`docs/design/runtime/component_lifecycle_design.md`§4i参照)
+39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
+40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよい。エラーは該当するフィールド名(`set_field`ならその`field`)または`#[id("…")]`の文字列を指す
+
+## Animation and transition modifiers
+
+`#[animation(animation = Animation::..., value = field)]` は通常の UI
+property ではなく、依存式を囲む scoped transaction metadata である。
+初期 mount は暗黙に animation せず、nested scope は innermost scope を
+優先し、無関係な sibling を再評価・animation しない。
+
+`#[transition(...)]` は `if`、`match`、`for` が所有する literal
+`UIElement` child にだけ付与できる。具体的な control 名ではなく、
+子の置き場所が visual な `UIElementCollection` かどうかで検証する。
 
 ---
 
@@ -1626,12 +1574,12 @@ impl VolumeControl {}
 
 # 付録A. component宣言レベルの属性
 
-`component`宣言の直前に、`inherits`の有無に関わらず0個以上任意の順序で書ける4つの属性(`enum`/`viewmodel`/`view`には付けられない)。ビルトイン25個の宣言は`elwindui-core::ui`/各`elwindui-backend-*`crateの`#[elwindui_macros::class]`宣言そのものであり、これらの属性はそちらのRust宣言に直接付いている。
+`component`宣言の直前に、`inherits`の有無に関わらず0個以上任意の順序で書ける4つの属性(`enum`/`viewmodel`/`view`には付けられない)。
 
 - **`#[sealed]`** — このコンポーネントを`component X inherits Y`の`Y`(継承元)として指定できないようにする。具象的な末端形状(`Rectangle`/`Ellipse` — 継承したければ合成可能な`Shape`を使う)や、そもそも継承先を持たないネイティブ末端要素(`Button`/`TextArea`/`TabView`/`TabViewItem`)に付与する。
 - **`#[abstract]`(Rust形式:`#[abstract_]`)** — componentを`view`内で直接instantiateできなくする。`inherits`先には指定できる。唯一の例外として、descendant自身が名指ししたabstract baseを、そのdescendantの`view`ルートとして構築する形を許可する。abstract componentには公開constructorを生成しない。
 - **`#[text_style]`**([`text_style_spec.md`](text_style_spec.md)) — 共通text-style propertyをcomponentへ追加する。同名fieldを自前で宣言したcomponentへの付与は静的エラーとなる。共有基底で宣言したpropertyはdescendantから利用できる。
-- **`#[content(field_name)]`** — WinUI3の`ContentPropertyAttribute`相当。ある要素の`view`本体に「属性名を書かない裸のネスト子要素」(`Type { .. }`を`name: value`形式でなく直接`{}`内に書く)を渡した際、それがどのフィールドに束縛されるかを明示する。実効 metadata と field 型により lowering が決まり、scalar field はちょうど一つの child を `set_<field>(child)` へ、collection field は宣言された collection surface へ順序を保って渡す。例:`MenuBarItem`は`#[content(submenu)]`を宣言しており、`MenuBarItem { text: "File", Menu { .. } }`の`Menu { .. }`は`submenu`フィールドに束縛される(`Window`/`ContentControl`/`TabViewItem`の`content`フィールドも同様に`#[content(content)]`を宣言している)。`Control`は内部 scalar `#[content(visual_root)]` destinationを持つが、これは公開 collectionではなくprivate template-root ownershipへ委譲するためのDSL/codegen surfaceである。派生component自身の`#[content(...)]`は継承した destination を置き換えるため、将来の typed `CustomTabView::children` は`Control::visual_root`と衝突しない。lowering は型名`Control`を特別扱いせず、実効metadataとfield型だけから決まる。`field_name`は実在するフィールド名でなければならず(静的検証)、componentにつき最大1個。裸のネスト子要素があるのに実効`#[content(..)]`(または専用の children/items surface)が無いcomponentにそれを渡すのは静的診断になる。この属性はビルトイン限定ではなく、ユーザー定義コンポーネントでも使える。`#[content(field_name, lazy)]`と書くと、直下の`for`を遅延させる(§5「遅延`for`」)。`Vec<Rc<dyn UIElementExt>>`のcollection fieldにだけ指定でき、fieldには`for`1つにつき1つの代理要素が入る。受け側が使う`LazyItemsSource`は内部APIであり、公開契約ではない。
+- **`#[content(field_name)]`** — WinUI3の`ContentPropertyAttribute`相当。ある要素の`view`本体に「属性名を書かない裸のネスト子要素」(`Type { .. }`を`name: value`形式でなく直接`{}`内に書く)を渡した際、それがどのフィールドに束縛されるかを明示する。scalar fieldはちょうど一つのchildを受け取り、collection fieldは記述順にchildを受け取る。例:`MenuBarItem`は`#[content(submenu)]`を宣言しており、`MenuBarItem { text: "File", Menu { .. } }`の`Menu { .. }`は`submenu`フィールドに束縛される(`Window`/`ContentControl`/`TabViewItem`の`content`フィールドも同様に`#[content(content)]`を宣言している)。派生component自身の`#[content(...)]`は、継承した指定を置き換える。`field_name`は実在するフィールド名でなければならず(静的検証)、componentにつき最大1個。裸のネスト子要素があるのに実効`#[content(..)]`(または専用の children/items surface)が無いcomponentにそれを渡すのは静的診断になる。この属性はビルトイン限定ではなく、ユーザー定義コンポーネントでも使える。`#[content(field_name, lazy)]`と書くと、直下の`for`を遅延させる(§5「遅延`for`」)。`Vec<Rc<dyn UIElementExt>>`のcollection fieldにだけ指定でき、fieldには`for`1つにつき1つの代理要素が入る。
 
 `#[sealed]`/`#[abstract_]`はユーザー定義componentでも利用できる。`#[text_style]`はtext-style owner contractを実装するcomponentで利用する。
 

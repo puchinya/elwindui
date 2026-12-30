@@ -94,7 +94,6 @@ mod todo_view_model {
   names = next;
   ```
 
-- In a view model, derive each `#[computed]` field from `#[observable]` fields only.
 - Use `#[elwindui::store]` instead of `#[elwindui::viewmodel]` for one app-wide instance, and read it as
   `SettingsStore::instance().font_size`. The syntax inside is the same.
 - `#[async_computed(expr = fetch(query))]` runs an `async fn` that returns `Result<T, E>` whenever its

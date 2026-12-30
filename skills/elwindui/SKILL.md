@@ -138,8 +138,6 @@ What each part does:
 |---|---|
 | `no method named set_x found for struct Rc<Child>` | The child's generated trait is not in scope. Import it with the component: `use crate::ui::badge::{Badge, BadgeExt};` |
 | `no PanelExt in the root` | A component that inherits a user component needs the base's trait at the crate root. Glob re-export every level: `pub use panels::*;` in `main.rs`, `pub use panel::*;` in `panels/mod.rs` |
-| `cannot find value x in this scope` from `#[computed(expr = format!(..))]` | `format!` does not work in `#[computed]`. Call a function: `#[computed(expr = summary(count))]` |
-| A `#[computed]` field in a view model stays at its old value | It depends on another `#[computed]` field, which does not propagate. Compute it from the `#[observable]` fields |
 | `view expression ... is not statically analyzable` | A call or macro in `view!` reads no field. Move the value into a view model, prop, or `#[computed]`, or wrap it in `once!(..)` |
 | `unexpected token` naming two adjacent items | A newline did not end the expression. Add a comma: `selected_index <=> Settings::instance().index,` |
 | ``does not refer to an earlier `let` binding`` naming `f32` | A suffixed number such as `2.0f32` in `view!`. Write `2.0` |

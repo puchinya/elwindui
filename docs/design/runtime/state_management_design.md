@@ -12,7 +12,9 @@ component macroは、構築の引数、可変のプロパティ、privateな状�
 
 生成器は、変更されうるフィールドごとに、それに直接・間接に依存する `#[computed]` を依存順に並べた一覧を作る（`codegen.rs` の `ComputedDependents`）。viewmodel・store・componentのすべてのsetterがこの一覧を使う。setterは、値を書き込み、一覧のすべてを1回ずつ再計算し、その後に通知する。したがって、購読者が更新途中の計算値を読むことはない。`#[async_computed]` は連鎖の終端であり、同期の再計算がすべて終わった後にspawnする。
 
-依存の収集と、参照からaccessorへの書き換えは、同じ1つの走査（`FieldRefRewriter`）が行う。両者を分けると、書き換えたのに追跡しない参照や、その逆が生じる。
+`#[environment]` のフィールドも起点になる。componentの構築時にはmount先のEnvironmentがまだないため、算出値の初期値はKeyの既定値から仮に計算し、mount時に実際の値を解決した直後、子を構築する前に再計算する。その後の変更は、Environmentの購読が同じ順序で反映する。`#[prop]` などの初期値は後から補正されないので、そこからEnvironmentのフィールドは参照できない。
+
+依存の収集と、参照からaccessorへの書き換えは、同じ1つの走査（`FieldRefRewriter`）が行う。actionの本体の書き換えも、この走査を使う。両者を分けると、書き換えたのに追跡しない参照や、その逆が生じる。
 
 ## ViewModelのバインディング
 

@@ -8,5 +8,10 @@ publish = false
 [dependencies]
 elwindui = { path = "../elwindui" }
 
+# Issue #443: the shape of a real application -- the backends are enabled on the `elwindui`
+# dependency only. Do not add a `[features]` table to this crate.
+[dev-dependencies]
+elwindui = { path = "../elwindui", features = ["backend-appkit", "backend-winui3"] }
+
 [lints]
 workspace = true

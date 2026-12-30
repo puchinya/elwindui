@@ -20155,13 +20155,6 @@ fn emit_shortcut_chord_expr(resolved: &ResolvedShortcutChord, backend_name: &str
     }
 }
 
-/// Emits `<binding>.as_ui_element().declare_shortcut(..)` for every backend covered by `chords`
-/// (`resolve_shortcut_chord`), each under its own `#[cfg(feature = "backend-<name>")]` — mirrors the
-/// existing Cargo-feature-flag-driven backend selection (`docs/status/implementation_status.md`'s
-/// noted stand-in for the not-yet-implemented `target::backend()`), not a `match` over some runtime
-/// backend enum. A backend with no applicable chord at all (`resolve_shortcut_chord` returning
-/// `None`) is silently skipped — `validate::validate_shortcut_fields` warns about that case ahead of
-/// time so it's never a silent surprise.
 /// Issue #362: a keyboard shortcut raises its event with no payload (`ShortcutRegistry::
 /// try_dispatch`, like WinUI's `KeyboardAccelerator` invoking a Click rather than a Tapped), so
 /// `#[shortcut(..)]` is only meaningful on a routed event whose handler takes none (`on_click`).
@@ -20174,6 +20167,14 @@ fn shortcut_event_has_payload(name: &str, expr: &ViewExpr, param_types: &[syn::T
         || common_routed_payload_type(name).is_some()
 }
 
+/// Emits `<binding>.as_ui_element().declare_shortcut(..)` for every backend covered by `chords`
+/// (`resolve_shortcut_chord`), each under the `#[cfg(target_os = "..")]` of the one OS that backend
+/// serves, so exactly one of them survives in any build. The facade crate (`elwindui/src/lib.rs`)
+/// fixes one backend per target OS and rejects every other combination with `compile_error!`, which
+/// makes the target OS the backend it was compiled for. Never test `feature = "backend-.."` here:
+/// this code is expanded into the application crate, where that names the application's own
+/// features rather than `elwindui`'s (issue #443). A backend with no applicable chord at all
+/// (`resolve_shortcut_chord` returning `None`) is skipped.
 pub(crate) fn emit_shortcut_registration(
     name: &str,
     expr: &ViewExpr,
@@ -20195,14 +20196,13 @@ pub(crate) fn emit_shortcut_registration(
         ShortcutScope::Local => quote! { elwindui::core::input::ShortcutScope::Local },
     };
     let mut out = TokenStream::new();
-    for backend_name in ["appkit", "winui3"] {
+    for (backend_name, target_os) in [("appkit", "macos"), ("winui3", "windows")] {
         let Some(resolved) = resolve_shortcut_chord(chords, backend_name) else {
             continue;
         };
         let chord_expr = emit_shortcut_chord_expr(&resolved, backend_name);
-        let feature = format!("backend-{backend_name}");
         out.extend(quote! {
-            #[cfg(feature = #feature)]
+            #[cfg(target_os = #target_os)]
             #binding.as_ui_element().declare_shortcut(elwindui::core::input::ShortcutDecl {
                 chord: #chord_expr,
                 scope: #scope_expr,

@@ -1,6 +1,21 @@
 # Specification index
 
-`docs/specs` は、実装方法を変更しても守る必要がある規範的な公開contractの正本である。
+`docs/specs` は、実装方法を変更しても守る必要がある規範的な公開contract（WHAT）の正本である。内部方式（HOW）は [`../design/README.md`](../design/README.md) に置く。
+
+## WHATとHOWの判定基準
+
+利用者が、公開API・DSL・画面・コンパイル結果から違いを観測できることはspecに書く。観測できない変更で書き直しが必要になる記述は、specに書かない。
+
+| specに書く | designに書く |
+|---|---|
+| 公開型・公開method、DSL構文、既定値、エラーになる条件 | 生成macro、内部field、codegen関数、内部の型と経路 |
+| 観測できる順序・回数・寿命の保証（例: 「1回だけunmountされる」） | その保証を実現する手順、参照の持ち方、borrowの規則 |
+| 既知の制限とその範囲 | 制限が生じる内部の理由、採用しなかった案 |
+| backendごとに観測できる差 | backendのnative APIの使い方 |
+
+実装状況・検証結果・Issueの経過は、どちらにも書かず [`../status/README.md`](../status/README.md) とIssueに置く。同じ内容を両方に書かず、specからdesignへはリンクだけを置く。
+
+## 一覧
 
 | Question | Specification |
 |---|---|

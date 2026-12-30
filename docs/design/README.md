@@ -1,6 +1,8 @@
 # Design index
 
-`docs/design` は、規範仕様を実現するための永続的な内部architectureを扱う。
+`docs/design` は、規範仕様（WHAT）を実現するための永続的な内部architecture（HOW）を扱う。specとの分担の判定基準は [`../specs/README.md`](../specs/README.md) に定める。
+
+designには、現在の方式、その不変条件、採用理由と採用しなかった案を書く。公開contractはspecへ、検証記録とIssueの経過はstatusとIssueへ置く。
 
 | Area | Design |
 |---|---|

@@ -18,9 +18,8 @@ Resizing a fixed track with a splitter keeps the new pixel extent for the lifeti
 registers a stable `DockItemId`, title, optional `IconSource`, page content, and the capability
 flags `can_close`, `can_pin`, `can_float`, and `can_dock`.
 
-The authored declaration remains mounted so registrations and dynamic `for` changes stay live, but
-its presenter is `Visibility::Collapsed`. It is not the visible workspace and a `DockItem` does
-not present a second copy of its page. The visible workspace is a retained private runtime host.
+The authored declaration stays live, so dynamic `for` changes add and remove registrations, but it is
+not itself the visible workspace: a page is shown only where the current layout places it.
 Empty or duplicate IDs, unsupported declaration nodes, empty splits, and non-finite or non-positive
 weights are authoring errors.
 
@@ -31,8 +30,8 @@ roots, auto-hide entries, closed return states, selection, and generated group i
 operations return a new value and validate placements before changing anything.
 
 The bound `DockingControl.layout` property is the only source-assignment path. A source update
-normalizes against the current authored registrations, cancels transient gestures, reconciles the
-retained runtime, and never invokes `set_on_layout_change`. Reentrant source updates are latest-only.
+normalizes against the current authored registrations, cancels transient gestures, updates the
+workspace, and never invokes `set_on_layout_change`. Reentrant source updates are latest-only.
 An initially empty bound value is initialized from the authored default and published once through
 the property and `set_on_layout_change`; a non-empty restored value wins without an initial echo.
 
@@ -46,31 +45,19 @@ asks the hook again.
 
 ## Runtime interaction
 
-Each registered item has one stable runtime `CustomTabViewItem`; selection, close requests, tab
-dragging, splitter resizing, auto-hide, floating, and re-docking preserve that wrapper and its page
-content identity. Runtime ownership changes use detach-before-attach.
+Selection, close requests, tab dragging, splitter resizing, auto-hide, floating, and re-docking
+preserve the identity and state of every registered item's page content; no page is recreated.
 
-`CustomTabView` supplies selection, close, and tab-drag callbacks, including its existing threshold,
-capture, cancellation, root-relative position, and optional logical screen position.
-`CustomGridSplitter` owns splitter Grid discovery, track mutation, constraints, live relayout,
-rollback, and resize notifications. Split nodes with N children realize as a retained pane Grid
-with N pane tracks (Fixed for authored fixed extents, Star otherwise) and N-1 twelve-pixel
-`CustomGridSplitter` hit targets. Horizontal splits set
-`column_spacing = 12`; vertical splits set `row_spacing = 12`, leaving a 12-logical-pixel gap between
-adjacent pane bounds. The splitter is placed at the beginning of the following pane's track and
-translated -12 logical px on the split axis, so its 12-pixel hit target occupies the gap without a
-separate splitter track. Horizontal splitters use `resize_direction = Columns` and
-`resize_behavior = PreviousAndCurrent`; vertical splitters use `Rows` and `PreviousAndCurrent`, so
-each splitter resizes exactly the two panes on either side of its gap. The visible 4-by-24 column
-grip or 24-by-4 row grip remains centered in that target.
+Tabs follow the `CustomTabView` contract for selection, close, and tab drags (threshold, capture,
+cancellation, positions), and splitters follow the `CustomGridSplitter` contract
+([`custom_controls_spec.md`](custom_controls_spec.md)). Adjacent panes of a split are 12 logical
+pixels apart, and the whole gap is the splitter's hit target. A splitter resizes exactly the two
+panes on either side of its gap, within their min/max sizes. Its visible 4-by-24 column grip or
+24-by-4 row grip is centered in the gap.
 
-Docking supplies pane min/max rules as Grid-owned track constraints during realization. Splitter
-hit targets do not participate in pane min/max constraints. A successful splitter completion
-updates adjacent normalized model weights exactly once from the effective completed cumulative delta;
-Docking does not preview, clamp, restore, or reapply Grid definitions. A canceled completion
-discards only Docking's model transaction and publishes no model change because the splitter has
-already restored the Grid. Selection-only changes and completed adjacent split-weight changes update
-the retained runtime and bound value without rebuilding unchanged structural Dock content.
+A completed resize updates the two adjacent model weights and publishes the model exactly once. A
+canceled resize restores the previous sizes and publishes no model change. Selection-only changes
+and completed resizes do not rebuild unchanged Dock content.
 
 Document and tool groups expose the authored tab-strip position and chrome appropriate to that
 position. Top-tab groups render tabs above their content without a separate group title bar;
@@ -126,27 +113,23 @@ deterministically.
 Drag movement changes only a custom drop-preview rectangle and candidate target. It never reparents
 page content or reconciles a preview model. Like the reference, a dragged tab leaves its strip while
 the drag is active, and when it was selected its group presents the neighbouring Document; both are
-presentation-only and restored before the drop commits or the drag cancels. Completion commits one normalized model. A release with
+presentation-only: neither changes the model, and a canceled drag restores both. Completion commits one normalized model. A release with
 no resolved target, inside or outside every surface, floats the Document when `can_float` allows it
 and otherwise cancels. Every committed drop makes the moved Document the model's active item in the
-same transaction. The private resolved target retains the destination root, target group,
-and surface-local preview rectangle as one value, so preview, hit testing, and commit cannot diverge.
+same transaction. The drop always lands where the preview shows it.
 Targets resolve only where they are drawn: a root Dock target only while the pointer is inside one
 of the four 36-logical-pixel root-edge target rectangles of the main surface (floating surfaces,
 like the WinUI.Dock reference, draw and resolve only the group compass), and a group Center or Split target only
 while the pointer is inside one of the five compass cells of the deepest containing runtime group.
-The drawn rectangles and the resolution rectangles come from one geometry source. Cross-window discovery uses only Core `screen_to_root`/`root_to_screen`
-conversions and arranged visual bounds, converting screen coordinates to host-root and then
-surface-local coordinates by subtracting the surface origin. Without a screen position, only the
-source surface is eligible.
+A drag can target the surface of another window of the same `DockingControl`. Without a screen
+position, only the source surface is eligible.
 
 Preview geometry is the complete target group for Center, the corresponding half for Split, and the
-corresponding half of the surface for an outer Dock target, matching the committed 1:1 root wrap. The rectangle is arranged by a
-retained surface-local overlay layer. Its visual uses the active/accent fill, default separator
+corresponding half of the surface for an outer Dock target, matching the committed 1:1 root wrap. Its visual uses the active/accent fill, default separator
 border, four-logical-pixel border thickness, four-logical-pixel-equivalent corner radius, and 0.4
 opacity. It remains non-hit-testable; this chrome does not change the resolved geometry.
 
-The five group targets are a retained 124-logical-pixel connected cross compass
+The five group targets are a 124-logical-pixel connected cross compass
 (`SplitTop`, `SplitLeft`, `Center`, `SplitRight`, `SplitBottom`) with five 36-logical-pixel target
 cells. Each 36-pixel visual has a 4-pixel inset, default fill and separator stroke, and a document
 glyph with active/accent stroke. Center shows a whole document; Split shows a whole document with a
@@ -159,32 +142,28 @@ Target visuals do not own input or resolve a drop. The compass is centered on th
 the resolved target group, including nested and floating groups, rather than on the surface.
 
 The four root-edge targets (`DockLeft`, `DockTop`, `DockRight`, `DockBottom`) are a separate,
-surface-relative retained target set; a root-edge target never aliases or highlights its similarly
-oriented group Split target. Both sets are non-hit-testable and the source drag coordinator remains
-the only input authority.
+surface-relative target set; a root-edge target never aliases or highlights its similarly
+oriented group Split target. Both sets are non-hit-testable.
 
 For an individual Document drag, a pointer inside the target group's arranged tab-header rectangle
 resolves Center insertion for that group. This makes the actual header midpoint available for
 Center insertion and same-group reorder, while the same document drag resolves compass targets only
 inside their cells.
 
-For a Center drop, the resolved target also carries an optional tab insertion index. The index is
-resolved from the retained arranged header rectangles and their actual midpoints: the left side of
+A Center drop may also have a tab insertion index, resolved from the midpoints of the shown
+headers: the left side of
 a midpoint inserts before that header, the right side proceeds to the next header, and a point in the
 content body has no insertion index. Empty strips resolve index zero. A same-group move removes the
 source once before applying the resolved index. Preview, highlight, insertion marker, and release
-commit all use this same resolved target. Each drag moves one stable Document wrapper and carries
-its own optional insertion index.
+commit all use this same index.
 
-Center tab insertion displays one retained two-logical-pixel semantic-accent marker at the exact
-resolved boundary. The marker is updated in place and cleared on target change, cancellation,
-completion, unmount, and other transient cancellation paths; it never participates in layout or
-hit testing.
+Center tab insertion displays one two-logical-pixel semantic-accent marker at the exact
+resolved boundary. The marker disappears when the target changes and when the drag ends in any way;
+it never participates in layout or hit testing.
 
 ## Auto-hide and floating
 
-Every surface has four private custom-rendered auto-hide strips, a single overlay pane, a custom
-pin affordance, and a drop-preview layer. An auto-hide entry opens in the one overlay pane; opening
+Every surface has four auto-hide strips and a single overlay pane. An auto-hide entry opens in the one overlay pane; opening
 another entry closes only the previous presentation. Pinning uses the item's runtime preferred side
 when one exists, the side of its last root-edge drop or the side it was last unpinned from, and
 appends the entry to that side's strip. Otherwise the side follows the item's arranged bounds on its surface: a narrower than
@@ -209,35 +188,31 @@ Windows user accent, the macOS control accent) and re-reads it on theme refresh.
 
 An open pane fills the usable center area on its perpendicular axis. Its initial width for Left/Right
 or height for Top/Bottom is one third of the available center extent, unless that item has a remembered
-extent in the current `DockingControl` runtime. A private resize grip sits on the pane's inner edge;
+extent in the current `DockingControl`. A resize grip sits on the pane's inner edge;
 Right and Bottom resize directions are inverted. The extent is retained by `DockItemId` across
-close/reopen and pin/unpin for the lifetime of the owning runtime, and is cleared when that runtime
-is destroyed. A pane cannot consume the full surface and make its remaining content unusable.
+close/reopen and pin/unpin for the lifetime of the `DockingControl`. A pane cannot consume the full surface and make its remaining content unusable.
 
 Clicking a strip entry opens its pane and makes that item active. Clicking outside the pane and strip
 on the same surface dismisses its presentation without moving or closing the item, and like a
 light-dismiss popup the press does not reach the content underneath; when the item was
 active, the model has no active item afterward. The pane's close action closes the item under its
 `can_close` capability. Escape dismisses it when the existing input route can deliver the key. Opening another
-entry, pinning, closing, or starting a drag dismisses the prior pane through the existing runtime
-and model paths. The pane body is the reference's opaque popup base under its translucent dock fill, with the
+entry, pinning, closing, or starting a drag dismisses the prior pane. The pane body is the reference's opaque popup base under its translucent dock fill, with the
 header drawn in the same fill again. The pane has an active border, rounded outer corner, and a forty-logical-pixel
 title header for its Document with pin/close actions and page content below it. The non-action
 portion of that header may start a drag for the open Document only.
 
-On macOS and Windows, a floating model root is hosted by a real backend `Window` containing its
-retained `DockSurfaceView`. Bounds are the model's normalized logical desktop `Rect`. A new host is
-prepared with bounds, content, and a weak close handler before the candidate ownership/model is
-committed; it is shown only after that commit. An interactive floating root is 400 by 400 logical
+On macOS and Windows, a floating model root is hosted by a real backend `Window`. Bounds are the
+model's normalized logical desktop `Rect`. The window is shown only after the model change is
+committed. An interactive floating root is 400 by 400 logical
 pixels, positioned from the individual drag's pointer offset, with a minimum size of 160 by 120;
 only the dragged Document moves into the resulting floating root. A floating-host
-failure returns `DockLayoutError::FloatingHostUnavailable` and leaves the source ownership/model
+failure returns `DockLayoutError::FloatingHostUnavailable` and leaves the source layout
 unchanged.
 
 Native close requests are intercepted: any non-closeable contained item vetoes the close; otherwise
-all contained items are closed in one model transaction and the host is removed. Host callbacks use
-a private stable host identity, so removing an earlier floating root cannot redirect a later Window's
-close request.
+all contained items are closed in one model transaction and the host is removed. A close
+request always applies to the window it came from, also after other floating windows were removed.
 
 The current GTK4 baseline has no equivalent usable `Window` surface. Pure model floating snapshots
 remain valid there, while an interactive request to create a floating native host reports
@@ -246,13 +221,13 @@ remain valid there, while an interactive request to create a floating native hos
 ## Snapshots and lifetime
 
 `DockLayoutSnapshot::VERSION` is 2. Snapshots contain model state only, including the optional
-globally active item; authored controls, capabilities, runtime wrappers, native windows, callbacks,
-surface registry state, and remembered auto-hide pane extents are not serialized. Only version-2
+globally active item; authored controls, capabilities, native windows, callbacks,
+and remembered auto-hide pane extents are not serialized. Only version-2
 snapshots are accepted. Older and
 unknown versions are rejected as typed errors; there is no version-1 migration or defaulting path.
 Removed authored groups are repaired during normalization: surviving items move to the current
 authored default or deterministic root fallback, including closed and auto-hide return states.
 
-Unmount cancels gestures, clears previews, clears native close handlers, closes floating hosts, and
-releases the surface registry. Runtime callbacks capture weak owners and do not form retained `Rc`
-cycles.
+Unmount cancels gestures, clears previews, and closes floating windows. Callbacks do not keep the
+`DockingControl` alive. Runtime structure, target resolution, and window hosting are described in
+[`docking_design.md`](../design/runtime/docking_design.md).

@@ -70,12 +70,11 @@ otherwise enabled. `hit_test_visible = false` affects input only.
 
 Transform origin is composed in local coordinates as
 `T(pivot) * R(rotation) * S(scale) * T(-pivot) * T(translation)` where
-`pivot = (width * origin.x, height * origin.y)`, using the existing Core
-`AffineTransform` implementation.
+`pivot = (width * origin.x, height * origin.y)`.
 
 ## Implicit animation DSL
 
-The modifier is metadata, not an ordinary property:
+The modifier is not an ordinary property:
 
 ```rust
 #[animation(
@@ -87,7 +86,7 @@ Button { width: if expanded { 280.0 } else { 140.0 } }
 
 `animation` accepts an animation expression and `value` accepts only the
 approved bare trigger field kinds. Initial mount does not trigger it. Scoped
-transactions apply only to the generated dependent expression/dynamic region;
+transactions apply only to the dependent expression/dynamic region;
 unrelated siblings are not animated. Nested scopes use the innermost active
 scope, and dynamic regions inherit the transaction without duplicate refresh.
 There is no generic user-property animation metadata in v1.
@@ -96,8 +95,8 @@ There is no generic user-property animation metadata in v1.
 
 The public transition values are `identity`, `opacity`, `scale(f32)`,
 `offset(Vector)`, `combined(self, other)`, and
-`asymmetric(insertion, removal)`. Combined transforms use the same Core
-composition helper as base transforms and multiply opacity contributions.
+`asymmetric(insertion, removal)`. Combined transforms compose in
+the same way as base transforms, and opacity contributions multiply.
 
 `#[transition(...)]` is valid only on a literal `UIElement` child structurally
 owned by an `if`, `match`, or `for` dynamic region whose host is a visual
@@ -119,8 +118,8 @@ animation is active it is inserted immediately at identity.
 
 On animated removal, logical ownership is dropped immediately while the child
 remains in the Visual collection as `Exiting`. Pointer capture is cancelled,
-focus is cleared, shortcuts and native input are suppressed, and the backend
-is notified synchronously before the event loop can process another input.
+focus is cleared, and shortcuts and native input are suppressed before any
+further input is processed.
 The exiting Visual remains renderable until the overlay reaches its removal
 effect, then it is removed and unmounted exactly once. It never participates in
 layout, hit testing, focus traversal, or shortcuts.
@@ -129,8 +128,7 @@ An exiting child stays at its former Visual z-position. A replacement inserted
 at the same logical position is placed after the outgoing Visual so it is
 topmost in normal painter order. Reappearance after the old child leaves the
 dynamic slot creates a new child; it never resurrects the old exiting child.
-Owner teardown and `DynamicChildSlot::clear` are immediate and do not play
-exit transitions.
+Owner teardown is immediate and does not play exit transitions.
 
 ## Layout reflow
 
@@ -182,11 +180,9 @@ the last rendered position.
 
 ## Input, clipping, and reduced motion
 
-Hit testing follows the rendered presentation transform. The algorithm carries
-the cumulative transform, maps the root point through its inverse into local
-coordinates, tests local bounds, and checks each effective clipping ancestor in
-that ancestor's local coordinates. Rotated clips are not approximated by an
-axis-aligned rectangle. A singular transform makes that subtree non-hit-testable;
+Hit testing follows the rendered presentation transform and every effective
+clipping ancestor. Rotated clips are not approximated by an axis-aligned
+rectangle. A singular transform makes that subtree non-hit-testable;
 opacity zero does not. Exiting Visuals are never hit-testable.
 
 `Environment` key `reduce_motion = true` makes common animations and
@@ -195,10 +191,9 @@ accessibility bridge is implied by this key.
 
 ## Backend guarantees and v1 boundary
 
-Backends provide frame delivery and project Core presentation. AppKit uses the
-existing native-island container and CVDisplayLink, and WinUI 3 uses
-`CompositionTarget.Rendering`. Neither backend defines curve or lifecycle
-semantics. Native controls must match self-drawn transform/opacity behavior and
+Curve and lifecycle semantics are the same on every backend; how a backend
+delivers frames is described in
+[`animation_design.md`](../design/runtime/animation_design.md). Native controls must match self-drawn transform/opacity behavior and
 cannot remain interactive while exiting.
 
 Keyframe/phase animation, generic user-property animation, non-uniform/skew

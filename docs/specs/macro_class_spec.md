@@ -16,7 +16,7 @@
 
 同じclass名に必要な宣言が複数ある形態では、macroがそれらを一つのclass contractとして検証する。
 
-**削除済み(Issue #313)**: `trait_only`・`struct_only`・`no_ancestor_forward`(および`#[component]`の`abi_props`)は削除された。これらを指定するとcompile-time errorになり、そのerrorは指定されたmode名を示す。`trait`項目に`#[class]`/`#[component]`を付けてもcompile-time errorになる。native builtinはCoreの単一concrete Componentとbackend Peerで構成され、公開型(`elwindui::ui::Button`など)、`view!`/`new!`、`inherits`による継承、`#[overrides]`は互換のまま維持される。backendの具象型(`elwindui::backend::Button`など)を直接名指しするコードと、利用者自身が書いた`trait_only`/`struct_only` classは移行対象外で、互換を保証しない。内部設計は[`native_peer_design.md`](../design/runtime/native_peer_design.md)を参照する。
+**削除済み(Issue #313)**: `trait_only`・`struct_only`・`no_ancestor_forward`(および`#[component]`の`abi_props`)は削除された。これらを指定するとcompile-time errorになり、そのerrorは指定されたmode名を示す。`trait`項目に`#[class]`/`#[component]`を付けてもcompile-time errorになる。native builtinの公開型(`elwindui::ui::Button`など)、`view!`/`new!`、`inherits`による継承、`#[overrides]`は互換のままである。backendの具象型(`elwindui::backend::Button`など)を直接名指しするコードと、利用者自身が書いた`trait_only`/`struct_only` classは移行対象外で、互換を保証しない。内部設計は[`native_peer_design.md`](../design/runtime/native_peer_design.md)を参照する。
 
 ## 3. Class arguments
 
@@ -49,14 +49,12 @@ ordinary/root classは、classの公開操作をdyn dispatch可能にするexten
 
 `#[overridable]` / `#[overrides]` methodは `&self` receiverとmacroが対応するplain argumentを使う。generic、`where`、`async`、`unsafe`、trait `impl`等の非対応形はcompile-time errorとなる。
 
-`#[elwindui::component]` の view component が companion `impl` に同じ属性を記述した場合も、
-生成される `#[class]` impl へその metadata が渡される。したがって `Rc<dyn UIElementExt>`
-からの通常の host dispatch は、この仕様の class-managed override chainを通り、component専用の
-別vtableやmethod-nameごとの転送規則は存在しない。
+`#[elwindui::component]` の companion `impl` に同じ属性を記述した場合も、同じoverride規則に従う。
+`Rc<dyn UIElementExt>`経由の呼び出しにも、componentのoverrideが反映される。
 
 override dispatchは任意のdescendant深さで成立し、ancestorの宣言crateとdescendantの宣言crateが異なっていても成立する。
 
-root class の具象型は、trait method と同じ `as_ui_element(&self) -> &Self` を inherent method としても持つ。これにより、root class を直接 `inherits` する子孫が生成する `as_<root>()` は、宣言箇所で root の `..Ext` trait が scope になくても解決する(`UIElement` 以外の具象 root class、例: Core `Window`、Issue #313)。
+root class の具象型は、trait method と同じ `as_ui_element(&self) -> &Self` を inherent method としても持つ。これにより、root class を直接 `inherits` する子孫は、宣言箇所で root の `..Ext` trait をimportしなくてもよい(`UIElement` 以外の具象 root class、例: Core `Window`、でも同じ)。
 
 ## 6. Construction
 

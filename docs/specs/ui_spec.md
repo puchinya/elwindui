@@ -159,7 +159,7 @@ ElwindUI のイベント伝播はルーティングイベントモデルを採�
   - press中は暗黙captureを維持し、pointerが元要素またはhost boundsの外へ移動しても`moved`/`released`をpress targetへ配送する。hoverの`entered`/`exited`判定は実cursor位置を使い続ける。
   - native cancellation、capture loss、host/subtree teardown等で正常なreleaseが成立しない場合は、capture状態とtap/double-tap候補を先に破棄し、press targetへ`on_pointer_canceled`を一度だけBubbling配送する。payloadは最後に観測したroot/screen位置とmodifierを保持し、`button`は`None`とする。以後のmoveは新たにhit testする。
 - **キーボードイベント**:
-  - フォーカス管理機構（Focus Tracker）が保持する現在のフォーカス要素をターゲットとして決定した後、Bubbling ルーティングを開始する。
+  - 現在のフォーカス要素をターゲットとして決定した後、Bubbling ルーティングを開始する。
 
 ### 2.7 Focus management and keyboard navigation
 
@@ -259,7 +259,7 @@ pub trait CoordinateHost {
   - 同一の要素に対して `context_menu` と `context_popup` を同時に指定することは禁止され、DSL コンパイル時エラーとなる。
 - **Presentation**:
   - `ContextMenuPresentation::Native`: プラットフォーム固有のネイティブメニュー（macOS: `NSMenu`, Windows: `MenuFlyout`）を用いて表示する。
-  - `ContextMenuPresentation::Custom`: 標準 `Menu` セマンティックモデルを ElwindUI 自前描画の `ContextMenuPresenter` を介して `PopupSurface` 上に表示する。`ContextMenuPresenter` のルート背景は透過（未設定）として `PopupSurface` の `SurfaceBackdrop` を活かし、有効項目の文字・アイコン色は実効外観（`platform_prefers_dark()`）に応じてライト/ダーク適応し、無効項目は中間グレー、ホバー行はハイライト背景＋高コントラスト文字で描画する。
+  - `ContextMenuPresentation::Custom`: 標準 `Menu` セマンティックモデルを ElwindUI の自前描画で `PopupSurface` 上に表示する。メニューの背景には `PopupSurface` の `SurfaceBackdrop` が見え、有効項目の文字・アイコン色は実効外観（`platform_prefers_dark()`）に応じてライト/ダーク適応し、無効項目は中間グレー、ホバー行はハイライト背景＋高コントラスト文字で描画する。
   - `context_popup` は常に Custom Render（`PopupSurface`）として表示される。
   - `PopupSurface` の背景外観は、解決された所有要素（`UIElement` の `context_popup_backdrop`、または `TrayIcon` の `popup_backdrop`）の `SurfaceBackdrop`（既定値: `SurfaceBackdrop::System`）に従う。
 
@@ -276,18 +276,16 @@ pub trait CoordinateHost {
   - その context request の対象は、クリック位置で実際に入力を受ける要素で決まる。開いていた popup のホストと同じである必要はなく、同じ Window 内で同時に表示されている別のコンテンツホスト（例: 隣の `ScrollView` の内容、`TabView` のタブ内容）上でも同じ 1 回のクリックで置換される。非表示（選択されていないタブ等）・削除済み・破棄済みのホスト、Window の外、主ボタン・Escape・フォーカス喪失による dismiss では新しいメニューを開かない。
 - **入れ子コンテンツの破棄**: ネイティブコントロールが保持する入れ子コンテンツ（`TabView` の各タブの内容、`ScrollView` の `content`）を、コントロール自体は残したまま個別に削除・差し替えた場合（タブの削除・`clear`、`content` の再設定）、そのコンテンツから開いた popup を先に閉じ、次にコンテンツを一度だけ unmount し、論理親との関係を解除し、その後でネイティブ側の切り離し（ネイティブ子要素・タブ項目の除去）を行ってから新しいコンテンツを取り付ける。コンテンツの unmount 中（取り付けられなかった内容の unmount 中を含む）に同じコントロールへ別の内容が設定された場合は、すべての破棄が終わってから最も新しい要求の内容だけが取り付けられ、それより前の要求の内容は取り付けられずに一度だけ unmount される（同じ内容が再度要求された場合、その内容は unmount しない）。既に unmount された内容は二度と取り付けない。最新の要求が既に unmount された内容を指す場合、その要求は無効として扱い、入れ子コンテンツは空になる（それ以前の要求の内容もすべて破棄済みのため、代わりに採用するものはない）。待機中の変更がない状態で破棄済みの内容が設定された場合は無視し、現在の内容を維持する。同じ UIElement インスタンスを複数の所有者が同時に保持することはない。所有は入れ子コンテンツの単位で判定し、同じコントロールの別の入れ子コンテンツ（例: 同じ `TabView` の別のタブ）も別の所有者として扱う。たとえば同じインスタンスを 2 つのタブの `content` に設定した場合、先に取り付けたタブだけがそれを保持し、もう一方のタブの内容は空になる。別の生きた所有者（他のコントロール・コンテナ）がすでに論理親になっている内容を要求した場合、その要求は拒否され、元の所有者の保持は変更されず、その内容は unmount もされない（待機中の変更がない状態なら現在の内容を維持し、変更の途中で最新の要求が拒否された場合は入れ子コンテンツは空になる）。コントロール自体が unmount された・タブとして削除された後は、その入れ子コンテンツに内容を設定しても取り付けられず、その内容は一度だけ unmount される。コントロールや Window 全体の破棄時に、既に破棄したコンテンツを再度 unmount してはならない。
 - **Lifecycle & Environment**:
-  - `context_popup` の内容は表示要求（open）時点で構築（build）される。owner Component の mount 時点で一度だけ構築されるのではなく、popup が開かれるたびに新たに `ViewFactory::build` が呼ばれる。
-  - `ViewFactory` の factory は owner を `Weak` としてのみ捕捉する（strong retain cycle を作らない）。owner が既に解放されている場合、`ViewFactory::build` は `None` を返し、popup は表示されない。
-  - **契約の区別**: 上記は `ViewFactory` 自体（低レベル API、`ViewFactory::new(|ctx| ...)`）が機械的に保証する範囲である。「owner の現在値を自動的に読む」こと自体は、この低レベル API 単体では保証されない——`ctx.owner`/`ctx.environment` から現在値を読むかどうかはクロージャの書き方次第であり、誤って構築前の値をキャプチャすることも可能である。「owner の bare な識別子参照が自動的に現在値を読む」という保証は、宣言的 `context_popup: view! { .. }` DSL（下記、実装済み）が提供する、より強い契約である。詳細は [`../design/runtime/view_factory_design.md`](../design/runtime/view_factory_design.md) §4 を参照。
-  - build 対象の `EnvironmentContext` は、ターゲット要素の有効な Environment から `derive()` された popup 専用の派生コンテキストであり、ターゲット要素自身の Environment を変更しない。この派生コンテキストには宣言的な dismiss 用の `PopupDismissAction`（`crate::ui::popup::PopupDismissActionKey`、`#[environment(popup_dismiss)]` フィールド構文で解決可能なフレームワーク組み込みキー）が設定される。
-  - **Build abort（owner 消失）**: `ViewFactory::build` は owner が既に解放されている場合 `None` を返す（この判定は `ViewFactory` 自体が機械的に強制する——factory クロージャが `ctx.owner` を一度も参照しなくても、owner が死んでいれば factory 自体が呼ばれない）。`ContextMenuService::open_custom_popup` はこの場合 popup を一切表示せず `None` を返す。
-  - **Pre-show dismiss（build/mount 中の dismiss）**: build 中（将来、宣言的 Component root の `on_mount` を含む）に `PopupDismissAction::dismiss()` が呼ばれた場合、popup は一切表示されない（表示してから即座に閉じる、という動作にはしない）。この時点で構築済みの content は `unmount_subtree` により正しく teardown される。ネイティブサーフェスがまだ存在しない段階の dismiss 要求を握りつぶさないための保証。
-  - **Backend show failure（ネイティブ表示の失敗）**: `PopupHost::show_popup` は表示に失敗した場合 `None` を返す（WinUI3 の座標変換・`Popup` 生成失敗等）。バックエンドは「実体のない `PopupSurfaceHandle`」を返してはならない。表示に失敗した場合、`ContextMenuService::open_custom_popup`/`open_custom_menu` は既に構築済みの content を `unmount_subtree` により teardown してから `None` を返す。
-  - **Close 時の解放（2段階の契約）**: ポップアップが閉じられた際は、`elwindui_core::ui::unmount_subtree` による child-first の再帰的 unmount（`on_unmount`・購読解除を含む）が必ず実行される。ただし「ネイティブ detach のどの部分より前か」は、closeが誰の主導で発生したかによって以下の2段階に分かれる（Issue #161 のレビューで判明した、WinUI3 の `Popup` ネイティブ light-dismiss の実際の挙動に基づく訂正）。
-    - **全 dismissal 経路に共通する移植可能な保証**: `unmount_subtree` は必ず1回、ElwindUI 側の popup host が content tree を detach/解放する処理（`TreeHost::clear_tree()` 相当）より前、かつ `PopupSurfaceHandle` 自身が content root への強参照を解放する前に実行される。close 完了後は `PopupSurfaceHandle` 自身が popup content root への強参照を保持し続けてはならない——unmount 済みだが解放されない、という状態を作らない（`InnerPopupSurface` の `content` フィールドは `RefCell<Option<Rc<..>>>` とし、close 処理内の `take()` で解放する）。
-    - **ElwindUI 主導の close（追加の保証）**: `PopupDismissAction`、項目選択、popup replacement、明示的な `PopupSurfaceHandle::close()`、`Drop` 等、ElwindUI 自身がネイティブ close 要求を発行する経路では、`unmount_subtree` はネイティブの可視性変更・ウィンドウ関係解除などの detach 操作よりも前に実行される（従来通りの teardown-before-detach）。
-    - **バックエンドのネイティブ起源の dismiss 通知（例外）**: バックエンドのツールキットが「閉じた後」の通知しか提供しない経路（現時点では WinUI3 の `Popup.Closed` — ネイティブが `Popup.IsOpen` を `false` にした**後**にのみ発火する、Microsoft公式ドキュメントで確認済み）では、ElwindUI が通知を受け取った時点で既にネイティブの可視性変更が完了している場合がある。この経路でも通知を受けたコールバックは直ちに `unmount_subtree` を実行し、それを ElwindUI 側の host detach/解放より前に置くが、`on_unmount` がネイティブ popup をまだ可視状態として観測できることは保証されない。AppKit の light-dismiss は自前の `NSEvent` 監視で検出しclose自体をAppKit側が発行するため、この例外の対象外である（ElwindUI 主導の close と同じ、より強い順序を維持する）。
-  - `context_popup: view! { .. }` という宣言的 DSL 構文（open 時に評価される deferred View、`view!` の既存文法をそのまま再利用し、owner Component の bare な識別子参照が自動的に現在値へ解決される）は実装済みである（Issue [#162](https://github.com/puchinya/elwindui/issues/162)、ランタイム/バックエンド基盤自体は [#161](https://github.com/puchinya/elwindui/issues/161)）。macro展開時に隠しComponent/Viewへlowerされ、owner の bare な識別子参照は enclosing Component 自身の scope に対して通常の `view!` 本体と同じ名前解決規則で解決される——詳細な機構は [`../design/runtime/popup_context_menu_design.md`](../design/runtime/popup_context_menu_design.md) の該当節、[`../design/tools/codegen_design.md`](../design/tools/codegen_design.md) §3.35 を参照。低レベル API `ViewFactory::new(|ctx| ...)` も引き続き利用可能であり、宣言的 DSL はこの API へコンパイルされる。
+  - `context_popup` の内容は、popup が開かれるたびに新たに構築（build）される。owner Component の mount 時点では構築されない。
+  - `ViewFactory` は owner を延命しない。owner が既に解放されている場合、内容は構築されず、popup は表示されない。
+  - **宣言的 DSL と低レベル API**: `context_popup: view! { .. }`（`view!` と同じ文法）では、owner Component の bare な識別子参照が自動的に現在値を読む。名前解決とライブ更新の規則は [`dsl_spec.md`](dsl_spec.md) §4 を参照。低レベル API の `ViewFactory::new(|ctx| ...)` も利用できるが、この場合に現在値を読むかどうかは、クロージャが `ctx.owner`/`ctx.environment` から値を読むかどうかで決まる。
+  - 内容の `EnvironmentContext` は、ターゲット要素の有効な Environment から `derive()` された popup 専用の派生コンテキストであり、ターゲット要素自身の Environment を変更しない。この派生コンテキストには、popup を閉じるための `PopupDismissAction` が設定され、内容から `#[environment(popup_dismiss)]` で取得できる。
+  - **表示前の dismiss**: 内容の構築中（`on_mount` を含む）に `PopupDismissAction::dismiss()` が呼ばれた場合、popup は一切表示されず（表示してから閉じる動作にはしない）、構築済みの内容は unmount される。
+  - **表示の失敗**: ネイティブ側で popup を表示できなかった場合、構築済みの内容は unmount され、何も表示されない。
+  - **Close 時の解放**: どの経路で閉じても、内容は子から先に、ちょうど 1 回だけ unmount される（`on_unmount`・購読解除を含む）。閉じた後に `PopupSurfaceHandle` を保持し続けても、内容は解放される。
+    - ElwindUI が閉じる経路（`PopupDismissAction`、項目選択、別の popup への置換、`PopupSurfaceHandle::close()`、ハンドルの破棄）では、`on_unmount` はネイティブ popup が非表示になる前に実行される。
+    - バックエンドが「閉じた後」にしか通知しない経路（WinUI 3 のネイティブ light-dismiss）では、`on_unmount` の時点でネイティブ popup が既に非表示の場合がある。`on_unmount` からネイティブ popup がまだ見えていることを前提にしてはならない。
+  - 内部の処理順とバックエンドごとの方式は [`popup_context_menu_design.md`](../design/runtime/popup_context_menu_design.md) と [`view_factory_design.md`](../design/runtime/view_factory_design.md) を参照。
 
 ### `NativeControl`
 
@@ -312,16 +310,11 @@ pub trait CoordinateHost {
 ### `Control`
 
 スタイリング、テーマ設定、テンプレート合成に対応した汎用コントロール基底。
-template-enabled派生型ではmount時に最終具象型へ特化したtyped providerだけを保持し、最初のtemplate適用まではtemplate rootを持たない。適用された単一template rootはVisual childとして保持し、logical childにはしない。
-typed factoryと選択規則は[ControlTemplate Specification](control_template_spec.md)で定義する。`UIElement::apply_template() -> bool`はdefaultでは`false`を返し、`Control`がmount後の最初のtemplate適用を同じvirtual経路で実行する。`#[overridable] fn on_apply_template(&self)`はroot接続後に一度だけ呼ばれる。template-enabledな`Control`はmount完了時点でrootを持たないことがあり、通常の`view!` bodyの実体化タイミングは変更しない。
-`Control` 自身は公開 content collection を持たない。`#[component(inherits Control)]` の
-`template: template_view!(|alias: Self| { ... })` が宣言する typed default template の単一 root は、private な
-`template_root` 経路を通じてVisual childとして接続される。templateのuse-siteで書かれたbare childは
-このtemplateとは独立してeffective `#[content(...)]`へlowerされる。collection childrenは`Layout`、
+typed factoryと選択規則は[ControlTemplate Specification](control_template_spec.md)で定義する。templateを持つ派生型では、最初のtemplate適用までtemplate rootが存在しないことがある（mount完了時点を含む）。適用されたtemplateの単一rootはVisual childになるが、logical childにはならない。
+`UIElement::apply_template() -> bool`はtemplateを持たない要素では`false`を返す。`#[overridable] fn on_apply_template(&self)`はroot接続後に一度だけ呼ばれる。
+`Control` 自身は公開 content collection を持たない。templateのuse-siteで書かれたbare childは
+templateとは独立して、effective `#[content(...)]`が指定するフィールドへ入る。collection childrenは`Layout`、
 単一のlogical contentは`ContentControl`、専用の複数項目は各specialized controlが所有する。
-DSL/codegenの内部ではControlのscalar `visual_root` content destinationも定義されるが、これは
-旧body composition用の公開slotではなく、`template_root`のprivate ownershipを二重化しないための
-internal metadata surfaceである。
 
 #### Properties
 
@@ -373,7 +366,7 @@ application control と同じ `#[component]` authoring で提供され、標準�
 `IconSourceElement` で realization し、user image を recolor しない。
 item の authored visual subtree は tab header（header `TextBlock`、optional
 icon、fixed close slot、selected indicator）であり、logical `content` は
-private `CustomTabContentPresenter` が安定した visual owner として表示する。
+item の header ではなく `CustomTabView` の内容領域に表示する。
 
 `CustomTabView` の close request・add request は通知だけであり、item を自動で追加・削除せず、
 選択も変更しない。Native `TabView` と異なり、ドキュメントのように追加・クローズが必要なタブはこちらを使う。
@@ -465,8 +458,8 @@ A `#[elwindui::component(inherits Window)]`-declared component ("host compositio
 
 - `show()`: on the first call on an unmounted instance, establishes this Window's effective Environment (derived from the Application Environment — `elwindui::core::environment::application_environment()`), performs the initial `view!` build exactly once, then displays the native window. A property set between `new()` and the first `show()` (e.g. `set_title`) is observed by that initial build. Re-showing an already-mounted, hidden window does not remount or rebuild it.
 - `hide()`: visibility only. The mounted content tree, Environment subscriptions, and component state all remain alive. A subsequent `show()` makes the window visible again without remounting/rebuilding.
-- `close()`: ends the mount lifetime. It first runs the framework unmount path, including `unmount_override`, recursively unmounts the Window content subtree with `unmount_subtree`, then runs the Window component's local `on_unmount`/property-changed/Environment-subscription cleanup, and finally releases/closes the native Window exactly once. Repeated `close()` calls are no-ops.
-- **Native close routing (Issue #162)**: a user-initiated native close affordance (the AppKit title-bar close button / `windowShouldClose:`, the WinUI 3 window chrome close button / `AppWindow.Closing`) now enters this *same* `close()` lifecycle rather than a separate native-only teardown path. When the generated owner and its installed close-request handler are both alive and the handler accepts the request, the native attempt is vetoed and the common framework `close()` lifecycle handles it instead, so a native close and a programmatic `close()` call are observably identical. If no handler is installed, or the generated owner is already gone, the native default close is allowed to proceed uncancelled rather than stranding the native window open with nothing left to ever close it. Before its own content unmounts, `unmount_override` additionally closes this Window's own active custom popup/context-menu surface (`docs/design/runtime/popup_context_menu_design.md`'s Owner-`Window`-close-interaction paragraph), so a `context_popup`/`context_menu` left open when the owner Window closes is torn down (its own `unmount_subtree`, including `on_unmount`) rather than orphaned. See `docs/design/runtime/component_lifecycle_design.md` §4i for the `mount_override`/`unmount_override` mechanism this is built on.
+- `close()`: ends the mount lifetime. It first closes this Window's own active custom popup/context menu, if any (its content is unmounted, including `on_unmount`), then unmounts the Window content subtree, then runs the Window component's own `on_unmount` and releases its property and Environment subscriptions, and finally closes the native Window exactly once. Repeated `close()` calls are no-ops.
+- **Native close**: closing the window from its native affordance (the title-bar close button) runs the same `close()` lifecycle, so a native close and a programmatic `close()` call are observably identical. If the owning component is already gone, the native window still closes. The internal routing is described in [`component_lifecycle_design.md`](../design/runtime/component_lifecycle_design.md) §4i.
 
 ---
 
@@ -495,14 +488,14 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
   - `popup`・`on_click` ともに未設定かつ `menu` が設定されている場合: `menu` を `menu_presentation` に従って表示する。
 - **副クリック（Secondary）**:
   - 表示中のトレイポップアップがあれば先に閉じ、`menu` が設定されていれば `menu_presentation` に従って表示する。
-- `popup` は開くたびに `ViewFactory` から新しい `UIElement` サブツリーを構築し、`TrayIcon` の有効な `EnvironmentContext` から派生したポップアップ専用コンテキストに `PopupDismissAction`（`#[environment(popup_dismiss)]`）を設定してマウントする。トレイアイコンの画面アンカー矩形とモニター作業領域から配置を計算し、外クリック・Escape・`popup_dismiss`・トグルクリック・`close_popup()`・`hide()`・`close()` のいずれの経路でも `unmount_subtree` をちょうど 1 回実行する。
+- `popup` は開くたびに新しい `UIElement` サブツリーを構築し、`TrayIcon` の有効な `EnvironmentContext` から派生したポップアップ専用コンテキストに `PopupDismissAction`（`#[environment(popup_dismiss)]`）を設定してマウントする。トレイアイコンの画面アンカー矩形とモニター作業領域から配置を計算し、外クリック・Escape・`popup_dismiss`・トグルクリック・`close_popup()`・`hide()`・`close()` のいずれの経路でも内容をちょうど 1 回 unmount する。
 - 変換不能なユーザー画像 `IconSource` は panic せずアイコン表示を省略し、`tooltip`・クリック・`menu`・`popup` の動作を維持する。
 
 #### Lifecycle
 
 - `#[elwindui::component(inherits TrayIcon)]` のインスタンスは構築時点では未マウントであり、初回 `show()` 時に `application_environment()` から派生した `EnvironmentContext` でマウントして OS トレイへ表示する。
 - `hide()`: トレイアイコンを非表示にし、表示中のトレイポップアップを閉じる。マウント状態と購読は維持し、再度の `show()` で再マウントせず再表示する。
-- `close()`: 冪等な終端操作。`unmount_override`（表示中のトレイポップアップを先に閉じる）→ コンポーネントの `on_unmount` / 購読解除 → ネイティブトレイアイコンの破棄・保持解除を順に実行する。
+- `close()`: 冪等な終端操作。表示中のトレイポップアップを閉じる → コンポーネントの `on_unmount` / 購読解除 → ネイティブトレイアイコンの破棄・保持解除を順に実行する。
 - `close_popup()`: 現在開いているトレイポップアップ／カスタムメニューがあれば閉じる（開いていなければ no-op）。
 - 表示中（`show()` 済みかつ `close()` 前）の `TrayIcon` が 1 つ以上存在する間、すべての `Window` が閉じられてもアプリケーションは自動終了しない。すべての `Window` と `TrayIcon` が閉じられたとき、または `elwindui::application::exit()` が呼ばれたときにアプリケーションは終了する。
 
@@ -1011,7 +1004,7 @@ pub enum IconSource {
 `context_menu_presentation`(`UIElement` 共通プロパティ、本書 §2 参照)の値に関わらず、同一の `MenuItem.icon` が表示される。
 
 - `ContextMenuPresentation::Native`(および `MenuBarItem.submenu`): backend のネイティブメニューアイテムの native icon slot(AppKit `NSMenuItem.image` / WinUI 3 `MenuFlyoutItem.Icon`)に、`SystemIcon` は OS/toolkit のシステムアイコン(SF Symbols / `SymbolIcon`)として、ユーザー定義アイコンは native な 16×16 相当サイズの画像として反映される。
-- `ContextMenuPresentation::Custom`: Core の `ContextMenuPresenter` が構築する `UIElement` ツリー内に、`IconSourceElement` を使うbackend-neutral な 16×16 DIP の leading icon slot として表示される。`SystemIcon` は ElwindUI 内部の canonical monochrome vector fallback で描画され(OS のネイティブシステムアイコンそのものではない)、ユーザー定義アイコンはそのまま `ImageSource` として描画される。メニュー内の項目が1つでも `icon` を持てば、全ての行に同じ leading slot が予約される(icon を持たない行は空スロットのまま、ラベルの位置は揃う)。メニュー全体に `icon` を持つ項目が1つも無ければ、leading slot 自体を作らず既存のレイアウトを維持する。
+- `ContextMenuPresentation::Custom`: 全 backend 共通の 16×16 DIP の leading icon slot として表示される。`SystemIcon` は ElwindUI 自身の単色ベクターアイコンで描画され(OS のネイティブシステムアイコンそのものではない)、ユーザー定義アイコンはそのまま `ImageSource` として描画される。メニュー内の項目が1つでも `icon` を持てば、全ての行に同じ leading slot が予約される(icon を持たない行は空スロットのまま、ラベルの位置は揃う)。メニュー全体に `icon` を持つ項目が1つも無ければ、leading slot 自体を作らず既存のレイアウトを維持する。
 
 #### Failure semantics
 
@@ -1075,6 +1068,7 @@ pub enum IconSource {
 - [DSL Specification](dsl_spec.md) - ElwindUI DSL の構文・バインディングルール
 - [Graphics Specification](graphics_spec.md) - `Color`, `Brush`, `Path`, `BitmapImage`, `IconSource` などの描画仕様
 - [Platform Specification](platform_spec.md) - OSサービス（ファイルダイアログ等）の仕様
+
 ## Animation and transition reference
 
 `UIElement` common `opacity`, `visual_transform`, and `transform_origin`,

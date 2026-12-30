@@ -17960,6 +17960,18 @@ fn mark_inherent(tokens: TokenStream) -> TokenStream {
     quote! { #(#items)* }
 }
 
+/// The hidden inherent method `#[class]` gives every class, returning itself as
+/// `&dyn {ClassName}Ext`.
+///
+/// Generated code cannot always name a class's `Ext` trait: a proc macro does not know the module
+/// it is expanded in, and `$crate::{ClassName}Ext` exists only if the trait happens to be visible
+/// at the crate root (Issue #445). Methods of a trait object, those of its supertraits included,
+/// resolve without any trait in scope, and so does an inherent method, so an accessor called on
+/// this method's result resolves in any module and any crate.
+pub fn own_ext_object_ident() -> syn::Ident {
+    format_ident!("__elwindui_as_own_ext")
+}
+
 /// Emits `use elwindui::core::ui::{type_path}Ext as _;` for every hand-written native or virtual
 /// builtin — needed so that type's shared-trait setter methods (dot-call syntax) resolve at both
 /// the construction site (`emit_construction`/`emit_virtual_construction`) and the separate
@@ -18045,14 +18057,18 @@ fn emit_field_setter_call(
         // `Rc<ConcreteType>` (`build_component_setters`/`build_component_optional_setters`'s own
         // `binding`, where `&*binding` derefs through `Rc`'s own `Deref` impl).
         Some(declarer) if declarer != node_type => {
-            let declarer_info = table.resolve(from, declarer);
-            let ext_ident = format_ident!("{declarer}Ext");
-            let ext_path = if declarer_info.is_some_and(|i| i.is_builtin) {
-                quote! { elwindui::ui::#ext_ident }
+            if table
+                .resolve(from, declarer)
+                .is_some_and(|info| info.is_builtin)
+            {
+                let ext_ident = format_ident!("{declarer}Ext");
+                quote! { elwindui::ui::#ext_ident::#setter(&*(#receiver), #args); }
             } else {
-                quote! { #ext_ident }
-            };
-            quote! { #ext_path::#setter(&*(#receiver), #args); }
+                // A user-defined declarer's trait may live in any module, so it cannot be named
+                // here. `receiver` as a trait object reaches the ancestor's accessor without it.
+                let own_ext_object = own_ext_object_ident();
+                quote! { #receiver.#own_ext_object().#setter(#args); }
+            }
         }
         _ => quote! { #receiver.#setter(#args); },
     }
@@ -18084,14 +18100,16 @@ fn emit_field_clear_call(
         .and_then(|info| info.declaring_types.get(name));
     match declaring_type {
         Some(declarer) if declarer != node_type => {
-            let declarer_info = table.resolve(from, declarer);
-            let ext_ident = format_ident!("{declarer}Ext");
-            let ext_path = if declarer_info.is_some_and(|i| i.is_builtin) {
-                quote! { elwindui::ui::#ext_ident }
+            if table
+                .resolve(from, declarer)
+                .is_some_and(|info| info.is_builtin)
+            {
+                let ext_ident = format_ident!("{declarer}Ext");
+                quote! { elwindui::ui::#ext_ident::#clear(&*(#receiver)); }
             } else {
-                quote! { #ext_ident }
-            };
-            quote! { #ext_path::#clear(&*(#receiver)); }
+                let own_ext_object = own_ext_object_ident();
+                quote! { #receiver.#own_ext_object().#clear(); }
+            }
         }
         _ => quote! { #receiver.#clear(); },
     }
@@ -23558,8 +23576,8 @@ fn inherited_field_receiver(mode: &EmitMode) -> TokenStream {
 /// this Component's immediate `base` value — never a second accessor on this Component. Every
 /// inherited access (read, write, compound assignment) goes through the immediate base's shape
 /// macro chain rather than a direct `<recv>.base.<name>()` method call: the declaring class's arm
-/// brings its own `{Declarer}Ext` trait into scope at the call, so a derived Component in another
-/// crate never needs a manual `use ..Ext as _` import for its generated code to resolve.
+/// calls the accessor through `own_ext_object_ident`, so a base in a submodule or in another crate
+/// needs neither a `use ..Ext as _` import nor a re-export for the generated code to resolve.
 fn inherited_field_read(ctx: &ViewCtx, mode: &EmitMode, name: &str) -> TokenStream {
     let receiver = inherited_field_receiver(mode);
     let getter = format_ident!("{}", name);

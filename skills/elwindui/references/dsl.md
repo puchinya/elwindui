@@ -230,8 +230,8 @@ impl LoudPanel {
 }
 ```
 
-`panels/mod.rs` must contain `pub use panel::*;`, and `main.rs` must contain `pub use panels::*;`. The
-derived body adds its children after the base's. Inside the component `impl`, each method must be
+`panels/mod.rs` must re-export the base with a glob, `pub use panel::*;`; `main.rs` needs no re-export.
+The derived body adds its children after the base's. Inside the component `impl`, each method must be
 `#[overridable]` or `#[overrides]`; put other methods in a separate plain `impl` block.
 
 Controls such as `Button` cannot be inherited. Compose them instead.

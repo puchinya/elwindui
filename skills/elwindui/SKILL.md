@@ -129,7 +129,7 @@ What each part does:
 | Symptom | Cause and fix |
 |---|---|
 | `no method named set_x found for struct Rc<Child>` | The child's generated trait is not in scope. Import it with the component: `use crate::ui::badge::{Badge, BadgeExt};` |
-| `no PanelExt in the root` | A component that inherits a user component needs the base's trait at the crate root. Glob re-export every level: `pub use panels::*;` in `main.rs`, `pub use panel::*;` in `panels/mod.rs` |
+| ``could not find `__elwindui_macros_of_Panel` in `panels` `` | The module that exposes a user-defined base re-exports it by name. Use a glob: `pub use panel::*;` in `panels/mod.rs` |
 | `view expression ... is not statically analyzable` | A call or macro in `view!` reads no field. Move the value into a view model, prop, or `#[computed]`, or wrap it in `once!(..)` |
 | `unexpected token` naming two adjacent items | A newline did not end the expression. Add a comma: `selected_index <=> Settings::instance().index,` |
 | ``does not refer to an earlier `let` binding`` naming `f32` | A suffixed number such as `2.0f32` in `view!`. Write `2.0` |

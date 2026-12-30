@@ -4247,7 +4247,8 @@ struct ComputedDependents {
     /// Every derived field, each one after the derived fields it reads.
     order: Vec<(String, FieldKind)>,
     /// Source field -> the derived fields its change affects, in `order`. An `AsyncComputed`
-    /// dependent ends its chain: its own value changes only when the spawned future completes.
+    /// dependent ends its chain: its own value changes only when the spawned future completes,
+    /// and that completion is a change of its own, with the field as the source.
     by_source: HashMap<String, Vec<(String, FieldKind)>>,
 }
 
@@ -4325,13 +4326,13 @@ impl ComputedDependents {
         self.by_source.get(source).map_or(&[], Vec::as_slice)
     }
 
-    /// `self.recompute_<dep>();` for every `Computed` field `source` affects, without notifying.
+    /// `<receiver>.recompute_<dep>();` for every `Computed` field `source` affects, without notifying.
     fn recompute_stmts(&self, source: &str) -> TokenStream {
-        self.recompute_stmts_for(&[source])
+        self.recompute_stmts_for(&[source], &format_ident!("self"))
     }
 
     /// [`Self::recompute_stmts`] for several sources changed together: each field runs once.
-    fn recompute_stmts_for(&self, sources: &[&str]) -> TokenStream {
+    fn recompute_stmts_for(&self, sources: &[&str], receiver: &syn::Ident) -> TokenStream {
         self.order
             .iter()
             .filter(|dependent| {
@@ -4342,7 +4343,7 @@ impl ComputedDependents {
             })
             .map(|(dep, _)| {
                 let recompute = format_ident!("recompute_{}", dep);
-                quote! { self.#recompute(); }
+                quote! { #receiver.#recompute(); }
             })
             .collect()
     }
@@ -4374,8 +4375,17 @@ impl ComputedDependents {
     /// field is recomputed before the first notification, so no subscriber or async recompute can
     /// observe a partly updated chain.
     fn update_stmts(&self, source: &str, property_enum: &syn::Ident) -> TokenStream {
-        let mut stmts = self.recompute_stmts(source);
-        stmts.extend(self.notify_stmts(source, property_enum, &format_ident!("self")));
+        self.update_stmts_on(source, property_enum, &format_ident!("self"))
+    }
+
+    fn update_stmts_on(
+        &self,
+        source: &str,
+        property_enum: &syn::Ident,
+        receiver: &syn::Ident,
+    ) -> TokenStream {
+        let mut stmts = self.recompute_stmts_for(&[source], receiver);
+        stmts.extend(self.notify_stmts(source, property_enum, receiver));
         stmts
     }
 }
@@ -4634,6 +4644,9 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
 
                 let spawn_recompute = format_ident!("__spawn_recompute_{}", f.name);
                 let property = format_ident!("{}", f.name);
+                // Runs inside the future below, so it goes through the owned `__self` too.
+                let update_dependents =
+                    dependents.update_stmts_on(&f.name, &property_enum, &format_ident!("__self"));
                 accessors.extend(quote! {
                     pub fn #field_ident(&self) -> elwindui::core::reactive::AsyncComputed<#ty> {
                         self.#cache_ident.borrow().clone()
@@ -4657,6 +4670,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                                     Err(e) => elwindui::core::reactive::AsyncComputed::Failed(e.to_string()),
                                 };
                                 *__self.#cache_ident.borrow_mut() = __value;
+                                #update_dependents
                                 __self.on_property_changed(#property_enum::#property);
                             }
                         });
@@ -8151,7 +8165,7 @@ fn generate_view(
             .iter()
             .map(|f| f.name.as_str())
             .collect();
-        stmts.extend(own_dependents.recompute_stmts_for(&resolved));
+        stmts.extend(own_dependents.recompute_stmts_for(&resolved, &format_ident!("self")));
         stmts
     };
 
@@ -29478,6 +29492,7 @@ struct NotepadWindow {
                 .collect()
         };
         assert_eq!(affected("base"), ["plus", "doubled", "total", "later"]);
+        assert_eq!(affected("later"), ["after_later"]);
         assert_eq!(affected("seed"), ["pong", "ping"]);
         assert!(affected("total").is_empty());
     }

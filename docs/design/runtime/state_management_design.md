@@ -10,7 +10,7 @@ component macroは、構築の引数、可変のプロパティ、privateな状�
 
 ## 計算値の更新順序
 
-生成器は、変更されうるフィールドごとに、それに直接・間接に依存する `#[computed]` を依存順に並べた一覧を作る（`codegen.rs` の `ComputedDependents`）。viewmodel・store・componentのすべてのsetterがこの一覧を使う。setterは、値を書き込み、一覧のすべてを1回ずつ再計算し、その後に通知する。したがって、購読者が更新途中の計算値を読むことはない。`#[async_computed]` は連鎖の終端であり、同期の再計算がすべて終わった後にspawnする。
+生成器は、変更されうるフィールドごとに、それに直接・間接に依存する `#[computed]` を依存順に並べた一覧を作る（`codegen.rs` の `ComputedDependents`）。viewmodel・store・componentのすべてのsetterがこの一覧を使う。setterは、値を書き込み、一覧のすべてを1回ずつ再計算し、その後に通知する。したがって、購読者が更新途中の計算値を読むことはない。`#[async_computed]` は同期の連鎖の終端であり、同期の再計算がすべて終わった後にspawnする。そのfutureが完了すると、`#[async_computed]` 自身を起点として同じ手順（書き込み、再計算、通知）を行う。捨てられた古い結果は、何も更新しない。
 
 `#[environment]` のフィールドも起点になる。componentの構築時にはmount先のEnvironmentがまだないため、算出値の初期値はKeyの既定値から仮に計算し、mount時に実際の値を解決した直後、子を構築する前に再計算する。その後の変更は、Environmentの購読が同じ順序で反映する。`#[prop]` などの初期値は後から補正されないので、そこからEnvironmentのフィールドは参照できない。
 

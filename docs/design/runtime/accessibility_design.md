@@ -1,15 +1,12 @@
-# Accessibility runtime design
+# Accessibility runtime の設計
 
-Related specification: [`../../specs/accessibility_spec.md`](../../specs/accessibility_spec.md).
+関連仕様: [`../../specs/accessibility_spec.md`](../../specs/accessibility_spec.md)。
 
-## Ownership and graph separation
+## 所有と木の分離
 
-`elwindui-core` owns semantic accessibility. A hosted `UIElement` tree is traversed independently
-from the retained `RenderTree` and from backend native children. `AccessibilityId` is allocated by a
-process-wide atomic counter at Core construction and is never derived from `render_group_id`.
-Native AppKit and XAML objects are projections and never cross the Core public API.
+意味的なaccessibilityは `elwindui-core` が所有する。hostに載った `UIElement` の木は、保持した `RenderTree` やbackendのnativeの子とは独立に走査する。`AccessibilityId` は、Coreの構築時にプロセス全体のatomicなcounterから割り当て、`render_group_id` から導出することはない。nativeのAppKit・XAMLのオブジェクトは投影であり、Coreの公開APIを越えない。
 
-The runtime is per host, not global:
+runtimeはglobalではなく、hostごとに持つ。
 
 ```text
 hosted Core root
@@ -20,179 +17,76 @@ hosted Core root
   -> weak AccessibilityHost scheduling route
 ```
 
-The root receives `AccessibilityHost` in parallel with `RelayoutHost`, `FocusHost`,
-`CoordinateHost`, and `PointerGestureHost`. Backend implementations keep only weak routes back to
-their host. Clearing or unmounting the root clears every capability and breaks the cycle.
+rootは、`RelayoutHost`、`FocusHost`、`CoordinateHost`、`PointerGestureHost` と並んで `AccessibilityHost` を受け取る。backendの実装は、自身のhostへのweakな経路だけを持つ。rootのクリアまたはunmountは、すべての能力を解除して循環を断つ。
 
-## Snapshot construction
+## snapshotの構築
 
-The runtime walks `visual_children()` from the hosted root after Core layout has produced arranged
-geometry. Each visit first checks `Visibility::Collapsed`, hosted activation, `Exiting`, and
-`accessibility_hidden`. A transparent node recurses into children and hoists semantic descendants;
-an effective intrinsic or explicit role creates a snapshot node. `Automatic`, `Ignore`, and
-`Contain` determine descendant emission. A visited `AccessibilityId` set prevents duplicate
-emission if presentation topology reaches the same Core element more than once.
+runtimeは、Coreのlayoutが配置済みの形状を作った後、host rootから `visual_children()` を走査する。各訪問では、最初に `Visibility::Collapsed`、hostのactiveの状態、`Exiting`、`accessibility_hidden` を確認する。透過ノードは子へ再帰し、意味を持つ子孫を引き上げる。有効な組み込みroleまたは明示的なroleがあれば、snapshotのノードを作る。子孫を出力するかどうかは `Automatic`、`Ignore`、`Contain` で決まる。訪問済みの `AccessibilityId` の集合により、表示の構造が同じCoreの要素に複数回到達しても、重複して出力しない。
 
-Bounds are accumulated from `arranged_offset()` and the existing local presentation transform,
-including transform origin. The transform/hit-test affine helper is shared or refactored rather
-than reimplemented for accessibility. The resulting transformed rectangle is normalized to an
-axis-aligned root-relative `Rect`. Missing geometry produces an empty rectangle. Coordinate-to-
-screen conversion remains a backend responsibility.
+boundsは、transform originを含めて、`arranged_offset()` と既存のローカルpresentation transformから累積する。transform・hit testのアフィン変換のhelperは、accessibility用に再実装せず、共有または整理して使う。変換後の矩形は、軸に平行なroot相対の `Rect` に正規化する。形状がない場合は空の矩形になる。スクリーン座標への変換は、引き続きbackendの責務である。
 
-The snapshot is immutable for adapter reads. Internal flat indexes may point to snapshot nodes, but
-the public snapshot contains only values and child vectors. Runtime mutable borrows are never held
-while invoking application or platform callbacks.
+snapshotは、adapterからの読み取りに対して不変である。内部の平坦なindexがsnapshotのノードを指すことはあるが、公開のsnapshotは値と子のvectorだけを含む。アプリケーションやプラットフォームのcallbackを呼び出す間、runtimeの可変借用を保持することはない。
 
-## Intrinsic semantics and action flow
+## 組み込みの意味とactionの流れ
 
-Core controls provide intrinsic semantics and actions through the ordinary class override mechanism.
-Built-ins call existing public setters, routed events, click paths, and `focus()`; they do not
-mutate a native handle directly. Explicit UIElement properties are merged after intrinsic defaults:
-role is explicit when present, text/value fields override only when set, and child behavior follows
-the explicit property when supplied.
+Coreのcontrolは、通常のclassのoverrideの仕組みで、組み込みの意味とactionを提供する。組み込みcontrolは、既存の公開setter、routed event、クリックの経路、`focus()` を呼び、native handleを直接変更しない。明示的なUIElementのプロパティは、組み込みの既定値の後に統合する。roleは指定があれば明示値、テキスト・値のフィールドは設定されたときだけ上書き、子の挙動は指定された明示プロパティに従う。
 
-An adapter dispatch follows this sequence:
+adapterからの配送は、次の順序で行う。
 
-1. Resolve the `AccessibilityId` to a weak owner without retaining a mutable runtime borrow.
-2. Verify the owner is still attached to this host and participates in the current snapshot.
-3. Call `perform_accessibility_action`.
-4. If it returns `false`, take the registered `on_accessibility_action` callback and invoke it.
-5. Request/coalesce a semantic update after the action.
+1. runtimeの可変借用を保持せずに、`AccessibilityId` からweakなownerを解決する。
+2. ownerがまだこのhostに接続され、現在のsnapshotに参加していることを確認する。
+3. `perform_accessibility_action` を呼ぶ。
+4. `false` が返った場合は、登録された `on_accessibility_action` のcallbackを取り出して呼び出す。
+5. actionの後に、意味の更新を要求し、まとめる。
 
-The callback is invoked after all runtime borrows are released. A callback can remove itself,
-rebuild children, change focus, or update a value. A missing owner, host mismatch, or absent current
-semantic node returns `false` and cannot invoke a native child as a fallback.
+callbackは、runtimeの借用をすべて解放した後に呼び出す。callbackは、自身を取り除くこと、子を作り直すこと、focusを変えること、値を更新することができる。ownerがない、hostが一致しない、現在の意味ノードがない場合は `false` を返し、fallbackとしてnativeの子を呼び出すことはできない。
 
-## Invalidation and effective changes
+## invalidationと有効な変化
 
-Accessibility setters request semantic invalidation in addition to any layout invalidation their
-property requires. Intrinsic value/state changes use the same notification path as their ordinary
-Core mutation. Focus transitions request updates after the existing focus tracker updates
-`focus_state`. Child collection mutations, activation/deactivation, visibility changes, and
-`begin_exit` request updates immediately.
+accessibilityのsetterは、そのプロパティが必要とするlayoutのinvalidationに加えて、意味のinvalidationを要求する。組み込みの値・状態の変化は、通常のCoreの変更と同じ通知経路を使う。focusの遷移は、既存のfocus trackerが `focus_state` を更新した後に更新を要求する。子collectionの変更、活性化・非活性化、表示状態の変化、`begin_exit` は、直ちに更新を要求する。
 
-The host may coalesce repeated requests in one event-loop turn. Before publishing a new snapshot it
-compares effective node structure and semantic fields, including order, bounds, focus, value, and
-actions. Backend notifications are advisory and are emitted only for effective structural, focus,
-or value changes. Correctness is always obtained by querying the current snapshot.
+hostは、イベントループの1回の中で繰り返された要求をまとめてよい。新しいsnapshotを公開する前に、順序、bounds、focus、値、actionを含む、有効なノードの構造と意味フィールドを比較する。backendの通知は補助的なものであり、構造、focus、値が実際に変化したときだけ送る。正しい値は、常に現在のsnapshotの問い合わせから得る。
 
-## Templates and participation
+## templateと参加
 
-The semantic walk uses the Core visual tree, but recognizes template ownership boundaries. A
-templated `Control` has one public semantic node when its intrinsic or explicit role makes it
-semantic. Private template chrome is not independently exposed under `Automatic`. `ContentPresenter`
-places logical content visually but does not create a second semantic content node. Transparent
-layout/presentation elements hoist descendants. `Ignore` and `Contain` are applied only to the
-effective current semantic node.
+意味の走査はCoreのvisual treeを使うが、templateの所有の境界を認識する。templateを持つ `Control` は、組み込みまたは明示的なroleで意味を持つ場合、公開の意味ノードを1つ持つ。templateの非公開の装飾は、`Automatic` では独立して公開しない。`ContentPresenter` は、論理contentを視覚的に配置するが、contentの第2の意味ノードは作らない。透過的なlayout・表示用の要素は子孫を引き上げる。`Ignore` と `Contain` は、有効な現在の意味ノードだけに適用する。
 
-`VisualParticipation::Exiting` is excluded even though render traversal retains it until transition
-completion. This gives immediate semantic removal with deferred visual cleanup. Normal collection
-removal and host deactivation clear owners from the next/current runtime state; stale adapter
-objects remain safe but unqueryable.
+`VisualParticipation::Exiting` は、描画の走査がtransitionの完了まで保持していても除外する。これにより、意味は直ちに取り除き、視覚の後始末は先送りする。通常のcollectionからの削除とhostの非活性化は、次または現在のruntimeの状態からownerを消す。古いadapterオブジェクトは安全なままだが、問い合わせはできない。
 
-## Nested hosted trees
+## 入れ子のhostの木
 
-A native `TabView` page or native `ScrollView` content lives in its own nested `TreeHost` with its
-own `AccessibilityRuntime`; the owning control is that content's logical parent, not a visual
-parent, so the owning host's walk stops at the control. Projection therefore splices nested
-hosts in by backend composition rather than by merging runtimes (each host keeps its own IDs,
-root-relative bounds, and action dispatch).
+nativeの `TabView` のページやnativeの `ScrollView` のcontentは、自身の `AccessibilityRuntime` を持つ入れ子の `TreeHost` にある。所有するcontrolは、そのcontentの論理的な親であってvisualの親ではないため、所有側のhostの走査はそのcontrolで止まる。このため投影では、runtimeを統合せず、backendでの合成によって入れ子のhostを差し込む（各hostは自身のID、root相対のbounds、actionの配送を保つ）。
 
-The shared anchoring rule lives in Core: every rebuild records the pre-order position of each
-visited element, and `AccessibilityRuntime::hosted_anchor(owner)` returns the nearest snapshot node
-among the owner and its visual ancestors (`None` = host root) plus the number of that node's
-semantic children preceding the owner. It returns `None` when the last rebuild did not visit the
-owner, when the owner belongs to another host, or when the owner is itself an `Ignore` node.
+共通の固定位置の規則はCoreにある。再構築のたびに、訪問した各要素の行きがけ順の位置を記録する。`AccessibilityRuntime::hosted_anchor(owner)` は、ownerとそのvisualの祖先のうち最も近いsnapshotのノード（`None` = host root）と、そのノードの意味的な子のうちownerより前にあるものの数を返す。直前の再構築がownerを訪問していない場合、ownerが別のhostに属する場合、owner自身が `Ignore` のノードである場合は `None` を返す。
 
-A backend lists a projected node's children as an ordered sequence of semantic children and nested
-hosts: every nested host that is active, has a published tree, and whose owner anchors in this
-host is inserted at its anchor. A nested root is transparent, so its own children (including
-nested-in-nested hosts) are enumerated in its place. A nested host's activation change, hosted
-attach/retire, and structural refresh request a structure-change notification on the host its
-owner anchors in, because the nested root peer itself is not part of the public tree. Popup content
-hosts are not nested hosted trees.
+backendは、投影したノードの子を、意味的な子と入れ子のhostの順序付きの列として列挙する。activeで、公開済みの木を持ち、ownerがこのhostに固定位置を持つ入れ子のhostを、すべてその位置に差し込む。入れ子のrootは透過なので、代わりに自身の子（入れ子の中の入れ子のhostを含む）を列挙する。入れ子のhostの活性状態の変化、接続・退役、構造の更新は、ownerが固定位置を持つhostに構造変更の通知を要求する。入れ子のrootのpeer自体は、公開の木の一部ではないためである。popupのcontentのhostは、入れ子のhostの木ではない。
 
-## AppKit projection
+## AppKitの投影
 
-`TreeHost` owns a cache of synthetic `NSAccessibilityElement` instances keyed by
-`AccessibilityId`. The host exposes its Core snapshot as semantic children with stable parent,
-child, and navigation order. Each cached object reads role, label, value, hint, identifier,
-enabled/focus state, and root-to-screen frame from the snapshot at query time. Hit testing searches
-the snapshot bounds and returns the synthetic object.
+`TreeHost` は、`AccessibilityId` をキーとする合成 `NSAccessibilityElement` のcacheを所有する。hostは、Coreのsnapshotを、安定した親、子、移動順序を持つ意味的な子として公開する。cacheした各オブジェクトは、問い合わせ時に、role、label、値、hint、identifier、有効・focusの状態、rootからスクリーンへ変換したframeをsnapshotから読む。hit testingは、snapshotのboundsを検索し、合成オブジェクトを返す。
 
-Actions call the Core runtime by ID. The cache is pruned after effective snapshot changes and fully
-cleared before host teardown. `NativeIslandView` remains the transform/input/native containment
-boundary, but returns no public accessibility children in both Active and Exiting states once the
-synthetic host is active. Its raw inner native controls cannot appear as duplicate public children.
+actionは、IDでCoreのruntimeを呼ぶ。cacheは、有効なsnapshotの変化の後に整理し、hostの破棄の前にすべて消す。`NativeIslandView` は、transform、入力、nativeの格納の境界であり続けるが、合成hostが有効になると、ActiveとExitingのどちらの状態でも公開のaccessibilityの子を返さない。内側の生のnative controlが、重複した公開の子として現れることはない。
 
-Nested hosted trees are spliced in Rust: each `TreeHost` records, weakly, the control that owns it
-as nested content (set by the native `TabView` and `ScrollView` peers), and a thread-local weak
-registry of live hosts lets an owning host find the active nested hosts whose owner anchors in it.
-A projected node's `accessibilityChildren` lists its semantic children with each anchored nested
-host's root children (recursively) inserted at the anchor index. A nested root-level node reports
-its anchor node in the owning host (or that host's own root-level parent) as `accessibilityParent`,
-and `accessibilityHitTest:` tries anchored nested hosts before the owning snapshot. A nested
-host's snapshot or owner change posts `NSAccessibilityLayoutChangedNotification` on the host its
-owner anchors in.
+入れ子のhostの木は、Rustで差し込む。各 `TreeHost` は、自身を入れ子のcontentとして所有するcontrolをweakに記録する（nativeの `TabView` と `ScrollView` のpeerが設定する）。生存中のhostのthreadローカルなweak registryにより、所有側のhostは、ownerが自身に固定位置を持つactiveな入れ子のhostを見つける。投影したノードの `accessibilityChildren` は、意味的な子を列挙し、固定位置を持つ入れ子のhostのrootの子を（再帰的に）その添字に差し込む。入れ子のroot直下のノードは、所有側のhostでの固定位置のノード（またはそのhost自身のroot直下の親）を `accessibilityParent` として報告する。`accessibilityHitTest:` は、所有側のsnapshotより先に、固定位置を持つ入れ子のhostを調べる。入れ子のhostのsnapshotまたはownerの変化は、ownerが固定位置を持つhostに `NSAccessibilityLayoutChangedNotification` を送る。
 
-## WinUI 3 projection and C++ boundary
+## WinUI 3の投影とC++の境界
 
-The actual `TreeHost` backing element is a Canvas-compatible C++/WinRT XAML subclass. Its
-`OnCreateAutomationPeer` returns a root `FrameworkElementAutomationPeer` implementation whose
-`GetChildrenCore` reads only the Core snapshot through a narrow Rust C ABI. Virtual semantic child
-peers are cached by integer `AccessibilityId`; peer identity is not tied to native child identity.
+`TreeHost` の実際の背後の要素は、Canvas互換のC++/WinRTのXAML派生classである。その `OnCreateAutomationPeer` は、rootの `FrameworkElementAutomationPeer` の実装を返し、その `GetChildrenCore` は、狭いRust C ABIを通じてCoreのsnapshotだけを読む。仮想の意味的な子peerは、整数の `AccessibilityId` でcacheする。peerのidentityは、nativeの子のidentityに結び付かない。
 
-C++ owns only composable host subclassing, AutomationPeer/pattern plumbing, value copying, and the
-callback context lifetime. It does not choose roles, traverse Core elements, hold semantic policy,
-own IDs, mutate controls, or invoke user callbacks directly. Rust owns the runtime, traversal,
-semantic values, and dispatch. No `Rc`, Rust reference, native pointer, or borrowed string crosses
-the ABI; values are copied into caller-owned buffers or structs.
+C++が所有するのは、合成可能なhostの派生、AutomationPeer・patternの配線、値のコピー、callback contextの寿命だけである。roleの選択、Core要素の走査、意味の方針の保持、IDの所有、controlの変更、利用者のcallbackの直接の呼び出しは行わない。Rustが、runtime、走査、意味の値、配送を所有する。`Rc`、Rustの参照、nativeのポインタ、借用した文字列がABIを越えることはない。値は、呼び出し側が所有するbufferまたはstructへコピーする。
 
-Nested hosted trees are spliced by the same enumeration: Rust lists a node's children as semantic
-IDs and nested bridge keys (`child_id` / `child_bridge`), and the C++ helper shared by the root and
-virtual peers appends a nested bridge's root children in place, parented to the enumerating peer,
-with a depth guard. The spliced peers stay cached in, and read records from, their own bridge;
-bounds compose correctly because every virtual peer returns its record relative to its current
-parent. Native `TabView`/`ScrollView` XAML peers remain `Raw`.
+入れ子のhostの木は、同じ列挙で差し込む。Rustは、ノードの子を意味IDと入れ子のbridgeのキー（`child_id` / `child_bridge`）として列挙する。rootと仮想peerが共有するC++のhelperは、入れ子のbridgeのrootの子をその場所に追加し、列挙しているpeerを親とし、深さのguardを設ける。差し込んだpeerは、自身のbridgeにcacheされ、そこから記録を読む。各仮想peerは、現在の親に対する相対の記録を返すので、boundsは正しく合成される。nativeの `TabView`/`ScrollView` のXAML peerは `Raw` のままである。
 
-The bridge detaches its callback context before XAML host destruction. Late UIA calls return empty
-or unavailable values. UI mutation is scheduled on the WinUI UI thread. The narrowest XAML
-accessibility-view suppression is applied to native projection children so the custom host peer is
-the public tree. A raw HWND-wide `WM_GETOBJECT` provider is not introduced.
+bridgeは、XAMLのhostの破棄より前にcallback contextを切り離す。遅れて届いたUIAの呼び出しは、空または利用不可の値を返す。UIの変更は、WinUIのUI threadに予約する。nativeの投影の子には、必要最小限のXAMLのaccessibility viewの抑止を適用し、独自のhost peerを公開の木にする。HWND全体に対する生の `WM_GETOBJECT` providerは導入しない。
 
-The root exposes name/control type/bounds/enabled/focus/children and focus action. Rust derives a
-copied `patterns_mask` from the Core role, state, value/range data, and executable action set. The
-cached internal `SemanticPeer` directly implements `IInvokeProvider`, `IToggleProvider`,
-`IRangeValueProvider`, `IValueProvider`, `ISelectionItemProvider`, and
-`IExpandCollapseProvider`; `GetPatternCore` re-reads the current record and returns a provider
-only when its bit is present. Invoke, Toggle, RangeValue, Value, SelectionItem, and
-ExpandCollapse therefore remain Core-gated, with no native XAML peer fallback. Secure text never
-exposes a Value provider, and a RadioButton's SelectionContainer is intentionally null until the
-Core contract supplies group/container semantics.
+rootは、名前、control type、bounds、有効状態、focus、子、focusのactionを公開する。Rustは、Coreのrole、状態、値・範囲のデータ、実行可能なactionの集合から、コピーした `patterns_mask` を導出する。cacheした内部の `SemanticPeer` は、`IInvokeProvider`、`IToggleProvider`、`IRangeValueProvider`、`IValueProvider`、`ISelectionItemProvider`、`IExpandCollapseProvider` を直接実装する。`GetPatternCore` は現在の記録を読み直し、対応するbitがあるときだけproviderを返す。このため、Invoke、Toggle、RangeValue、Value、SelectionItem、ExpandCollapseは、nativeのXAML peerへのfallbackなしに、Coreの条件に従う。secureなテキストがValue providerを公開することはない。RadioButtonのSelectionContainerは、Coreのcontractがgroup・コンテナの意味を提供するまで、意図的にnullとする。
 
-AutomationId is copied from the Core identifier. Semantic bounds are converted from Canvas/root
-coordinates through the XAML content island's `ContentCoordinateConverter` to desktop physical
-screen pixels; a failed conversion yields an empty rectangle. The synthetic root peer reports its
-frame at the physical origin of the XAML content root rather than where the Canvas sits inside it
-(below a MenuBar, inside a windowed Popup), because WinUI composes the parent-relative
-virtual-peer rectangles against that content origin; every virtual descendant, including peers
-spliced from nested hosts, then reports its true screen position. The logical-DIP conversion used by input and popup placement is layered on the same
-physical helper. UIA Focus invokes Core Focus, and post-action properties are obtained by fresh
-snapshot queries.
+AutomationIdは、Coreのidentifierからコピーする。意味のboundsは、XAMLのcontent islandの `ContentCoordinateConverter` を通じて、Canvas・rootの座標からデスクトップの物理スクリーンピクセルへ変換する。変換に失敗すると空の矩形になる。合成したrootのpeerは、Canvasが内部のどこにあるか（MenuBarの下、windowedなPopupの中）ではなく、XAMLのcontent rootの物理的な原点を自身のframeとして報告する。WinUIは、親相対の仮想peerの矩形をそのcontentの原点に対して合成するためである。これにより、入れ子のhostから差し込んだpeerを含むすべての仮想の子孫が、実際のスクリーン位置を報告する。入力とpopupの配置が使う論理DIPへの変換は、同じ物理座標のhelperの上に重ねる。UIAのFocusはCoreのFocusを呼び出し、action後のプロパティは、新しいsnapshotの問い合わせから得る。
 
-## Teardown and failure semantics
+## 破棄と失敗時の挙動
 
-Host teardown order is platform callback detach, AX/peer cache clear, Core host capability clear,
-runtime snapshot/owner-map release, then native host release. Backend adapter errors are isolated
-from layout, render, and input. An adapter may expose an empty/unavailable projection, but it never
-reconstructs semantics from native widgets to mask a projection failure.
+hostの破棄は、プラットフォームのcallbackの切り離し、AX・peerのcacheのクリア、Coreのhostの能力の解除、runtimeのsnapshotとowner対応表の解放、nativeのhostの解放、の順で行う。backendのadapterのエラーは、layout、描画、入力から隔離する。adapterは空または利用不可の投影を公開してよいが、投影の失敗を隠すためにnative widgetから意味を再構築することはない。
 
-## Test strategy
+## テストの方針
 
-Core tests cover ID stability, transparent traversal, explicit Canvas semantics, hidden/collapsed/
-inactive/exiting exclusion, Ignore/Contain, template/content de-duplication, reorder, secure text,
-reentrant removal, and built-in action paths. AppKit tests cover cache identity, mapping, order,
-action/stale-ID dispatch, teardown, and native duplicate suppression. WinUI tests cover custom peer
-creation, snapshot-only children, cache identity, pattern gating, native duplicate suppression,
-and ABI teardown on Windows. One backend-neutral durable scenario under `tests/e2e/` is consumed by
-platform-specific AppKit and WinUI drivers.
+Coreのテストは、IDの安定性、透過ノードの走査、明示的なCanvasの意味、非表示・collapsed・inactive・退場中の除外、Ignore/Contain、templateとcontentの重複排除、並べ替え、secureなテキスト、再入による削除、組み込みactionの経路を対象とする。AppKitのテストは、cacheのidentity、対応付け、順序、action・古いIDの配送、破棄、nativeの重複の抑止を対象とする。WinUIのテストは、Windowsで、独自peerの作成、snapshotだけから得る子、cacheのidentity、patternの条件、nativeの重複の抑止、ABIの破棄を対象とする。`tests/e2e/` 以下のbackendに依存しない恒久的なシナリオ1つを、プラットフォームごとのAppKitとWinUIのdriverが使う。

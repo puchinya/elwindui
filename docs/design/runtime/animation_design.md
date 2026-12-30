@@ -1,121 +1,49 @@
-# Animation runtime design
+# Animation runtime の設計
 
-This design implements [`animation_spec.md`](../../specs/animation_spec.md)
-without moving public semantics into a backend.
+本設計は、公開する意味をbackendに移すことなく [`animation_spec.md`](../../specs/animation_spec.md) を実現する。
 
-## State and ownership
+## 状態と所有
 
-Each animatable common property has target storage and presentation storage.
-Setters update the target immediately and consult the current UI-thread-local
-`Transaction`. A hosted element routes a target/presentation pair to the
-per-host `AnimationRuntime`; an unhosted element snaps. Public getters read
-targets, while layout, retained rendering, hit testing, and native projection
-read presentation.
+アニメーション可能な共通プロパティは、それぞれtargetとpresentationの格納領域を持つ。setterはtargetを直ちに更新し、UI threadローカルの現在の `Transaction` を参照する。hostに載った要素は、targetとpresentationの組をhostごとの `AnimationRuntime` へ渡す。hostに載っていない要素は、直ちに一致させる。公開getterはtargetを読み、layout、retained描画、hit testing、nativeへの投影はpresentationを読む。
 
-The transaction stack is scoped to a synchronous closure. It is thread-local,
-panic-safe through an RAII guard, and never crosses an await boundary. Nested
-transactions inherit `disables_animations`; an inner animation cannot clear an
-inherited disable flag.
+transactionのstackは、同期的なclosureの範囲に限られる。threadローカルで、RAII guardによってpanic時も安全であり、awaitの境界を越えることはない。入れ子のtransactionは `disables_animations` を継承し、内側のanimationが継承した無効化フラグを解除することはできない。
 
 ## AnimationRuntime
 
-`AnimationRuntime` belongs to one hosted tree. It owns active channel state,
-monotonic start/sample time, spring velocity, transition overlays, and the
-strongest pending `InvalidationKind`. Its host route is weak or capability
-based. Frame requests are coalesced, stop when no channels remain, and are
-cancelled during host deactivation/teardown. Test hosts tick explicit elapsed
-time instead of sleeping.
+`AnimationRuntime` は、hostに載った1つの木に属する。実行中のchannelの状態、単調増加する開始時刻とサンプル時刻、springの速度、transitionの上乗せ、保留中の最も強い `InvalidationKind` を所有する。hostへの経路は、weakまたは能力ベースである。フレームの要求はまとめて行い、channelがなくなると止まり、hostの非活性化・破棄のときに取り消す。テスト用のhostは、sleepせずに明示的な経過時間で進める。
 
-Retargeting samples the current presentation and starts the new trajectory from
-that value. Spring retargeting preserves the sampled velocity. Width/height/
-min/max/margin channels request Measure invalidation; opacity and transform-only
-channels request Render invalidation. Coalescing retains the strongest kind.
+目標の変更では、現在のpresentationをサンプルし、その値から新しい軌道を始める。springの目標の変更は、サンプルした速度を保つ。width/height/min/max/marginのchannelはMeasureのinvalidationを、opacityとtransformだけのchannelはRenderのinvalidationを要求する。まとめるときは最も強い種類を残す。
 
-## Transform and render flow
+## transformと描画の流れ
 
-Core owns one helper for local transform-origin composition and every consumer
-uses it. `RenderGroup` retains presentation transform/opacity instead of
-baking parent transforms into leaf commands, so parent animation does not
-rebuild unrelated command buffers. Reconciliation detects presentation changes
-while preserving existing retained paint/native Z-order behavior.
+ローカルのtransform originの合成はCoreの1つのhelperが所有し、すべての利用側がそれを使う。`RenderGroup` は、親のtransformを末端の命令に焼き込まず、presentationのtransformとopacityを保持する。このため、親のanimationが無関係な命令bufferを作り直すことはない。reconcileは、既存のpaintとnativeのZ順の扱いを保ったまま、presentationの変化を検出する。
 
-Hit testing recursively carries cumulative transforms and tests local clips
-before descending. It uses `AffineTransform::invert`, and a failed inverse
-rejects the transformed subtree.
+hit testingは、累積したtransformを再帰的に渡し、子へ降りる前にローカルのclipを検査する。`AffineTransform::invert` を使い、逆変換に失敗したtransformの部分木は対象外とする。
 
-## Dynamic removal
+## 動的な削除
 
-`UIElementCollection` remains the logical/Visual ownership boundary. Logical
-enumeration and layout use active children. Visual traversal may temporarily
-include `Exiting` children. Removal drops the logical dynamic record and its
-subscriptions, cancels capture, clears focus, invokes `TransitionHost`, and
-only then removes/unmounts the Visual on completion. Completion is idempotent.
+`UIElementCollection` は、引き続きlogicalとVisualの所有の境界である。logicalの列挙とlayoutはactiveな子を使う。Visualの走査は、一時的に `Exiting` の子を含むことがある。削除は、logicalの動的な記録とその購読を破棄し、captureを取り消し、focusを解除し、`TransitionHost` を呼び出し、完了したときに初めてVisualを取り除いてunmountする。完了処理は冪等である。
 
-Centralized participation helpers prevent independent lifecycle checks from
-drifting between layout, render, focus, shortcuts, and hit testing.
+参加の判定は共通のhelperに集約し、layout、描画、focus、ショートカット、hit testingの間でlifecycleの判定がずれることを防ぐ。
 
-## Layout reflow
+## レイアウトのreflow
 
-Layout reflow implements the specification's structural position animation
-without a public channel. `AnimationRuntime` keys its channels by a private
-`RuntimeChannel::{Public(AnimationChannel), LayoutReflow}`; reflow uses an
-`AnimatedValue::Transform` with translation only. Every channel insertion
-receives a generation, so a channel cancelled or replaced from inside a `tick`
-callback is never reinserted.
+layoutのreflowは、仕様が定める構造変更時の位置animationを、公開channelなしで実現する。`AnimationRuntime` は、channelのキーに非公開の `RuntimeChannel::{Public(AnimationChannel), LayoutReflow}` を使い、reflowは平行移動だけの `AnimatedValue::Transform` を使う。channelを挿入するたびにgenerationを割り当てるため、`tick` のcallbackの中で取り消し・置き換えされたchannelが再挿入されることはない。
 
-Intent is recorded when a mutation happens, never read from the transaction
-during reconcile, because hosts may realize layout after the closure ends.
-Effective Visual collection add/insert/remove/remove_at/clear, the
-active-to-exiting move, and `Visible <-> Collapsed` record a per-host pending
-intent, `Animate(Animation)` or `Snap`; the last one wins. `Animate` requires a
-normalized finite non-immediate animation, an enabled transaction, and
-`reduce_motion = false`. No-op mutations, exit completion, and mutations during
-subtree teardown (`unmount_subtree`, which covers `DynamicChildSlot::clear` and
-owner unmount) record nothing. Property setters never record intent.
+意図は、変更が起きた時点で記録し、reconcileの間にtransactionから読むことはしない。hostは、closureが終わった後にlayoutを行うことがあるためである。有効なVisual collectionのadd/insert/remove/remove_at/clear、activeからexitingへの移行、`Visible <-> Collapsed` は、hostごとの保留中の意図 `Animate(Animation)` または `Snap` を記録し、最後のものが優先される。`Animate` には、正規化済みで有限かつ即時でないanimation、有効なtransaction、`reduce_motion = false` が必要である。何も変えない変更、退場の完了、部分木の破棄（`unmount_subtree`。`DynamicChildSlot::clear` とownerのunmountを含む）の間の変更は、何も記録しない。プロパティのsetterが意図を記録することはない。
 
-`layout_root` arms a pending intent after Arrange. The first armed
-`RenderTree::reconcile` consumes it; render-only passes and mutations after the
-last layout leave it pending. `RenderTree::new` discards it, so a first mount or
-host re-creation never reflows.
+`layout_root` は、Arrangeの後に保留中の意図を有効にする。有効になった後の最初の `RenderTree::reconcile` がそれを消費する。描画だけのパスと、最後のlayoutの後の変更は、意図を保留のままにする。`RenderTree::new` は意図を破棄するため、最初のmountやhostの作り直しがreflowすることはない。
 
-The previous position is the matched retained `RenderGroup.offset` for the
-same stable `render_group_id`; `arranged_offset` is not a baseline because
-invalidation may clear it. For an Active, laid-out child with a changed finite
-offset, `Animate` samples any running reflow at the runtime's current time,
-starts at `D_current + (old - new)`, preserves velocity, and targets zero.
-`Snap` cancels that element's reflow and writes zero. Passes without an intent
-leave running reflows alone.
+以前の位置は、同じ安定した `render_group_id` に対応する、保持済みの `RenderGroup.offset` である。`arranged_offset` は、invalidationで消えることがあるため基準にならない。Activeでlayout済みの子について有限のoffsetが変わった場合、`Animate` は実行中のreflowをruntimeの現在時刻でサンプルし、`D_current + (old - new)` から始め、速度を保ち、0を目標にする。`Snap` はその要素のreflowを取り消して0を書き込む。意図のないパスは、実行中のreflowに触れない。
 
-The starting translation is written synchronously into
-`UIElement::layout_reflow_translation` and the reconciled group transform, with
-no reentrant invalidation while the RenderTree is borrowed. The frame wake is
-requested once after reconcile; later ticks publish through Render
-invalidation. Completion writes zero and removes the channel. A tick that
-observes `reduce_motion` or a dropped element cancels the channel and writes
-zero. Because those Render-only passes do not rebuild the semantic snapshot by
-themselves, a tick that advanced any reflow requests one accessibility update
-for the tree through the existing `request_accessibility_update` route.
+開始時の平行移動は、`UIElement::layout_reflow_translation` と反映済みのgroupのtransformへ同期的に書き込み、RenderTreeを借用している間に再入するinvalidationを起こさない。フレームの起動はreconcileの後に1回要求し、以降のtickはRenderのinvalidationを通じて公開する。完了すると0を書き込み、channelを取り除く。`reduce_motion` または破棄された要素を検出したtickは、channelを取り消して0を書き込む。Renderだけのパスは、それ自体では意味snapshotを作り直さない。このため、reflowを進めたtickは、既存の `request_accessibility_update` の経路で、木のaccessibilityの更新を1回要求する。
 
-One Core composer, `effective_local_presentation_transform`, returns
-`T(layout_reflow_translation) * local_transform(base + transition)`. Render
-build/reconcile, hit testing, and accessibility bounds compose it inside the
-parent's arranged-offset translation, so native projection consumes the same
-`RenderGroup.transform` as self-drawn content. Unregistering an animation frame
-host discards pending intent and active reflows, and resets their translations.
+Coreの1つの合成関数 `effective_local_presentation_transform` が `T(layout_reflow_translation) * local_transform(base + transition)` を返す。描画の構築とreconcile、hit testing、accessibilityのboundsは、これを親の配置offsetの平行移動の内側で合成する。このため、nativeへの投影は、自前描画のcontentと同じ `RenderGroup.transform` を使う。animationのframe hostの登録を解除すると、保留中の意図と実行中のreflowを破棄し、平行移動を元に戻す。
 
-## Backend capabilities
+## backendの能力
 
-`AnimationFrameHost` supplies a per-host runtime and frame wake request.
-`TransitionHost` synchronously suppresses exiting native input and finalizes
-exit resources. AppKit projects through its existing native-island container and
-delivers main-thread ticks from CVDisplayLink. WinUI 3 projects to XAML child
-transforms/opacity from `CompositionTarget.Rendering` and revokes the token when
-idle. Backend failure falls back to safe immediate cleanup.
+`AnimationFrameHost` は、hostごとのruntimeとフレームの起動要求を提供する。`TransitionHost` は、退場中のnative入力を同期的に抑止し、退場の資源を解放する。AppKitは既存のnative islandのコンテナを通じて投影し、CVDisplayLinkからmain threadのtickを届ける。WinUI 3は `CompositionTarget.Rendering` からXAMLの子のtransformとopacityへ投影し、idleになるとtokenを解除する。backendが失敗した場合は、安全な即時の後始末へ切り替える。
 
-## Verification strategy
+## 検証の方針
 
-Pure curve, transaction, transform, hit-test, retarget, invalidation, and
-collection lifecycle tests run in Core. Codegen tests cover AST metadata,
-scoped refresh, nested scopes, trigger validation, and transition lowering.
-AppKit tests cover island projection, suppression, and frame-thread safety.
-WinUI tests compile and run on Windows when available; macOS cannot claim them.
+カーブ、transaction、transform、hit test、目標の変更、invalidation、collectionのlifecycleの純粋なテストはCoreで動かす。codegenのテストは、AST metadata、scopeごとの更新、入れ子のscope、triggerの検証、transitionの変換を対象とする。AppKitのテストは、islandへの投影、抑止、フレームのthread安全性を対象とする。WinUIのテストは、利用できる場合にWindowsでコンパイル・実行する。macOSの結果をWinUIの検証とすることはできない。

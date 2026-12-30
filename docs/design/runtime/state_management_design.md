@@ -1,33 +1,33 @@
-# State management design
+# 状態管理の設計
 
-Related specification: [`../../specs/dsl_spec.md`](../../specs/dsl_spec.md).
+関連仕様: [`../../specs/dsl_spec.md`](../../specs/dsl_spec.md)。
 
-## Component state
+## componentの状態
 
-The component macro separates construction parameters, mutable properties, private state, computed values, and bindable ViewModel references. Generated dependency tracking refreshes only expressions and dynamic regions that depend on a changed field.
+component macroは、構築の引数、可変のプロパティ、privateな状態、計算値、バインド可能なViewModelの参照を区別する。生成した依存の追跡は、変わったフィールドに依存する式と動的領域だけをrefreshする。
 
-State mutation is confined to the UI thread unless a public type explicitly provides synchronization. Generated notifications schedule UI synchronization instead of calling backend code from arbitrary threads.
+状態の変更は、公開の型が明示的に同期を提供しない限り、UI threadに限る。生成した通知は、任意のthreadからbackendのコードを呼ぶのではなく、UIの同期を予約する。
 
-## ViewModel binding
+## ViewModelのバインディング
 
-`#[bindable]` fields hold ViewModel identity and subscribe to property change notifications. OneWay and TwoWay bindings share generated read paths; TwoWay additionally installs the target-to-source event path defined by the DSL specification.
+`#[bindable]` のフィールドは、ViewModelのidentityを保持し、プロパティの変更通知を購読する。OneWayとTwoWayのバインディングは、生成した読み取りの経路を共有する。TwoWayは、DSL仕様が定める、targetからsourceへのイベントの経路も設置する。
 
-Replacing a ViewModel detaches old subscriptions before attaching the new one. Dynamic `if` / `match` / `for` regions reconcile from the latest source snapshot and preserve stable item identity where the DSL contract supplies it.
+ViewModelを置き換えると、新しいものに接続する前に、古い購読を切り離す。動的な `if` / `match` / `for` の領域は、最新のsourceのsnapshotから差分を反映し、DSLのcontractが与える場合は、項目の安定したidentityを維持する。
 
-## Async work
+## 非同期処理（Async work）
 
-`spawn_local` is the runtime seam for UI-affine futures. Backend application loops install the task executor and wake it on the UI thread. Completion updates component/ViewModel state through the ordinary notification path.
+`spawn_local` は、UI threadに結び付いたfutureのための、runtimeの接合面である。backendのapplication loopが、task executorを設置し、UI threadで起こす。完了は、通常の通知の経路を通じて、component・ViewModelの状態を更新する。
 
-Long-running or blocking work must execute outside the UI thread and return a result to this seam. Cancellation belongs to the owner lifecycle; unmounted components must not retain callbacks solely through an outstanding task.
+長時間実行する、またはblockする処理は、UI threadの外で実行し、結果をこの接合面へ返さなければならない。cancelは、所有者のlifecycleに属する。unmountしたcomponentが、未完了のtaskだけを理由にcallbackを保持してはならない。
 
-`#[async_computed]` fields re-run their expression through `spawn_local` whenever a dependency changes. A per-field generation counter, bumped synchronously before each spawn, supersedes a stale in-flight recompute: a completion that no longer matches the current generation is discarded without notifying observers. This is not true cancellation — the previous future still runs to completion — and it does not yet extend to component/ViewModel teardown, since general unmount-triggered cleanup is not wired into the runtime; a live `Rc` keeps a recompute pinned for its duration regardless.
+`#[async_computed]` のフィールドは、依存が変わるたびに、`spawn_local` を通じて式を再び実行する。フィールドごとのgenerationのcounterを、各spawnの前に同期的に加算し、古い実行中の再計算を無効にする。現在のgenerationと一致しなくなった完了は、observerに通知せずに捨てる。これは真のcancelではなく、以前のfutureは最後まで実行される。また、unmountを契機とする汎用の後始末がruntimeに結線されていないため、component・ViewModelの破棄にはまだ及ばない。生存中の `Rc` は、いずれにしても、実行の間、再計算を保持し続ける。
 
-`#[elwindui::main]` installs a background async runtime automatically: its generated `fn main()` calls `elwindui::core::task::install_background_runtime()` immediately after `elwindui::init()` and before `elwindui::application::run(...)`, holding the returned `tokio::runtime::Runtime` alive in a local binding for the remainder of `main` (which does not return until `application::run` does, at process exit). `elwindui::core::task::spawn_background` hands a `'static + Send` future to that runtime's thread pool and returns a `tokio::task::JoinHandle`; an `#[async_computed]` expression `.await`s that handle to cross onto real off-thread I/O, then resumes on `spawn_local`'s UI-affine executor exactly as any other awaited future does. `spawn_local`/`LocalExecutor` themselves are unchanged and never drive I/O directly — only the UI-affine resumption. `crates/elwindui-core/tests/spawn_local_cross_thread_wake.rs` verifies this cross-thread wake path against a genuinely suspending future (not one that resolves on its first poll, as every prior async-action example did).
+`#[elwindui::main]` は、background非同期runtimeを自動で設置する。生成した `fn main()` は、`elwindui::init()` の直後、`elwindui::application::run(...)` の前に、`elwindui::core::task::install_background_runtime()` を呼び、返された `tokio::runtime::Runtime` を、`main` の残りの間、ローカルのバインディングで生かし続ける（`main` は、プロセスの終了時に `application::run` が戻るまで戻らない）。`elwindui::core::task::spawn_background` は、`'static + Send` のfutureをそのruntimeのthread poolへ渡し、`tokio::task::JoinHandle` を返す。`#[async_computed]` の式は、そのhandleを `.await` することで、実際にthreadの外で行うI/Oへ移り、その後、他のawaitしたfutureとまったく同じように、`spawn_local` のUI threadに結び付いたexecutorで再開する。`spawn_local`/`LocalExecutor` 自体は変わらず、I/Oを直接動かすことはない。UI threadに結び付いた再開だけを行う。`crates/elwindui-core/tests/spawn_local_cross_thread_wake.rs` は、このthreadをまたいで起こす経路を、本当に中断するfutureで検証する（以前のすべてのasync actionの例のように、最初のpollで完了するものではない）。
 
-Running a multi-thread `tokio` runtime unconditionally means every ElwindUI application pays its worker-thread startup cost, even one with no `#[async_computed]` fields at all. This is an accepted 0.1.0 trade-off in favor of `#[async_computed]` working without any manual runtime setup; a conditional/configurable runtime is left for a future revision.
+複数threadの `tokio` runtimeを無条件に動かすため、`#[async_computed]` のフィールドが1つもないものを含め、すべてのElwindUIアプリケーションがworker threadの起動コストを払う。これは、手動でruntimeを設定しなくても `#[async_computed]` が動くことを優先した、0.1.0で受け入れたトレードオフである。条件付き、または設定可能なruntimeは、将来の改訂に委ねる。
 
-## Stores
+## store（Stores）
 
-A `store` shares the same field vocabulary as a `viewmodel` (`#[observable]`, `#[computed]`, `#[async_computed]`, and `impl`-detected actions) and rides the same notification model — it must not bypass property change dispatch or make backend-specific state observable through common APIs.
+`store` は、`viewmodel` と同じフィールドの語彙（`#[observable]`、`#[computed]`、`#[async_computed]`、`impl` から検出するaction）を共有し、同じ通知モデルに乗る。プロパティ変更の配送を迂回することも、backend固有の状態を共通APIを通じて観察可能にすることも、してはならない。
 
-Unlike a `viewmodel`, a `store` is not held by any single component: it is a process-wide singleton, lazily constructed on first access and installed through the same `EnvironmentContext` mechanism `#[elwindui::theme]` already uses. `TypeName::instance()` returns the shared `Rc<TypeName>` from ordinary Rust code — including from another store's own field expressions, with no additional DSL wiring. `#[elwindui::store]` also implements `StoreInstance`; a `view!` reads a store through the owner path `TypeName::instance().field` (`docs/specs/dsl_spec.md` §3/§9), lowered and subscribed as described in [`../tools/observable_reference_design.md`](../tools/observable_reference_design.md).
+`viewmodel` と違い、`store` を保持する単一のcomponentはない。プロセス全体のsingletonであり、最初のアクセスで遅延して構築し、`#[elwindui::theme]` がすでに使うのと同じ `EnvironmentContext` の仕組みを通じて設置する。`TypeName::instance()` は、通常のRustコードから、共有の `Rc<TypeName>` を返す。別のstore自身のフィールドの式からも、追加のDSLの結線なしに使える。`#[elwindui::store]` は `StoreInstance` も実装する。`view!` は、所有者のpath `TypeName::instance().field`（`docs/specs/dsl_spec.md` §3/§9）を通じてstoreを読む。そのloweringと購読は、[`../tools/observable_reference_design.md`](../tools/observable_reference_design.md) が説明する。

@@ -1,91 +1,79 @@
-# `#[class]` macro implementation design
+# `#[class]` macroの実装設計
 
-Related specification: [`../../specs/macro_class_spec.md`](../../specs/macro_class_spec.md). Implementation invariants for agents are in [`../../agents/class-model.md`](../../agents/class-model.md).
+関連仕様: [`../../specs/macro_class_spec.md`](../../specs/macro_class_spec.md)。agent向けの実装の不変条件は [`../../agents/class-model.md`](../../agents/class-model.md) にある。
 
-## Expansion model
+## 展開モデル
 
-The macro parses the class declaration and paired implementation, validates the public class contract, then emits the concrete storage type, extension trait implementation, ancestor forwarding machinery, constructors, and generated accessors required by that contract.
+macroは、classの宣言と、対になる実装を解析し、公開のclass contractを検証する。その後、そのcontractが要求する、具象の格納領域の型、拡張traitの実装、ancestorへの転送の仕組み、コンストラクタ、生成アクセサを出力する。
 
-Ordinary and root classes generate their own extension trait surface. These are the only class forms: the `trait_only` (interface without storage), `struct_only` (storage implementing an existing trait), `abi_props` and `no_ancestor_forward` modes were removed by Issue #313, together with the class-interface bridge macro and the `__elwindui_inherit_<Name>_skip!` entry point that existed only for them. The argument parsers of `#[class]` and `#[component]` reject each removed mode by name (`REMOVED_CLASS_MODES`), and a `trait` item is rejected as a class shape.
+通常のclassとroot classは、自身の拡張traitを生成する。classの形はこれだけである。`trait_only`（格納領域のないinterface）、`struct_only`（既存のtraitを実装する格納領域）、`abi_props`、`no_ancestor_forward` の各modeは、それらのためだけに存在した、class interfaceの橋渡しのmacroと `__elwindui_inherit_<Name>_skip!` の入口とともに、Issue #313が取り除いた。`#[class]` と `#[component]` の引数のparserは、取り除いた各modeを名前で拒否し（`REMOVED_CLASS_MODES`）、`trait` 項目はclassの形として拒否する。
 
-View components that are lowered into a generated `#[class]` implementation pass their companion
-`#[overridable]`/`#[overrides]` method metadata through this same expansion boundary. The class macro
-remains the single owner of ancestor forwarding and runtime virtual dispatch; component codegen does
-not create a parallel vtable, forwarding table, or method-name-specific route.
+生成した `#[class]` の実装へloweringされるviewのcomponentは、対になる `#[overridable]`/`#[overrides]` のmethodの情報を、この同じ展開の境界を通じて渡す。ancestorへの転送と実行時の仮想呼び出しを所有するのは、引き続きclass macroだけである。componentのcodegenが、並行するvtable、転送の表、method名ごとの経路を作ることはない。
 
-## Ancestor forwarding
+## ancestorへの転送（Ancestor forwarding）
 
-Generated `__elwindui_inherit_*!` macros carry the ancestor chain across module and crate boundaries. `#[overridable]` emits dynamic accessors used by forwarding; `#[overrides]` routes through the subclass implementation. Sealed members omit the override route.
+生成した `__elwindui_inherit_*!` macroが、moduleとcrateの境界をまたいでancestorの連鎖を運ぶ。`#[overridable]` は、転送が使う動的なアクセサを出力する。`#[overrides]` は、subclassの実装を経由させる。sealedなメンバーは、overrideの経路を省く。
 
-**Ancestor-trait resolution — `__ElwindUIOwnExt` (PR #164 review finding A2)**: every class's own `macro_reexport_mod_ident` wrapper module (`__elwindui_macros_of_<bare_name>`) exposes a stable hidden alias, `pub use <ClassName>Ext as __ElwindUIOwnExt;`. Descendants resolve an ancestor's trait purely through this alias — `<ancestor's own module prefix>::__ElwindUIOwnExt` — never through a same-crate registry lookup or a naming-convention guess. Generic reattachment (a descendant's own `inherits = Parent<Concrete>` trailing type arguments, which a plain `use` cannot itself carry) is handled by the mechanisms below.
+**ancestorのtraitの解決: `__ElwindUIOwnExt`（PR #164のreviewの指摘A2）**: 各class自身の `macro_reexport_mod_ident` のwrapper module（`__elwindui_macros_of_<bare_name>`）は、安定した隠しの別名 `pub use <ClassName>Ext as __ElwindUIOwnExt;` を公開する。子孫は、ancestorのtraitを、この別名 `<ancestor's own module prefix>::__ElwindUIOwnExt` だけを通じて解決する。同じcrateのregistryの参照や、命名規約による推測は使わない。汎用引数の付け直し（子孫自身の `inherits = Parent<Concrete>` の末尾の型引数。通常の `use` 自体では運べない）は、以下の仕組みが扱う。
 
-Path resolution follows the same discipline throughout — computed fresh by each caller from information *it* reliably holds (its own `inherits = ..` argument text, reached through the target's existing wrapper module, `path_module_prefix`), never baked once into a macro body that later gets re-expanded from an arbitrary third crate.
+pathの解決も、全体を通じて同じ規律に従う。各呼び出し側が、*自身*が確実に持つ情報（自身の `inherits = ..` 引数の文字列。対象の既存のwrapper moduleを通じて到達する。`path_module_prefix`）から、その都度計算する。後に任意の第三のcrateから再展開されるmacroの本体へ、一度だけ埋め込むことはない。
 
-**Registry-independent generic reattachment — `__ElwindUIOwnExtBound`/`__elwindui_apply_own_ext` (PR #164 final remediation round, finding A5)**: a descendant's own `inherits = Ancestor<Args>` trailing generic arguments are reattached onto the ancestor's own `{Name}Ext` trait (`ParentExt<T>`). An earlier revision decided this via a same-crate registry (`same_crate_classes`), which is empty in a separate `cargo build` process and so cannot work cross-crate — replaced by two proc-macro-time/macro-expansion-time mechanisms, split because Rust does not permit a macro invocation in supertrait-bound position (`trait X: some_macro!() {}` is a hard parse error), so a single macro-protocol (as an early draft of this fix assumed) cannot cover both call sites:
-- **Bound position** (a descendant's own supertrait bound): every class-managed ancestor generates `__ElwindUIOwnExtBound_<bare_name>`, a `#[doc(hidden)]` wrapper trait declared with *exactly* the ancestor's own generic parameter list, supertrait-bound to the ancestor's real `{Name}Ext` trait, satisfied via a blanket impl over *any* type implementing that real trait (not a narrow impl for just the declaring struct — a multi-hop descendant like `Shape`/`Control` also implements `UIElementExt` without literally being `UIElement`). A descendant's own bound resolves through this wrapper (`ancestor_own_trait_bound`), which — being an ordinary trait, not a macro — participates in bound position exactly as ordinary Rust generics resolution expects.
-- **Dispatch-routing position** (whether to pass a descendant's own concrete generic-argument tokens further down the recursion): every class-managed ancestor also generates `__elwindui_apply_own_ext_<bare_name>`, a macro-expansion-time policy macro that echoes the caller's concrete generic-argument tokens back. Each recursion step generates a fresh, uniquely-named continuation macro that already has everything else baked in, receiving only the policy macro's resolved tokens and splicing them into the final entry-macro invocation.
+**registryに依存しない汎用引数の付け直し: `__ElwindUIOwnExtBound`/`__elwindui_apply_own_ext`（PR #164の指摘A5）**: 子孫自身の `inherits = Ancestor<Args>` の末尾の汎用引数を、ancestor自身の `{Name}Ext` trait（`ParentExt<T>`）に付け直す。以前の版は、これを同じcrateのregistry（`same_crate_classes`）で決めていた。このregistryは、別の `cargo build` のプロセスでは空であるため、crateをまたぐと機能しない。そこで、proc-macro時とmacro展開時の2つの仕組みで置き換えた。2つに分けたのは、Rustが、supertraitの境界の位置でのmacro呼び出しを許さない（`trait X: some_macro!() {}` は構文解析のエラー）ためであり、単一のmacroのprotocolでは両方の呼び出し箇所を扱えない。
+- **境界の位置**（子孫自身のsupertraitの境界）: classが管理するすべてのancestorは、`__ElwindUIOwnExtBound_<bare_name>` を生成する。これは、ancestor自身の汎用引数の一覧と*まったく同じ*一覧で宣言し、ancestorの本物の `{Name}Ext` traitをsupertraitの境界に持つ、`#[doc(hidden)]` のwrapper traitである。その本物のtraitを実装する*任意の*型への包括的なimplが、これを満たす（宣言したstructだけへの狭いimplではない。`Shape`/`Control` のような多段の子孫も、文字どおり `UIElement` ではないが、`UIElementExt` を実装する）。子孫自身の境界は、このwrapperを通じて解決する（`ancestor_own_trait_bound`）。macroではなく通常のtraitであるため、通常のRustの汎用の解決が期待するとおりに、境界の位置に参加する。
+- **経路の振り分けの位置**（子孫自身の具体的な汎用引数のtokenを、再帰の先へ渡すかどうか）: classが管理するすべてのancestorは、`__elwindui_apply_own_ext_<bare_name>` も生成する。呼び出し側の具体的な汎用引数のtokenをそのまま返す、macro展開時の方針macroである。再帰の各段階は、他のすべてがすでに埋め込まれた、一意な名前の新しい継続macroを生成する。継続macroは、方針macroが解決したtokenだけを受け取り、最後の入口macroの呼び出しへ埋め込む。
 
-Neither mechanism ever inspects `same_crate_classes`/any other same-crate-only registry, and neither ever globally appends or drops generic arguments independent of the specific ancestor being recursed through.
+どちらの仕組みも、`same_crate_classes` や、他の同じcrate専用のregistryを参照しない。また、再帰している特定のancestorと無関係に、汎用引数を一律に付け足すことも、落とすこともない。
 
-**Recursive forwarding also uses the dispatch-routing policy — `AncestorRoute` (PR #164 final remediation round, finding A6)**: A5's fix above only covers the *immediate* `inherits = ..` edge (`expand_impl`'s own prelude, resolved once per class, at that class's own generation time). But `build_inherit_macros` generates classify macros that are *reused* for every future descendant depth — when class `D` (`inherits = Concrete<T>`) has its own classify muncher's base case fire for some later descendant `E` (`inherits = D`), that base case needs to forward *past* `D` into `Concrete`'s own real interface, and an earlier revision still baked that resolved trait as a literal token there too, via the same same-crate-registry heuristic A5 replaced for the immediate hop — correct only when `Concrete` happened to be in the same crate as `D`. Fixed by extending A5's own protocol to the recursive case: `build_ancestor_route` builds an `AncestorRoute` (deliberately unresolved — `own_ext_prefix`/`concrete_args`/`concrete`/`policy_path`, all `rewrite_crate_segment`-treated) in place of the old `(next_trait, next_concrete)` pair; `build_inherit_macros` uses it to generate one fixed, once-per-class continuation macro (`__elwindui_continue_recursive_inherits_of_<bare_name>`, generated *once* per class regardless of how many future descendants eventually reach it — a per-invocation name would collide the second time a different descendant reaches the same hop), which classify's own base-case body invokes through `Concrete`'s own `__elwindui_apply_own_ext_*!` policy macro (extended with a second arm accepting `$SubType`/trailing override tokens alongside the continuation path, since those are only known once a real descendant chain actually reaches this hop — not at `D`'s own proc-macro time). `ancestor_own_trait` (the old registry-dependent resolution) is deleted entirely. Regression coverage: `crates/elwindui/tests/class_chain_cross_crate.rs`'s `GenericOrdinaryDeepDerived` (a *second* hop below a generic ordinary ancestor, T20), plus a macro-expansion-level test (`class.rs`'s own `recursive_forwarding_metadata_uses_the_next_ancestors_own_policy_macro`, T21) proving the generated recursive metadata calls the policy macro rather than embedding a resolved trait.
+**再帰的な転送も振り分けの方針を使う: `AncestorRoute`（PR #164の指摘A6）**: 前述のA5が扱うのは、*直近*の `inherits = ..` の辺だけである（`expand_impl` 自身の前置き。classごとに、そのclass自身の生成時に1回解決する）。しかし `build_inherit_macros` は、将来のあらゆる深さの子孫が*再利用*する、分類のmacroを生成する。class `D`（`inherits = Concrete<T>`）自身の分類の処理が、後の子孫 `E`（`inherits = D`）のために終端に達したとき、その終端は、`D` を*越えて*、`Concrete` 自身の本物のinterfaceへ転送する必要がある。以前の版は、そこでも、A5が直近の段について置き換えたのと同じ、同じcrateのregistryによる推測で、解決したtraitをリテラルのtokenとして埋め込んでいた。これは、`Concrete` がたまたま `D` と同じcrateにあるときだけ正しかった。
+- `build_ancestor_route` は、以前の `(next_trait, next_concrete)` の組の代わりに、`AncestorRoute` を構築する（意図的に未解決のままにした `own_ext_prefix`/`concrete_args`/`concrete`/`policy_path`。すべて `rewrite_crate_segment` で処理する）。
+- `build_inherit_macros` は、それを使って、classごとに1回だけの固定の継続macro `__elwindui_continue_recursive_inherits_of_<bare_name>` を生成する。将来いくつの子孫が到達しても、classごとに*1回*だけ生成する。呼び出しごとの名前では、別の子孫が同じ段に2回目に到達したときに衝突する。
+- 分類自身の終端の本体は、この継続macroを、`Concrete` 自身の方針macro `__elwindui_apply_own_ext_*!` を通じて呼び出す。方針macroは、継続のpathとともに `$SubType` と末尾のoverrideのtokenを受け付ける、2つ目のarmで拡張した。これらは、`D` 自身のproc-macro時ではなく、実際の子孫の連鎖がこの段に到達して初めて分かるためである。
+- registryに依存した以前の解決 `ancestor_own_trait` は、完全に削除した。
+- 回帰の対象範囲: `crates/elwindui/tests/class_chain_cross_crate.rs` の `GenericOrdinaryDeepDerived`（汎用の通常のancestorの下の*2つ目*の段、T20）と、生成した再帰の情報が、解決したtraitを埋め込まずに方針macroを呼ぶことを示す、macro展開レベルのテスト（`class.rs` 自身の `recursive_forwarding_metadata_uses_the_next_ancestors_own_policy_macro`、T21）。
 
-**Root-mode descendants (PR #164 final remediation round, finding C2)**: a root class (no `inherits` at all, e.g. `UIElement`) exposes `as_ui_element(&self) -> &Self`, a required trait method whose return type is hard-pinned to the root's own concrete type. Every descendant's classify macro forwards it to `self.base.as_ui_element()` through a separately-threaded `$RootConcrete` macro parameter (the root's own concrete path, supplied fresh by each caller from its own fully-qualified `inherits=` text, because a `#[macro_export]`'d body cannot name it itself). Runtime coverage: `crates/elwindui/tests/class_chain_cross_crate.rs`'s `BridgeFixtureRoot` -> `BridgeFixtureConcrete` -> `BridgeFixtureDerived` (cross-crate).
+**rootの子孫（PR #164の指摘C2）**: root class（`inherits` がまったくないclass。例えば `UIElement`）は、`as_ui_element(&self) -> &Self` を公開する。戻り値の型がroot自身の具象型に固定された、必須のtrait methodである。すべての子孫の分類macroは、別に受け渡す `$RootConcrete` macro引数（root自身の具象のpath。`#[macro_export]` した本体は自身でそれを名指しできないため、各呼び出し側が、自身の完全修飾の `inherits=` の文字列からその都度与える）を通じて、それを `self.base.as_ui_element()` へ転送する。実行時の対象範囲: `crates/elwindui/tests/class_chain_cross_crate.rs` の `BridgeFixtureRoot` -> `BridgeFixtureConcrete` -> `BridgeFixtureDerived`（crateをまたぐ）。
 
-Generated macros use fully qualified paths. `$crate` is retained where it must refer to the declaring crate; tokens that intentionally refer to the consuming crate are rewritten during expansion.
+生成したmacroは、完全修飾のpathを使う。`$crate` は、宣言したcrateを指さなければならない箇所で保つ。意図して利用側のcrateを指すtokenは、展開の間に書き換える。
 
-## Construction
+## 構築
 
-`construct` is the single source for constructor arguments. Expansion generates `new`, initializes the weak self handle after allocation, and invokes `on_constructed` only after the object can be safely upgraded through that handle.
+`construct` が、コンストラクタ引数の唯一の源である。展開は、`new` を生成し、割り当ての後にweakな自己参照のhandleを初期化し、そのhandleを通じてオブジェクトを安全に強くできるようになった後にだけ、`on_constructed` を呼び出す。
 
-Expansion also generates a second, unconditional constructor, `__new_unmounted` (CI-7 of the elwindui #80 lifecycle-refactor tracking issue, `docs/design/runtime/component_lifecycle_design.md` §4f) — the same allocation step as `new`, without the trailing `on_constructed` invocation. It exists so a caller (today, only `EnvironmentScope`'s own generated code) can construct an object and then call `mount(environment)` on it explicitly, against a specific `EnvironmentContext`, instead of letting construction auto-mount it. Both constructors are always emitted together; there is no class-level flag selecting one or the other, because the choice belongs to the call site, not the type.
+展開は、無条件の2つ目のコンストラクタ `__new_unmounted` も生成する（elwinduiのlifecycleのrefactoringの追跡Issue #80のCI-7、`docs/design/runtime/component_lifecycle_design.md` §4f）。`new` と同じ割り当ての段階から、末尾の `on_constructed` の呼び出しを除いたものである。これは、呼び出し側（現在は `EnvironmentScope` 自身の生成コードだけ）が、構築に自動でmountさせるのではなく、オブジェクトを構築してから、特定の `EnvironmentContext` に対して `mount(environment)` を明示的に呼べるようにするために存在する。両方のコンストラクタを常に一緒に出力する。どちらかを選ぶclass単位のflagはない。この選択は、型ではなく呼び出し箇所に属するためである。
 
-Hand-written `new` or `__new_unmounted` is rejected because either would compete with the generated ownership sequence.
+手書きの `new` または `__new_unmounted` は、生成した所有の手順と競合するため、拒否する。
 
-## Registry and analysis
+<a id="registry-and-analysis"></a>
 
-Cross-item class information is stored in a compilation-scoped registry keyed so separate consuming crates cannot contaminate one another. Source-order dependencies are minimized, but rust-analyzer may expand incomplete files in an order unavailable to normal rustc.
+## registryと解析
 
-The rust-analyzer shadow expansion supplies enough generated structure for name resolution without changing rustc output. Spans from user declarations are preserved on generated public items and forwarding calls where possible so diagnostics and breakpoints point back to source.
+項目をまたぐclassの情報は、コンパイル単位のregistryに保存する。別々の利用側のcrateが互いを汚染しないように、キーを付ける。ソースの順序への依存は最小にするが、rust-analyzerは、通常のrustcでは起きない順序で、不完全なファイルを展開することがある。
 
-## Shape macro protocol (`__elwindui_props_*!`)
+rust-analyzer用のshadowの展開は、rustcの出力を変えずに、名前解決に十分な生成の構造を提供する。利用者の宣言のspanは、可能な範囲で、生成した公開の項目と転送の呼び出しに維持する。このため、診断とbreakpointはソースを指す。
 
-Every class also emits a `__elwindui_props_{Name}!` declarative macro carrying its DSL-visible property surface across the same crate boundary `__elwindui_inherit_*!` carries the ancestor chain across (`elwindui-codegen` never has a local `TypeInfo` for a real builtin — only a same-crate DSL fixture in tests does — so it constructs against this macro instead of a registry entry). Each query is a two-hop `@x`/`@x_from` pair: the entry seeds `$origin` with this class's own name and hands off to the `_from` form, which either matches a literal per-property arm or forwards unmatched names to the parent's own macro, unchanged, so `$origin` still names the type the use site actually wrote by the time a terminal `compile_error!` or catch-all is reached.
+## 形状macroのprotocol（`__elwindui_props_*!`）
 
-- `@set`/`@set_from` — assigns a plain (non-attached, non-collection-content) property, via `wrap_prop_value`'s per-property conversion (a `String` gets `&`, `Brush`/`Color` gets `.into()` plus a declared-type-driven `Some(..)`, a plain type passes through unchanged).
-- `@set_with_environment`/`@set_with_environment_from` — assigns a property while carrying the node's effective `EnvironmentContext`. A `#[prop(semantic_brush, ..)]` arm resolves `BrushStyle` and maps `PlatformDefault` to `@clear`; an ordinary property delegates to `@set` unchanged. `#[text_style]` contributes equivalent arms for its injected fields, with only `foreground` marked semantic.
-- `@is_semantic_brush`/`@is_semantic_brush_from` — expands to a boolean capability query derived from `#[prop(semantic_brush, ..)]` or `#[text_style]`, used to install semantic Environment subscriptions without a code-generator-side property-name list.
-- `@clear`/`@clear_from` — resets a property to its declared platform/property default. A semantic `@set_with_environment` arm maps `ResolvedValue::PlatformDefault` here rather than materializing a concrete brush in core.
-- `@routed`/`@routed_from` — registers a `#[routed]` callback, building the bubbling adapter around a bare DSL-supplied closure.
-- `@attached_set` — a `#[attached]` property's setter, one hop only (no ancestor forwarding — the DSL's `Owner::field` syntax always names the owning class explicitly).
-- `@children`/`@children_into` — attaches bare nested child elements to whichever property `#[content(..)]` names, forwarding up the chain until the declaring class is found.
-- `@children_erased`/`@children_erased_into` — the same metadata-selected destination for a child that is
-  already an `Rc<dyn UIElementExt>` (or another erased content trait). This path calls the declaring
-  extension trait with the value unchanged, so cross-crate scalar content does not attempt an
-  `into_ui_element_node()` conversion on a trait object. It is a transport detail, not a second
-  content model.
-- `@content_shape` — selects one of caller-supplied scalar/collection lowering blocks from the
-  effective content property's declared shape. Codegen uses this only when an external class has no
-  local field table; the decision still comes from `#[content(..)]` metadata and field type.
-- `@content_lazy` — selects the first of two caller-supplied blocks when the effective content
-  property is declared `#[content(name, lazy)]`, else the second. A class's own `#[content(..)]`
-  decides; otherwise the query is forwarded to its parent.
-- `@content_slot_type` — the type-position companion to `@content_shape`, selecting `()` for an
-  external scalar content destination and `DynamicChildSlot<T>` for a collection destination. It
-  keeps generated storage metadata-driven when the declaring class is outside the codegen crate.
-- `@field_type`/`@field_type_from` — expands, in **type position**, to the real Rust type a declared property was given (`elwindui-codegen`'s `resolve_effective_fields`/`synthesize_external_base_fields`, Refs #90: a consumer component that bare-forwards an inherited attribute value from a genuinely external base — `padding: padding` on `#[elwindui::component(inherits Control)]`, dsl_spec.md §3's `ContentControl` pattern — has no local `TypeInfo` to read `padding`'s declared type from, so the synthesized field's own `FieldDef::ty` is instead the literal text `elwindui::core::__elwindui_props_Control!(@field_type padding)`; `generate_view`'s `syn::parse_str::<syn::Type>` already parses an arbitrary type-position macro invocation as an ordinary `syn::Type::Macro`, so this needs no special casing downstream). Same per-property arm/forwarding/terminal-`compile_error!` shape as `@set`, restricted to the same `takes_set_arm`-eligible property set (a routed/attached/collection-content property has no single settable "value type" a struct field could hold).
-- `@content_item_dyn`/`@content_field_get` — cross-crate queries backing dynamic (`for`/`if`/`match`) region reconciliation against a content-collection field with no local `TypeInfo`.
-- `@content_item_type`/`@content_dynamic_host` — generated-component collection queries. A concrete
-  `Vec<Rc<T>>` preserves `T` as the dynamic slot item type and exposes the generated component's
-  `DynamicChildHost<T>` adapter; it must not be erased into `dyn Vec<..>`. Framework-owned live
-  collections continue to use `@content_item_dyn` and their getter. The distinction is derived from
-  the declared content shape, not from a component or crate name. The generated host is currently
-  emitted for a directly-declared content field; inherited-only generated content host forwarding
-  is a separate capability tracked in follow-up Issue #194.
-- `@assert_undeclared`/`@assert_declared` — compile-time collision/designation probes, emitted in item position next to the class declaration rather than consulted from a use site.
+すべてのclassは、`__elwindui_props_{Name}!` の宣言的macroも出力する。これは、`__elwindui_inherit_*!` がancestorの連鎖を運ぶのと同じcrateの境界をまたいで、DSLから見えるプロパティの範囲を運ぶ（`elwindui-codegen` は、本物の組み込みに対するローカルの `TypeInfo` を持たない。持つのは、テストの、同じcrateのDSLのfixtureだけである。このため、registryの項目の代わりに、このmacroに対して構築する）。各問い合わせは、2段の `@x`/`@x_from` の組である。入口が、`$origin` にこのclass自身の名前を入れ、`_from` の形式へ渡す。`_from` は、リテラルのプロパティごとのarmに一致するか、一致しない名前を、変更せずに親自身のmacroへ転送する。このため、終端の `compile_error!` または包括的なarmに達した時点でも、`$origin` は、使用箇所が実際に書いた型を指す。
 
-Only `@set`'s `wrap_prop_value` knows how to shape a value into a declared property's real setter; a bare-forwarded field whose own value already carries that exact shape (rather than the bare/literal shape every ordinary call site supplies) is `elwindui-codegen`'s own responsibility to normalize before calling `@set` — see `emit_resync`/`emit_external_attribute_sets`/`build_component_args`'s own `ty.contains('!')` branches in `codegen.rs`.
+- `@set`/`@set_from`: 通常の（添付でもcontentのコレクションでもない）プロパティに代入する。`wrap_prop_value` の、プロパティごとの変換を使う（`String` には `&`、`Brush`/`Color` には `.into()` と、宣言型に応じた `Some(..)` を付け、通常の型は変更せずに渡す）。
+- `@set_with_environment`/`@set_with_environment_from`: ノードの有効な `EnvironmentContext` を運びながら、プロパティに代入する。`#[prop(semantic_brush, ..)]` のarmは、`BrushStyle` を解決し、`PlatformDefault` を `@clear` に対応付ける。通常のプロパティは、変更せずに `@set` へ委ねる。`#[text_style]` は、注入するフィールドに対応するarmを加え、`foreground` だけを意味的とする。
+- `@is_semantic_brush`/`@is_semantic_brush_from`: `#[prop(semantic_brush, ..)]` または `#[text_style]` から得る、真偽値の能力の問い合わせに展開する。コード生成器の側にプロパティ名の一覧を持たずに、意味的なEnvironmentの購読を設置するために使う。
+- `@clear`/`@clear_from`: プロパティを、宣言したプラットフォームまたはプロパティの既定値に戻す。意味的な `@set_with_environment` のarmは、Coreで具体的なbrushを作り出すのではなく、`ResolvedValue::PlatformDefault` をここに対応付ける。
+- `@routed`/`@routed_from`: `#[routed]` のcallbackを登録する。DSLが与えた、そのままのclosureを包む、bubblingのadapterを構築する。
+- `@attached_set`: `#[attached]` のプロパティのsetter。1段だけである（ancestorへの転送はない。DSLの `Owner::field` 構文は、常に所有するclassを明示的に名指しする）。
+- `@children`/`@children_into`: 修飾なしの入れ子の子elementを、`#[content(..)]` が名指しするプロパティへ接続する。宣言したclassが見つかるまで連鎖を上へ転送する。
+- `@children_erased`/`@children_erased_into`: すでに `Rc<dyn UIElementExt>`（または別の、型を消したcontentのtrait）である子のための、同じ情報から選ぶ行き先である。この経路は、値を変更せずに、宣言した拡張traitを呼ぶ。このため、crateをまたぐscalarのcontentが、trait objectに対して `into_ui_element_node()` の変換を試みることはない。これは受け渡しの詳細であり、2つ目のcontentモデルではない。
+- `@content_shape`: 有効なcontentプロパティの宣言した形から、呼び出し側が与えた、scalar用・コレクション用のloweringのblockの1つを選ぶ。codegenがこれを使うのは、外部のclassにローカルのフィールドの表がないときだけである。判断は、引き続き `#[content(..)]` の情報とフィールドの型から得る。
+- `@content_lazy`: 有効なcontentプロパティが `#[content(name, lazy)]` と宣言されていれば、呼び出し側が与えた2つのblockの1つ目を、そうでなければ2つ目を選ぶ。class自身の `#[content(..)]` が決め、なければ、問い合わせを親へ転送する。
+- `@content_slot_type`: `@content_shape` に対応する、型の位置での問い合わせである。外部のscalarのcontentの行き先には `()`、コレクションの行き先には `DynamicChildSlot<T>` を選ぶ。宣言したclassがcodegenのcrateの外にあるときも、生成する格納領域を情報に基づいて決められる。
+- `@field_type`/`@field_type_from`: **型の位置**で、宣言したプロパティに与えられた本物のRustの型に展開する（`elwindui-codegen` の `resolve_effective_fields`/`synthesize_external_base_fields`、Refs #90）。本当に外部の基底から継承した属性の値を、名前だけで転送する利用側のcomponent（`#[elwindui::component(inherits Control)]` での `padding: padding`、dsl_spec.md §3の `ContentControl` のパターン）は、`padding` の宣言型を読むローカルの `TypeInfo` を持たない。このため、合成したフィールド自身の `FieldDef::ty` は、代わりにリテラルの文字列 `elwindui::core::__elwindui_props_Control!(@field_type padding)` になる。`generate_view` の `syn::parse_str::<syn::Type>` は、型の位置の任意のmacro呼び出しを、通常の `syn::Type::Macro` としてすでに解析するため、下流での特別な扱いは不要である。プロパティごとのarm、転送、終端の `compile_error!` の形は `@set` と同じであり、同じ `takes_set_arm` の対象のプロパティの集合に限る（routed・添付・contentのコレクションのプロパティには、structのフィールドが保持できる、単一の設定可能な「値の型」がない）。
+- `@content_item_dyn`/`@content_field_get`: ローカルの `TypeInfo` がない、contentのコレクションのフィールドに対する、動的（`for`/`if`/`match`）領域の差分反映を支える、crateをまたぐ問い合わせである。
+- `@content_item_type`/`@content_dynamic_host`: 生成componentのコレクションの問い合わせである。具象の `Vec<Rc<T>>` は、`T` を動的slotの項目の型として維持し、生成componentの `DynamicChildHost<T>` のadapterを公開する。`dyn Vec<..>` へ型を消してはならない。frameworkが所有する生存中のコレクションは、引き続き `@content_item_dyn` とそのgetterを使う。この区別は、componentやcrateの名前ではなく、宣言したcontentの形から得る。生成するhostは、現在、直接宣言したcontentのフィールドに対してだけ出力する。継承だけの、生成したcontentのhostの転送は、後続のIssue #194で追跡する別の機能である。
+- `@assert_undeclared`/`@assert_declared`: コンパイル時の、衝突と指定の検査である。使用箇所から参照するのではなく、classの宣言の隣の、項目の位置に出力する。
 
-### Inherited property access arms (#166)
+宣言したプロパティの本物のsetterに合うように値を整える方法を知るのは、`@set` の `wrap_prop_value` だけである。名前だけで転送したフィールドの値が、（通常の呼び出し箇所が与える、そのままの・リテラルの形ではなく）すでにその形になっている場合、`@set` を呼ぶ前に正規化するのは、`elwindui-codegen` 自身の責務である。`codegen.rs` の `emit_resync`/`emit_external_attribute_sets`/`build_component_args` 自身の `ty.contains('!')` の分岐を参照。
+
+### 継承したプロパティへのアクセスのarm（#166）
 
 `@inherited_get $recv, name` / `@inherited_set $recv, name, value` /
 `@inherited_op_assign $recv, name, op, value` は、派生生成componentの`view`内の裸名を宣言元の祖先へ
@@ -128,7 +116,7 @@ semantic brushもその場で`environment`で解決して設定する。手書�
 自分では列挙しない名前(祖先やCore interfaceのproperty)をこの経路へ渡す。呼び出し側でtraitを
 importしなくても設定できる。
 
-### `#[component]`のclass-backed形(PR #312 contract v3)
+### `#[component]`のclass-backed形（PR #312 contract v3）
 
 `elwindui_macros::component`は、手書きストレージを持つcomponent(structの段に`#[class]`の形の属性を持つ
 struct、`construct`だけで判定されるstruct)を、引数を`#[class]`の形
@@ -140,79 +128,32 @@ struct、`construct`だけで判定されるstruct)を、引数を`#[class]`の�
 宣言として扱う。`inherits`のないrootでも同じで、constructor ABIと派生componentはこのmacroに問い合わせる
 (Issue #313 review A1、回帰テストは`crates/elwindui/tests/constructor_inputs_only_root.rs`)。
 
-## Template capability protocol (`__elwindui_template_capabilities_*!`)
+## templateの能力のprotocol（`__elwindui_template_capabilities_*!`）
 
-Every class that owns its bare name (and any later same-crate declaration that declares properties,
-a parent, or a capability) also emits `__elwindui_template_capabilities_{Name}!` (Issue #310):
+修飾なしの名前を所有するすべてのclass（と、プロパティ、親、または能力を宣言する、同じcrateの後の宣言）は、`__elwindui_template_capabilities_{Name}!` も出力する（Issue #310）。
 
-- `@if_capability template_properties { tokens }` — the class declaring
-  `#[class(capabilities(template_properties))]` expands `tokens`; any other class forwards the query
-  to its parent's macro; a root without the declaration discards `tokens`. It exists under both
-  normal rustc and `cfg(rust_analyzer)`, so real `generate_view` gates its `TemplateProperty` bridge
-  on it. No class name is compared and no registry is consulted.
-- `@impl $target` — `cfg(rust_analyzer)` only: `unreachable!()` `TemplateProperty`/
-  `WritableTemplateProperty` shapes for the class's own properties, forwarding to the parent. It
-  never exists in a normal build.
-- `@if_effective_view { yes } else { no }` — `cfg(rust_analyzer)` only: a hand-written class
-  expands `no` (it owns no component view). Generated component shadows answer it from their own
-  effective view (see `codegen_design.md`).
-- `@default_template $target, $via` — normal rustc evaluates it to
-  `Option<ControlTemplate<$target>>` (Issue #310 addendum D2). `$via` is this class's type as
-  spelled by the caller. A generated component records its own default template with the hidden
-  argument `__default_template = inheritable`. When the argument is `true`, the arm returns
-  `Some(<$via>::__elwindui_default_template::<$target>())`. When it is `false` (addendum D6), the arm
-  is a `compile_error!` that asks the derived component to declare its own template. When the
-  argument is absent, the arm forwards to the parent, reaching the parent's type through
-  `<$via as __InheritedTemplateBase>::Base`. The class macro implements that hidden core trait for
-  every generated component in its own crate, where the `inherits` path is valid. A hand-written
-  class answers `None`. The `cfg(rust_analyzer)` macro answers `None`.
-- `@delegate $target, $via, [skip..]` / `@delegate_key` / `@unless_bridged name { tokens }` —
-  normal rustc only (option C of Issue #310). A generated component records its own bridged keys
-  with the hidden argument `__template_bridge(name = writable, ..)`. Its `@delegate` arm emits real
-  `TemplateProperty`/`WritableTemplateProperty` impls on `$target` that delegate to `$via` through
-  `&self.base`, for each own key not listed in `skip`. It then forwards to the parent with its own
-  keys appended to `skip`. `@unless_bridged` drops `tokens` for a key the generated chain bridges.
-  A hand-written class ends `@delegate` and passes `@unless_bridged` tokens through.
+- `@if_capability template_properties { tokens }`: `#[class(capabilities(template_properties))]` を宣言したclassは `tokens` を展開する。他のclassは、問い合わせを親のmacroへ転送する。宣言のないrootは `tokens` を捨てる。通常のrustcと `cfg(rust_analyzer)` の両方に存在するため、本物の `generate_view` は、`TemplateProperty` の橋渡しをこれで制御する。class名の比較も、registryの参照も行わない。
+- `@impl $target`: `cfg(rust_analyzer)` だけ。class自身のプロパティに対する、`unreachable!()` の `TemplateProperty`/`WritableTemplateProperty` の形であり、親へ転送する。通常のビルドには存在しない。
+- `@if_effective_view { yes } else { no }`: `cfg(rust_analyzer)` だけ。手書きのclassは `no` を展開する（componentのviewを所有しない）。生成componentのshadowは、自身の有効なviewから答える（`codegen_design.md` を参照）。
+- `@default_template $target, $via`: 通常のrustcでは、`Option<ControlTemplate<$target>>` に評価される（Issue #310の追補D2）。`$via` は、呼び出し側が書いた、このclassの型である。生成componentは、自身の既定templateを、隠し引数 `__default_template = inheritable` で記録する。
+  - 引数が `true` のとき、armは `Some(<$via>::__elwindui_default_template::<$target>())` を返す。
+  - `false` のとき（追補D6）、armは、派生componentに自身のtemplateを宣言するよう求める `compile_error!` である。
+  - 引数がないとき、armは親へ転送し、親の型へは `<$via as __InheritedTemplateBase>::Base` を通じて到達する。class macroは、この隠しのCoreのtraitを、`inherits` のpathが有効な、自身のcrateのすべての生成componentに対して実装する。
+  - 手書きのclassは `None` を答える。`cfg(rust_analyzer)` のmacroも `None` を答える。
+- `@delegate $target, $via, [skip..]` / `@delegate_key` / `@unless_bridged name { tokens }`: 通常のrustcだけ（Issue #310の選択肢C）。生成componentは、自身が橋渡ししたキーを、隠し引数 `__template_bridge(name = writable, ..)` で記録する。その `@delegate` のarmは、`skip` にない自身のキーごとに、`&self.base` を通じて `$via` へ委ねる、`$target` に対する本物の `TemplateProperty`/`WritableTemplateProperty` のimplを出力する。その後、自身のキーを `skip` に追加して、親へ転送する。`@unless_bridged` は、生成した連鎖が橋渡しするキーについて、`tokens` を捨てる。手書きのclassは、`@delegate` を終端し、`@unless_bridged` のtokenをそのまま通す。
 
-Parent forwarding uses `$crate::` for a same-crate parent and the parent's
-`__elwindui_macros_of_{Name}` module (which re-exports this macro) for an external one, the same
-route as `__elwindui_inherit_*!`. Generated components forward both arms to their immediate base
-through their own `#[class]` expansion (normal rustc) or the component shadow (rust-analyzer).
+親への転送は、同じcrateの親には `$crate::` を、外部の親には、このmacroを再exportする、親の `__elwindui_macros_of_{Name}` moduleを使う。`__elwindui_inherit_*!` と同じ経路である。生成componentは、両方のarmを、自身の `#[class]` の展開（通常のrustc）またはcomponentのshadow（rust-analyzer）を通じて、直近の基底へ転送する。
 
-## Validation boundary
+## 検証の境界
 
-Publicly observable accepted/rejected forms remain in the specification. Parser representation, token generation, registry layout, shadow expansion, and debugging strategy belong only here.
+公開に観察できる、受理・拒否される形式は、仕様に置く。parserの表現、tokenの生成、registryの構成、shadowの展開、debugの方針は、ここだけに属する。
 
-## Generated component shape forwarding across crate boundaries
+## crateの境界をまたぐ生成componentの形状の転送
 
-When `#[component]` generates a Control-derived class, the component code generator re-emits the
-component's own public `#[prop]` and `#[content(...)]` declarations into the generated class shape.
-The resulting `__elwindui_props_<Name>!` macro is therefore available to a downstream `view!`
-expansion through the defining crate root, including property setters, content-shape queries, event
-and two-way wiring, and resync. This is shape metadata forwarding; it is not runtime reflection or
-a second property system.
+`#[component]` がControlから派生したclassを生成するとき、componentのコード生成器は、component自身の公開の `#[prop]` と `#[content(...)]` の宣言を、生成したclassの形状へ再び出力する。このため、できあがる `__elwindui_props_<Name>!` macroは、定義したcrateのrootを通じて、下流の `view!` の展開から使える。プロパティのsetter、contentの形の問い合わせ、イベントと双方向の結線、resyncを含む。これは形状の情報の転送であり、実行時のreflectionでも、2つ目のプロパティの仕組みでもない。
 
-The forwarded surface is deliberately limited to public construction/content metadata. Internal
-`#[computed]`, `#[state]`, and `#[environment]` values do not become writable external properties.
-The external DSL still names the generated component through a qualified Rust path. The generated
-extension trait is imported from that authored type path (including any intermediate module), while
-the `#[macro_export]` shape macro is always rooted at the defining crate; no generated shape assumes
-that the defining crate provides a `pub mod ui` compatibility namespace. The stable framework
-support paths used inside the exported shape remain `elwindui::core::ui::...`.
+転送する範囲は、公開の構築・contentの情報に、意図して限定する。内部の `#[computed]`、`#[state]`、`#[environment]` の値が、書き込み可能な外部のプロパティになることはない。外部のDSLは、引き続き、修飾されたRustのpathで生成componentを名指しする。生成した拡張traitは、作者が書いたその型のpath（途中のmoduleを含む）からimportする。一方、`#[macro_export]` の形状macroは、常に定義したcrateのrootにある。生成した形状が、定義したcrateに互換用の `pub mod ui` 名前空間があると仮定することはない。exportした形状の内側で使う、frameworkの安定した支援のpathは、引き続き `elwindui::core::ui::...` である。
 
-For source-local own fields, `ComponentPublicShape::writable_fields` is the sole authority for
-whether the external class shape contains a writable property and for the setter parameter type.
-The source `FieldDef` is joined only for declaration attributes such as `two_way`, `routed`, and
-semantic-brush behavior. The internal `#[prop(owned, ..)]` marker preserves generated setter
-conventions: only an actual `String` setter parameter receives `.to_string()`; every other actual
-setter type is passed through unchanged. The separate generated constructor ABI is consumed by
-`elwindui::new!`: required/defaulted Param shape is supplied by `ComponentPublicShape`/`TypeInfo`,
-while ordinary Props remain optional pre-mount initial values and are not promoted to constructor
-parameters.
+ソースローカルの自身のフィールドについては、外部のclassの形状が書き込み可能なプロパティを含むかどうかと、setterの引数の型の、唯一の基準は `ComponentPublicShape::writable_fields` である。ソースの `FieldDef` は、`two_way`、`routed`、semantic brushの挙動のような、宣言の属性のためだけに結合する。内部の `#[prop(owned, ..)]` のmarkerは、生成したsetterの規約を維持する。実際に `String` を取るsetterの引数だけが `.to_string()` を受け、それ以外の実際のsetterの型は、変更せずに渡す。別に生成するコンストラクタABIは、`elwindui::new!` が使う。必須・既定値付きのParamの形は `ComponentPublicShape`/`TypeInfo` が与える。通常のPropは、mount前の省略可能な初期値のままであり、コンストラクタの引数に昇格しない。
 
-`owned` is an internal class-shape flag used only when generated component metadata must preserve an
-owned setter convention, for example `#[prop(owned, title: String)]`. It is not recommended
-user-facing DSL syntax. The generated shape converts an authored string value to the owned `String`
-expected by a generated setter; hand-written builtin declarations retain their existing borrowed
-`String`/`&str` setter convention. Non-String owned values retain their declared type without a
-String-specific conversion. Direct macro tests cover both cases.
+`owned` は、生成componentの情報が、値を所有するsetterの規約を維持しなければならないときだけに使う、内部のclass形状のflagである（例: `#[prop(owned, title: String)]`）。利用者向けのDSL構文としては推奨しない。生成した形状は、作者が書いた文字列の値を、生成したsetterが期待する、所有する `String` へ変換する。手書きの組み込みの宣言は、既存の、借用する `String`/`&str` のsetterの規約を保つ。所有するString以外の値は、String固有の変換なしに、宣言した型を保つ。両方の場合を、macroの直接のテストが対象とする。

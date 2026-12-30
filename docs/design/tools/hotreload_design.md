@@ -13,7 +13,7 @@ Hot reloadは変更を次のactionへ分類する。
 
 判定不能な変更をPatchとして扱わない。安全性を証明できない場合はRemountへ寄せる。
 
-## 2. Processing flow
+## 2. 処理の流れ
 
 ```text
 validated source change
@@ -47,7 +47,7 @@ Remountは対象subtreeのsubscription、event handler、native childを通常li
 
 Language Serverまたはfile watcherはvalidated changeを通知するが、reload stateを所有しない。previewのlive-application levelは同じhot reload endpointを利用する。build logとreload errorはtool diagnosticとして返し、DSL compile-time diagnosticと区別する。
 
-## 6. Invariants
+## 6. 不変条件
 
 - buildまたはload失敗時は動作中artifactを保持する。
 - unsafeなchangeをPatchへ分類しない。

@@ -1,10 +1,10 @@
-# ElwindUI UI Specification
+# ElwindUI UI 仕様
 
 本仕様書は、ElwindUI が提供する標準UI型およびそれらの公開インターフェース、プロパティ、イベント、バインディング意味論を定義する規範仕様（Normative Specification）である。
 
 ---
 
-## 1. Scope
+## 1. 範囲
 
 本書は `elwindui::ui` モジュールが公開するUI型（コントロール、レイアウト、シェイプ、ウィンドウ、メニュー、タブ等）の抽象モデルと各種プロパティ・イベントの契約を定義する。
 
@@ -12,9 +12,9 @@
 
 ---
 
-## 2. Common model
+## 2. 共通モデル
 
-### 2.1 Rust namespace
+### 2.1 Rustの名前空間
 
 ElwindUI の公開UI型は原則として以下の正準パスで公開される。
 
@@ -24,7 +24,7 @@ elwindui::ui::<Type>
 
 本仕様書内では、可読性のために `elwindui::ui::` を省略して `Button` や `Window` のように表記する。DSL上では `use elwindui::ui::*;` により裸名で参照される。
 
-### 2.2 UI element categories
+### 2.2 UI要素の分類
 
 標準UI型は以下のカテゴリ階層に従う。
 
@@ -35,11 +35,12 @@ elwindui::ui::<Type>
 - **`Control`**: テンプレート合成やパディングを持つ汎用コントロール基底。
 - **`ContentControl`**: 単一のコンテンツスロットを持つコントロール基底。
 
-### 2.3 Common properties
+<a id="23-common-properties"></a>
+### 2.3 共通プロパティ
 
 `UIElement` を継承する全てのビジュアル要素は、共通して以下のレイアウト・外観・フォーカスプロパティを持つ。
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `margin` | `Option<f32>` | OneWay | 外側余白 |
 | `horizontal_alignment` | `Option<HorizontalAlignment>` | OneWay | 水平方向の配置（`Left`, `Center`, `Right`, `Stretch`） |
@@ -65,7 +66,7 @@ elwindui::ui::<Type>
 
 `NativeControl` を継承する全ての具象コントロールは、さらに以下の共通プロパティを持つ。
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `background` | `Option<Brush>` | OneWay | 背景ブラシ |
 | `tooltip` | `Option<String>` | OneWay | ツールチップテキスト |
@@ -77,7 +78,7 @@ elwindui::ui::<Type>
 | `character_spacing` | `Option<f32>` | OneWay | 文字間隔（`#[text_style]`） |
 | `foreground` | `Option<Brush>` | OneWay | 文字色ブラシ（`#[text_style]`） |
 
-### 2.4 Content model
+### 2.4 contentモデル
 
 各型は子要素の受け取り方式に応じて以下のいずれかのコンテンツモデルを持つ。
 
@@ -89,7 +90,7 @@ elwindui::ui::<Type>
 collection children を所有し、`ContentControl` が単一 content を所有する。タブや項目などを
 必要とする specialized control は、自身の型付き `children`/`items`/`content` を宣言する。
 
-### 2.5 Layout and rendering semantics
+### 2.5 layoutと描画の意味
 
 ElwindUI のすべてのビジュアル要素（`UIElement`）は、**Measure（計測）**、**Arrange（配置）**、**Render（描画）** の3段階のライフサイクルに従ってレイアウト計算および描画更新を行う。
 
@@ -130,7 +131,7 @@ WinUIと同様に、各要素はMeasure/Arrangeの結果が有効かどうかを
 
 このため、`measure_override`/`arrange_override`を上書きする要素は、自身の結果を左右する入力が変わったときに、その要素の`invalidate_measure()`（DesiredSizeに影響する場合）または`invalidate_arrange()`（配置のみに影響する場合）を呼ばなければならない。対象となる入力は、無効化を伴う組み込みpropertyや子要素のDesiredSize以外のもの（独自の状態、外部データ、子孫要素の測定結果など）である。`invalidate()`はWPFの`InvalidateVisual`と同様に、Arrangeだけを無効化する。親のMeasureは子要素のDesiredSizeだけに依存し、孫以下の測定結果を読んではならない。また、WinUIと同様に、未完了のMeasureはArrangeの前に実行される。1回のレイアウト更新では、途中で発生した無効化が解消するまで（上限あり）Measure/Arrangeを繰り返す。
 
-### 2.6 Event routing model
+### 2.6 イベントルーティングのモデル
 
 ElwindUI のイベント伝播はルーティングイベントモデルを採用している。`#[routed]` が指定されたイベントは、単一要素内にとどまらず視覚ツリー（Visual Tree）に沿って伝播する。
 
@@ -145,14 +146,14 @@ ElwindUI のイベント伝播はルーティングイベントモデルを採�
    - ツリー伝播を行わず、イベントが発生した特定の要素のハンドラのみを直接呼び出す。
    - 主な対象: 領域進入/退出（`on_pointer_entered`, `on_pointer_exited`）、フォーカス変化（`on_got_focus`, `on_lost_focus`）、コントロール固有の状態変化通知（`TabView::on_select` 等）。
 
-#### 2. Event Handling & Handled Flag
+#### 2. イベント処理とhandledフラグ
 
 ルーティングイベントは引数として `RoutedEventArgs` を受け取る。
 - **`handled` フラグ**: いずれかのハンドラが `args.set_handled(true)` を呼び出すと、その時点で上位ノードへのイベント伝播が打ち切られる。
 - **処理済みイベントも受け取るハンドラ**: `register_routed_handler_handled_too` で登録したハンドラは、WinUI3 の `AddHandler(..., handledEventsToo: true)` と同様に、下位のハンドラが `handled` を設定した後も呼ばれる。通常のハンドラは処理済みのイベントでは呼ばれず、伝播はこの種類のハンドラに届くためだけに続く。
 - コントロールが固有の標準動作（例: `Button` が Enter キーでクリックを発火する処理）を完了した場合、通常 `handled = true` を設定して親要素への重複伝播を防止する。
 
-#### 3. Input Dispatch & Hit Testing
+#### 3. 入力の配送とhit testing
 
 - **ポインタイベント**:
   - host-root-relative論理座標を基に視覚ツリーを検索（`hit_test`）し、クリッピング、表示状態（`visibility`）、ヒットテスト有効性（`hit_test_visible`）を考慮して最前面のターゲット要素を決定した後、Bubbling/Direct ルーティングを開始する。
@@ -161,25 +162,25 @@ ElwindUI のイベント伝播はルーティングイベントモデルを採�
 - **キーボードイベント**:
   - 現在のフォーカス要素をターゲットとして決定した後、Bubbling ルーティングを開始する。
 
-### 2.7 Focus management and keyboard navigation
+### 2.7 focus管理とキーボード操作
 
 ElwindUI は、キーボード入力およびアクセシビリティ操作のためのフォーカス管理モデルを提供する。
 
-#### 1. Focus Model & Scope
+#### 1. focusのモデルと範囲
 
 - **フォーカスモデル**: 各ウィンドウ/ルートコンテナは、ツリー内で現在アクティブな単一のキーボードフォーカス保持要素を追跡・管理する。
 - **フォーカス移動**: マウスクリック、Tabキー操作、またはプログラムによる `focus()` 呼び出しによってフォーカスが切り替わる。
 
-#### 2. Focus Events
+#### 2. focusイベント
 
 フォーカス状態の変化に伴い、以下のルーティングイベントが発火する。
 
-| Event Name | Signature | Strategy | Description |
+| イベント名 | シグネチャ | 方式 | 説明 |
 |---|---|---|---|
 | `on_got_focus` | `fn()` | Direct | 要素がフォーカスを獲得した際に発火 |
 | `on_lost_focus` | `fn()` | Direct | 要素からフォーカスが離脱した際に発火 |
 
-#### 3. Keyboard Navigation Semantics
+#### 3. キーボード移動の意味
 
 - **Tab / Shift+Tab 遷移**:
   - `focus_order` の昇順に従ってフォーカスを移動する。`focus_order` が同値の場合は視覚ツリーの先順位（Pre-order traversal）に従う。`tab_stop: false` の要素はスキップされる。
@@ -188,15 +189,15 @@ ElwindUI は、キーボード入力およびアクセシビリティ操作の�
 
 ---
 
-## 3. Base types
+## 3. 基底型
 
 ### `UIElement`
 
 全てのビジュアル要素の抽象基底カテゴリ。
 
-#### Common UIElement Events
+#### UIElementの共通イベント
 
-| Event Name | Signature | Strategy | Description |
+| イベント名 | シグネチャ | 方式 | 説明 |
 |---|---|---|---|
 | `on_key_down` | `fn(KeyEventArgs)` | Bubbling | フォーカス保持中に物理キーが押下された際に発火 |
 | `on_key_up` | `fn(KeyEventArgs)` | Bubbling | フォーカス保持中に物理キーが離された際に発火 |
@@ -225,9 +226,9 @@ pub trait CoordinateHost {
 ```
 
 両方向とも論理座標を受け取り、native変換に失敗した場合は`None`を返す。
-#### Common UIElement Properties
+#### UIElementの共通プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `margin` | `Option<f32>` | OneWay | 外側余白 |
 | `horizontal_alignment` | `Option<HorizontalAlignment>` | OneWay | 水平配置（Stretch, Left, Center, Right） |
@@ -247,23 +248,23 @@ pub trait CoordinateHost {
 | `context_popup` | `Option<ViewFactory>` | OneWay | 任意のUIElementツリーを内容とするCustom Context Popup（既定値: `None`）。`ViewFactory` は popup 専用ではない汎用の deferred View factory型 — 詳細は `docs/design/runtime/view_factory_design.md` |
 | `context_popup_backdrop` | `SurfaceBackdrop` | OneWay | この要素が所有する `context_popup` および `context_menu`（`ContextMenuPresentation::Custom`）の `PopupSurface` 背景外観（既定値: `SurfaceBackdrop::System`） |
 
-#### Context Request & Lookup Semantics
+#### context requestと検索の意味
 
-- **Context Request**:
+- **context request**:
   - コンテキストメニュー/ポップアップの表示要求は、プラットフォーム標準のコンテキスト操作（pointer-based platform context request、platform-standard keyboard context request、アクセシビリティ操作等）によって発生する。
   - Core は具体的な物理入力（右ボタン、Shift+F10、Ctrl+Click等）に依存せず、プラットフォーム中立な `ContextRequest` セマンティクスを扱う。
   - 既存の `on_right_tapped` は低レベルなポインタジェスチャイベントとして独立して維持され、コンテキストメニューの有無によって抑止・置換されない。
-- **Ancestor Lookup**:
+- **祖先の検索**:
   - イベント対象の要素自身に `context_menu` / `context_popup` が指定されていない場合、視覚ツリー（Visual Tree）の親要素（`visual_parent`）をルート方向へ探索し、**最も近い祖先（nearest ancestor）** に設定された定義を採用する。
 - **排他制約**:
   - 同一の要素に対して `context_menu` と `context_popup` を同時に指定することは禁止され、DSL コンパイル時エラーとなる。
-- **Presentation**:
+- **表示**:
   - `ContextMenuPresentation::Native`: プラットフォーム固有のネイティブメニュー（macOS: `NSMenu`, Windows: `MenuFlyout`）を用いて表示する。
   - `ContextMenuPresentation::Custom`: 標準 `Menu` セマンティックモデルを ElwindUI の自前描画で `PopupSurface` 上に表示する。メニューの背景には `PopupSurface` の `SurfaceBackdrop` が見え、有効項目の文字・アイコン色は実効外観（`platform_prefers_dark()`）に応じてライト/ダーク適応し、無効項目は中間グレー、ホバー行はハイライト背景＋高コントラスト文字で描画する。
   - `context_popup` は常に Custom Render（`PopupSurface`）として表示される。
   - `PopupSurface` の背景外観は、解決された所有要素（`UIElement` の `context_popup_backdrop`、または `TrayIcon` の `popup_backdrop`）の `SurfaceBackdrop`（既定値: `SurfaceBackdrop::System`）に従う。
 
-#### PopupSurface & Lifecycle
+#### PopupSurfaceとライフサイクル
 
 - **PopupSurface**:
   - プラットフォームの独立ポップアップサーフェス（ウィンドウ/パネル）を利用し、owner Window の境界を越えて表示可能。
@@ -275,7 +276,7 @@ pub trait CoordinateHost {
   - 表示中に二次ボタン（右クリック）で別の場所をクリックした場合は、表示中のものを閉じたうえで、同じクリックでその位置の context request を処理する（その位置にコンテキストメニュー/ popup があれば開く）。もう一度クリックし直す必要はない（Win32・macOS の一般的な挙動）。
   - その context request の対象は、クリック位置で実際に入力を受ける要素で決まる。開いていた popup のホストと同じである必要はなく、同じ Window 内で同時に表示されている別のコンテンツホスト（例: 隣の `ScrollView` の内容、`TabView` のタブ内容）上でも同じ 1 回のクリックで置換される。非表示（選択されていないタブ等）・削除済み・破棄済みのホスト、Window の外、主ボタン・Escape・フォーカス喪失による dismiss では新しいメニューを開かない。
 - **入れ子コンテンツの破棄**: ネイティブコントロールが保持する入れ子コンテンツ（`TabView` の各タブの内容、`ScrollView` の `content`）を、コントロール自体は残したまま個別に削除・差し替えた場合（タブの削除・`clear`、`content` の再設定）、そのコンテンツから開いた popup を先に閉じ、次にコンテンツを一度だけ unmount し、論理親との関係を解除し、その後でネイティブ側の切り離し（ネイティブ子要素・タブ項目の除去）を行ってから新しいコンテンツを取り付ける。コンテンツの unmount 中（取り付けられなかった内容の unmount 中を含む）に同じコントロールへ別の内容が設定された場合は、すべての破棄が終わってから最も新しい要求の内容だけが取り付けられ、それより前の要求の内容は取り付けられずに一度だけ unmount される（同じ内容が再度要求された場合、その内容は unmount しない）。既に unmount された内容は二度と取り付けない。最新の要求が既に unmount された内容を指す場合、その要求は無効として扱い、入れ子コンテンツは空になる（それ以前の要求の内容もすべて破棄済みのため、代わりに採用するものはない）。待機中の変更がない状態で破棄済みの内容が設定された場合は無視し、現在の内容を維持する。同じ UIElement インスタンスを複数の所有者が同時に保持することはない。所有は入れ子コンテンツの単位で判定し、同じコントロールの別の入れ子コンテンツ（例: 同じ `TabView` の別のタブ）も別の所有者として扱う。たとえば同じインスタンスを 2 つのタブの `content` に設定した場合、先に取り付けたタブだけがそれを保持し、もう一方のタブの内容は空になる。別の生きた所有者（他のコントロール・コンテナ）がすでに論理親になっている内容を要求した場合、その要求は拒否され、元の所有者の保持は変更されず、その内容は unmount もされない（待機中の変更がない状態なら現在の内容を維持し、変更の途中で最新の要求が拒否された場合は入れ子コンテンツは空になる）。コントロール自体が unmount された・タブとして削除された後は、その入れ子コンテンツに内容を設定しても取り付けられず、その内容は一度だけ unmount される。コントロールや Window 全体の破棄時に、既に破棄したコンテンツを再度 unmount してはならない。
-- **Lifecycle & Environment**:
+- **ライフサイクルとEnvironment**:
   - `context_popup` の内容は、popup が開かれるたびに新たに構築（build）される。owner Component の mount 時点では構築されない。
   - `ViewFactory` は owner を延命しない。owner が既に解放されている場合、内容は構築されず、popup は表示されない。
   - **宣言的 DSL と低レベル API**: `context_popup: view! { .. }`（`view!` と同じ文法）では、owner Component の bare な識別子参照が自動的に現在値を読む。名前解決とライブ更新の規則は [`dsl_spec.md`](dsl_spec.md) §4 を参照。低レベル API の `ViewFactory::new(|ctx| ...)` も利用できるが、この場合に現在値を読むかどうかは、クロージャが `ctx.owner`/`ctx.environment` から値を読むかどうかで決まる。
@@ -299,9 +300,9 @@ pub trait CoordinateHost {
 
 ベクター図形を描画する要素の基底カテゴリ。[Graphics Specification](graphics_spec.md) で定義される描画型を参照する。
 
-#### Common Shape Properties
+#### Shapeの共通プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `fill` | `Option<Brush>` | OneWay | 塗りつぶしブラシ |
 | `stroke` | `Option<Brush>` | OneWay | 輪郭線ブラシ |
@@ -316,9 +317,9 @@ typed factoryと選択規則は[ControlTemplate Specification](control_template_
 templateとは独立して、effective `#[content(...)]`が指定するフィールドへ入る。collection childrenは`Layout`、
 単一のlogical contentは`ContentControl`、専用の複数項目は各specialized controlが所有する。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `padding` | `Option<f32>` | OneWay | 内側余白 |
 
@@ -328,9 +329,9 @@ templateとは独立して、effective `#[content(...)]`が指定するフィー
 raw `ContentControl`は従来どおりcontentをdirect Visual childとして表示する。template-enabled派生型では
 contentのlogical parentを`ContentControl`に保ったまま、template内の`ContentPresenter`だけがVisual配置する。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `content` | `UIElement` | OneWay | 保持する単一の子要素 |
 
@@ -349,7 +350,7 @@ application control と同じ `#[component]` authoring で提供され、標準�
 `TabView` の wrapper でも、`RenderContext` で chrome を直接描く control
 でもない。
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `children` | ordered `CustomTabViewItem` list | OneWay/content | tab item の順序付き collection |
 | `selected_index` | `usize` | TwoWay | 選択中の index。source setter は echo せず、範囲外値は保持する |
@@ -415,13 +416,15 @@ pub enum SurfaceBackdrop {
 - `SurfaceBackdrop::Transparent`: ブラーなしの完全アルファ透過（従来の `Window.transparent: true` と同等）。
 - ボーダーレスな `PopupSurface`（AppKit）では `System` / `Glass` / `Translucent` / `Solid` で四隅の角丸とシャドウを適用し、`Transparent` では矩形シャドウを無効化する。
 
+<a id="window"></a>
+
 ### `elwindui::ui::Window`
 
 アプリケーションの最上位領域を表すトップレベルウィンドウ。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `title` | `String` | OneWay | ウィンドウタイトル |
 | `menu_bar` | `Option<MenuBar>` | OneWay | アプリケーションメニューバー |
@@ -435,7 +438,7 @@ pub enum SurfaceBackdrop {
 | `width` | `Option<f32>` | OneTime | 初期幅 |
 | `height` | `Option<f32>` | OneTime | 初期高さ |
 
-#### Example
+#### 例
 
 ```rust
 Window {
@@ -452,14 +455,14 @@ Window {
 
 `backdrop`、`transparent`、`always_on_top` は初回 `show()` の前でも表示中でも setter により変更できる。`transparent: true` を設定すると実効バックドロップは `SurfaceBackdrop::Transparent` となり、`transparent: false` へ戻すと `backdrop` が `Transparent` だった場合は既定の `SurfaceBackdrop::System` へ戻る（それ以外の明示 `backdrop` が保持されている場合はそれを復元する）。`set_backdrop(value)` は `backdrop` を更新し、同時に `transparent` を `value == SurfaceBackdrop::Transparent` へ同期する（後勝ち）。透過・半透明は click-through、frameless 化、任意 content からの window drag を含まない。
 
-#### Lifecycle (CI-8 of #80, `docs/design/runtime/component_lifecycle_design.md` §4g)
+#### ライフサイクル（#80、`docs/design/runtime/component_lifecycle_design.md` §4g）
 
-A `#[elwindui::component(inherits Window)]`-declared component ("host composition") is initially not mounted: `let window = MyWindow::new(..);` creates the logical instance and the native window shell but does not evaluate its `view!` body or build its content tree.
+`#[elwindui::component(inherits Window)]` で宣言したcomponent（host合成）は、最初はmountされていない。`let window = MyWindow::new(..);` は、論理instanceとnative windowの外枠を作るが、`view!` の本体を評価せず、contentの木も構築しない。
 
-- `show()`: on the first call on an unmounted instance, establishes this Window's effective Environment (derived from the Application Environment — `elwindui::core::environment::application_environment()`), performs the initial `view!` build exactly once, then displays the native window. A property set between `new()` and the first `show()` (e.g. `set_title`) is observed by that initial build. Re-showing an already-mounted, hidden window does not remount or rebuild it.
-- `hide()`: visibility only. The mounted content tree, Environment subscriptions, and component state all remain alive. A subsequent `show()` makes the window visible again without remounting/rebuilding.
-- `close()`: ends the mount lifetime. It first closes this Window's own active custom popup/context menu, if any (its content is unmounted, including `on_unmount`), then unmounts the Window content subtree, then runs the Window component's own `on_unmount` and releases its property and Environment subscriptions, and finally closes the native Window exactly once. Repeated `close()` calls are no-ops.
-- **Native close**: closing the window from its native affordance (the title-bar close button) runs the same `close()` lifecycle, so a native close and a programmatic `close()` call are observably identical. If the owning component is already gone, the native window still closes. The internal routing is described in [`component_lifecycle_design.md`](../design/runtime/component_lifecycle_design.md) §4i.
+- `show()`: mountされていないinstanceへの最初の呼び出しでは、このWindowの有効なEnvironment（application Environment、`elwindui::core::environment::application_environment()` から派生）を確立し、最初の `view!` の構築をちょうど1回行い、その後native windowを表示する。`new()` と最初の `show()` の間に設定したプロパティ（例: `set_title`）は、この最初の構築に反映される。mount済みで非表示のウィンドウを再び表示しても、再mountや再構築は行わない。
+- `hide()`: 表示状態だけを変える。mount済みのcontentの木、Environmentの購読、componentの状態はすべて維持される。続く `show()` は、再mountや再構築なしにウィンドウを再び表示する。
+- `close()`: mountの寿命を終える。最初に、このWindow自身の表示中のcustom popup・context menuがあれば閉じる（その内容は `on_unmount` を含めてunmountされる）。次にWindowのcontentの部分木をunmountし、続いてWindow component自身の `on_unmount` を実行してプロパティとEnvironmentの購読を解除し、最後にnative Windowをちょうど1回閉じる。繰り返しの `close()` は何もしない。
+- **nativeのクローズ**: nativeの操作（タイトルバーの閉じるボタン）でウィンドウを閉じると、同じ `close()` のlifecycleが動く。このため、nativeのクローズとプログラムからの `close()` は、観測できる挙動が同じである。所有するcomponentがすでに存在しない場合も、native windowは閉じる。内部の経路は [`component_lifecycle_design.md`](../design/runtime/component_lifecycle_design.md) §4i で述べる。
 
 ---
 
@@ -467,9 +470,9 @@ A `#[elwindui::component(inherits Window)]`-declared component ("host compositio
 
 OS のタスクトレイ / メニューバー領域に常駐アイコンを配置するトップレベルホストコンポーネント（`Window` と同格であり、`UIElement` ではない）。`#[elwindui::component(inherits TrayIcon)]` によるホスト合成をサポートする。
 
-#### Properties & Events
+#### プロパティとイベント
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `icon` | `Option<IconSource>` | OneWay | トレイアイコンとして表示する `IconSource`（`SystemIcon` / `ImageSource`）。既定値 `None` |
 | `tooltip` | `Option<String>` | OneWay | ホバー時に表示するツールチップ。空文字列の指定でクリアする |
@@ -479,7 +482,7 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 | `popup_backdrop` | `SurfaceBackdrop` | OneWay | `popup` および `menu`（`ContextMenuPresentation::Custom`）を表示する `PopupSurface` の背景外観（既定値 `SurfaceBackdrop::System`）。表示中に変更した場合は開いているポップアップへも即時反映される |
 | `on_click` | `fn()` | Event | 主クリック（左クリック）時に呼ばれるコールバック |
 
-#### Interaction Semantics
+#### 操作の意味
 
 - `menu` と `popup` は単独でも**同時指定**でも利用できる。
 - **主クリック（Primary）**:
@@ -491,7 +494,7 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 - `popup` は開くたびに新しい `UIElement` サブツリーを構築し、`TrayIcon` の有効な `EnvironmentContext` から派生したポップアップ専用コンテキストに `PopupDismissAction`（`#[environment(popup_dismiss)]`）を設定してマウントする。トレイアイコンの画面アンカー矩形とモニター作業領域から配置を計算し、外クリック・Escape・`popup_dismiss`・トグルクリック・`close_popup()`・`hide()`・`close()` のいずれの経路でも内容をちょうど 1 回 unmount する。
 - 変換不能なユーザー画像 `IconSource` は panic せずアイコン表示を省略し、`tooltip`・クリック・`menu`・`popup` の動作を維持する。
 
-#### Lifecycle
+#### ライフサイクル
 
 - `#[elwindui::component(inherits TrayIcon)]` のインスタンスは構築時点では未マウントであり、初回 `show()` 時に `application_environment()` から派生した `EnvironmentContext` でマウントして OS トレイへ表示する。
 - `hide()`: トレイアイコンを非表示にし、表示中のトレイポップアップを閉じる。マウント状態と購読は維持し、再度の `show()` で再マウントせず再表示する。
@@ -509,9 +512,9 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 
 子要素を上から下へ垂直方向に一列に配置するレイアウトコンテナ。`Layout` を継承し `children` および `background` を共有する。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `spacing` | `Option<f32>` | OneWay | 子要素間の垂直スペーシング |
 
@@ -519,19 +522,21 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 
 子要素を左から右へ水平方向に一列に配置するレイアウトコンテナ。`Layout` を継承し `children` および `background` を共有する。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `spacing` | `Option<f32>` | OneWay | 子要素間の水平スペーシング |
+
+<a id="grid"></a>
 
 ### `elwindui::ui::Grid`
 
 行（Row）と列（Column）の格子状に子要素を配置するレイアウトコンテナ。`Layout` を継承し `children` および `background` を共有する。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `rows` | `Vec<GridLength>` | OneTime | 行サイズ定義（`Auto`, `Fixed(f32)`, `Star(f32)`） |
 | `columns` | `Vec<GridLength>` | OneTime | 列サイズ定義（`Auto`, `Fixed(f32)`, `Star(f32)`） |
@@ -540,7 +545,7 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 | `row_constraints` | `Vec<GridTrackConstraint>` | OneTime | 行ごとの最小・最大サイズ制約 |
 | `column_constraints` | `Vec<GridTrackConstraint>` | OneTime | 列ごとの最小・最大サイズ制約 |
 
-#### Attached Properties
+#### Attached property
 
 Gridの直下にある子要素は以下の添付プロパティを指定できる。
 
@@ -585,7 +590,7 @@ Grid は直近の成功した Arrange による実サイズを `resolved_row_siz
 暗黙の 1 トラックを含む。行・列定義または制約の変更でレイアウトが無効化された場合、古い
 解決済みサイズは公開されない。
 
-#### Example
+#### 例
 
 ```rust
 Grid {
@@ -610,9 +615,9 @@ Grid {
 
 スクロール可能な領域の中に単一のコンテンツ要素を配置するコンテナ。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `content` | `UIElement` | OneWay | スクロール表示対象のコンテンツ |
 | `horizontal_scroll_enabled` | `Option<bool>` | OneWay | 水平スクロールの有効化 |
@@ -620,15 +625,15 @@ Grid {
 
 ---
 
-## 6. Display
+## 6. 表示
 
 ### `elwindui::ui::TextBlock`
 
 テキストを表示する読み取り専用の表示要素。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | OneWay | 表示テキスト |
 | `text_alignment` | `Option<TextAlignment>` | OneWay | テキスト配置（`Left`, `Center`, `Right`, `Justified`） |
@@ -642,9 +647,9 @@ Grid {
 
 ラスタ画像またはベクター画像を表示する要素。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `source` | `Option<ImageSource>` | OneWay | 画像データソース（ファイルパス/ビットマップ/VectorImage） |
 | `stretch` | `Option<Stretch>` | OneWay | 拡大縮小ストレッチモード（`None`, `Fill`, `Uniform`, `UniformToFill`） |
@@ -656,9 +661,9 @@ Grid {
 
 `IconElement` は backend-neutral な自己描画アイコン要素の抽象基底であり、直接構築できない。共通baseが所有するicon propertyは `foreground` だけであり、font-family/font-size/font-style/font-weight等のfont-specific propertyは含まない。これらは将来のderived `FontIcon` の責務である。共有可能な `IconSource` 値を Visual tree に配置する場合は、具象realization leafの `IconSourceElement` を使用する。
 
-#### Properties
+#### プロパティ
 
-| Owner | Name | Type | Binding | Description |
+| Owner | 名前 | 型 | Binding | 説明 |
 |---|---|---|---|---|
 | `IconElement` | `foreground` | `Option<Brush>` | OneWay | monochrome な `SystemIcon` の描画 Brush。未指定時は Visual tree の foreground を継承する |
 | `IconSourceElement` | `icon_source` | `Option<IconSource>` | OneWay | 表示する共有可能なアイコン値。`None` はアイコンを描画しない |
@@ -669,17 +674,21 @@ Grid {
 
 ---
 
-## 7. Shapes
+## 7. 図形
+
+<a id="rectangle"></a>
 
 ### `elwindui::ui::Rectangle`
 
 長方形を描画する図形要素。`Shape` を継承し `fill`, `stroke`, `stroke_width` を共有する。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `corner_radius` | `Option<f32>` | OneWay | 長方形の四角の角丸半径 |
+
+<a id="ellipse"></a>
 
 ### `elwindui::ui::Ellipse`
 
@@ -687,28 +696,28 @@ Grid {
 
 ---
 
-## 8. Input
+## 8. 入力
 
 ### `elwindui::ui::Button`
 
 ユーザーによるクリック操作を受け付けるネイティブのプッシュボタン。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | OneWay | ボタンのラベルテキスト |
 | `enabled` | `Option<bool>` | OneWay | 有効/無効状態 |
 | `role` | `Option<ButtonRole>` | OneWay | 強調役割（`Normal`, `Primary`, `Destructive`） |
 | `is_default` | `Option<bool>` | OneWay | ウィンドウの既定ボタン指定 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_click` | `fn()` | ボタンクリック時に発火 |
 
-#### Semantics
+#### 意味
 
 - `role` はボタンの操作の意味的強調を表し、プラットフォーム固有のアクセント/破壊的表現にマップされる。
 - `is_default` は Enter キーによる規定実行対象かを制御し、`role` とは独立している。
@@ -716,7 +725,7 @@ Grid {
   公開する。`Activate` は通常の click path を一度だけ実行し、`Focus` は既存の Core focus
   ownership を通る。共通契約は [`accessibility_spec.md`](accessibility_spec.md) に従う。
 
-#### Example
+#### 例
 
 ```rust
 Button {
@@ -730,9 +739,9 @@ Button {
 
 単一ラインのテキスト入力コントロール。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | TwoWay | 入力テキスト |
 | `placeholder` | `Option<String>` | OneWay | プレースホルダーテキスト |
@@ -740,9 +749,9 @@ Button {
 | `max_length` | `Option<u32>` | OneWay | 最大入力文字数制限 |
 | `text_alignment` | `Option<TextAlignment>` | OneWay | 入力テキストの水平配置 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(String)` | テキスト変更時に発火 |
 
@@ -750,15 +759,15 @@ Button {
 
 複数ラインのテキスト入力・編集コントロール。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | TwoWay | 入力テキスト内容 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(String)` | 内容変更時に発火 |
 
@@ -769,18 +778,18 @@ path、`Focus` は既存の Core focus path を使用する。
 
 マスク表示される安全なパスワード入力コントロール。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `password` | `String` | TwoWay | 入力パスワード文字列 |
 | `placeholder` | `Option<String>` | OneWay | プレースホルダー |
 | `max_length` | `Option<u32>` | OneWay | 最大入力文字数 |
 | `reveal_enabled` | `Option<bool>` | OneWay | マスク解除表示ボタンの有効化（対応環境のみ） |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(String)` | 入力変更時に発火 |
 
@@ -791,21 +800,21 @@ fallback description、debug/diagnostic output、AX/UIA value のいずれにも
 
 ON / OFF / （選択的）Indeterminate 状態を持つネイティブのチェックボックス。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | OneWay | ラベルテキスト |
 | `checked` | `CheckState` | TwoWay | チェック状態（`Unchecked`, `Checked`, `Indeterminate`） |
 | `enabled` | `Option<bool>` | OneWay | 有効状態 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(CheckState)` | 状態変更時に発火 |
 
-#### Semantics
+#### 意味
 
 ユーザーのクリック操作は `Unchecked` と `Checked` の2状態間のみを切り替える。`Indeterminate`（中間状態）はプログラムからの状態表示専用である。`Indeterminate` を表示中のチェックボックスをユーザーがクリックすると、常に `Checked` になる（「すべて選択」の一般的な慣習。全 backend で同じ）。
 Core semantic tree では `AccessibilityRole::CheckBox` として `Off` / `On` / `Mixed` を公開し、
@@ -815,18 +824,18 @@ Core semantic tree では `AccessibilityRole::CheckBox` として `Off` / `On` /
 
 同グループ内で相互排他的に選択されるラジオボタン。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | OneWay | ラベルテキスト |
 | `checked` | `bool` | TwoWay | 選択状態 |
 | `group` | `Option<String>` | OneWay | 相互排他グループ識別名 |
 | `enabled` | `Option<bool>` | OneWay | 有効状態 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(bool)` | 状態変更時に発火 |
 
@@ -838,16 +847,16 @@ Core semantic tree では `AccessibilityRole::CheckBox` として `Off` / `On` /
 
 ON / OFF を切り替えるスイッチコントロール。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `is_on` | `bool` | TwoWay | スイッチのON/OFF状態 |
 | `enabled` | `Option<bool>` | OneWay | 有効状態 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(bool)` | 状態変更時に発火 |
 
@@ -855,9 +864,9 @@ ON / OFF を切り替えるスイッチコントロール。
 
 範囲内の連続値を指定するスライダー。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `value` | `f32` | TwoWay | 現在の値 |
 | `min` | `f32` | OneWay | 最小値 |
@@ -865,9 +874,9 @@ ON / OFF を切り替えるスイッチコントロール。
 | `step` | `Option<f32>` | OneWay | 刻み値。未設定なら連続値 |
 | `enabled` | `Option<bool>` | OneWay | 有効状態 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(f32)` | 値変更時に発火 |
 
@@ -883,21 +892,23 @@ ON / OFF を切り替えるスイッチコントロール。
 - プログラムから設定した `value`（バインディング元からの値を含む）は刻みに揃えず、そのまま保持する。`step` を後から変更しても、現在の `value` は変えない。
 - アクセシビリティ情報の値範囲には、有効な刻み値を `step` として公開する。
 
+<a id="dropdown"></a>
+
 ### `elwindui::ui::Dropdown`
 
 単一選択を行うドロップダウンリスト（ドロップダウンメニュー）。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `items` | `Vec<DropdownItem>` | OneWay | ドロップダウンの選択肢一覧 |
 | `selected_index` | `usize` | TwoWay | 現在選択されているアイテムのインデックス |
 | `enabled` | `Option<bool>` | OneWay | 有効状態 |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_change` | `fn(usize)` | 選択インデックス変更時に発火 |
 
@@ -907,9 +918,9 @@ ON / OFF を切り替えるスイッチコントロール。
 
 `Dropdown` 内の個々の選択項目。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | OneWay | 表示テキスト |
 | `enabled` | `Option<bool>` | OneWay | 有効状態 |
@@ -933,9 +944,9 @@ ON / OFF を切り替えるスイッチコントロール。
 
 アプリケーション最上部に配置されるメニューバー。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `items` | `Vec<MenuBarItem>` | OneWay | 最上位メニュー項目のコレクション |
 
@@ -943,20 +954,22 @@ ON / OFF を切り替えるスイッチコントロール。
 
 メニューバー上の個々のトップレベル項目。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | OneWay | メニュー表示名 |
 | `submenu` | `Menu` | OneWay | クリック時に開く子メニュー |
+
+<a id="menu"></a>
 
 ### `elwindui::ui::Menu`
 
 `MenuItem` のコレクションを保持するメニュー。`MenuBarItem` のサブメニュー（`submenu`）および `UIElement` のコンテキストメニュー（`context_menu`）の双方で共通のセマンティックモデルとして再利用される。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `items` | `Vec<MenuItem>` | OneWay | メニュー項目のリスト |
 
@@ -964,9 +977,9 @@ ON / OFF を切り替えるスイッチコントロール。
 
 メニュー内の個々の実行可能項目。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `text` | `String` | OneWay | メニュー表示名 |
 | `icon` | `Option<IconSource>` | OneWay | 任意の backend-neutral メニューアイコン。`MenuBar` submenu と `context_menu` の両方の表示に共通で使われる |
@@ -979,9 +992,9 @@ ON / OFF を切り替えるスイッチコントロール。
 - `修飾+…+キー`（例: `"Cmd+Shift+S"`）: 修飾は `Cmd`/`Command`/`Ctrl`/`Control`（いずれも主修飾キー）、`Shift`、`Alt`/`Option`。キーは英数字 1 文字。
 - 上記以外は未対応。バックエンドはアクセラレータを登録せず、表示する場合は指定文字列をそのまま表示する。指定と異なるキー組み合わせを表示・登録してはならない。
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_select` | `fn()` | メニュー選択時に発火 |
 
@@ -999,14 +1012,14 @@ pub enum IconSource {
 - `IconSource::Image(ImageSource)`: 既存の `ImageSource::Raster(BitmapImage)` / `ImageSource::Vector(VectorImage)` をそのまま利用する。
 - `IconSource::System(SystemIcon)`: `SystemIcon` は semantic な `#[non_exhaustive]` enum であり、**backend 固有の識別子（SF Symbol 名、WinUI `Symbol` 名、GTK icon 名等）を一切公開しない**。初期リリースで許可される variant は `Add`, `Remove`, `Delete`, `Edit`, `Copy`, `Cut`, `Paste`, `Undo`, `Redo`, `Search`, `Settings`, `Refresh` の12種のみであり、ElwindUI が対象とする全 backend(AppKit / WinUI 3 / GTK4)間で同一の意味として表現可能な subset に限定される。
 
-#### Native / Custom presentation semantics
+#### Native / Custom 表示の意味
 
 `context_menu_presentation`(`UIElement` 共通プロパティ、本書 §2 参照)の値に関わらず、同一の `MenuItem.icon` が表示される。
 
 - `ContextMenuPresentation::Native`(および `MenuBarItem.submenu`): backend のネイティブメニューアイテムの native icon slot(AppKit `NSMenuItem.image` / WinUI 3 `MenuFlyoutItem.Icon`)に、`SystemIcon` は OS/toolkit のシステムアイコン(SF Symbols / `SymbolIcon`)として、ユーザー定義アイコンは native な 16×16 相当サイズの画像として反映される。
 - `ContextMenuPresentation::Custom`: 全 backend 共通の 16×16 DIP の leading icon slot として表示される。`SystemIcon` は ElwindUI 自身の単色ベクターアイコンで描画され(OS のネイティブシステムアイコンそのものではない)、ユーザー定義アイコンはそのまま `ImageSource` として描画される。メニュー内の項目が1つでも `icon` を持てば、全ての行に同じ leading slot が予約される(icon を持たない行は空スロットのまま、ラベルの位置は揃う)。メニュー全体に `icon` を持つ項目が1つも無ければ、leading slot 自体を作らず既存のレイアウトを維持する。
 
-#### Failure semantics
+#### 失敗時の挙動
 
 アイコンは補助情報であり、失敗が `MenuItem` 自体の失敗に昇格することはない。
 
@@ -1019,22 +1032,23 @@ pub enum IconSource {
 
 ---
 
-## 10. Tabs
+<a id="tabs"></a>
+## 10. タブ
 
 ### `elwindui::ui::TabView`
 
 複数のタブページを切り替えて表示するコンテナ。OS 標準のタブ外観（AppKit は `NSTabView` の埋め込みタブ、WinUI 3 は `TabView`）でページ切替だけを提供し、外観は各 OS に委ねる。タブの追加ボタン・クローズボタン・関連するアクセシビリティ操作・ネイティブのクローズショートカット（中クリック・`Ctrl+F4` 等）・ドラッグによる並べ替えは提供しない。追加・クローズ操作が必要な場合は `elwindui_custom_controls::CustomTabView` を使う。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `children` | `Vec<TabViewItem>` | OneWay | タブ項目のリスト |
 | `selected_index` | `usize` | TwoWay | 現在アクティブなタブのインデックス |
 
-#### Events
+#### イベント
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `on_select` | `fn(usize)` | アクティブタブ切り替え時に発火 |
 
@@ -1054,24 +1068,21 @@ pub enum IconSource {
 
 `TabView` 内の1つのタブヘッダーおよびコンテンツのペア。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Binding | Description |
+| 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `header` | `String` | OneWay | タブタイトル |
 | `content` | `UIElement` | OneWay | タブ選択時に表示される子UI |
 
 ---
 
-## 11. Related specifications
+## 11. 関連仕様
 
 - [DSL Specification](dsl_spec.md) - ElwindUI DSL の構文・バインディングルール
 - [Graphics Specification](graphics_spec.md) - `Color`, `Brush`, `Path`, `BitmapImage`, `IconSource` などの描画仕様
 - [Platform Specification](platform_spec.md) - OSサービス（ファイルダイアログ等）の仕様
 
-## Animation and transition reference
+## Animationとtransitionの参照先
 
-`UIElement` common `opacity`, `visual_transform`, and `transform_origin`,
-presentation-aware layout/render/hit behavior, and Active versus Exiting
-participation are specified in [`animation_spec.md`](animation_spec.md).
-This document does not redefine those animation semantics.
+`UIElement` 共通の `opacity`、`visual_transform`、`transform_origin`、presentationを反映したlayout・描画・hit testの挙動、ActiveとExitingの参加の違いは、[`animation_spec.md`](animation_spec.md) で定める。本書では再定義しない。

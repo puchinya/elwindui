@@ -1,10 +1,10 @@
-# Icon Source Design
+# Icon Source の設計
 
 規範仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md) §9 Menu, [`../../specs/graphics_spec.md`](../../specs/graphics_spec.md) §9 Icons
 
 関連 Issue: #170 (`feat: add backend-neutral icons to Menu and Context Menu`)、#176 (`IconElement` / `IconSourceElement`)、実装: PR #171(review remediation delta 含む)、依存元: #152 / PR #154 / PR #156（Context Menu / PopupSurface 基盤）、WinUI 3 ビルド/テスト実行/実機検証の委譲先: #157
 
-## 1. Ownership
+## 1. 所有
 
 `IconSource` / `SystemIcon` は `elwindui_core::graphics`(`crates/elwindui-core/src/graphics/icon.rs`)が所有する generic value type であり、`MenuItem` 専用ではない。Button / Toolbar / custom controls 等が同じ semantic icon model を再利用できるよう、`ui::controls::menu_item` ではなく `graphics` モジュールに配置する。
 
@@ -42,11 +42,11 @@ IconElement                abstract self-drawn icon base
 
 `IconElement` はiconに共通するlocal `foreground: Option<Brush>`だけを所有し、`TextStyleOwner` を実装せず、完全な `TextStyleStorage` も所有しない。derived iconはforeground未設定時に既存のVisual-tree foreground cascadeを読む。glyphとfont-family/font-size/font-style/font-weightは共通baseの責務ではなく、将来のderived `FontIcon` が所有する。`IconSourceElement` は `IconSource` を保持するrealization leafであり、UIElement/native handleをvalue側へ逆流させない。
 
-## 2. `SystemIcon` common-set invariant
+## 2. `SystemIcon` の共通集合の不変条件
 
 `SystemIcon` は backend-native な識別子（SF Symbol 名、WinUI `Symbol` 名、GTK icon 名等）を一切公開しない、意味ベースの `#[non_exhaustive]` enum である。初期 12 variant とそのマッピングは以下に固定する。
 
-| `SystemIcon` | WinUI 3 `Symbol` | AppKit SF Symbol | GTK4 / freedesktop semantic name(reservation) |
+| `SystemIcon` | WinUI 3 `Symbol` | AppKit SF Symbol | GTK4 / freedesktopの意味名(予約) |
 |---|---|---|---|
 | `Add` | `Symbol::Add` | `plus` | `list-add` |
 | `Remove` | `Symbol::Remove` | `minus` | `list-remove` |
@@ -63,7 +63,7 @@ IconElement                abstract self-drawn icon base
 
 このリストにない variant は、全対応 backend で同一の意味を持つことを design で確認するまで追加しない。GTK4 の named-icon 列は runtime 実装が無い現時点でも invariant を破らないための reservation であり、実装義務ではない。
 
-## 3. Native vs Custom rendering
+## 3. Native描画とCustom描画
 
 `ContextMenuPresentation::Native`(および `MenuBarItem.submenu`)と `ContextMenuPresentation::Custom` は同じ `MenuItem.icon` を読むが、変換経路が異なる。
 
@@ -85,7 +85,7 @@ MenuItem.icon: Option<IconSource>
 
 Custom presentation は backend-neutral な `UIElement` ツリーのままであり、`NSImageView`/`SymbolIcon` 等の backend native 型を注入しない。Native presentation では ElwindUI の canonical fallback artwork ではなく OS/toolkit のシステムアイコンを優先する。
 
-## 4. Core canonical vector fallback
+## 4. Coreの標準ベクターfallback
 
 `system_icon_vector(icon: SystemIcon, foreground: Brush) -> ImageSource`(`elwindui-core` 内部専用、非公開)は Custom presentation と `IconSourceElement` が共有する visual realization detailであり、`SystemIcon` の public semantic identity ではない。
 
@@ -94,7 +94,7 @@ Custom presentation は backend-neutral な `UIElement` ツリーのままであ
 - 12 variant 分の geometry は static data として構築し、フレームごとに再構築しない。key space が固定(12 個)であるため、bounded な static cache を許容する。unbounded なグローバル icon cache は導入しない。
 - 新しい SVG parser や外部 icon package 依存は追加しない。既存の Core vector primitives のみを使う。
 
-## 5. User-defined icon conversion
+## 5. 利用者定義アイコンの変換
 
 `IconSource::Image(ImageSource)` は既存の raster/vector decode・rasterize pipeline をそのまま再利用する。`ImageSource::Raster`/`Vector` のいずれも、AppKit・WinUI 3 両 backend に実装パスを持つ(PR #171 review remediation で追加)。AppKit は実機で検証済み。WinUI 3 は Issue #157 でビルド・テスト実行・実機検証を行い、native MenuBar / Context Menu での表示を確認した(custom-rendered menu の raster icon は #302)。
 
@@ -120,7 +120,7 @@ Custom presentation は backend-neutral な `UIElement` ツリーのままであ
 - downcast できない(他 backend 由来などの)ハンドルは conversion failure として扱い、icon を省略する(§6 failure semantics)。panic しない。新しい cross-backend reflection や public trait は追加しない。
 - AppKit も同様に、`BackendImageHandle` が扱えない場合は同じ decode helper の既存の失敗経路(`None` 返却)で icon を省略する——AppKit 側はこの Issue で新たに handle した動作ではなく、既存の `resolve_cgimage`/decode helper が元々持つ振る舞い。
 
-## 6. Failure semantics
+## 6. 失敗時の挙動
 
 アイコンは menu action の補助情報であり、失敗を `MenuItem` failure に昇格させない。
 
@@ -128,7 +128,7 @@ Custom presentation は backend-neutral な `UIElement` ツリーのままであ
 - ネイティブ `SystemIcon` lookup 失敗(例: AppKit の SF Symbol が実行環境に存在しない): icon を省略し、`MenuItem` は正常に残る。
 - ただし、既知の `SystemIcon` variant に対して backend 側の mapping 自体が存在しない状態(§2 の表を網羅していない)は、実行時 fallback で隠してはならず、compile-time/design defect として扱う——mapping completeness はテストで保証する設計である(`crates/elwindui-backend-appkit`/`crates/elwindui-backend-winui3` の pure mapping テスト)。AppKit 側・WinUI3 側とも実行・PASS 済み(WinUI3 は Issue #157)。
 
-## 7. Backend state ownership
+## 7. backendの状態の所有
 
 各 backend の `InnerMenuItem` は `icon: Rc<RefCell<Option<IconSource>>>` として semantic 値を保持する(`InnerMenuItem` は `Clone` されるため、clone 間で最新状態を共有する必要がある)。`set_icon()` の順序は「semantic state 更新 → live native MenuItem へ反映 → native 変換失敗時も semantic state は保持」に固定する。icon の変換・設定処理はユーザーコールバックへ再入しない(icon `RefCell` を、再入し得る native 呼び出しをまたいで borrow したままにしない)。
 

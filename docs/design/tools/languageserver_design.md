@@ -14,7 +14,7 @@ Language Serverは次を担当する。
 
 Rust全体のtype check、build、backend実行はrustc、Cargo、各toolへ委譲する。
 
-## 2. Analysis pipeline
+## 2. 解析パイプライン
 
 ```text
 LSP document event
@@ -36,7 +36,7 @@ parser、AST、validation ruleをLSP用に再実装しない。compilerと共有
 
 macro expansion時にしか取得できないcross-item情報は、workspace indexが同等のmetadataを供給する。確定できない型やpathを推測で有効扱いせず、rustc diagnosticと競合しない補助情報として扱う。
 
-## 4. Editor feature
+## 4. エディタ機能
 
 - Diagnostic: DSL syntax、name、binding direction、compile-time constraintを元rangeへ対応付ける
 - Completion: component property、event、ViewModel member、enum memberをcontextで絞る
@@ -50,7 +50,7 @@ featureは同じanalysis snapshotを共有し、相互に異なるname resolutio
 
 preview要求は対象component、document version、検証済みmetadataを [`preview_design.md`](preview_design.md) の境界へ渡す。render processやWebView stateをLanguage Serverのanalysis stateへ混在させない。preview側のfailureはcompiler diagnosticと区別したtool diagnosticとして返す。
 
-## 6. Invariants
+## 6. 不変条件
 
 - DSL semanticsの正本はspecとcodegen validatorであり、LSP独自ruleを追加しない。
 - stale document versionの結果をpublishしない。

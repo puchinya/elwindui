@@ -1,167 +1,99 @@
-# WinUI 3 backend design
+# WinUI 3 backendの設計
 
-Related specifications: [`../../specs/ui_spec.md`](../../specs/ui_spec.md), [`../../specs/graphics_spec.md`](../../specs/graphics_spec.md), and [`../../specs/theme_environment_spec.md`](../../specs/theme_environment_spec.md).
+関連仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md)、[`../../specs/graphics_spec.md`](../../specs/graphics_spec.md)、[`../../specs/theme_environment_spec.md`](../../specs/theme_environment_spec.md)。
 
-## Projection and startup
+## projectionと起動
 
-Docking's Windows floating host uses an OverlappedPresenter with a native resizing border
-and hidden system caption. A retained native Grid reserves a 32px title area above the body;
-its transparent Thumb moves AppWindow using a physical cursor-to-window offset, while the
-centered 16px bold title TextBlock is not hit-testable. These events do not enter Core's
-document drag coordinator. Drag callbacks weakly borrow a window-owned Rust Rc holding the
-AppWindow handle; this avoids requiring native AppWindow weak-reference support. Theme
-callbacks use native XAML weak references. The existing window callback registry owns event
-registrations, and close clears the AppWindow holder and title-theme subscriptions.
-The 32px logical inset is the single viewport/client-coordinate offset, and title width is
-updated with the native viewport. Existing window close interception continues to own vetoes.
+DockingのWindowsのfloating hostは、nativeのサイズ変更用の枠を持ち、システムのcaptionを非表示にしたOverlappedPresenterを使う。保持したnativeのGridが、本体の上に32pxのタイトル領域を確保する。その透明なThumbは、カーソルとウィンドウの物理的なoffsetを使ってAppWindowを動かし、中央の16pxの太字のタイトルTextBlockはhit testの対象外である。これらのイベントが、Coreの文書dragの調整役に入ることはない。dragのcallbackは、AppWindowのhandleを持つ、ウィンドウ所有のRustのRcをweakに借用する。これにより、nativeのAppWindowのweak参照の対応を必要としない。themeのcallbackは、nativeのXAMLのweak参照を使う。イベントの登録は既存のウィンドウcallback registryが所有し、closeはAppWindowの保持とタイトルのtheme購読を解除する。32pxの論理的な余白が、viewportとclient座標の唯一のoffsetであり、タイトルの幅はnativeのviewportとともに更新する。拒否は、引き続き既存のウィンドウのclose横取りが扱う。
 
-`build.rs` generates WinUI 3 / Win2D bindings and a separate `Windows.UI.Xaml.Interop` projection. Windows App SDK bootstrap and STA COM initialization occur on the UI thread before application startup.
+`build.rs` は、WinUI 3 / Win2Dのbindingと、別の `Windows.UI.Xaml.Interop` のprojectionを生成する。Windows App SDKのbootstrapとSTAのCOM初期化は、アプリケーションの起動前にUI threadで行う。
 
-Application hosting intentionally uses the small C++/WinRT `ApplicationT<App, IXamlMetadataProvider>` shim in `cpp/app_host.cpp`. The shim installs `XamlControlsResources` and calls one exported Rust startup callback. Window creation, controls, layout, rendering, events, and task execution remain in Rust.
+アプリケーションのhostには、`cpp/app_host.cpp` にある小さなC++/WinRTのshim `ApplicationT<App, IXamlMetadataProvider>` を意図的に使う。shimは `XamlControlsResources` を設定し、exportされたRustの起動callbackを1つ呼ぶ。ウィンドウの作成、control、layout、描画、イベント、taskの実行はRustに残る。
 
-This boundary is load-bearing: replacing the shim requires a separately approved design demonstrating correct WinRT composable-class behavior and `Application.Resources` initialization.
+この境界には必要な理由がある。shimを置き換えるには、WinRTの合成可能classの正しい挙動と `Application.Resources` の初期化を示す、別途承認された設計が必要である。
 
-### Native artifact manufacturing
+### nativeの成果物の製造（Native artifact manufacturing）
 
-The native shim (`cpp/` → `elwindui_winui3_app_host.lib`, the accessibility component `Elwindui.WinUI3.Accessibility.winmd`, and the bootstrap `resources.pri`) is obtained in one of two build modes, selected only by the `ELWINDUI_WINUI3_BUILD_NATIVE` environment variable (Issue #294; a Cargo feature is deliberately not used because features unify across the dependency graph):
+nativeのshim（`cpp/` → `elwindui_winui3_app_host.lib`、accessibilityのcomponent `Elwindui.WinUI3.Accessibility.winmd`、bootstrapの `resources.pri`）は、2つのbuild modeのどちらかで得る。modeは、環境変数 `ELWINDUI_WINUI3_BUILD_NATIVE` だけで選ぶ（Issue #294。Cargo featureは依存グラフ全体で統合されるため、意図的に使わない）。
 
-- **prebuilt** (unset or `0`, the default for every user and developer build): `build.rs` links `native/prebuilt/<TARGET>/elwindui_winui3_app_host.lib` and deploys that directory's `resources.pri` and accessibility WinMD to `target/<profile>/` and `target/<profile>/deps/`. No MIDL, C++/WinRT, MSVC compiler or makepri runs. A missing or unsupported target fails the build with an actionable message; there is no fallback to source compilation.
-- **source** (`1`): the MIDL → `cppwinrt.exe` → `cc`/MSVC and makepri pipeline runs from `cpp/`. Any other value fails. With `ELWINDUI_WINUI3_PREBUILT_EXPORT_DIR`, the three outputs are copied to `<dir>/<TARGET>/`. That variable is rejected outside source mode, and no build ever writes the tracked `native/prebuilt/` tree. Before any work starts and before any directory is created, the destination is resolved (the canonical nearest existing ancestor, so symlinks and junctions are followed, plus the remaining components). It is rejected if it is the tracked tree, lies inside it, or contains it.
+- **prebuilt**（未設定または `0`。すべての利用者と開発者のbuildの既定）: `build.rs` は `native/prebuilt/<TARGET>/elwindui_winui3_app_host.lib` をlinkし、同じディレクトリの `resources.pri` とaccessibilityのWinMDを `target/<profile>/` と `target/<profile>/deps/` に配置する。MIDL、C++/WinRT、MSVCコンパイラ、makepriは動かない。targetがない、または対応しない場合は、対処方法を示すメッセージでbuildを失敗させる。ソースからのコンパイルへのfallbackはない。
+- **source**（`1`）: MIDL → `cppwinrt.exe` → `cc`/MSVC と、makepriの処理を `cpp/` から実行する。それ以外の値は失敗する。`ELWINDUI_WINUI3_PREBUILT_EXPORT_DIR` を指定すると、3つの出力を `<dir>/<TARGET>/` にコピーする。この変数はsource mode以外では拒否し、どのbuildも、追跡対象の `native/prebuilt/` の木に書き込むことはない。作業を始める前、ディレクトリを作る前に、出力先を解決する（存在する最も近い祖先を正規化してsymlinkとjunctionをたどり、残りの構成要素を加える）。追跡対象の木そのもの、その内側、それを含む場所である場合は拒否する。
 
-Prebuilt targets are exactly `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, selected by Cargo's `TARGET` (never the host architecture). Per-target `.winmd`/`.pri` copies are intentional. The pure mode/target logic lives in `build_support.rs`. The `windows-bindgen` Rust projection, the Win2D / Windows App Runtime bootstrap DLL deployment and the `WindowsApp` link are common to both modes. **NuGet selection is pinned:** both modes read exactly Microsoft.WindowsAppSDK / Microsoft.WindowsAppSDK.WinUI / Microsoft.Graphics.Win2D at the versions in `build_nuget.rs`, which a test keeps equal to `tools/restore-winui3.ps1`. The Foundation, InteractiveExperiences and WebView2 versions are the ones those pinned `.nuspec` files declare. Other cached versions are never used, a missing pinned package fails the build, and the `WINDOWS_APP_SDK_WINMD` / `WIN2D_WINMD` / `WEBVIEW2_WINMD` overrides must be existing `.winmd` files whose resolved path (with `..`, symlinks and junctions resolved) lies inside a `<package>/<pinned version>/` directory. The build reads that resolved path. A pinned-looking segment that appears only lexically is rejected. This keeps the bindings, the C++/WinRT references and the deployed DLLs on the package set the prebuilt bundle was manufactured against. The build records its selection in `OUT_DIR/elwindui-winui3-nuget-packages.txt`. Prebuilt artifacts are release native builds consumed by both debug and release Rust builds; only C-compatible values cross the ABI. Building a final executable still needs the normal MSVC linker and Windows SDK import libraries; none are bundled.
+prebuiltのtargetは、正確に `x86_64-pc-windows-msvc` と `aarch64-pc-windows-msvc` であり、Cargoの `TARGET` で選ぶ（hostのarchitectureは使わない）。targetごとに `.winmd`/`.pri` を複製するのは意図的である。modeとtargetの純粋なロジックは `build_support.rs` にある。`windows-bindgen` のRust projection、Win2D / Windows App RuntimeのbootstrapのDLLの配置、`WindowsApp` のlinkは、両方のmodeで共通である。**NuGetの選択は固定する。** どちらのmodeも、Microsoft.WindowsAppSDK / Microsoft.WindowsAppSDK.WinUI / Microsoft.Graphics.Win2Dを、正確に `build_nuget.rs` のversionで読む。テストが、これを `tools/restore-winui3.ps1` と一致させる。Foundation、InteractiveExperiences、WebView2のversionは、固定した `.nuspec` ファイルが宣言するものである。cacheにある他のversionを使うことはなく、固定したpackageがなければbuildは失敗する。`WINDOWS_APP_SDK_WINMD` / `WIN2D_WINMD` / `WEBVIEW2_WINMD` の上書きは、存在する `.winmd` ファイルでなければならず、解決したpath（`..`、symlink、junctionを解決したもの）が `<package>/<pinned version>/` ディレクトリの内側になければならない。buildは、その解決したpathを読む。字面だけに現れる、固定versionに見える区間は拒否する。これにより、binding、C++/WinRTの参照、配置するDLLが、prebuiltの一式を製造したときのpackageの組に揃う。buildは、選択を `OUT_DIR/elwindui-winui3-nuget-packages.txt` に記録する。prebuiltの成果物はreleaseのnative buildであり、debugとreleaseの両方のRust buildが使う。ABIを越えるのは、C互換の値だけである。最終的な実行ファイルのbuildには、引き続き通常のMSVC linkerとWindows SDKのimport libraryが必要であり、どちらも同梱しない。
 
-**ABI generation anchor.** `cpp/app_host.cpp` exports `elwindui_winui3_native_abi_v4`, and `src/app.rs` calls it before `elwindui_winui3_run`, so a stale library fails at link time. Bump the suffix (C++, Rust, `NATIVE_ABI_VERSION` in `build_support.rs`) whenever an exported C function name/signature/calling convention, `ElwinduiAccessibilityNodeRecord`, `ElwinduiAccessibilityCallbacks`, or another native ABI assumption used by Rust call sites changes incompatibly. Internal changes that keep the boundary do not bump it. There is no runtime negotiation or dynamic loading.
+**ABI generationの固定点。** `cpp/app_host.cpp` は `elwindui_winui3_native_abi_v4` をexportし、`src/app.rs` は `elwindui_winui3_run` の前にそれを呼ぶ。このため、古いlibraryはlink時に失敗する。exportされたC関数の名前・シグネチャ・呼び出し規約、`ElwinduiAccessibilityNodeRecord`、`ElwinduiAccessibilityCallbacks`、またはRustの呼び出し箇所が使う他のnative ABIの前提が、互換性なく変わるときは、接尾辞（C++、Rust、`build_support.rs` の `NATIVE_ABI_VERSION`）を上げる。境界を保つ内部の変更では上げない。実行時の交渉や動的なloadはない。
 
-**Ownership and provenance.** `native/prebuilt/` is a tracked binary release payload owned by `.github/workflows/winui3-prebuilt.yml`: native `windows-2025-vs2026` (x64) and `windows-11-vs2026-arm` (ARM64) runners each build their own target from source (`tools/build-winui3-prebuilt.ps1`), one job assembles and verifies both (`tools/assemble-winui3-prebuilt.ps1`, `tools/verify-winui3-prebuilt.ps1`), both runners final-link `custom-controls-demo` against the candidate in prebuilt mode, and only then is `winui3-prebuilt-verified` uploaded. The workflow is read-only; a maintainer promotes a reviewed artifact with `tools/promote-winui3-prebuilt.ps1`, which replaces the tracked tree transactionally. `native/prebuilt/manifest.json` (schema 1) records the source commit, `source_inputs_sha256` (a digest of the native generation inputs listed in `tools/winui3-prebuilt-common.ps1`), the pinned Windows App SDK/WinUI/Win2D versions, the native ABI generation, the CI run, and per-target runner label, Windows SDK/MSVC/Rust versions and artifact SHA-256. The verifier treats a digest mismatch with the current checkout as a stale bundle; `build.rs` does not parse the manifest.
+**所有と出所。** `native/prebuilt/` は、`.github/workflows/winui3-prebuilt.yml` が所有する、追跡対象のバイナリのrelease成果物である。nativeの `windows-2025-vs2026`（x64）と `windows-11-vs2026-arm`（ARM64）のrunnerが、それぞれ自身のtargetをソースからbuildし（`tools/build-winui3-prebuilt.ps1`）、1つのjobが両方を組み立てて検証し（`tools/assemble-winui3-prebuilt.ps1`、`tools/verify-winui3-prebuilt.ps1`）、両方のrunnerがprebuilt modeで候補に対して `custom-controls-demo` を最終linkする。その後で初めて `winui3-prebuilt-verified` をuploadする。workflowは読み取り専用である。メンテナーが、確認した成果物を `tools/promote-winui3-prebuilt.ps1` で昇格させる。これは、追跡対象の木をtransactionとして置き換える。`native/prebuilt/manifest.json`（schema 1）は、ソースのcommit、`source_inputs_sha256`（`tools/winui3-prebuilt-common.ps1` に列挙したnative生成の入力のdigest）、固定したWindows App SDK/WinUI/Win2Dのversion、native ABIのgeneration、CIの実行、targetごとのrunner label、Windows SDK/MSVC/Rustのversion、成果物のSHA-256を記録する。検証ツールは、現在のcheckoutとdigestが一致しない場合、一式を古いものとして扱う。`build.rs` はmanifestを解析しない。
 
-`crate::app`'s `WINDOWS` and `TRAYS` registries (Issues #254, #401) are the application-layer strong lifetime authorities for shown `Window` (`Rc<dyn WindowExt>`) and `TrayIcon` (`Rc<dyn TrayIconExt>`) owners. During `startup_trampoline()` (before user `startup()` runs), the backend configures `Application::Current().SetDispatcherShutdownMode(DispatcherShutdownMode::OnExplicitShutdown)` (Issue #413) so closing a transient `Window` or an independent `InnerTrayPopupSurface` `XamlWindow` never triggers WinUI 3's default `OnLastWindowClose` shutdown while a `TrayIcon` remains retained; application exit is unified in `crate::app::exit_if_idle()` (`WINDOWS.is_empty() && TRAYS.is_empty()`) and explicit `elwindui::application::exit()`, both terminating via `Application::Current().Exit()`. See `docs/design/runtime/component_lifecycle_design.md` §4j and `docs/design/runtime/tray_icon_design.md` §4 for the full cross-backend invariants and rationale.
+`crate::app` の `WINDOWS` と `TRAYS` のregistry（Issue #254、#401）は、表示された `Window`（`Rc<dyn WindowExt>`）と `TrayIcon`（`Rc<dyn TrayIconExt>`）のownerの寿命を強参照で保つ、アプリケーション層の正本である。`startup_trampoline()` の間（利用者の `startup()` が動く前）に、backendは `Application::Current().SetDispatcherShutdownMode(DispatcherShutdownMode::OnExplicitShutdown)` を設定する（Issue #413）。これにより、`TrayIcon` が保持されている間に、一時的な `Window` や独立した `InnerTrayPopupSurface` の `XamlWindow` を閉じても、WinUI 3の既定の `OnLastWindowClose` による終了は起きない。アプリケーションの終了は、`crate::app::exit_if_idle()`（`WINDOWS.is_empty() && TRAYS.is_empty()`）と、明示的な `elwindui::application::exit()` に統一し、どちらも `Application::Current().Exit()` で終了する。backendに共通する不変条件と理由は、`docs/design/runtime/component_lifecycle_design.md` §4j と `docs/design/runtime/tray_icon_design.md` §4 を参照。
 
-## Native hosting and layout
+## nativeのhostとlayout（Native hosting and layout）
 
-Tree hosts own XAML roots, ElwindUI owner mappings, viewport layout, activation, and native child reconciliation. WinUI widgets remain leaves selected by the common NativeControl design.
+木のhostは、XAMLのroot、ElwindUIのownerの対応、viewportのlayout、活性状態、nativeの子の差分反映を所有する。WinUIのwidgetは、共通のNativeControlの設計が選んだ末端のままである。
 
-`TreeHost` is a viewport *consumer*, never its own viewport producer (Issue #261 review remediation): it stores one explicit `TreeHostViewport` (`Some(width)`/`Some(height)` constrained, `None` unconstrained), set exclusively by its owner through `TreeHost::set_viewport`, and `relayout_static_pass` measures/arranges against that stored value alone — never against `Canvas.Width`/`Height`/`ActualWidth`/`ActualHeight`, and `TreeHost` does not observe its own `Canvas.SizeChanged`. A host self-observing the native size its own layout just produced is a same-host feedback cascade, not a legitimate relayout trigger — confirmed directly: routing `Canvas.SizeChanged` back into the same host's own scheduling produced 595+ queued relayout cycles and 112.5s+ of cumulative text-measurement time on one host during live `docking-demo` testing before this was fixed.
+`TreeHost` はviewportを*使う側*であり、自身のviewportを作る側になることはない（Issue #261）。明示的な `TreeHostViewport`（`Some(width)`/`Some(height)` は制約あり、`None` は制約なし）を1つ保存し、それを設定するのは、`TreeHost::set_viewport` を通じた所有者だけである。`relayout_static_pass` は、保存した値だけに対して計測・配置する。`Canvas.Width`/`Height`/`ActualWidth`/`ActualHeight` を使うことはなく、`TreeHost` は自身の `Canvas.SizeChanged` を監視しない。自身のlayoutが作ったnativeのサイズをhostが自ら監視することは、正当な再layoutのきっかけではなく、同じhostでの循環である。これは直接確認している。修正前の `docking-demo` の実際の動作では、`Canvas.SizeChanged` を同じhostの予約へ戻すと、1つのhostで595回以上の再layoutが予約され、文字の計測の累積時間が112.5秒以上になった。
 
-Each backend host boundary has exactly one declared viewport authority that calls `set_viewport`:
+backendの各hostの境界は、`set_viewport` を呼ぶ、宣言されたviewportの正本をちょうど1つ持つ。
 
-- the top-level `Window` — `Window.Bounds` (synchronous, at construction/`set_content`/right after `Activate()`) and `Window.SizeChanged` (ongoing, registered once in `InnerWindow::new`) push a constrained width and constrained content height (with a `MENU_BAR_HEIGHT` inset when `set_menu_bar` is used) — the same authority a floating `Docking` window uses, with no Docking-specific sizing path;
-- a `TabView` page host — `InnerTabView::resize_content_host`, driven by the native `TabView`'s own content viewport (the native `TabView` is page switching only, Issue #334: `IsAddTabButtonVisible`, every item's `IsClosable`, `CanDragTabs` and `CanReorderTabs` are false and no add/close events are registered; the #304 hidden accelerator placement stays); only the selected page's host is laid out, and an unselected page's host stores its viewport without laying out (`set_viewport`'s inactive/suppressed short-circuit);
-- a `ScrollView` content host — `sync_scroll_view_cross_axis`, driven by the native `ScrollViewer`'s own viewport; the non-scrolling axis is constrained, the scrolling axis is `None` (unconstrained), and the resulting natural-size growth on that axis is presentation output only, never fed back as a new viewport;
-- a `Popup` host — `PopupRequest.size`, pushed once before the popup's content tree is attached.
+- 最上位の `Window`: `Window.Bounds`（構築時、`set_content` 時、`Activate()` の直後に同期的に）と `Window.SizeChanged`（以降継続的に。`InnerWindow::new` で1回登録する）が、制約された幅とcontentの高さを渡す（`set_menu_bar` を使う場合は `MENU_BAR_HEIGHT` の余白を引く）。floatingの `Docking` ウィンドウも同じ正本を使い、Docking固有のサイズの経路はない。
+- `TabView` のページのhost: nativeの `TabView` 自身のcontentのviewportから動く `InnerTabView::resize_content_host`。nativeの `TabView` はページの切り替えだけを行う（Issue #334。`IsAddTabButtonVisible`、各項目の `IsClosable`、`CanDragTabs`、`CanReorderTabs` はfalseで、追加・閉じるイベントは登録しない。#304の非表示のaccelerator配置は残す）。layoutするのは選択中のページのhostだけであり、選択されていないページのhostは、layoutせずにviewportを保存する（`set_viewport` のinactive・抑止時の省略）。
+- `ScrollView` のcontentのhost: nativeの `ScrollViewer` 自身のviewportから動く `sync_scroll_view_cross_axis`。スクロールしない軸は制約し、スクロールする軸は `None`（制約なし）とする。その軸の自然サイズの伸びは表示の出力であり、新しいviewportとして戻すことはない。
+- `Popup` のhost: `PopupRequest.size`。popupのcontentの木を接続する前に1回渡す。
 
-Any future native control that owns a nested `TreeHost` must declare its own viewport authority the same way and update its child only through `set_viewport` — never through a native size-change notification on that same child.
+将来、入れ子の `TreeHost` を所有するnative controlも、同じ方法で自身のviewportの正本を宣言し、`set_viewport` だけを通じて子を更新しなければならない。同じ子のnativeのサイズ変更通知を通じて更新してはならない。
 
-`Window.backdrop` (and legacy `Window.transparent`, resolved by Core to an effective `SurfaceBackdrop`) and popup surfaces share `inner::backdrop` (Issue #405). For `XamlWindow`-backed hosts (`InnerWindow` and `InnerTrayPopupSurface`), `System`/`Glass`/`Translucent` configure `Window.SystemBackdrop` using `MicaBackdrop` (`Window` `System`) or `DesktopAcrylicBackdrop` (`Popup` `System`, and explicit `Glass`/`Translucent`) with transparent root `Canvas` backgrounds so the system material shows through, falling back safely if an OS/WinRT call fails; `Solid` clears `SystemBackdrop` and restores the default `Canvas` background; `Transparent` clears `SystemBackdrop` and sets an alpha-0 `SolidColorBrush` on the root `Canvas` without changing decorations or the host's input surface. XAML `Popup`-backed `InnerPopupSurface` has no `Window.SystemBackdrop`, so it maps `System`/`Glass`/`Translucent`, `Solid`, and `Transparent` onto its `TreeHost` root `Canvas` background with appearance-adaptive translucent/opaque brushes, observes live platform appearance changes while open (skipping `Transparent` and releasing the subscription on close), and falls back safely. `Window.always_on_top` is retained by `InnerWindow` and applied to the `AppWindow`'s `OverlappedPresenter`; `show()` reapplies it so a pre-activation setter is not lost while the native presenter is being established.
+`Window.backdrop`（および、Coreが有効な `SurfaceBackdrop` に解決する旧来の `Window.transparent`）とpopupのsurfaceは、`inner::backdrop` を共有する（Issue #405）。`XamlWindow` に基づくhost（`InnerWindow` と `InnerTrayPopupSurface`）では、`System`/`Glass`/`Translucent` は、`MicaBackdrop`（`Window` の `System`）または `DesktopAcrylicBackdrop`（`Popup` の `System` と、明示的な `Glass`/`Translucent`）で `Window.SystemBackdrop` を設定し、システムの素材が透けて見えるようにroot `Canvas` の背景を透明にする。OS・WinRTの呼び出しが失敗した場合は、安全に切り替える。`Solid` は `SystemBackdrop` を解除し、既定の `Canvas` の背景に戻す。`Transparent` は `SystemBackdrop` を解除し、装飾やhostの入力面を変えずに、root `Canvas` にalpha 0の `SolidColorBrush` を設定する。XAMLの `Popup` に基づく `InnerPopupSurface` には `Window.SystemBackdrop` がないため、`System`/`Glass`/`Translucent`、`Solid`、`Transparent` を、外観に追従する半透明・不透明のbrushで `TreeHost` のroot `Canvas` の背景に対応付ける。開いている間はプラットフォームの外観の変化を監視し（`Transparent` は除く。閉じるときに購読を解除する）、安全に切り替える。`Window.always_on_top` は `InnerWindow` が保持し、`AppWindow` の `OverlappedPresenter` に適用する。`show()` はそれを再び適用するため、nativeのpresenterが確立する間に、activation前のsetterが失われることはない。
 
-Arrange writes explicit `Width` / `Height` for Canvas positioning. Before every natural `Measure`, the adapter resets both values to `NaN` (`Auto`), invalidates native measure, and then measures with the current constraint. This prevents arrange-time sizes from becoming a self-reinforcing natural-size cache.
+Arrangeは、Canvasでの位置決めのために `Width` / `Height` を明示的に書き込む。自然サイズの `Measure` のたびに、adapterは先に両方の値を `NaN`（`Auto`）へ戻し、nativeの計測を無効にしてから、現在の制約で計測する。これにより、配置時のサイズが、自身を強化し続ける自然サイズのcacheになることを防ぐ。
 
-NativeControl natural measurement has a two-stage first-show lifecycle. The initial Core/render pass
-is bootstrap-only: a newly projected FrameworkElement that is not yet `IsLoaded` contributes
-provisional zero natural size while the replay appends it to the real XAML Canvas. Each replay batch
-of genuinely new native controls then owns one explicit Loaded barrier. When the barrier completes,
-one or more controls having reached Loaded causes one root Measure invalidation and interactive
-RelayoutHost flush; all-cancelled batches cause no readiness relayout. A one-control batch and a
-many-control batch therefore have the same one-relayout readiness cost, while retained controls and
-render-only TextBlock projections receive no new Loaded wiring. Native child teardown removes the
-Loaded token and cancels unresolved participation, so tree replacement cannot strand a batch.
+NativeControlの自然サイズの計測は、最初の表示で2段階のlifecycleを持つ。最初のCore・描画のパスは準備だけを行う。まだ `IsLoaded` でない、新しく投影したFrameworkElementは、暫定的に0の自然サイズを返し、その間に再生がそれを実際のXAMLのCanvasへ追加する。その後、本当に新しいnative controlを含む再生のまとまりごとに、明示的なLoadedの待ち合わせを1つ持つ。待ち合わせが完了し、1つ以上のcontrolがLoadedに達していれば、rootのMeasureのinvalidationと、対話的なRelayoutHostのflushを1回行う。すべて取り消されたまとまりは、準備完了の再layoutを起こさない。このため、controlが1つのまとまりも多数のまとまりも、準備完了の再layoutは同じく1回であり、保持済みのcontrolと、描画だけのTextBlockの投影には、新しいLoadedの配線を行わない。nativeの子の破棄は、Loadedのtokenを取り除き、未解決の参加を取り消す。このため、木の置き換えがまとまりを取り残すことはない。
 
-The barrier holds only a weak Core root and resolves through the existing per-host pending/ticket
-and `RelayoutCycleState` machinery. Queued, interactive, and dispatcher-fallback realizations report
-whether an actual coalesced pass ran; a successful geometry-affecting pass refreshes the Core-owned
-accessibility snapshot once. The synchronous force path keeps its existing single post-pass rebuild.
-This publication follows realized geometry rather than individual Loaded notifications and adds no
-Canvas-size feedback or recurring layout trigger.
+待ち合わせは、Coreのrootをweakに持つだけで、hostごとの既存の保留・ticketと `RelayoutCycleState` の仕組みを通じて解決する。予約、対話的、dispatcherのfallbackによる実行は、まとめたパスが実際に動いたかどうかを報告する。形状に影響するパスが成功すると、Coreが所有するaccessibilityのsnapshotを1回更新する。同期的な強制の経路は、パス後の1回の再構築を保つ。この公開は、個々のLoadedの通知ではなく、確定した形状に従う。Canvasのサイズの循環も、繰り返すlayoutのきっかけも追加しない。
 
-For bounded first-layout verification, `ELWINDUI_WINUI3_DIAGNOSTICS` reports the host id and member
-count for each new-native batch, its completion, the relayout source/kind and realization result,
-and changed NativeControl projection rectangles. These records are diagnostic observability only;
-they do not add a public API or a recurring layout trigger.
+最初のlayoutを限定的に検証するため、`ELWINDUI_WINUI3_DIAGNOSTICS` は、新しいnativeのまとまりごとのhost idと数、その完了、再layoutの供給元・種類と実行結果、変化したNativeControlの投影の矩形を報告する。これらの記録は診断のための観測だけであり、公開APIも、繰り返すlayoutのきっかけも追加しない。
 
-The root Canvas forwards self-drawn pointer press/move/release/canceled events to the common `PointerDispatcher`. Every `TreeHost` permanently owns one transparent, hit-test-visible `Rectangle` at `Canvas.Children()[0]`; it spans the final relayout extent, including an unconstrained axis's natural arranged size, and is never part of dynamic reconciliation. Render-only XAML projections remain input-transparent, so blank/self-drawn hit testing resolves to this surface and bubbles to the root Canvas. For a new or uncaptured pointer stream, the source boundary is exact identity: only the root Canvas or that host's exact input surface is forwarded to Core; native XAML children and unrelated descendants remain native-owned. After a self-drawn press has been accepted and native capture succeeds, that captured pointer ID remains Core-owned through move and release, including when a later routed event reports a native XAML child as `OriginalSource`, until release, cancellation, capture loss, or host teardown clears the existing capture lifecycle. An unrelated pointer ID remains native-owned. A successful release relinquishes the native pointer. `PointerCanceled` clears and notifies the Core capture before the Canvas releases its native captures; the resulting `PointerCaptureLost`, or an independently initiated capture loss, enters the same idempotent Core cancellation path. A weak `WinUI3PointerGestureHost` applies the Core-first ordering for subtree unmount, host deactivation, and tree replacement/clear.
+root Canvasは、自前描画のポインタの押下・移動・解放・取り消しイベントを、共通の `PointerDispatcher` に転送する。すべての `TreeHost` は、透明でhit test可能な `Rectangle` 1つを、`Canvas.Children()[0]` に恒久的に所有する。制約のない軸の自然な配置サイズを含む、再layoutの最終範囲に広がり、動的な差分反映の対象にはならない。描画だけのXAMLの投影は入力を透過するため、空白・自前描画のhit testingはこの面に解決し、root Canvasへbubbleする。新しい、またはcaptureしていないポインタの列では、供給元の境界はidentityの完全一致である。root Canvas、またはそのhost自身の入力面だけをCoreへ転送し、nativeのXAMLの子と無関係な子孫は、nativeの所有のままである。自前描画の押下を受理してnativeのcaptureに成功した後は、captureしたpointer IDを、移動と解放までCoreが所有する。後のrouted eventがnativeのXAMLの子を `OriginalSource` と報告しても、解放、取り消し、captureの喪失、hostの破棄が既存のcaptureのlifecycleを終えるまで続く。無関係なpointer IDは、nativeの所有のままである。解放に成功すると、nativeのポインタを手放す。`PointerCanceled` は、Canvasがnativeのcaptureを解放する前に、Coreのcaptureを消して通知する。その結果の `PointerCaptureLost`、または独立に起きたcaptureの喪失は、同じ冪等なCoreの取り消し経路に入る。weakな `WinUI3PointerGestureHost` は、部分木のunmount、hostの非活性化、木の置き換え・クリアに、Coreを先にする順序を適用する。
 
-Private E2E observability is gated by `ELWINDUI_WINUI3_POINTER_TRACE_PATH`. When set, the native
-root-Canvas bridge appends and flushes JSONL records containing event, pointer id, source
-classification, Core forwarding, root/screen positions, monotonic order, capture success, and the
-actual success/failure of native capture release recorded after the release call. The trace never
-emits a fabricated `CoreCancellation` callback marker; exactly-once Core cancellation is proved by
-combining forwarded native cancellation events with the application Probe canceled count. Trace
-failures are ignored by production behavior and never alter `Handled`. When the trace path and
-`ELWINDUI_WINUI3_E2E_RELEASE_CAPTURE_ON_PRESS=1` are both present, a Core-accepted press whose
-`CapturePointer` succeeds immediately releases that same native pointer and records the actual
-release result. The hook performs no Core cancellation; the resulting native `PointerCaptureLost`
-travels through the existing callback. Both mechanisms are absent by default and are not exposed
-through public APIs or DSL properties.
+非公開のE2E用の観測は、`ELWINDUI_WINUI3_POINTER_TRACE_PATH` で有効にする。設定すると、nativeのroot Canvasの橋渡しが、イベント、pointer id、供給元の分類、Coreへの転送、root・スクリーンの位置、単調増加する順序、captureの成功、解放の呼び出し後に記録したnativeのcapture解放の実際の成否を含むJSONLの記録を、追記してflushする。traceが、見せかけの `CoreCancellation` のcallbackの印を出力することはない。Coreの取り消しがちょうど1回であることは、転送したnativeの取り消しイベントと、アプリケーションのProbeの取り消し回数を組み合わせて確認する。traceの失敗は本番の挙動では無視し、`Handled` を変えない。traceのpathと `ELWINDUI_WINUI3_E2E_RELEASE_CAPTURE_ON_PRESS=1` の両方がある場合、`CapturePointer` に成功した、Coreが受理した押下は、同じnativeのポインタを直ちに解放し、実際の解放結果を記録する。このhookはCoreの取り消しを行わず、その結果のnativeの `PointerCaptureLost` が既存のcallbackを通る。どちらの仕組みも既定では存在せず、公開APIやDSLのプロパティとして公開しない。
 
-Real `NativeControl` children remain native input owners and therefore remain hit-testable. Host activation gates the root Canvas: deactivation performs the existing cancellation/native-capture release first, then disables root hit testing while retaining the permanent surface; reactivation restores root hit testing before the existing relayout. The surface's identity, fill, position, size path, and own hit-testability are independent of `Window.transparent`. `WinUI3CoordinateHost` weakly references the Canvas and promotes the existing `ContentCoordinateConverter`/rasterization-scale path for both root-to-screen and screen-to-root conversion, including transforms between Canvas and XamlRoot content.
+実際の `NativeControl` の子は、nativeの入力の所有者のままであり、したがってhit test可能なままである。hostの活性状態は、root Canvasを制御する。非活性化は、先に既存の取り消し・nativeのcapture解放を行い、恒久的な面を保ったまま、rootのhit testingを無効にする。再活性化は、既存の再layoutの前に、rootのhit testingを戻す。面のidentity、塗り、位置、サイズの経路、自身のhit testの可否は、`Window.transparent` とは独立である。`WinUI3CoordinateHost` は、Canvasをweakに参照し、rootからスクリーン、スクリーンからrootの両方の変換に、既存の `ContentCoordinateConverter`・rasterization scaleの経路を使う。CanvasとXamlRootのcontentの間のtransformも含む。
 
-## Rendering
+## 描画
 
-Win2D handles retained primitive replay for paths, images, gradients, brushes, clipping, opacity, strokes, and supported blend operations. Composition resources and image caches are owned by the render group or host that created them and are released on removal/deactivation.
+Win2Dは、path、画像、gradient、brush、クリッピング、opacity、線、対応するblendの操作について、保持したprimitiveの再生を扱う。Compositionの資源と画像のcacheは、それを作った描画groupまたはhostが所有し、削除・非活性化のときに解放する。
 
-Native XAML children and Win2D/Composition islands are reconciled from the same active visual tree. A non-selected hosted subtree keeps UI/native control state but releases render resources.
+nativeのXAMLの子と、Win2D/Compositionのislandは、同じactiveなvisual treeから差分反映する。選択されていないhostの部分木は、UI・native controlの状態を保つが、描画資源は解放する。
 
-The render tree is flattened with Core's coordinate rule, the same one `engine.rs` hit testing uses: a group's local-to-root transform is its parent's, then its layout offset, then its local presentation transform. Commands, group clips and Composition nodes are expressed in group-local coordinates with that transform. A projected `Text`/`NativeControl` child is placed at its transformed top-left corner (`Canvas.Left/Top`) with only the linear part as its `RenderTransform`, so a pure translation places it exactly as an untransformed child. A group's `clip_to_bounds` clip brackets the group's own commands and all of its descendants ([#350](https://github.com/puchinya/elwindui/issues/350)). Composition nodes are clipped exactly through the island clip stack, together with command-level clips. A projected child cannot join a clipped island, so it is clipped by XAML `UIElement.Clip` (a `RectangleGeometry`, which clips XAML hit testing as well as rendering) to the axis-aligned intersection of the active clips (a rounded, path or rotated clip contributes its bounding box; a clip with no area is empty however it is transformed), mapped into the element's local space. A fully clipped child gets an empty clip, loses hit testing and tab stop, and hands any XAML or Core keyboard focus to the host Canvas. It is never collapsed or detached: native measurement uses XAML `Measure()`, which a collapsed element answers with zero, and Canvas child structure stays owned by `set_tree`.
+描画木は、`engine.rs` のhit testingと同じCoreの座標規則で平坦化する。groupのローカルからrootへのtransformは、親のもの、次にlayoutのoffset、次にローカルのpresentation transformである。命令、groupのclip、Compositionのノードは、そのtransformとともに、groupローカルの座標で表す。投影した `Text`/`NativeControl` の子は、変換後の左上角（`Canvas.Left/Top`）に置き、線形部分だけを `RenderTransform` とする。このため、純粋な平行移動は、変換のない子とまったく同じ位置になる。groupの `clip_to_bounds` のclipは、group自身の命令とすべての子孫を囲む（[#350](https://github.com/puchinya/elwindui/issues/350)）。Compositionのノードは、命令単位のclipとともに、islandのclip stackを通じて正確にclipする。投影した子は、clipしたislandに加われない。そのため、XAMLの `UIElement.Clip`（描画に加えてXAMLのhit testingもclipする `RectangleGeometry`）で、有効なclipの軸に平行な共通部分へclipし、要素のローカル空間に変換する（角丸、path、回転したclipは外接矩形を使う。面積のないclipは、どう変換しても空である）。完全にclipされた子は、空のclipを持ち、hit testingとtab stopを失い、XAMLまたはCoreのキーボードfocusをhostのCanvasへ渡す。collapsedにしたり切り離したりすることはない。nativeの計測はXAMLの `Measure()` を使い、collapsedの要素は0を返すためであり、またCanvasの子の構造は `set_tree` が所有し続けるためである。
 
-A native control that is not rendered in a relayout pass because it or an ancestor is collapsed (for example on an unselected `CustomTabView` page) is treated like a collapsed control in WinUI itself: while its Core owner is still in the hosted tree, the same XAML element stays attached, hidden in place the same way as a fully clipped one (empty clip, no hit testing or tab stop, focus handed to the host), and returns in place when it is rendered again. It is not detached or recreated, so its native state survives. Only a control whose owner left the tree is detached; deactivating the host or replacing its tree still detaches everything. A Core focus request to a collapsed owner is refused before any XAML focus is attempted ([#350](https://github.com/puchinya/elwindui/issues/350)).
+自身または祖先がcollapsedであるために（例えば、選択されていない `CustomTabView` のページ上で）再layoutのパスで描画されないnative controlは、WinUI自身のcollapsedのcontrolと同じように扱う。Coreのownerがまだhostの木にある間、同じXAML要素を接続したままにし、完全にclipされたものと同じ方法でその場で非表示にする（空のclip、hit testingとtab stopなし、focusはhostへ渡す）。再び描画されるとその場に戻る。切り離しも作り直しもしないため、nativeの状態が残る。切り離すのは、ownerが木を離れたcontrolだけである。hostの非活性化や木の置き換えは、引き続きすべてを切り離す。collapsedのownerへのCoreのfocus要求は、XAMLのfocusを試みる前に拒否する（[#350](https://github.com/puchinya/elwindui/issues/350)）。
 
-An island's clip geometry is built in host coordinates and translated by the island origin. When an island moves while its clip specs stay equal, the cached clip is re-anchored to the new origin rather than keeping the old translation ([#350](https://github.com/puchinya/elwindui/issues/350)).
+islandのclip形状は、hostの座標で作り、islandの原点だけ平行移動する。clipの指定が同じままislandが移動した場合、古い平行移動を残さず、cacheしたclipを新しい原点に固定し直す（[#350](https://github.com/puchinya/elwindui/issues/350)）。
 
-When a Composition node recreates its visual (for example, a vector image whose
-destination changes), the island reconnects its child visuals even if stable node
-IDs and their order are unchanged. The attached visual must match the retained
-node's current resource after a move or resize.
+Compositionのノードがvisualを作り直した場合（例えば、描画先が変わったベクター画像）、安定したノードIDとその順序が変わらなくても、islandは子visualを接続し直す。接続したvisualは、移動またはサイズ変更の後、保持したノードの現在の資源と一致しなければならない。
 
-## Theme and text
+## Themeとtext（Theme and text）
 
-Opt-in `ELWINDUI_PERF_TRACE` startup milestones record Unix milliseconds for bootstrap entry,
-application callback entry, completed window activation/layout, and the first XAML rendering
-callback with realized content. The first-frame probe reuses the host-owned Rendering registration,
-is armed only for diagnostics, and disarms after reporting; teardown revokes it as usual. These
-milestones distinguish application startup from driver discovery overhead, and rendering callback
-readiness from a screenshot that confirms displayed pixels.
-`ELWINDUI_STARTUP_TRACE` enables just these milestones without verbose per-property performance
-logging. Acceptance timing uses this mode with no concurrent build/check/test workload.
+明示的に有効にする `ELWINDUI_PERF_TRACE` の起動の節目は、bootstrapの開始、アプリケーションcallbackの開始、ウィンドウのactivation・layoutの完了、実体化したcontentを持つ最初のXAMLの描画callbackについて、Unixミリ秒を記録する。最初のフレームの観測は、hostが所有するRenderingの登録を再利用し、診断のときだけ有効にし、報告後に無効にする。破棄は、通常どおり登録を解除する。これらの節目は、アプリケーションの起動とdriverの探索の負荷を区別し、描画callbackの準備完了と、表示されたピクセルを確認するスクリーンショットを区別する。`ELWINDUI_STARTUP_TRACE` は、プロパティごとの詳細な性能の記録なしに、これらの節目だけを有効にする。受け入れの計時は、build/check/testを同時に動かさずに、このmodeを使う。
 
-Brush and text adapters set or clear dependency properties. Native appearance (`theme_environment_spec.md` §6a) lives in `src/appearance.rs`: `init()` subscribes once to the application environment's `appearance` through `elwindui_core::theme::observe_application_appearance`, and the subscription is dropped when the last window is released. Theme roots are each window's root content (re-registered whenever the window replaces its content for a menu bar or a floating title bar) and each windowed `Popup` child, because a `Popup` outside the visual tree does not inherit its owner's theme. A root gets the current `ElementTheme` (`System` → `Default`) at registration and on every change. An outer apply pass stops as soon as a nested change, raised from `ActualThemeChanged`, has superseded it; only `RequestedTheme` is written, never tree structure. Menu flyouts and tooltips forward their placement target's theme themselves. The roots are held weakly and the list is copied before applying, so an `ActualThemeChanged` handler may register another root. The same module registers the `platform_prefers_dark()` provider (forced value, or the OS app mode from the `UISettings` background under `System`) and notifies self-drawn chrome after every apply. At the first root registration it subscribes to `UISettings::ColorValuesChanged`; that event is raised on a worker thread, so the handler only enqueues onto the UI thread's `DispatcherQueue`, where `notify_platform_appearance_changed()` runs. The token is revoked at teardown. `WinUi3TextBackend::default_text_style` uses the Fluent `TextFillColorPrimary` of the effective appearance (`#E4000000` / `#FFFFFFFF`) when it is known, because the out-of-tree scratch `TextBlock` keeps the theme the application started with.
+brushとtextのadapterは、dependency propertyを設定または解除する。nativeの外観（`theme_environment_spec.md` §6a）は `src/appearance.rs` にある。`init()` は、`elwindui_core::theme::observe_application_appearance` を通じて、application Environmentの `appearance` を1回購読し、最後のウィンドウを解放するときに購読を破棄する。themeのrootは、各ウィンドウのroot content（ウィンドウがmenu barまたはfloatingのタイトルバーのためにcontentを置き換えるたびに登録し直す）と、windowedな各 `Popup` の子である。visual treeの外にある `Popup` は、所有者のthemeを継承しないためである。rootは、登録時と変化のたびに、現在の `ElementTheme`（`System` → `Default`）を受け取る。外側の適用パスは、`ActualThemeChanged` から起きた入れ子の変化に追い越されると直ちに止まる。書き込むのは `RequestedTheme` だけで、木の構造は変えない。menuのflyoutとtooltipは、配置先のthemeを自ら転送する。rootはweakに保持し、適用前に一覧をコピーするため、`ActualThemeChanged` のhandlerが別のrootを登録してもよい。同じmoduleは、`platform_prefers_dark()` のprovider（強制した値、または `System` では `UISettings` の背景から得るOSのアプリmode）を登録し、適用のたびに自前描画の装飾へ通知する。最初のrootの登録時に `UISettings::ColorValuesChanged` を購読する。このイベントはworker threadで発生するため、handlerはUI threadの `DispatcherQueue` に積むだけであり、`notify_platform_appearance_changed()` はそこで動く。tokenは破棄時に解除する。`WinUi3TextBackend::default_text_style` は、有効な外観が分かる場合、Fluentの `TextFillColorPrimary`（`#E4000000` / `#FFFFFFFF`）を使う。木の外にある作業用の `TextBlock` は、アプリケーションが起動したときのthemeを保つためである。
 
-Text measurement uses a scratch XAML `TextBlock` with the same conversions used by rendered text. `PlatformDefault` uses ClearValue-equivalent behavior.
+文字の計測は、描画する文字と同じ変換を使う、作業用のXAML `TextBlock` で行う。`PlatformDefault` は、ClearValueと同等の挙動を使う。
 
-Windows environment setup and troubleshooting commands belong in [`../../agents/winui3.md`](../../agents/winui3.md); support and verification belong in [`../../status/backend_status.md`](../../status/backend_status.md).
+Windows環境の設定と問題解決のコマンドは [`../../agents/winui3.md`](../../agents/winui3.md) に、対応状況と検証は [`../../status/backend_status.md`](../../status/backend_status.md) に置く。
 
-## Animation projection
+## animationの投影
 
-`CompositionTarget.Rendering` is the frame source only. The Core presentation
-transform (uniform scale, rotation, translation, and origin) and effective
-opacity are projected to native XAML children, preserving the common/native
-input boundary. Exiting children suppress pointer, focus, and default
-activation while remaining visible until Core completes the transition.
+`CompositionTarget.Rendering` は、フレームの供給元にすぎない。Coreのpresentation transform（均等な拡大縮小、回転、平行移動、原点）と有効なopacityを、共通とnativeの入力の境界を保って、nativeのXAMLの子に投影する。退場中の子は、Coreがtransitionを完了するまで見えたままだが、ポインタ、focus、既定のactivationを抑止する。
 
-The Rendering event token is revoked when the runtime becomes idle and during
-host teardown. Projection failure follows the Core safe-cleanup path and cannot
-retain an interactive outgoing native child.
+Renderingイベントのtokenは、runtimeがidleになったときと、hostの破棄のときに解除する。投影の失敗は、Coreの安全な後始末の経路に従い、操作可能な退場中のnativeの子を残すことはできない。
 
-## Accessibility projection
+## accessibilityの投影
 
-WinUI accessibility is a projection of the Core semantic snapshot, not a read of
-native child control state. The actual `TreeHost` backing element is a
-Canvas-compatible C++/WinRT XAML subclass whose `OnCreateAutomationPeer` returns
-the custom root peer. `GetChildrenCore` and virtual child peers read Core values
-through the narrow Rust C ABI; peers are cached by integer `AccessibilityId`.
+WinUIのaccessibilityは、Coreの意味snapshotの投影であり、nativeの子のcontrolの状態を読むものではない。`TreeHost` の実際の背後の要素は、Canvas互換のC++/WinRTのXAML派生classであり、その `OnCreateAutomationPeer` が独自のroot peerを返す。`GetChildrenCore` と仮想の子peerは、狭いRust C ABIを通じてCoreの値を読む。peerは、整数の `AccessibilityId` でcacheする。
 
-C++ owns only composable host subclassing, AutomationPeer mechanics, copied-value
-translation, and callback-context lifetime. Rust/Core owns roles, traversal,
-state, IDs, action dispatch, and user callbacks. The bridge detaches before host
-destruction and returns empty/unavailable data for late calls. Native XAML
-projection children use the narrowest accessibility-view suppression needed to
-avoid public duplicates. A raw HWND-wide `WM_GETOBJECT` provider is not used.
+C++が所有するのは、合成可能なhostの派生、AutomationPeerの仕組み、コピーした値の変換、callback contextの寿命だけである。Rust・Coreが、role、走査、状態、ID、actionの配送、利用者のcallbackを所有する。bridgeは、hostの破棄より前に切り離し、遅れて届いた呼び出しには空または利用不可のデータを返す。nativeのXAMLの投影の子には、公開の重複を避けるのに必要な最小限のaccessibility viewの抑止を使う。HWND全体に対する生の `WM_GETOBJECT` providerは使わない。
 
-The root peer exposes Core name, control type, root-relative-to-screen bounds,
-enabled state, keyboard focus, semantic children, and focus. Invoke, Toggle,
-RangeValue, Value, SelectionItem, and ExpandCollapse patterns are advertised only
-when the Core node advertises an executable matching action.
+root peerは、Coreの名前、control type、rootからスクリーンへ変換したbounds、有効状態、キーボードfocus、意味的な子、focusを公開する。Invoke、Toggle、RangeValue、Value、SelectionItem、ExpandCollapseのpatternは、Coreのノードが対応する実行可能なactionを公開する場合だけ公開する。
 
-The snapshot is rebuilt after a successfully realized geometry-affecting queued or interactive
-relayout, including the immediate fallback used when dispatcher enqueue is unavailable or rejected.
-Loaded notifications are barrier inputs, not accessibility publication triggers; one reconciliation
-batch therefore produces at most one post-layout snapshot refresh. Synchronous TreeHost force paths
-retain their existing single post-pass rebuild so the same geometry change is never published twice.
+snapshotは、形状に影響する、予約または対話的な再layoutが成功した後に再構築する。dispatcherへの追加ができない、または拒否されたときの即時のfallbackも含む。Loadedの通知は待ち合わせの入力であり、accessibilityの公開のきっかけではない。このため、1つの差分反映のまとまりが起こすlayout後のsnapshotの更新は、最大1回である。TreeHostの同期的な強制の経路は、パス後の1回の再構築を保つ。このため、同じ形状の変化を2回公開することはない。

@@ -1,24 +1,16 @@
-# ElwindUI Accessibility Specification
+# ElwindUI Accessibility 仕様
 
-## 1. Scope and ownership
+## 1. 範囲と所有
 
-Accessibility is an adopted 0.1.0 public contract. `elwindui-core` owns the semantic accessibility
-tree. The tree is derived from the Core `UIElement` tree and is the sole source of truth for roles,
-names, values, state, bounds, children, and supported actions. AppKit AX and WinUI 3 UIA are
-projections of that immutable semantic state; native widget hierarchies are never an authoritative
-accessibility tree.
+Accessibilityは、採用済みの0.1.0の公開contractである。意味的なaccessibility treeは `elwindui-core` が所有する。このtreeはCoreの `UIElement` treeから導出され、role、名前、値、状態、bounds、子、対応するactionの唯一の正本である。AppKit AXとWinUI 3 UIAは、この不変の意味的状態を投影したものであり、native widgetの階層を正式なaccessibility treeとして扱うことはない。
 
-The contract covers individual semantic controls, presentational traversal, and the `List`/`ListItem`
-pair. Other composite Menu/Tab/tree/grid semantics are not required by this first slice.
+このcontractは、個々の意味を持つcontrol、presentation用要素の走査、`List`/`ListItem` の組を対象とする。その他の複合的なMenu/Tab/tree/gridの意味は、この最初の範囲では要求しない。
 
-## 2. Public identity and data model
+## 2. 公開identityとデータモデル
 
-Every `UIElement` receives one process-wide `AccessibilityId` at construction. The identity is
-stable for the lifetime of that Core element, survives property changes and reordering, and is not
-reused as `render_group_id`. A removed element's ID becomes stale and is not reassigned to another
-element.
+すべての `UIElement` は、構築時にプロセス全体で一意の `AccessibilityId` を1つ受け取る。このidentityはCore要素の寿命の間変わらず、プロパティの変更や並べ替えの後も維持され、`render_group_id` として再利用されない。取り除かれた要素のIDは無効になり、別の要素に割り当て直されることはない。
 
-The public semantic model is:
+公開の意味モデルは次のとおり。
 
 ```rust
 pub struct AccessibilityId(u64);
@@ -72,7 +64,7 @@ pub struct AccessibilitySemantics {
 }
 ```
 
-Backends consume an immutable snapshot:
+backendは、不変のsnapshotを読み取る。
 
 ```rust
 pub struct AccessibilitySnapshotNode {
@@ -85,146 +77,94 @@ pub struct AccessibilitySnapshotNode {
 pub struct AccessibilitySnapshot { pub roots: Vec<AccessibilitySnapshotNode> }
 ```
 
-The public snapshot contains no native handles, raw pointers, or Core ownership objects.
+公開snapshotは、native handle、生ポインタ、Coreの所有オブジェクトを含まない。
 
-## 3. UIElement customization
+## 3. UIElementのカスタマイズ
 
-All `UIElement`s inherit these ordinary properties and one callback surface:
+すべての `UIElement` は、次の通常のプロパティと1つのcallbackを継承する。
 
-| Property | Type | Meaning |
+| プロパティ | 型 | 意味 |
 |---|---|---|
-| `accessibility_role` | `Option<AccessibilityRole>` | Explicit semantic role; makes a transparent element semantic |
-| `accessibility_label` | `Option<String>` | Accessible name |
-| `accessibility_value` | `Option<String>` | Accessible value |
-| `accessibility_hint` | `Option<String>` | Additional usage hint |
-| `accessibility_identifier` | `Option<String>` | Stable automation identifier supplied by the application |
-| `accessibility_hidden` | `Option<bool>` | Excludes the element and all descendants when true |
-| `accessibility_children` | `Option<AccessibilityChildBehavior>` | Child projection policy |
-| `on_accessibility_action` | `fn(AccessibilityAction)` | Fallback application action callback |
+| `accessibility_role` | `Option<AccessibilityRole>` | 明示的な意味的role。透過的な要素を、意味を持つ要素にする |
+| `accessibility_label` | `Option<String>` | アクセシブルな名前 |
+| `accessibility_value` | `Option<String>` | アクセシブルな値 |
+| `accessibility_hint` | `Option<String>` | 使い方の補足 |
+| `accessibility_identifier` | `Option<String>` | アプリケーションが与える、自動化のための安定した識別子 |
+| `accessibility_hidden` | `Option<bool>` | trueのとき、要素とすべての子孫を除外する |
+| `accessibility_children` | `Option<AccessibilityChildBehavior>` | 子の投影方針 |
+| `on_accessibility_action` | `fn(AccessibilityAction)` | アプリケーション側のactionのfallback callback |
 
-These are ordinary DSL properties and events with normal setter semantics. The DSL
-has no accessibility-specific syntax.
+これらはDSLの通常のプロパティとイベントであり、setterの意味も通常と同じである。DSLにaccessibility専用の構文はない。
 
-An intrinsic semantic implementation supplies built-in behavior through overridable Core hooks:
+要素が本来持つ意味は、オーバーライド可能なCoreのhookで実装する。
 
 ```rust
 fn accessibility_intrinsic_semantics(&self) -> Option<AccessibilitySemantics>;
 fn perform_accessibility_action(&self, action: AccessibilityAction) -> bool;
 ```
 
-Explicit properties override or augment intrinsic semantics. An action is offered to the intrinsic
-hook first; the user callback is called only when the intrinsic hook returns `false`. A single
-platform action therefore cannot produce duplicate activation.
+明示的なプロパティは、本来の意味を上書きまたは補足する。actionは先に組み込みのhookへ渡し、hookが `false` を返したときだけ利用者のcallbackを呼ぶ。したがって、プラットフォームの1回のactionで二重に起動することはない。
 
-## 4. Participation and traversal
+## 4. 参加と走査
 
-The snapshot is built from Core visual state and visual children. A node and its descendants are
-excluded when the node is `Visibility::Collapsed`, belongs to an inactive hosted subtree, has
-`VisualParticipation::Exiting`, or has `accessibility_hidden == true`.
+snapshotは、Coreのvisual状態とvisualの子から構築する。ノードが `Visibility::Collapsed` の場合、inactiveなhost部分木に属する場合、`VisualParticipation::Exiting` の場合、または `accessibility_hidden == true` の場合、そのノードと子孫を除外する。
 
-Elements without intrinsic semantics or an explicit role are transparent presentation nodes. Their
-semantic descendants are hoisted in order. Layout, Shape, and Canvas are transparent by default;
-an explicit role makes a self-drawn element semantic without a native control.
+本来の意味も明示的なroleも持たない要素は、透過的なpresentationノードである。その子孫のうち意味を持つものは、順序を保って引き上げられる。Layout、Shape、Canvasは既定で透過的である。明示的なroleを付けると、native controlがなくても自前描画の要素が意味を持つ。
 
-`Automatic` hoists transparent descendants and suppresses private template chrome that would repeat
-the logical control. `Ignore` keeps the current semantic node but omits semantic descendants.
-`Contain` keeps the current node and its semantic descendants. There is no `Combine` behavior.
+`Automatic` は、透過的な子孫を引き上げ、論理controlと重複するtemplate内部の装飾を抑止する。`Ignore` は、現在の意味ノードを残し、意味を持つ子孫を省く。`Contain` は、現在のノードと意味を持つ子孫を残す。`Combine` の挙動はない。
 
-Projected content found through a template follows the same exclusion: content below a
-collapsed, exiting, or hidden template element (for example, the page of an unselected tab) is not
-exposed.
+templateを通じて見つかる投影contentも、同じ除外規則に従う。collapsed、退場中、または非表示のtemplate要素の下にあるcontent（例: 選択されていないtabのページ）は公開しない。
 
-Template roots and `ContentPresenter` are presentation machinery. They do not create duplicate
-public nodes for a templated control or its logical content. If traversal can reach an element via
-more than one presentation path, its `AccessibilityId` is emitted once.
+template rootと `ContentPresenter` は、presentationのための仕組みである。template付きcontrolやその論理contentについて、重複した公開ノードを作らない。複数のpresentation経路から同じ要素に到達できる場合も、その `AccessibilityId` は1度だけ出力する。
 
-Logical removal removes semantics immediately. An exit transition may retain visuals, but the
-exiting element is absent from the snapshot and cannot receive an accessibility action.
+論理的に取り除くと、意味は直ちに除かれる。退場transitionがvisualを残すことはあるが、退場中の要素はsnapshotに現れず、accessibility actionを受け取れない。
 
-Content a control hosts in its own nested hosted tree (a native `TabView` page, native
-`ScrollView` content) keeps its own runtime and snapshot, but is projected as part of the owning
-host's semantic tree: the semantic nodes of an active nested hosted tree appear at the owner's
-position, under the nearest semantic node among the owner and its visual ancestors and after that
-node's semantic children that precede the owner. The nested root itself is transparent. An
-inactive or retired nested host contributes nothing, and an owner the owning host's traversal
-excludes (collapsed, hidden, `Exiting`, under `Ignore`, or itself `Ignore`) suppresses its nested
-content.
+controlが、自身の入れ子のhost木に載せるcontent（nativeの `TabView` のページ、nativeの `ScrollView` のcontent）は、独自のruntimeとsnapshotを持つが、所有するhostの意味treeの一部として投影する。activeな入れ子host木の意味ノードは、ownerの位置に現れる。具体的には、ownerとそのvisual祖先のうち最も近い意味ノードの下で、そのノードの意味を持つ子のうちownerより前にあるものの後に並ぶ。入れ子のroot自体は透過的である。inactiveまたは退役した入れ子hostは何も出力しない。所有するhostの走査がownerを除外する場合（collapsed、hidden、`Exiting`、`Ignore` の下、またはowner自身が `Ignore`）は、入れ子のcontentも抑止する。
 
-## 5. Built-in semantics
+## 5. 組み込みの意味
 
-The minimum 0.1.0 mapping is:
+0.1.0の最小の対応は次のとおり。
 
-| Type | Role | Required semantics and actions |
+| 型 | Role | 必須の意味とaction |
 |---|---|---|
-| `TextBlock` | `StaticText` | Displayed text; no action |
-| `Button` | `Button` | Text label; `Activate` uses the existing click path; `Focus` when focusable |
-| `TextArea` | `TextInput` | Current text; `SetText` uses normal property/event path; `Focus` |
-| `PasswordBox` | `SecureTextInput` | Focus only as applicable; never expose plaintext |
-| `CheckBox` | `CheckBox` | `Off`/`On`/`Mixed` where supported; `Activate` uses normal state/event path |
-| `RadioButton` | `RadioButton` | Checked/selected state; `Activate`/`Select` where Core supports them |
-| `ToggleSwitch` | `Switch` | Checked state; `Activate` |
-| `Slider` | `Slider` | Current/min/max/step; `SetValue`/`Increment`/`Decrement` use normal value path |
-| `Dropdown` | `ComboBox` | Label and selected value; only actions executable by the existing Core API |
+| `TextBlock` | `StaticText` | 表示中のテキスト。actionなし |
+| `Button` | `Button` | テキストのラベル。`Activate` は既存のclick経路を使う。フォーカス可能なら `Focus` |
+| `TextArea` | `TextInput` | 現在のテキスト。`SetText` は通常のプロパティ・イベント経路を使う。`Focus` |
+| `PasswordBox` | `SecureTextInput` | 該当する場合のFocusだけ。平文は決して公開しない |
+| `CheckBox` | `CheckBox` | 対応する場合は `Off`/`On`/`Mixed`。`Activate` は通常の状態・イベント経路を使う |
+| `RadioButton` | `RadioButton` | checked・selectedの状態。Coreが対応する場合は `Activate`/`Select` |
+| `ToggleSwitch` | `Switch` | checkedの状態。`Activate` |
+| `Slider` | `Slider` | 現在値・最小・最大・step。`SetValue`/`Increment`/`Decrement` は通常の値の経路を使う |
+| `Dropdown` | `ComboBox` | ラベルと選択中の値。既存のCore APIで実行できるactionだけ |
 
-`Tab` is one tab of a tab list (`CustomTabViewItem`, see
-[`custom_controls_spec.md`](custom_controls_spec.md)): its label is the tab's header, `selected`
-tells whether it is the shown tab, and `Activate`/`Select` select it.
+`Tab` は、tab listの1つのtabである（`CustomTabViewItem`、[`custom_controls_spec.md`](custom_controls_spec.md) 参照）。ラベルはtabのheaderであり、`selected` は表示中のtabかどうかを示し、`Activate`/`Select` はそのtabを選択する。
 
-`List` is a list of rows and `ListItem` one of its rows (`CustomListView`). A row's label is the text
-its content exposes; `Activate` does what a tap does, and with selection enabled `selected` tells
-whether it is the selected row and `Select` selects it. Only rows that exist (the visible ones and a
-few around them) are in the tree.
+`List` は行のリスト、`ListItem` はその1行である（`CustomListView`）。行のラベルは、そのcontentが公開するテキストである。`Activate` はタップと同じ動作をする。選択が有効なら、`selected` は選択中の行かどうかを示し、`Select` はその行を選択する。treeに含まれるのは、実在する行（表示中の行とその前後の数行）だけである。
 
-Accessibility actions do not introduce a second clamp, state, or event policy. Intrinsic actions
-must call the same public Core mutation/event paths used by ordinary input.
+accessibility actionが、値の範囲制限、状態、イベントについて第2の方針を持ち込むことはない。組み込みのactionは、通常の入力と同じ公開Coreの変更・イベント経路を呼ばなければならない。
 
-## 6. Focus, actions, and reentrancy
+## 6. Focus、action、再入
 
-`Focus` routes through the existing per-host Core focus ownership and normal backend focus
-synchronization. Accessibility does not maintain a second focus tracker.
+`Focus` は、hostごとの既存のCoreのfocus所有と、通常のbackendのfocus同期を通る。accessibilityが第2のfocus管理を持つことはない。
 
-An action is delivered only while its target is a current member of the host and participates in the
-semantic tree; the intrinsic hook runs first and then, if it returned `false`, the user callback.
-Callbacks may remove the target, change focus, mutate children, or change values. Such reentrant
-mutation is valid and must not panic.
-Unknown or stale IDs return unsupported/`false`; they never fall back to native widget actions.
+actionが届くのは、対象が現在もhostに属し、意味treeに参加している間だけである。先に組み込みのhookが動き、それが `false` を返した場合に利用者のcallbackが動く。callbackは、対象の削除、focusの変更、子の変更、値の変更を行ってよい。このような再入による変更は正当であり、panicしてはならない。未知または無効なIDには、未対応・`false` を返す。native widgetのactionへfallbackすることはない。
 
-## 7. Geometry
+## 7. 座標
 
-`bounds_in_root` is an axis-aligned bounding rectangle in host-root coordinates. It is computed from
-Core arranged/presentation geometry, including ancestor offsets and presentation transforms, using
-the same transform semantics as rendering and hit testing. Adapters convert root coordinates to
-screen coordinates with their existing host coordinate conversion. Titlebar and window decoration
-geometry is never estimated. Empty bounds are valid before layout or when geometry is unavailable.
+`bounds_in_root` は、host rootの座標での軸平行な外接矩形である。祖先のオフセットとpresentation transformを含むCoreの配置・presentationの座標から、描画およびhit testingと同じtransformの意味で計算する。adapterは、hostの既存の座標変換を使ってroot座標をスクリーン座標へ変換する。タイトルバーやウィンドウ装飾の寸法を推測で補うことはない。layout前、または座標が得られない場合、空のboundsは正当である。
 
-## 8. Privacy and backend equivalence
+## 8. プライバシーとbackendの同等性
 
-`PasswordBox` plaintext must not occur in semantic values, fallback labels/descriptions, snapshots,
-debug formatting, diagnostics, logs, E2E evidence, AX values, or UIA values.
+`PasswordBox` の平文は、意味的な値、代替のラベル・説明、snapshot、debug表示、診断、ログ、E2Eの証跡、AXの値、UIAの値のいずれにも現れてはならない。
 
-AppKit and WinUI 3 must expose equivalent semantic roles, names, values, states, identifiers,
-children, bounds meaning, focus behavior, and supported actions. Platform pattern names and role
-constants may differ, but a backend may advertise a pattern only when the Core node advertises and
-can execute the corresponding action. Adapter failure cannot alter Core semantics or fall back to
-raw native accessibility.
+AppKitとWinUI 3は、同等の意味的role、名前、値、状態、識別子、子、boundsの意味、focusの挙動、対応するactionを公開しなければならない。プラットフォームのpattern名やroleの定数は異なってよいが、backendがpatternを公開してよいのは、Coreのノードが対応するactionを公開し、実行できる場合だけである。adapterが失敗しても、Coreの意味を変えたり、nativeの生のaccessibilityへfallbackしたりしてはならない。
 
-AppKit exposes `Tab` as `AXRadioButton` with the `AXTabButton` subrole and `AXValue` 1 for the
-selected tab, 0 otherwise. WinUI 3 exposes `Tab` with the UIA `TabItem` control type and the
-SelectionItem pattern (`IsSelected` follows `state.selected`, `Select` runs the Core `Select`
-action).
+AppKitは、`Tab` をsubrole `AXTabButton` の `AXRadioButton` として公開し、`AXValue` は選択中のtabで1、それ以外で0とする。WinUI 3は、`Tab` をUIAのcontrol type `TabItem` とSelectionItem patternで公開する（`IsSelected` は `state.selected` に従い、`Select` はCoreの `Select` actionを実行する）。
 
-AppKit exposes `List` as `AXList` and `ListItem` as `AXGroup` with
-`AXSelected`, macOS having no list-item role. WinUI 3
-exposes them with the UIA `List` and `ListItem` control types, `ListItem` with the SelectionItem
-pattern on the same terms as `Tab`. The UIA selection container and item position (`PositionInSet`,
-`ItemContainer`) are not provided.
+AppKitは、`List` を `AXList`、`ListItem` を `AXSelected` 付きの `AXGroup` として公開する。macOSにはリスト項目のroleがないためである。WinUI 3は、UIAのcontrol type `List` と `ListItem` で公開し、`ListItem` には `Tab` と同じ条件でSelectionItem patternを付ける。UIAの選択コンテナと項目の位置（`PositionInSet`、`ItemContainer`）は提供しない。
 
-## 9. Host lifecycle
+## 9. hostのライフサイクル
 
-Each hosted root has its own semantic tree. Property/state/layout, focus, child-order, activation,
-visibility, and exit-start changes update it. Updates may be coalesced, but the removal of an element
-from the semantic tree is synchronous. Accessibility never extends the lifetime of an element.
+hostに載ったrootは、それぞれ独自の意味treeを持つ。プロパティ・状態・layout、focus、子の順序、activeの切り替え、visibility、退場の開始による変化は、treeを更新する。更新はまとめて行ってよいが、意味treeからの要素の除去は同期的である。accessibilityが要素の寿命を延ばすことはない。
 
-After a host is torn down, late platform queries return unavailable safely. Runtime ownership and
-teardown order are described in
-[`accessibility_design.md`](../design/runtime/accessibility_design.md).
+hostの破棄後に遅れて届いたプラットフォームからの問い合わせには、安全に「利用できない」と返す。runtimeの所有と破棄の順序は [`accessibility_design.md`](../design/runtime/accessibility_design.md) で述べる。

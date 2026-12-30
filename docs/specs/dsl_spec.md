@@ -376,7 +376,7 @@ impl ContentControl {
 - 手書きストレージのcomponentの公開コンストラクタ入力は、`#[constructor_inputs(a, b, ..)]`に列挙した`construct`の引数だけである(名前と順が一致しなければエラー)。引数のない`construct`は入力なしで公開構築できる。`#[constructor_inputs]`なしで引数を取る`construct`(ネイティブhandleを受け取る`NativeControl::construct(handle)`など)は内部専用で、`new!`やviewからは構築できない。抽象classも同様である。手書きのRustから`Base::construct(handle)`を呼ぶのは従来どおりできる。
 - 手書きストレージのcomponentは生成componentの間に置ける(生成componentがそれを継承する、それが生成componentを継承する。同一crateでも別crateでもよい)。viewからはqualified path(`crate::Name { .. }`)で構築できる。基底の必須入力は`#[constructor_inputs]`に列挙すれば、派生へ自動転送される。
 
-### Lifecycle hooks
+### ライフサイクルhook（Lifecycle hooks）
 
 `view!`本体のroot要素より前に、component lifecycleへ対応するhookを書ける。
 
@@ -758,7 +758,7 @@ impl DocumentTabs {}
 - ブロック本体`{ 文; ... }`は式1つの本体と違い、他のDSL式のような「`vm.field`は自動的にゲッター/アクション呼び出しになる」糖衣を持たない**素のRust**として解釈される — アクションを呼ぶ場合は`vm.close_tab(index)`のように明示的に`()`を書く(`vm.close_tab`だけだと、存在しないフィールドへのアクセスとして扱われコンパイルエラーになる)。`vm`のような参照先の解決(`self.vm`相当への書き換え)自体は式本体と同様に行われる
 - クロージャ本体内の`vm.field`/`vm.action(args)`のような参照は、他のDSL式と同じ規則で解決される(コード生成側の詳細は`docs/design/runtime/state_management_design.md`参照)
 
-### `template_view!`: typed ControlTemplate value
+### `template_view!`: 型付きControlTemplateの値
 
 normative contractは[`control_template_spec.md`](control_template_spec.md)に分離する。
 `template_view!(|alias: Target| { ... })`は単独のRust式として`ControlTemplate<Target>`を生成する。
@@ -1517,7 +1517,7 @@ Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣
 39. `elwindui::new!(Type(...))`のnamed constructionで、引数が`name: expr`形式でない、同じfieldを重複指定する、requiredな`#[param]`/`#[bindable]`を省略する、未知fieldまたはwritableでないfieldを指定する → 静的エラー。引数は通常のRust式として扱う。位置引数、`=`形式、children/dynamic/binding構文は許可しない。
 40. componentが自分のフィールド・`#[id]`要素のために生成するアクセサ(`field()`/`set_field()`/`id()`)の名前が、`inherits`した基底classのメソッド(祖先classのものを含む)と同じ → エラー(Issue #360)。生成アクセサはcomponent自身のメソッドなので、同名の継承メソッドを黙って隠してしまう——例えば`inherits Window`のcomponentに`#[state] show: bool`を置くと`window.show()`はウィンドウを表示せずフィールドを読むだけになる。基底classは別crateにあってもよい。エラーは該当するフィールド名(`set_field`ならその`field`)または`#[id("…")]`の文字列を指す
 
-## Animation and transition modifiers
+## Animationとtransitionの修飾
 
 `#[animation(animation = Animation::..., value = field)]` は通常の UI
 property ではなく、依存式を囲む scoped transaction metadata である。

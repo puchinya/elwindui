@@ -1,12 +1,10 @@
-# Custom controls specification
+# カスタムコントロールの仕様
 
-This document is the normative public contract for the reusable controls in
-`elwindui-custom-controls`. It is a prerequisite for Docking; it does not define
-Docking layout or persistence.
+本書は、`elwindui-custom-controls` の再利用可能なcontrolの規範的な公開contractである。Dockingの前提になるが、Dockingのレイアウトや永続化は定めない。
 
-## Authoring and inheritance
+## 宣言と継承
 
-The controls are ordinary authored components:
+これらのcontrolは、通常の宣言的componentである。
 
 ```rust
 #[elwindui::component(inherits Control)]
@@ -22,233 +20,79 @@ pub struct CustomGridSplitter { /* ... */ }
 pub struct CustomListView { /* ... */ }
 ```
 
-They are self-drawn on every backend and expose no backend-native public types.
+どのbackendでも自前描画であり、backendのnativeな公開型は持たない。
 
-Ordinary `view!` callers in any crate can use a custom control's typed
-properties and bare children declaratively; computed/state fields are not
-exposed as writable construction properties. How the controls are composed is
-described in [`custom_controls_design.md`](../design/runtime/custom_controls_design.md).
+どのcrateの通常の `view!` からも、カスタムコントロールの型付きプロパティと裸の子を宣言的に使える。computed・stateのフィールドは、書き込み可能な構築用プロパティとしては公開しない。controlの構成方法は [`custom_controls_design.md`](../design/runtime/custom_controls_design.md) で述べる。
 
 ## CustomTabView
 
-`CustomTabView` owns an ordered typed `#[content(children)] children` list of
-`Rc<CustomTabViewItem>`. Its public properties are:
+`CustomTabView` は、順序を持つ `Rc<CustomTabViewItem>` の型付きリスト `#[content(children)] children` を所有する。公開プロパティは次のとおり。
 
-- `selected_index: usize`, default `0`, TwoWay;
-- `tab_strip_position: TabStripPosition`, default `Top`;
-- `tab_width_mode: TabWidthMode`, default `Equal` (WinUI `TabViewWidthMode`):
-  `Equal` gives every header the same width; `SizeToContent` keeps each header's
-  content width; `Compact` is `SizeToContent` where an unselected header shows only
-  its icon (its title collapses, as WinUI's `Compact` visual state) and the selected
-  header shows its title. The connected presentation keeps titles in `Compact`, as
-  WinUI.Dock's TabViewItem template has no Compact state;
-- `close_button_presentation: CloseButtonPresentation`, default `Always`;
-- `show_add_button: bool`, default `false`;
-- `add_button_label: String`, default `"Add tab"`: the add button's accessible name. The
-  library has no translations of its own, so applications pass localized text.
+- `selected_index: usize`。既定値 `0`、TwoWay。
+- `tab_strip_position: TabStripPosition`。既定値 `Top`。
+- `tab_width_mode: TabWidthMode`。既定値 `Equal`（WinUIの `TabViewWidthMode`）。`Equal` はすべてのheaderを同じ幅にする。`SizeToContent` はheaderごとのcontentの幅を保つ。`Compact` は `SizeToContent` と同じだが、選択されていないheaderはアイコンだけを表示し（WinUIの `Compact` visual stateと同じくタイトルが畳まれる）、選択中のheaderはタイトルを表示する。connected presentationでは、WinUI.DockのTabViewItem templateにCompact状態がないのと同じく、`Compact` でもタイトルを残す。
+- `close_button_presentation: CloseButtonPresentation`。既定値 `Always`。
+- `show_add_button: bool`。既定値 `false`。
+- `add_button_label: String`。既定値 `"Add tab"`。追加ボタンのアクセシブルな名前である。ライブラリは翻訳を持たないので、アプリケーションが翻訳済みの文字列を渡す。
 
-Its declarative request callbacks are `on_add_request: fn()` and
-`on_close_request: fn(usize)`. The programmatic equivalents are
-`set_on_add_request(Box<dyn Fn()>)` and the existing `set_on_close_request` /
-`set_on_close_requested`; each pair shares one callback slot.
+宣言的な要求callbackは `on_add_request: fn()` と `on_close_request: fn(usize)` である。プログラムから使う同等のAPIは `set_on_add_request(Box<dyn Fn()>)` と、既存の `set_on_close_request` / `set_on_close_requested` である。それぞれの組は1つのcallback枠を共有する。
 
-The ordered-list surface is `children(&self) -> &dyn
-ListExt<dyn CustomTabViewItemExt>`, with the established `ListExt` mutation
-operations. `set_children(Vec<Rc<CustomTabViewItem>>)` is the concrete
-replacement convenience API used by authored and programmatic callers.
+順序付きリストの操作は、`children(&self) -> &dyn ListExt<dyn CustomTabViewItemExt>` と、既存の `ListExt` の変更操作で行う。`set_children(Vec<Rc<CustomTabViewItem>>)` は、宣言とプログラムの両方が使う、リスト全体を置き換える簡易APIである。
 
-The source setter stores a changed `selected_index` without invoking the
-write-back callback. Equal assignments are no-ops. A valid user selection stores
-the new index and invokes `set_on_selected_index_change` exactly once; selecting
-the already selected item is a no-op. An out-of-range source value is preserved
-and means that no item has selected content. Child list mutations do not rewrite
-the numeric selection or invoke the TwoWay callback.
+source側のsetterは、変化した `selected_index` を保存するが、書き戻しcallbackを呼ばない。同じ値の代入は何もしない。利用者の有効な選択は新しい添字を保存し、`set_on_selected_index_change` をちょうど1回呼ぶ。すでに選択中の項目を選択しても何も起きない。範囲外のsource値はそのまま保持され、選択中のcontentを持つ項目がないことを意味する。子リストの変更は、選択の数値を書き換えず、TwoWayのcallbackも呼ばない。
 
-`set_on_close_request` is advisory. A request for an item whose `closable` value
-is `false` is rejected. `CloseButtonPresentation::Never` hides the pointer
-affordance; it does not disable an application-issued close notification.
-Accepted requests emit one `TabCloseRequestedEventArgs`/index notification;
-the control never removes a child automatically.
+`set_on_close_request` は通知であり、実行を強制しない。`closable` が `false` の項目への要求は拒否する。`CloseButtonPresentation::Never` はポインタ用のボタンを隠すだけで、アプリケーションが発行するクローズ通知を無効にはしない。受理した要求は `TabCloseRequestedEventArgs`・添字の通知を1回発行する。controlが子を自動的に取り除くことはない。
 
-`show_add_button = true` shows an add button after the last tab header. It is
-not a tab: it has no index, never changes the
-selection or the child list, is not a drag source, and is excluded from tab
-insertion positions. One completed primary click on it (press and release
-inside the button) emits one `on_add_request`; the application decides whether
-and what to add. The default presentation uses a 32×24 logical-pixel button
-(24×24 in Docking's connected presentation) placed 4 logical pixels after the
-last header and vertically centered in the strip, drawn with a vector plus glyph
-and the same hover/pressed backgrounds as the close button. Its width and gap
-are reserved before the remaining strip width is distributed among the headers;
-when hidden it reserves nothing. It is shown with zero items. A Bottom view with
-exactly one item keeps its strip when the add button is shown.
+`show_add_button = true` は、最後のtab headerの後ろに追加ボタンを表示する。これはtabではない。添字を持たず、選択や子リストを変えず、ドラッグ元にならず、tabの挿入位置からも除外される。ボタンの主クリックが1回完了する（ボタン内で押して離す）と、`on_add_request` を1回発行する。追加するかどうか、何を追加するかはアプリケーションが決める。既定のpresentationは、32×24論理ピクセル（Dockingのconnected presentationでは24×24）のボタンを、最後のheaderから4論理ピクセル後ろに、stripの上下中央へ置く。ベクターのプラス記号と、閉じるボタンと同じhover・pressedの背景で描く。ボタンの幅と間隔は、stripの残りの幅をheaderへ配分する前に確保する。非表示のときは何も確保しない。項目が0個でも表示する。項目がちょうど1つのBottomのviewは、追加ボタンを表示するときstripを残す。
 
-While shown, the add button is exposed to accessibility as a Button named by
-`add_button_label` that advertises Activate, as public content of the
-`CustomTabView` rather than private template chrome; one Activate emits one
-`on_add_request` with the same no-implicit-change rule. A hidden add button is
-not exposed.
+表示中の追加ボタンは、`add_button_label` を名前とし、Activateを公開するButtonとしてaccessibilityに公開される。これはtemplate内部の装飾ではなく、`CustomTabView` の公開contentである。1回のActivateは `on_add_request` を1回発行し、暗黙の変更を行わない規則も同じである。非表示の追加ボタンは公開しない。
 
-Each item is exposed to accessibility as a `Tab` named by its `header`, with `selected` set for
-the selected item; Activate or Select on a tab selects it through the user-selection path, so
-`on_selected_index_change` is notified once when the selection changes. A shown close slot is
-exposed as a Button child of its tab, named "Close <header>" so each tab's close button is
-identifiable by name, and renamed when the header changes; one Activate emits one
-`on_close_request` for that index and never edits the list. Only the selected page's content is
-exposed; unselected pages are not. Tabs, their close
-buttons, the add button and the selected page are public content of the `CustomTabView`, not
-private template chrome.
+各項目は、`header` を名前とする `Tab` としてaccessibilityに公開され、選択中の項目では `selected` が設定される。tabへのActivateまたはSelectは、利用者の選択と同じ経路でtabを選択するため、選択が変わると `on_selected_index_change` が1回通知される。表示中の閉じる枠は、そのtabの子のButtonとして公開される。名前は "Close <header>" なので、tabごとの閉じるボタンを名前で区別でき、headerが変わると名前も変わる。1回のActivateは、その添字の `on_close_request` を1回発行し、リストは変更しない。公開するcontentは選択中のページだけで、選択されていないページは公開しない。tab、tabの閉じるボタン、追加ボタン、選択中のページは、template内部の装飾ではなく `CustomTabView` の公開contentである。
 
-Tab drag callbacks use `TabDragStartedEventArgs`, `TabDragMovedEventArgs`, and
-`TabDragCompletedEventArgs`. Each carries the current child index, root-relative
-position, and optional normalized logical-desktop `screen_position`; completion
-also carries `canceled`. A left header press becomes a drag at 4 logical pixels.
-The press below that threshold emits no drag callbacks. Core cancellation emits
-one canceled completion and item removal cancels an active drag before detach.
+tabのドラッグcallbackは `TabDragStartedEventArgs`、`TabDragMovedEventArgs`、`TabDragCompletedEventArgs` を使う。それぞれ、現在の子の添字、root相対の位置、省略可能な正規化済み論理デスクトップ座標 `screen_position` を持ち、完了通知は `canceled` も持つ。headerの左ボタンの押下は、4論理ピクセル動くとドラッグになる。このしきい値に満たない押下は、ドラッグcallbackを発行しない。Coreによる取り消しは、canceledの完了通知を1回発行する。項目を取り除くと、切り離す前に実行中のドラッグを取り消す。
 
-The default presentation follows standard WinUI 3 TabView: a 40 logical-pixel
-strip includes an 8-pixel outer inset and a 32-pixel item header; the first header
-also starts 8 pixels after the leading edge. Normal headers share the strip
-equally within a 100–240-pixel range (the native `TabViewItemMinWidth` /
-`TabViewItemMaxWidth`) and resolve to whole logical pixels. Headers are never
-reduced below that range or their compact content width. When they are wider
-than the strip, the strip scrolls horizontally like the native TabView: a
-scroll-backward and a scroll-forward button (32 pixels each, accessible names
-"Scroll tab list backward" / "Scroll tab list forward") appear at the leading
-and trailing edges only while the strip overflows. Each click or wheel step
-moves the headers by 50 pixels within the scrollable range, the backward button
-is disabled at the start and the forward button at the end, and the selected
-header is brought fully into view when the selection or the strip width
-changes. Headers scrolled under the buttons are clipped. The add button stays
-after the visible tab area. The selected outline's lower feet extend 4 pixels beyond
-each logical header edge, as in the native TabView.
-Titles use 12-pixel type and selected titles are semibold. Closable headers use
-8/4-pixel leading/trailing insets and a 32×24 close-button slot. Selected outlines
-join the content edge; hover and pressed actions use subtle backgrounds. Colors
-remain legible under platform light and dark themes.
+既定のpresentationは、WinUI 3の標準のTabViewに従う。高さ40論理ピクセルのstripは、8ピクセルの外側余白と32ピクセルの項目headerからなり、最初のheaderも先頭の端から8ピクセル後ろに始まる。通常のheaderは、100〜240ピクセルの範囲（nativeの `TabViewItemMinWidth` / `TabViewItemMaxWidth`）でstripを等分し、整数の論理ピクセルに丸める。headerをこの範囲や、compact時のcontentの幅より縮めることはない。headerの合計がstripより広い場合、stripはnativeのTabViewと同じく横にスクロールする。戻る・進むのスクロールボタン（各32ピクセル、アクセシブルな名前は "Scroll tab list backward" / "Scroll tab list forward"）が、stripがあふれている間だけ先頭と末尾に現れる。クリックまたはホイールの1段ごとに、スクロール可能な範囲内でheaderを50ピクセル動かす。戻るボタンは先頭で、進むボタンは末尾で無効になる。選択またはstripの幅が変わると、選択中のheader全体が見える位置までスクロールする。ボタンの下に入ったheaderはクリップする。追加ボタンは、見えているtab領域の後ろに留まる。選択中の輪郭の下端は、nativeのTabViewと同じく、headerの論理的な端から左右に4ピクセルはみ出す。タイトルは12ピクセルの文字で、選択中のタイトルはsemiboldである。閉じられるheaderは、先頭8・末尾4ピクセルの余白と、32×24の閉じるボタン枠を使う。選択中の輪郭はcontentの端とつながり、hoverとpressedは控えめな背景を使う。色は、プラットフォームのライト・ダークのどちらでも読める。
 
-Docking uses its own connected presentation, preserving its
-WinUI.Dock decoration. In that presentation, `TabStripPosition::Top` reserves
-a 32 logical-pixel strip above content;
-`Bottom` reserves it below, except that a Bottom view with exactly one item
-collapses the strip to zero height. Both positions use the same strip and
-header height regardless of `tab_width_mode`. Selected content occupies the remaining rectangle;
-unselected items stay attached with their state and native controls kept, but an unselected page takes no part in layout, rendering, hit testing, focus or accessibility. The page content's own visibility and clip are never changed.
-Header widths reserve the same close slot for `Always` and `OnPointerOver`, so
-hover does not resize a tab. Compact width measurement includes the title,
-leading/trailing insets, icon, and reserved action slot. A measured compact tab
-must retain enough width to show its title rather than collapsing to icon-only
-or action-only chrome.
+Dockingは、WinUI.Dockの装飾を保つ独自のconnected presentationを使う。このpresentationでは、`TabStripPosition::Top` はcontentの上に32論理ピクセルのstripを確保する。`Bottom` は下に確保するが、項目がちょうど1つのBottomのviewではstripの高さが0になる。どちらの位置でも、stripとheaderの高さは `tab_width_mode` によらず同じである。選択中のcontentは残りの矩形を占める。選択されていない項目は、状態とnative controlを保ったまま接続され続けるが、選択されていないページはlayout、描画、hit testing、focus、accessibilityに参加しない。ページcontent自身のvisibilityとclipを変えることはない。headerの幅は `Always` と `OnPointerOver` で同じ閉じる枠を確保するため、hoverしてもtabの大きさは変わらない。compactの幅の計測には、タイトル、先頭・末尾の余白、アイコン、確保した操作枠を含める。計測したcompactのtabは、アイコンだけ、操作だけの表示に潰れず、タイトルを表示できる幅を保たなければならない。
 
-The connected strip baseline uses a six-logical-pixel leading rule and continues to the
-right of the compact tab headers. Header text follows the WinUI.Dock header
-insets: 12 logical pixels at the leading edge and 8 at the trailing edge. The
-selected header has a one-pixel rounded top outline whose lower edge meets the
-selected-content frame; its seam is filled by the frame color. Bottom position
-mirrors the strip/header relationship while retaining upright text.
+connectedのstripの基線は、6論理ピクセルの先頭の線から始まり、compactなtab headerの右側へ続く。headerの文字はWinUI.Dockの余白に従い、先頭12、末尾8論理ピクセルとする。選択中のheaderは、上側の角が丸い1ピクセルの輪郭を持ち、その下端は選択中contentの枠に接する。継ぎ目は枠の色で埋める。Bottomの位置では、stripとheaderの関係を上下反転し、文字の向きは正立のままにする。
 
-The selected header joins the selected-content frame with the corresponding
-rounded outline treatment. Unselected headers retain their separator and
-bottom-line structure; pointer-over presents the tab-header hover background
-without changing selection. These visual states do not recreate the page content.
+選択中のheaderは、対応する丸い輪郭で選択中contentの枠とつながる。選択されていないheaderは、区切り線と下線の構造を保つ。ポインタを重ねると、選択を変えずにtab headerのhover背景を表示する。これらの見た目の状態の変化が、ページのcontentを作り直すことはない。
 
-In the connected presentation, `Equal` distributes available tab-strip width among the current items,
-with each header capped at 200 logical pixels. `SizeToContent` and `Compact` measure each
-header from its content, capped at 200 logical pixels; long titles therefore do
-not take the entire strip. Like WinUI.Dock's `TabView` template, the connected
-strip never reduces headers and never scrolls: headers wider than the strip
-extend past it and are clipped at the tab view's edge. Compact mode changes width
-behavior only, not strip height, header height, selection, or content
-arrangement.
+connected presentationでは、`Equal` は使えるstripの幅を現在の項目へ配分し、各headerを200論理ピクセルまでに制限する。`SizeToContent` と `Compact` は、各headerをcontentから計測し、200論理ピクセルまでに制限する。このため長いタイトルがstrip全体を占めることはない。WinUI.Dockの `TabView` templateと同じく、connectedのstripはheaderを縮めず、スクロールもしない。stripより広いheaderはstripの外へ伸び、tab viewの端でクリップされる。Compactモードが変えるのは幅の挙動だけで、stripの高さ、headerの高さ、選択、contentの配置は変えない。
 
-The strip shows the leading rule, compact tab headers, and trailing baseline in
-that order. Top places the strip above the selected content and its rounded
-frame; Bottom places it below.
+stripは、先頭の線、compactなtab header、末尾の基線をこの順に表示する。Topは、stripを選択中contentとその丸い枠の上に置き、Bottomは下に置く。
 
 ## CustomTabViewItem
 
-`CustomTabViewItem` inherits `ContentControl` and exposes:
+`CustomTabViewItem` は `ContentControl` を継承し、次を公開する。
 
-- `header: String`, default `""`;
-- `icon: Option<elwindui::core::graphics::IconSource>`, default `None`;
-- `closable: bool`, default `true`;
-- inherited `content` as the single logical content element.
+- `header: String`。既定値 `""`。
+- `icon: Option<elwindui::core::graphics::IconSource>`。既定値 `None`。
+- `closable: bool`。既定値 `true`。
+- 継承した `content`。唯一の論理content要素である。
 
-The item’s authored default template subtree is the tab header: it contains a
-`TextBlock`, an optional `IconSourceElement`, a fixed close slot, and a
-selected-frame slot. The inherited `content` is not rendered by
-the header; it is shown in the tab view's content area while the item stays its
-logical owner. Selection never reparents content.
-The default item uses a `32`-pixel header with no separate indicator track.
-In Docking's connected presentation, the item header tracks are `30` logical pixels for the header and `2` for the
-indicator at `Top`, and `2` for the indicator followed by `30` for the header at
-`Bottom`; the total item height remains `32` for both compact and non-compact
-presentation.
+項目が宣言する既定templateの部分木は、tab headerである。`TextBlock`、省略可能な `IconSourceElement`、固定の閉じる枠、選択中の枠を含む。継承した `content` はheaderでは描画せず、tab viewのcontent領域に表示する。その間も、項目は論理的なownerのままである。選択によってcontentの親が変わることはない。既定の項目は `32` ピクセルのheaderを使い、独立したindicatorのtrackは持たない。Dockingのconnected presentationでは、項目headerのtrackは、`Top` でheader `30` 論理ピクセルとindicator `2`、`Bottom` でindicator `2` に続けてheader `30` である。項目全体の高さは、compactでもそうでなくても `32` のままである。
 
-The default close affordance uses a 32×24-pixel
-slot preceded by a 4-pixel gap and a vector close glyph; connected chrome uses
-a 24×24-pixel slot matching WinUI.Dock's 6-pixel action padding and 12-pixel icon box.
-`Always` and `OnPointerOver` reserve the same
-slot width; `Never` removes the slot. A close request needs the press and
-the release inside the slot.
+既定の閉じるボタンは、4ピクセルの間隔に続く32×24ピクセルの枠と、ベクターの閉じる記号を使う。connectedの装飾では、WinUI.Dockの6ピクセルの操作余白と12ピクセルのアイコン枠に合わせて、24×24ピクセルの枠を使う。`Always` と `OnPointerOver` は同じ幅の枠を確保し、`Never` は枠を取り除く。クローズの要求には、枠の中で押して離すことが必要である。
 
-Equal `header` and `closable` assignments are no-ops. Changing `header`,
-`icon`, or `closable` updates the shown tab. User images are not recolored.
+同じ値の `header` と `closable` の代入は何もしない。`header`、`icon`、`closable` を変更すると、表示中のtabを更新する。利用者の画像の色は変えない。
 
 ## CustomGridSplitter
 
-`CustomGridSplitter` inherits `Control`, declares no child collection, and is a
-backend-neutral composed control. Its public properties are
-`resize_direction: GridResizeDirection` (default `Auto`),
-`resize_behavior: GridResizeBehavior` (default `BasedOnAlignment`),
-`parent_level: usize` (default `0`), `drag_increment: f32` (default `1.0`),
-and `keyboard_increment: f32` (default `8.0`). There is no orientation
-property or compatibility alias.
+`CustomGridSplitter` は `Control` を継承し、子のcollectionを宣言しない、backendに依存しない合成controlである。公開プロパティは `resize_direction: GridResizeDirection`（既定値 `Auto`）、`resize_behavior: GridResizeBehavior`（既定値 `BasedOnAlignment`）、`parent_level: usize`（既定値 `0`）、`drag_increment: f32`（既定値 `1.0`）、`keyboard_increment: f32`（既定値 `8.0`）である。orientationプロパティや互換用の別名はない。
 
-The target Grid, the affected pair of tracks, and the direction are determined
-at the beginning of each resize and stay fixed until it ends. `Auto` chooses columns when
-horizontal alignment is not `Stretch`, rows when vertical alignment is not
-`Stretch`, then columns when arranged width is no greater than height, and
-rows otherwise. `BasedOnAlignment` maps the non-stretch edge to the adjacent
-pair and centered/stretch alignment to the previous-and-next pair. Invalid
-ancestors, Grids, resolved sizes, or pair indices create no transaction.
+対象のGrid、影響を受けるtrackの組、方向は、リサイズのたびに開始時に決まり、終わるまで変わらない。`Auto` は、水平方向のalignmentが `Stretch` でなければ列、垂直方向のalignmentが `Stretch` でなければ行、配置後の幅が高さ以下なら列、それ以外は行を選ぶ。`BasedOnAlignment` は、stretchでない端を隣接する組に対応させ、中央・stretchのalignmentを前後の組に対応させる。祖先、Grid、解決したサイズ、組の添字が不正な場合、transactionは作られない。
 
-The splitter owns live Grid mutation. Pointer deltas are cumulative from the
-original press, truncated to the effective drag increment, clamped by both
-affected tracks' Grid-owned min/max constraints, and derived from the original
-track snapshot. Fixed/Auto pairs become Fixed when resized; mixed Star pairs
-retain their Star side; Star/Star pairs retain Star definitions and use
-baseline resolved sizes as their weight basis. Pointer cancellation restores
-the exact original definitions before completion notification. A normal
-completion keeps the resized definitions.
+Gridの実際の変更はsplitterが所有する。ポインタの変化量は最初の押下からの累積であり、有効なdrag incrementの単位に切り捨て、影響を受ける両trackのGridが持つmin/max制約で制限し、元のtrackのsnapshotから計算する。Fixed/Autoの組はリサイズするとFixedになる。Starを含む混合の組はStar側を保つ。Star/Starの組はStar定義を保ち、開始時に解決したサイズを重みの基準に使う。ポインタを取り消すと、完了通知の前に元の定義を正確に復元する。通常の完了では、リサイズ後の定義を保つ。
 
-`CustomGridSplitter` is focusable. Relevant arrow keys create one atomic
-keyboard transaction using the same resolution, constraint, and mutation engine;
-keyboard positions are `None`, and keyboard input is ignored while a pointer
-transaction is active. Invalid increments fall back to `1.0` and `8.0`.
+`CustomGridSplitter` はフォーカス可能である。対応する矢印キーは、同じ解決・制約・変更の仕組みを使って、分割できないキーボードtransactionを1つ作る。キーボードの位置は `None` であり、ポインタのtransactionが有効な間はキーボード入力を無視する。不正なincrementは `1.0` と `8.0` に置き換える。
 
-The public notifications are `GridSplitterResizeStartedEventArgs`,
-`GridSplitterResizeDeltaEventArgs`, and `GridSplitterResizeCompletedEventArgs`,
-with `set_on_resize_started`, `set_on_resize_delta`, and
-`set_on_resize_completed`. Notifications identify direction, target/sibling
-indices, input kind, optional positions, and the effective cumulative delta.
-A notification is sent after the Grid has been changed or
-restored. The default template has a
-centered 24-by-4 logical-pixel grip for `Rows` and a 4-by-24 grip for `Columns`.
-The grip stays inside the parent-assigned splitter hit target. Docking creates a
-12-logical-pixel inter-pane gap with `Grid.column_spacing` or `Grid.row_spacing`
-and places the 12-pixel hit target in that gap by translating the splitter from
-the following pane track. This does not add a separate splitter track. `Auto`
-uses a centered six-by-six grip until an explicit direction is selected. The presentation follows
-the WinUI 3 CommunityToolkit Sizers `GridSplitter`: at rest the surface is transparent and the grip
-uses the control strong fill with a 2-pixel radius; pointer-over fills the whole hit target with the
-subtle secondary fill and pressed/dragging with the subtle tertiary fill, each with a 4-pixel
-corner radius, while the grip stays visible in the control strong fill. Colors use the Fluent light
-and dark values of those roles.
+公開する通知は `GridSplitterResizeStartedEventArgs`、`GridSplitterResizeDeltaEventArgs`、`GridSplitterResizeCompletedEventArgs` であり、`set_on_resize_started`、`set_on_resize_delta`、`set_on_resize_completed` で受け取る。通知は、方向、対象と隣の添字、入力の種類、省略可能な位置、有効な累積変化量を示す。通知は、Gridを変更または復元した後に送られる。既定templateは、中央に `Rows` では24×4論理ピクセル、`Columns` では4×24のgripを持つ。gripは、親が割り当てたsplitterのhit対象の内側に収まる。Dockingは、`Grid.column_spacing` または `Grid.row_spacing` でpane間に12論理ピクセルの間隔を作り、splitterを次のpaneのtrackから平行移動して、12ピクセルのhit対象をその間隔に置く。このためsplitter専用のtrackは増えない。`Auto` は、方向が明示的に選ばれるまで中央の6×6のgripを使う。見た目はWinUI 3 CommunityToolkit Sizersの `GridSplitter` に従う。静止時の表面は透明で、gripはcontrol strong fillと2ピクセルの角丸を使う。ポインタを重ねるとhit対象全体をsubtle secondary fillで、押下・ドラッグ中はsubtle tertiary fillで塗り、どちらも角丸は4ピクセルとする。gripはcontrol strong fillのまま見える。色は、それぞれの役割のFluentのライト・ダークの値を使う。
 
 ## CustomListView
 
-`CustomListView` is a vertically scrolling list that builds only the rows it shows (Issue #416).
+`CustomListView` は、表示する行だけを構築する縦スクロールのリストである（Issue #416）。
 
 ```rust
 CustomListView {
@@ -260,80 +104,53 @@ CustomListView {
 }
 ```
 
-| Item | Type, default | Contract |
+| 項目 | 型、既定値 | contract |
 |---|---|---|
-| bare children | `for` regions and other elements, mixed | One element is one row. A row's index counts every row, fixed ones included |
-| `item_height` | `Option<f32>`, `None` | `None` sizes each row to its content; `Some` fixes every row's height |
-| `show_separators` | `bool`, `true` | A separator line between rows |
-| `selection_mode` | `ListSelectionMode` (`None` / `Single`), `Single` | |
-| `selected_index` | `Option<usize>`, `None` | TwoWay |
-| `on_item_click` | `fn(usize)` | A row was tapped, or Enter was pressed on the current row |
-| `on_selection_changed` | `fn(Option<usize>)` | The control changed the selection |
-| `scroll_to_index(usize)` | method | Scrolls as little as possible to show the whole row; past the end means the last row |
+| 裸の子 | `for` の領域とその他の要素の混在 | 1要素が1行になる。行の添字は、固定行を含むすべての行を数える |
+| `item_height` | `Option<f32>`、`None` | `None` は各行をcontentの大きさにする。`Some` は全行の高さを固定する |
+| `show_separators` | `bool`、`true` | 行の間の区切り線 |
+| `selection_mode` | `ListSelectionMode`（`None` / `Single`）、`Single` | |
+| `selected_index` | `Option<usize>`、`None` | TwoWay |
+| `on_item_click` | `fn(usize)` | 行がタップされた、または現在行でEnterが押された |
+| `on_selection_changed` | `fn(Option<usize>)` | controlが選択を変更した |
+| `scroll_to_index(usize)` | method | 行全体が見える最小限のスクロールを行う。末尾を超える値は最後の行を意味する |
 
-### Rows
+### 行
 
-- Only the visible rows and four rows on each side exist. A `for` item's row that leaves that range
-  is unmounted and discarded together with its subscriptions, and built again when it comes back:
-  state kept only inside a row is lost, so keep it in the item.
-- A fixed element (anything not produced by `for`) belongs to the application. Out of range it is
-  only taken out of the tree, and it is unmounted with the list or with its `if`/`match` branch.
-- A `for` body with several elements makes one row of each; they are built and discarded together.
-- Row heights are measured when a row is built. The heights of rows not built yet are estimated from
-  the measured ones, so the scrollbar settles as the list is scrolled.
-- With an unconstrained height the list asks for its first ten rows (fewer if it has fewer) and
-  scrolls inside that height; it never builds every row.
-- Transition modifiers on a `for` body have no effect here: rows also come and go by scrolling.
+- 表示中の行と、その前後4行ずつだけが存在する。この範囲を出た `for` の項目の行は、購読ごとunmountされて破棄され、戻ってきたときに作り直される。行の中だけに持つ状態は失われるので、項目側に持たせること。
+- 固定の要素（`for` が生成したもの以外）はアプリケーションに属する。範囲外では木から外れるだけで、リスト、または自身の `if`/`match` の分岐とともにunmountされる。
+- 複数の要素を持つ `for` の本体は、それぞれを1行にする。それらはまとめて構築・破棄される。
+- 行の高さは、行を構築したときに計測する。まだ構築していない行の高さは計測済みの行から推定するため、スクロールバーはリストをスクロールするにつれて落ち着く。
+- 高さの制約がない場合、リストは最初の10行分（それより少なければその分）の高さを要求し、その高さの中でスクロールする。全行を構築することはない。
+- 行はスクロールによっても出入りするため、`for` の本体に付けたtransition修飾は、ここでは効果がない。
 
-### Selection and items
+### 選択と項目
 
-- Assigning `selected_index` shows the selection and calls no callback. When the control changes the
-  selection it writes the TwoWay source and calls `on_selection_changed`, once per actual change.
-- When the items of a `Vec<Rc<T>>` `for` are reordered, filtered or replaced, the selection, the
-  current row and the scroll position follow the same `Rc`. If the selected item is gone the
-  selection becomes `None`. Both are reported like a user change. An assignment made together with
-  the new items wins.
-- Items without `Rc` have no identity: the selected number stays, and shows nothing while it is out
-  of range.
-- `ListSelectionMode::None` never changes `selected_index`, also when items move or disappear;
-  clicks are still reported.
+- `selected_index` に代入すると、選択を表示し、callbackは呼ばない。controlが選択を変えるときは、実際の変化ごとに1回、TwoWayのsourceへ書き込み、`on_selection_changed` を呼ぶ。
+- `Vec<Rc<T>>` の `for` の項目が並べ替え、絞り込み、置き換えされると、選択、現在行、スクロール位置は同じ `Rc` を追う。選択中の項目がなくなると、選択は `None` になる。どちらも利用者による変更と同じように通知する。新しい項目と同時に行われた代入が優先される。
+- `Rc` でない項目はidentityを持たない。選択の番号はそのまま残り、範囲外の間は何も示さない。
+- `ListSelectionMode::None` は、項目が移動・消滅した場合も含めて `selected_index` を変えない。クリックは通知する。
 
-### Input
+### 入力
 
-- The list is one tab stop, whatever its rows contain. Row content can take focus from a press or
-  from code; Tab then leaves the list, and Shift+Tab goes to the list itself.
-- Up/Down, Page Up/Down and Home/End move the current row, scroll it into view and select it; Space
-  selects it; Enter reports a click. A tap selects, then reports a click. When the selection
-  callback changed the items, the click reports the same item's current row, or nothing if the item
-  is gone. Items without identity keep their number.
-- The accessibility actions of a row, `Select` (selects without a click) and `Activate` (as a tap),
-  follow the row's item too when the items changed since the last layout. They fail, and report
-  nothing for that row, when the item is gone.
-- A pressed row that leaves the list (removed or scrolled away) is canceled with its press.
-- The focus rectangle is drawn on the current row after keyboard focus or keyboard use only.
-- A wheel event is handled only when it scrolled the list, so an enclosing scroll view takes over at
-  either end.
-- The scrollbar shows only while the rows overflow. Its thumb drags and its track pages; neither
-  selects a row.
+- リストは、行の内容によらず1つのtab stopである。行のcontentは、押下またはコードからfocusを受け取れる。その場合、Tabはリストの外へ移り、Shift+Tabはリスト自身へ移る。
+- Up/Down、Page Up/Down、Home/Endは現在行を動かし、見える位置へスクロールして選択する。Spaceは選択する。Enterはクリックを通知する。タップは選択してからクリックを通知する。選択のcallbackが項目を変更した場合、クリックは同じ項目の現在の行を通知し、その項目がなければ何も通知しない。identityのない項目は番号を保つ。
+- 行のaccessibility action、`Select`（クリックなしの選択）と `Activate`（タップと同じ）も、最後のlayoutの後に項目が変わった場合は行の項目を追う。項目がなくなっている場合は失敗し、その行について何も通知しない。
+- 押下中の行がリストから離れる（削除、またはスクロールで範囲外になる）と、その押下は取り消される。
+- focusの枠は、キーボードでfocusを得たか、キーボードを使った後にだけ現在行へ描く。
+- ホイールイベントは、リストをスクロールしたときだけ処理済みになる。このため、両端では外側のscroll viewが引き継ぐ。
+- スクロールバーは、行があふれている間だけ表示する。つまみはドラッグでき、溝はページ単位で動く。どちらも行を選択しない。
 
-### Appearance
+### 外観
 
-Hover, pressed and selected surfaces, the accent bar and the focus rectangle use the WinUI
-`ListViewItem` look in light and dark, chosen the same way as the `CustomTabView` palette. The accent
-and separator come from the `accent` and `separator` styles.
+hover、pressed、selectedの表面、accentの棒、focusの枠は、WinUIの `ListViewItem` のライト・ダークの見た目を使い、`CustomTabView` の配色と同じ方法で選ぶ。accentと区切り線は `accent` と `separator` のstyleから得る。
 
-## Ownership and input
+## 所有と入力
 
-Each content element has one Visual owner. Duplicate items and items already
-owned by another tab view are rejected rather than stolen. Selection does not
-detach or unmount content; removal is a detach only. Callbacks do not keep the
-control alive.
+content要素のVisual ownerはそれぞれ1つである。重複した項目や、すでに別のtab viewが所有する項目は、奪わずに拒否する。選択によってcontentが切り離されたりunmountされたりすることはない。取り除く操作は切り離すだけである。callbackがcontrolの寿命を延ばすことはない。
 
-Pointer input follows the ordinary routed-event rules. `PointerEventArgs.position`
-is root-relative and `screen_position` is passed through unchanged.
+ポインタ入力は、通常のrouted eventの規則に従う。`PointerEventArgs.position` はroot相対であり、`screen_position` は変更せずに渡す。
 
-## Scope boundary
+## 範囲の境界
 
-The crate has no dependency on Docking and contains no Docking IDs, layout
-models, floating windows, or persistence format. Cancellation and capture loss
-follow the common `on_pointer_canceled` contract ([`ui_spec.md`](ui_spec.md) §2.6).
+このcrateはDockingに依存せず、DockingのID、レイアウトモデル、フローティングウィンドウ、永続化形式を含まない。取り消しとcaptureの喪失は、共通の `on_pointer_canceled` のcontract（[`ui_spec.md`](ui_spec.md) §2.6）に従う。

@@ -441,8 +441,8 @@ mod counter_store {
 `store`は`viewmodel`と同一のフィールド文法を再利用する:
 
 - `#[observable(default = expr)]`:実行時に読み書き可能な状態。setterは変更後に型付き`PropertyChanged`(§9参照)を発火する。
-- `#[computed(expr = expr)]`:`component`の`#[computed]`と同じ意味——依存する`#[observable]`/`#[computed]`フィールドの変化に同期的に追従する読み取り専用の算出値。
-- `#[async_computed(expr = expr)]`:`expr`は`Result<T, E>`(`E: std::fmt::Display`)を返す非同期式で、依存フィールドが変化するたびにUIスレッド上で再実行される。生成されるgetterの戻り値型は宣言した値型`T`ではなく`elwindui::core::reactive::AsyncComputed<T>`(`Loading`/`Ready(T)`/`Failed(String)`)——フィールド宣言自体は`T`のままでよい。再実行すると実行中だった古い処理の結果は捨てられるが、処理自体はキャンセルされない(内部方式は`docs/design/runtime/state_management_design.md`「Async work」参照)。`viewmodel`/`store`以外への付与は§13ルール20により拒否される。
+- `#[computed(expr = expr)]`:`component`の`#[computed]`と同じ意味——依存する`#[observable]`/`#[computed]`フィールドの変化に同期的に追従する読み取り専用の算出値。依存先には`#[async_computed]`フィールドも含まれ、その値が`Ready`/`Failed`に変わった時点で同じように再計算される。
+- `#[async_computed(expr = expr)]`:`expr`は`Result<T, E>`(`E: std::fmt::Display`)を返す非同期式で、依存フィールドが変化するたびにUIスレッド上で再実行される。生成されるgetterの戻り値型は宣言した値型`T`ではなく`elwindui::core::reactive::AsyncComputed<T>`(`Loading`/`Ready(T)`/`Failed(String)`)——フィールド宣言自体は`T`のままでよい。再実行中は前回の値を保ち(`Loading`には戻らない)、完了した時点で値が変わり、それに依存する算出値も更新される。再実行すると実行中だった古い処理の結果は捨てられるが、処理自体はキャンセルされない(内部方式は`docs/design/runtime/state_management_design.md`「Async work」参照)。`viewmodel`/`store`以外への付与は§13ルール20により拒否される。
 - `impl`ブロック内の`fn`/`async fn`はそのままaction(§13で別途言及)として自動検出され、追加の属性は不要。
 
 **`store`固有の性質——プロセス全体のシングルトン**: `store`型のインスタンスは`component`が保持する`viewmodel`(`#[bindable]`)とは異なり、どのcomponentにも所有されない。`TypeName::instance() -> Rc<TypeName>`が、初回呼び出し時に遅延構築される共有インスタンスを返す(`docs/design/runtime/state_management_design.md`「Stores」参照)。`view!`内からは所有フィールドを介さず、**`TypeName::instance().field`**(正準リアクティブ参照)で直接参照する:

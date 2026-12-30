@@ -116,14 +116,16 @@ Every implementation has a task-specific effective Reviewer Checklist fixed befo
 
 Read only the guide relevant to the task:
 
-- General Rust: `docs/agents/common.md`
-- DSL / codegen: `docs/agents/codegen.md`
-- Class model: `docs/agents/class-model.md`
-- Backend-common: `docs/agents/backend-common.md`
-- AppKit: `docs/agents/appkit.md`
-- WinUI 3: `docs/agents/winui3.md`
-- Windows host setup: `docs/agents/windows.md`
-- Testing / verification: `docs/agents/testing.md`
+| Task | Guide |
+|---|---|
+| Any Rust change | `docs/agents/common.md` |
+| DSL, codegen, component/viewmodel macros | `docs/agents/codegen.md` |
+| `#[class]` macro and class hierarchy | `docs/agents/class-model.md` |
+| Any backend crate | `docs/agents/backend-common.md` |
+| AppKit backend, macOS capture | `docs/agents/appkit.md` |
+| WinUI 3 backend, Windows build environment | `docs/agents/winui3.md` |
+| Verification commands and execution context | `docs/agents/testing.md` |
+| Native GUI E2E | `docs/agents/e2e.md`, then `appkit-e2e.md` or `winui3-e2e.md` |
 
 ## Communication
 

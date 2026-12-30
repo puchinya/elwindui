@@ -37,17 +37,9 @@ name = "my-app"
 version = "0.1.0"
 edition = "2024"
 
-[features]
-default = ["backend-appkit", "backend-winui3"]
-backend-appkit = ["elwindui/backend-appkit"]
-backend-winui3 = ["elwindui/backend-winui3"]
-
 [dependencies]
-elwindui = { git = "https://github.com/puchinya/elwindui" }
+elwindui = { git = "https://github.com/puchinya/elwindui", features = ["backend-appkit", "backend-winui3"] }
 ```
-
-Declare the backend features in the app itself, exactly as above. Generated `#[shortcut(..)]` code
-checks the *app's* features; without them the shortcuts silently do nothing.
 
 ## Minimal app
 
@@ -142,7 +134,6 @@ What each part does:
 | `unexpected token` naming two adjacent items | A newline did not end the expression. Add a comma: `selected_index <=> Settings::instance().index,` |
 | ``does not refer to an earlier `let` binding`` naming `f32` | A suffixed number such as `2.0f32` in `view!`. Write `2.0` |
 | `expected Option<IconSource>, found IconSource` | Wrap it: `icon: Some(IconSource::System(SystemIcon::Copy))` |
-| Shortcuts do nothing | The app does not declare the backend features (see "Set up a project") |
 | `if a == b` is rejected in `view!` | Conditions take only a field or owner path. Add a `bool` `#[computed]`, or use `match` on an enum |
 | A `TextArea` or list stays small | `VerticalLayout` gives children their natural height. Use a `Grid` with a `GridLength::Star(1.0)` row |
 
@@ -157,7 +148,6 @@ cargo metadata --format-version 1 | grep -o '"manifest_path":"[^"]*crates/elwind
 
 From that checkout's root, read `docs/specs/README.md` and then only the document you need. The
 specifications are in Japanese. `examples/` has working apps: `notepad` (documents and tabs),
-`controls-demo` (every control), `theme-demo`, `tray-demo`, and `animation-demo`. Some examples declare
-their features only on the dependency; follow this skill's `Cargo.toml` instead.
+`controls-demo` (every control), `theme-demo`, `tray-demo`, and `animation-demo`.
 
 When the specification and the compiler disagree, trust the compiler and tell the user.

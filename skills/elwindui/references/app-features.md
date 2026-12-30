@@ -25,8 +25,7 @@ menu_bar: MenuBar {
 `shortcut: "o"` means Cmd+O on macOS and Ctrl+O on Windows. Longer forms look like `"Cmd+Shift+S"`.
 Prefer a menu item for a command that has a shortcut.
 
-A button can have a shortcut too. It works only when the app declares the backend features in its own
-`Cargo.toml`:
+A button can have a shortcut too:
 
 ```rust
 Button {

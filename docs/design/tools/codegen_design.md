@@ -395,7 +395,8 @@ accessorを呼ぶ。
   されている名前(祖先`#[state]`は`resolve_effective_fields`の時点で除外済み、root上の同名転送
   `padding: padding`は既存の転送意味論を保つため除外)。読み書きとも下の`inherited_props_macro`経由
   (`@inherited_get`/`@inherited_set`/`@inherited_op_assign`)へ lower し、`<recv>.base.<name>()`の
-  直接呼び出しは生成しない。宣言元classのarmが自分の`{Declarer}Ext`をblock scopeへimportするため、
+  直接呼び出しは生成しない。宣言元classのarmが`__elwindui_as_own_ext`(`class_macro_design`)を通じて呼ぶため、
+  submoduleにある基底や
   別クレートの派生componentでも生成コード(独立したinherentの`__resync_inherited_<name>`を含む)が
   DSL作者のtrait importに依存しない。
 - `ViewCtx::inherited_props_macro`: 直近のbaseの`__elwindui_props_<Base>!`。生のRust
@@ -435,7 +436,7 @@ accessorを呼ぶ。
   「基底チェーンの現在のroot寄与数(`EmbeddedViewSync::__elwindui_root_content_span`) + 先行する自分の子の幅」
   として毎回計算する。各階層のroot寄与数は「自分の`base`の寄与数 + 自分のroot直下の子の幅(`total_span`)」。
   builtinを基底とする場合はprefixが常に0なので従来どおり。動的領域のhost取得(`@content_dynamic_host_into`)は
-  宣言元classの`{Class}Ext`をUFCSで呼ぶため、基底のcontentが祖先(`Layout`の`children`)で宣言されていても
+  宣言元classのgetterを`__elwindui_as_own_ext`を通じて呼ぶため、基底のcontentが祖先(`Layout`の`children`)で宣言されていても
   派生側のtrait importに依存しない。
 - **埋め込まれた基底の`view`**: 派生の`base`値として埋め込まれた生成componentは`__self_weak`が最派生型を指すため、
   自分の型への`Rc`を持たない。そこで生成componentは`elwindui::core::reactive::EmbeddedViewSync`を実装し、

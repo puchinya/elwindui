@@ -1683,10 +1683,10 @@ fn build_props_macro(
     // token): a declared property applies it to a fetched temporary and stores that back through
     // the setter, so the value type needs exactly the trait the author used (`AddAssign<Rhs>`, not
     // `Add`); an undeclared name expands back to the identical `name op= value`.
-    // Each declared arm imports the declaring class's own `{Class}Ext` trait into the expansion's
-    // block scope, so the accessor resolves wherever the derived Component lives (another crate
-    // included) without the DSL author importing generated traits.
-    let own_ext = exported_own_ext_path(&format_ident!("{bare_name}Ext"));
+    // Each declared arm calls the accessor on `$recv` as a trait object (`elwindui_codegen::codegen::own_ext_object_ident`), so
+    // it resolves wherever the declaring class and the derived Component live (a submodule or
+    // another crate included) without the DSL author importing or re-exporting generated traits.
+    let own_ext_object = elwindui_codegen::codegen::own_ext_object_ident();
     let inherited_access_arms: Vec<TokenStream2> = shape
         .props
         .iter()
@@ -1696,21 +1696,15 @@ fn build_props_macro(
             let setter = format_ident!("set_{}", name);
             quote! {
                 (@inherited_get_from $origin:ident, $recv:expr, #name) => {{
-                    #[allow(unused_imports)]
-                    use #own_ext as _;
-                    $recv.#name()
+                    $recv.#own_ext_object().#name()
                 }};
                 (@inherited_set_from $origin:ident, $recv:expr, #name, $value:expr) => {{
-                    #[allow(unused_imports)]
-                    use #own_ext as _;
-                    $recv.#setter($value)
+                    $recv.#own_ext_object().#setter($value)
                 }};
                 (@inherited_op_assign_from $origin:ident, $recv:expr, #name, $op:tt, $value:expr) => {{
-                    #[allow(unused_imports)]
-                    use #own_ext as _;
-                    let mut __elwindui_inherited_value = $recv.#name();
+                    let mut __elwindui_inherited_value = $recv.#own_ext_object().#name();
                     __elwindui_inherited_value $op $value;
-                    $recv.#setter(__elwindui_inherited_value)
+                    $recv.#own_ext_object().#setter(__elwindui_inherited_value)
                 }};
             }
         })
@@ -1721,9 +1715,7 @@ fn build_props_macro(
         .map(|name| {
             quote! {
                 (@inherited_get_from $origin:ident, $recv:expr, #name) => {{
-                    #[allow(unused_imports)]
-                    use #own_ext as _;
-                    $recv.#name()
+                    $recv.#own_ext_object().#name()
                 }};
             }
         })
@@ -1770,9 +1762,7 @@ fn build_props_macro(
         .iter()
         .map(|(name, semantic_brush)| {
             let set = quote! {
-                #[allow(unused_imports)]
-                use #own_ext as _;
-                $crate::#macro_ident!(@set_with_environment_from #bare_ident, $recv, #name, $($rest)*);
+                $crate::#macro_ident!(@set_with_environment_from #bare_ident, $recv.#own_ext_object(), #name, $($rest)*);
             };
             let (construct_set, mount_set) = if *semantic_brush {
                 (TokenStream2::new(), set)
@@ -1780,9 +1770,7 @@ fn build_props_macro(
                 (set, TokenStream2::new())
             };
             let chain_set = quote! {
-                #[allow(unused_imports)]
-                use #own_ext as _;
-                $crate::#macro_ident!(@set_with_environment_from #bare_ident, $recv, #name, $($rest)*);
+                $crate::#macro_ident!(@set_with_environment_from #bare_ident, $recv.#own_ext_object(), #name, $($rest)*);
             };
             quote! {
                 (@initial_with_environment_from $recv:expr, #name, $($rest:tt)*) => {{ #construct_set }};
@@ -1807,23 +1795,15 @@ fn build_props_macro(
                 let converted = fixed_initial_value(ty, quote! { $value });
                 quote! {
                     (@initial_with_environment_from $recv:expr, #name, None, $environment:expr) => {{
-                        #[allow(unused_imports)]
-                        use #own_ext as _;
                         $recv.#setter(None);
                     }};
                     (@initial_with_environment_from $recv:expr, #name, $value:expr, $environment:expr) => {{
-                        #[allow(unused_imports)]
-                        use #own_ext as _;
                         $recv.#setter(#converted);
                     }};
                     (@set_chain_with_environment_from $recv:expr, #name, None, $environment:expr) => {{
-                        #[allow(unused_imports)]
-                        use #own_ext as _;
                         $recv.#setter(None);
                     }};
                     (@set_chain_with_environment_from $recv:expr, #name, $value:expr, $environment:expr) => {{
-                        #[allow(unused_imports)]
-                        use #own_ext as _;
                         $recv.#setter(#converted);
                     }};
                     #ignored
@@ -2448,11 +2428,11 @@ fn build_props_macro(
             let name = &p.name;
             let host = match attach_kind(&p.ty) {
                 AttachKind::VecProperty => quote! { $recv },
-                // The getter is declared by this class, so call it through this class's own `Ext`
-                // (UFCS): the consumer (a derived Component whose content is inherited through a
-                // user-defined base) has no reason to have the declaring trait in scope. No block
-                // wrapper, so the returned host keeps the caller's temporary-lifetime rules.
-                AttachKind::Collection => quote! { #own_ext::#name(&*$recv) },
+                // The consumer (a derived Component whose content is inherited through a
+                // user-defined base) has no reason to have the declaring trait in scope, so the
+                // getter is called through `own_ext_object_ident`. No block wrapper, so the
+                // returned host keeps the caller's temporary-lifetime rules.
+                AttachKind::Collection => quote! { $recv.#own_ext_object().#name() },
                 AttachKind::SingleSlot => quote! {
                     compile_error!(concat!(
                         "`",
@@ -4958,6 +4938,18 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
         }
     };
 
+    let own_ext_object_accessor = {
+        let own_ext_object = elwindui_codegen::codegen::own_ext_object_ident();
+        let ext_ty = quote! { #ext_ident #ty_generics };
+        quote! {
+            impl #impl_generics #impl_name #ty_generics #where_clause {
+                #[doc(hidden)]
+                #[allow(dead_code)]
+                pub fn #own_ext_object(&self) -> &dyn #ext_ty { self }
+            }
+        }
+    };
+
     // This class's own `__elwindui_inherit_*!` trio, for whoever later `inherits = ClassName` (or,
     // for a root class, whoever eventually reaches it via the chain) — see this module's own doc
     // comment. Not generated for `#[sealed]` classes (nothing can ever legally name a sealed class as an `inherits = ..`
@@ -5111,6 +5103,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
         #trait_impl
         #ctor_block
         #reflexive_named_accessor
+        #own_ext_object_accessor
         #inherit_macros
         #macro_reexports
     };

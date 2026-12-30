@@ -77,8 +77,8 @@ rust-analyzer用のshadowの展開は、rustcの出力を変えずに、名前�
 
 `@inherited_get $recv, name` / `@inherited_set $recv, name, value` /
 `@inherited_op_assign $recv, name, op, value` は、派生生成componentの`view`内の裸名を宣言元の祖先へ
-解決するためのarmである。宣言した側のarmは自classの`{Class}Ext`(`exported_own_ext_path`)を
-展開先のblock scopeへ`use .. as _`し、呼び出し側のtrait importに依存しない。このclassが`@set`対象として宣言した(`routed`以外の)propertyは
+解決するためのarmである。宣言した側のarmは、下の`__elwindui_as_own_ext`を通じて自classのaccessorを呼び、
+呼び出し側のtrait importに依存しない。このclassが`@set`対象として宣言した(`routed`以外の)propertyは
 `$recv.name()` / `$recv.set_name(value)` / 「getterで取得した一時値へ元の`op=`(単一token`$op:tt`)を
 適用してsetterへ渡す」へ展開し、それ以外の名前は親classのshape macroへ転送する。親を持たない終端では、
 元の裸の名前(`name` / `name = value` / `name op= value`)をそのまま返し、未宣言名をpropertyとして
@@ -86,6 +86,14 @@ rust-analyzer用のshadowの展開は、rustcの出力を変えずに、名前�
 宣言するため、`#[state]`・computedはこの経路では解決されない。`#[param]`は`#[fixed(name)]`(読み取り専用の
 コンストラクタ入力)として宣言され、`@inherited_get`だけが宣言元のgetterへ解決する(`@set`・`@field_type`等の
 property protocolには参加しない)。派生componentへ自動転送された基底の必須入力を裸名で読むための経路である。
+
+**`__elwindui_as_own_ext`(Issue #445)**: すべてのclassは、自分自身を`&dyn {Class}Ext`として返す隠しinherent
+method `__elwindui_as_own_ext(&self)`を持つ(`codegen::own_ext_object_ident`)。shape macroのarmは、
+`$recv.__elwindui_as_own_ext().name()`の形でaccessorを呼ぶ。exportしたmacroから自classの`{Class}Ext`を
+pathで名指しすることはできない。proc macroは自分が展開されるmoduleを知らず、`$crate::{Class}Ext`は、traitが
+たまたまcrate rootから見えるときにしか存在しないためである。trait objectのmethodは、supertraitのものも含めて
+traitをscopeに入れずに解決でき、inherent methodも同じなので、基底がsubmoduleや別crateのsubmoduleにあっても、
+何段上の祖先が宣言していても解決できる。crate rootでの再exportは要らない。
 
 `@initial_with_environment $recv, name, value, environment`(Issue #166)は、派生componentの`view`のrootが、
 埋め込んだ基底(`$recv`はその参照)にmount前の初期値を設定するための経路である。各classは自分が宣言した名前だけを、

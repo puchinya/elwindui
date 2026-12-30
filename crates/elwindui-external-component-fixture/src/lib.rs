@@ -192,6 +192,24 @@ pub mod nested {
     impl NestedExternalProbe {}
 }
 
+/// Issue #445: a base that lives in a submodule and is deliberately not re-exported at the crate
+/// root, so a downstream derived Component proves the accessors resolve through the module path.
+pub mod nested_base {
+    use super::*;
+
+    #[component(inherits VerticalLayout)]
+    pub struct ExternalNestedBase {
+        #[prop(default = String::from("nested"))]
+        heading: String,
+        body: view! {
+            TextBlock { text: heading }
+        },
+    }
+
+    #[component]
+    impl ExternalNestedBase {}
+}
+
 /// Issue #166: an external base whose writable Prop and ancestor-private `#[state]` a downstream
 /// derived Component's own view addresses by bare name.
 #[component(inherits VerticalLayout)]

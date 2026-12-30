@@ -1,233 +1,67 @@
-# Docking specification
+# Docking 仕様
 
-`elwindui-docking` is a backend-neutral docking surface. It is a separate crate from the
-`elwindui` facade and uses the existing Core layout, input, ContentControl, Window, and
-custom-control contracts.
+`elwindui-docking` は、backendに依存しないドッキング機能である。ファサードの `elwindui` とは別のcrateであり、既存のCoreのlayout、入力、ContentControl、Window、カスタムコントロールのcontractを使う。
 
-## Authored declarations
+## 宣言
 
-Applications author one `DockingControl` whose content is a `DockGroup` or `DockSplitPanel` tree.
-`DockGroup` registers a stable `DockGroupId`, tab-strip position, and authored weight.
-`DockGroup` and `DockSplitPanel` also accept an authored `DockSize` (optional pixel `width`,
-`height`, and min/max per axis), mirroring WinUI.Dock module sizes. Inside a parent split, a node
-with a fixed extent along the split axis is a fixed-size track and other nodes share the remaining
-space by weight; min/max bound the track either way. A split panel's size applies to its children
-across the panel's own axis, and a perpendicular split is fixed when all of its children are.
-Resizing a fixed track with a splitter keeps the new pixel extent for the lifetime of the runtime.
-`DockSize` is authored input only; it never enters `DockLayoutSnapshot` (V2 unchanged). `DockItem`
-registers a stable `DockItemId`, title, optional `IconSource`, page content, and the capability
-flags `can_close`, `can_pin`, `can_float`, and `can_dock`.
+アプリケーションは、`DockGroup` または `DockSplitPanel` の木をcontentとする `DockingControl` を1つ宣言する。`DockGroup` は、安定した `DockGroupId`、tab stripの位置、宣言した重みを登録する。`DockGroup` と `DockSplitPanel` は、WinUI.Dockのモジュールサイズと同じく、宣言した `DockSize`（省略可能なピクセル単位の `width`、`height`、軸ごとのmin/max）も受け付ける。親のsplitの中では、分割軸に沿った固定の長さを持つノードが固定サイズのtrackになり、他のノードは残りの空間を重みで分け合う。どちらの場合もmin/maxがtrackを制限する。split panelのサイズは、panel自身の軸に直交する方向で子に適用される。直交するsplitは、すべての子が固定のとき固定になる。固定のtrackをsplitterでリサイズすると、新しいピクセル長をruntimeの寿命の間保つ。`DockSize` は宣言の入力だけであり、`DockLayoutSnapshot` には決して入らない（V2は変わらない）。`DockItem` は、安定した `DockItemId`、タイトル、省略可能な `IconSource`、ページcontent、能力フラグ `can_close`、`can_pin`、`can_float`、`can_dock` を登録する。
 
-The authored declaration stays live, so dynamic `for` changes add and remove registrations, but it is
-not itself the visible workspace: a page is shown only where the current layout places it.
-Empty or duplicate IDs, unsupported declaration nodes, empty splits, and non-finite or non-positive
-weights are authoring errors.
+宣言は有効なまま残るので、動的な `for` の変更は登録を追加・削除する。ただし宣言そのものは表示される作業領域ではなく、ページは現在のレイアウトが配置する場所にだけ表示される。空または重複したID、対応しない宣言ノード、空のsplit、有限でないまたは正でない重みは、宣言のエラーである。
 
-## Value model and source path
+## 値モデルとsourceの経路
 
-`DockLayoutModel` is an opaque, cloneable, `PartialEq` value. It owns the main root, floating
-roots, auto-hide entries, closed return states, selection, and generated group identities. Model
-operations return a new value and validate placements before changing anything.
+`DockLayoutModel` は、中身を公開しない、cloneでき、`PartialEq` で比較できる値である。main root、floating root、auto-hideの項目、閉じた項目の復帰状態、選択、生成されたgroupのidentityを所有する。モデルの操作は新しい値を返し、変更の前に配置を検証する。
 
-The bound `DockingControl.layout` property is the only source-assignment path. A source update
-normalizes against the current authored registrations, cancels transient gestures, updates the
-workspace, and never invokes `set_on_layout_change`. Reentrant source updates are latest-only.
-An initially empty bound value is initialized from the authored default and published once through
-the property and `set_on_layout_change`; a non-empty restored value wins without an initial echo.
+bindした `DockingControl.layout` プロパティが、sourceから代入する唯一の経路である。sourceの更新は、現在の宣言の登録に合わせて正規化し、一時的な操作を取り消し、作業領域を更新する。`set_on_layout_change` は決して呼ばない。再入したsourceの更新は、最新のものだけを適用する。最初に空のbind値は、宣言した既定値で初期化し、プロパティと `set_on_layout_change` を通じて1回だけ公開する。空でない復元値は優先され、最初の通知を行わない。
 
-`DockingControl::set_on_group_created` lets the application choose how a group the runtime creates
-(by a drop, float or unpin) is presented, like WinUI.Dock's `IDockAdapter.OnCreated`. The hook
-receives the Document that created the group (`DockGroupCreatedArgs`) and returns
-`DockGroupOptions` (tab-strip position and compact tabs). It runs once per generated group, the
-first time the runtime realizes it; without a hook generated groups use top tabs with equal widths.
-The answer is runtime state only and never enters `DockLayoutSnapshot`, so a restored generated group
-asks the hook again.
+`DockingControl::set_on_group_created` を使うと、runtimeが作るgroup（ドロップ、float、unpinによる）の見せ方を、WinUI.Dockの `IDockAdapter.OnCreated` と同じようにアプリケーションが選べる。hookは、groupを作ったDocument（`DockGroupCreatedArgs`）を受け取り、`DockGroupOptions`（tab stripの位置とcompactなtab）を返す。生成されたgroupごとに1回、runtimeが最初に実体化するときに実行する。hookがなければ、生成されたgroupは上のtabと等幅を使う。答えはruntimeの状態だけであり、`DockLayoutSnapshot` には決して入らない。このため、復元した生成groupについてはhookを再び呼ぶ。
 
-## Runtime interaction
+## 実行時の操作
 
-Selection, close requests, tab dragging, splitter resizing, auto-hide, floating, and re-docking
-preserve the identity and state of every registered item's page content; no page is recreated.
+選択、クローズの要求、tabのドラッグ、splitterのリサイズ、auto-hide、floating、再ドッキングは、登録されたすべての項目のページcontentのidentityと状態を保つ。ページを作り直すことはない。
 
-Tabs follow the `CustomTabView` contract for selection, close, and tab drags (threshold, capture,
-cancellation, positions), and splitters follow the `CustomGridSplitter` contract
-([`custom_controls_spec.md`](custom_controls_spec.md)). Adjacent panes of a split are 12 logical
-pixels apart, and the whole gap is the splitter's hit target. A splitter resizes exactly the two
-panes on either side of its gap, within their min/max sizes. Its visible 4-by-24 column grip or
-24-by-4 row grip is centered in the gap.
+tabの選択、クローズ、ドラッグ（しきい値、capture、取り消し、位置）は `CustomTabView` のcontractに、splitterは `CustomGridSplitter` のcontractに従う（[`custom_controls_spec.md`](custom_controls_spec.md)）。splitの隣り合うpaneは12論理ピクセル離れ、その間隔全体がsplitterのhit対象である。splitterは、間隔の両側の2つのpaneだけを、それぞれのmin/maxの範囲でリサイズする。見えるgripは、列では4×24、行では24×4で、間隔の中央に置く。
 
-A completed resize updates the two adjacent model weights and publishes the model exactly once. A
-canceled resize restores the previous sizes and publishes no model change. Selection-only changes
-and completed resizes do not rebuild unchanged Dock content.
+リサイズが完了すると、隣り合う2つのモデルの重みを更新し、モデルをちょうど1回公開する。取り消したリサイズは以前のサイズを復元し、モデルの変更を公開しない。選択だけの変更と完了したリサイズが、変化していないDockのcontentを作り直すことはない。
 
-Document and tool groups expose the authored tab-strip position and chrome appropriate to that
-position. Top-tab groups render tabs above their content without a separate group title bar;
-bottom-tab groups render tabs below their content and a content header for the selected Document;
-when exactly one Document is present, the bottom tab strip collapses while the content header and
-content remain visible.
-The selected tab joins the content frame with the reference rounded outline treatment. The active
-Document's group uses the active frame stroke, and its tab carries a distinct 4-by-16 active marker
-inside the header, after the leading inset and before the title. Active-document state comes only
-from `DockLayoutModel::active_item()` and is independent of tab selection: when there is no active
-item, selection alone does not show the active frame or marker. Like WinUI.Dock, a left press on a
-Document's tab activates that Document even when the tab is already selected, and a left press
-anywhere inside a docked group (tab strip, content header or page) activates its selected Document
-even when the content handles the press. The active group's frame is drawn in the accent color
-(theme Primary when set, otherwise the platform accent) and, for bottom-tab groups, encloses the
-content header. Closing the active Document activates its group's new selection, or leaves no
-active Document when that group becomes empty; a Document of another group is never activated. Compact measurement includes the
-marker when active and the title so the title remains legible. The active marker is not drawn over
-page content.
-Top-tab pin/close affordances appear on pointer hover; bottom-tab actions belong to the content
-header.
-Bottom content headers keep pin/close actions at the trailing edge with the
-reference insets. The title wraps in the remaining width and the header grows
-from its 40-logical-pixel minimum as necessary, without overlapping actions.
-Docked headers (tab hover actions and content headers) use adjacent 24-logical-pixel action buttons
-with the auto-hide glyph (a pin with a small badge) and a 10-pixel close cross, each centered in its
-button. The auto-hide pane header uses adjacent 28-logical-pixel buttons with a plain push-pin
-(re-dock) glyph and the same close cross. Action buttons show subtle hover/pressed fills.
-All Docking drag sources represent one Document. A tab drag may reorder that Document, move it to a
-group/root, split a target group, or float it, subject to the item's capability checks. Docking has
-no group-level drag, tear-out, or cross-dock operation. Bottom content-header actions and drag
-operate on the selected Document and never move its containing group. A floating native window
-continues to move through platform-owned title dragging. Windows floating hosts
-retain the native resizing border, hide the standard caption, and reserve a
-32-logical-pixel custom title area above the Dock surface. This title is centered,
-16 pixels and bold; it adds no minimize/maximize/close actions absent from the
-pinned reference adapter. Tab/content close and system close (including Alt+F4)
-retain the existing capability and close-veto lifecycle. Other backends retain
-their existing native decorations. Supported tab context actions are `Close`,
-`Close Others`, `Close Tabs to Left`, `Close Tabs to Right`, `Float`, and `Auto Hide / Pin`; each
-action uses the same capability checks and one model transaction as its pointer equivalent.
+documentとtoolのgroupは、宣言したtab stripの位置と、その位置に応じた装飾を示す。上tabのgroupは、contentの上にtabを描き、group専用のタイトルバーを持たない。下tabのgroupは、contentの下にtabを描き、選択中のDocumentのcontent headerを表示する。Documentがちょうど1つのときは、content headerとcontentを表示したまま、下のtab stripを畳む。選択中のtabは、参照実装と同じ丸い輪郭でcontentの枠とつながる。activeなDocumentのgroupはactive用の枠線を使い、そのtabは、headerの内側、先頭の余白とタイトルの間に、4×16のactive markerを持つ。activeなDocumentの状態は `DockLayoutModel::active_item()` だけから決まり、tabの選択とは独立している。activeな項目がないとき、選択だけではactiveの枠もmarkerも表示しない。WinUI.Dockと同じく、Documentのtabを左ボタンで押すと、すでに選択中でもそのDocumentがactiveになる。ドッキング中のgroupの内側（tab strip、content header、ページ）のどこを左ボタンで押しても、contentがその押下を処理する場合も含めて、選択中のDocumentがactiveになる。activeなgroupの枠はaccent色（設定されていればthemeのPrimary、なければプラットフォームのaccent）で描き、下tabのgroupではcontent headerも囲む。activeなDocumentを閉じると、そのgroupの新しい選択がactiveになる。そのgroupが空になると、activeなDocumentはなくなる。別のgroupのDocumentがactiveになることはない。compactの計測には、active時のmarkerとタイトルを含めるため、タイトルは読める幅を保つ。active markerをページcontentの上に描くことはない。上tabのpin・closeの操作はポインタを重ねると現れる。下tabの操作はcontent headerに属する。下のcontent headerは、pin・closeの操作を参照実装の余白で末尾に置く。タイトルは残りの幅で折り返し、headerは40論理ピクセルの最小値から必要なだけ高くなり、操作と重ならない。ドッキング中のheader（tabのhover操作とcontent header）は、隣り合う24論理ピクセルの操作ボタンに、auto-hideの記号（小さなバッジ付きのピン）と10ピクセルの閉じる×印を、それぞれボタンの中央に置いて使う。auto-hide paneのheaderは、隣り合う28論理ピクセルのボタンに、単純な押しピン（再ドッキング）の記号と同じ×印を使う。操作ボタンは、控えめなhover・pressedの塗りを表示する。Dockingのドラッグ元は、すべて1つのDocumentを表す。tabのドラッグは、項目の能力の検査に従って、そのDocumentの並べ替え、group・rootへの移動、対象groupの分割、floatを行える。Dockingには、group単位のドラッグ、引き離し、ドッキング間の移動はない。下のcontent headerの操作とドラッグは、選択中のDocumentに作用し、それを含むgroupを動かすことはない。フローティングのnative windowは、プラットフォームが所有するタイトルのドラッグで動く。Windowsのフローティングウィンドウは、nativeのリサイズ枠を残し、標準のキャプションを隠し、Dockの面の上に32論理ピクセルの独自タイトル領域を確保する。このタイトルは中央揃えの16ピクセルの太字で、固定した参照adapterにない最小化・最大化・閉じる操作は追加しない。tab・contentのクローズとシステムのクローズ（Alt+F4を含む）は、既存の能力の検査とクローズ拒否のlifecycleを保つ。他のbackendは、既存のnativeの装飾を保つ。対応するtabのコンテキスト操作は `Close`、`Close Others`、`Close Tabs to Left`、`Close Tabs to Right`、`Float`、`Auto Hide / Pin` である。各操作は、対応するポインタ操作と同じ能力の検査と、1つのモデルtransactionを使う。
 
-An authored empty group remains visible only when `show_when_empty` is true, like WinUI.Dock's
-`ShowWhenEmpty`. It keeps its empty tab view and frame, draws no hint text, and remains a valid drop
-target. Without `show_when_empty` an empty group is removed and its split collapses.
-`compact_tabs` selects the group tab view's `Compact` width mode (`false`: `Equal`) and defaults to `true`, matching
-WinUI.Dock's compact `TabView` headers: each keeps its content width, and tabs wider than the
-group are clipped at the group's edge without scrolling. Explicitly setting it to `false`
-distributes available header width up to the 200-pixel cap. Clear/reset operations remove the live presentation without
-consulting `can_close`, preserve the authored declaration, and restore the authored default
-deterministically.
+宣言した空のgroupは、WinUI.Dockの `ShowWhenEmpty` と同じく、`show_when_empty` がtrueのときだけ表示され続ける。空のtab viewと枠を保ち、案内の文字は描かず、有効なドロップ先のままである。`show_when_empty` がなければ、空のgroupは取り除かれ、そのsplitは畳まれる。`compact_tabs` は、groupのtab viewに `Compact` の幅モードを選ぶ（`false` では `Equal`）。既定値は `true` で、WinUI.Dockのcompactな `TabView` のheaderに合わせる。各headerはcontentの幅を保ち、groupより広いtabはスクロールせずgroupの端でクリップされる。明示的に `false` にすると、使えるheaderの幅を200ピクセルの上限まで配分する。clear・resetの操作は、`can_close` を確認せずに表示中のpresentationを取り除き、宣言を保ち、宣言した既定値を決定的に復元する。
 
-Drag movement changes only a custom drop-preview rectangle and candidate target. It never reparents
-page content or reconciles a preview model. Like the reference, a dragged tab leaves its strip while
-the drag is active, and when it was selected its group presents the neighbouring Document; both are
-presentation-only: neither changes the model, and a canceled drag restores both. Completion commits one normalized model. A release with
-no resolved target, inside or outside every surface, floats the Document when `can_float` allows it
-and otherwise cancels. Every committed drop makes the moved Document the model's active item in the
-same transaction. The drop always lands where the preview shows it.
-Targets resolve only where they are drawn: a root Dock target only while the pointer is inside one
-of the four 36-logical-pixel root-edge target rectangles of the main surface (floating surfaces,
-like the WinUI.Dock reference, draw and resolve only the group compass), and a group Center or Split target only
-while the pointer is inside one of the five compass cells of the deepest containing runtime group.
-A drag can target the surface of another window of the same `DockingControl`. Without a screen
-position, only the source surface is eligible.
+ドラッグの移動が変えるのは、独自のドロッププレビューの矩形と候補の対象だけである。ページcontentの親を変えたり、プレビュー用のモデルを反映したりすることはない。参照実装と同じく、ドラッグ中のtabは自身のstripから離れ、それが選択中だった場合、groupは隣のDocumentを表示する。どちらも表示だけの変化でモデルを変えず、ドラッグを取り消すと両方とも元に戻る。完了すると、正規化した1つのモデルを確定する。すべての面の内外を問わず、対象が決まらないまま離すと、`can_float` が許せばDocumentをfloatし、そうでなければ取り消す。確定したドロップは、同じtransactionの中で、動かしたDocumentをモデルのactiveな項目にする。ドロップは、常にプレビューが示す場所に入る。対象は、描かれている場所でだけ決まる。rootのDock対象は、ポインタがmainの面の、4つの36論理ピクセルのroot端の対象矩形のいずれかの内側にある間だけ有効である（フローティングの面は、参照実装のWinUI.Dockと同じく、groupのコンパスだけを描き、解決する）。groupのCenterまたはSplitの対象は、ポインタを含む最も深いgroupの、5つのコンパスのセルのいずれかの内側にある間だけ有効である。ドラッグは、同じ `DockingControl` の別のウィンドウの面を対象にできる。スクリーン座標がない場合は、ドラッグ元の面だけが対象になる。
 
-Preview geometry is the complete target group for Center, the corresponding half for Split, and the
-corresponding half of the surface for an outer Dock target, matching the committed 1:1 root wrap. Its visual uses the active/accent fill, default separator
-border, four-logical-pixel border thickness, four-logical-pixel-equivalent corner radius, and 0.4
-opacity. It remains non-hit-testable; this chrome does not change the resolved geometry.
+プレビューの形は、Centerでは対象group全体、Splitでは対応する半分、外側のDock対象では面の対応する半分であり、確定時の1:1のroot分割と一致する。見た目は、active/accentの塗り、既定の区切り線の枠、4論理ピクセルの枠の太さ、4論理ピクセル相当の角丸、0.4の不透明度を使う。hit testの対象にはならず、この装飾が解決した座標を変えることはない。
 
-The five group targets are a 124-logical-pixel connected cross compass
-(`SplitTop`, `SplitLeft`, `Center`, `SplitRight`, `SplitBottom`) with five 36-logical-pixel target
-cells. Each 36-pixel visual has a 4-pixel inset, default fill and separator stroke, and a document
-glyph with active/accent stroke. Center shows a whole document; Split shows a whole document with a
-dashed midline in the split direction; Dock shows a half document on the docking side and a small
-square where the existing content goes. Root-edge targets sit flush against the surface edges,
-centered along each edge. The
-connected compass backing has a 2-pixel outer inset and joins the five cells as one rounded, stroked
-cross. Target selection is conveyed by the preview rectangle, not a large selected-color cell fill.
-Target visuals do not own input or resolve a drop. The compass is centered on the arranged bounds of
-the resolved target group, including nested and floating groups, rather than on the surface.
+groupの5つの対象は、つながった124論理ピクセルの十字のコンパス（`SplitTop`、`SplitLeft`、`Center`、`SplitRight`、`SplitBottom`）で、36論理ピクセルの対象セルを5つ持つ。各36ピクセルの図は、4ピクセルの余白、既定の塗りと区切り線の枠、active/accentの線の文書の記号を持つ。Centerは文書全体を、Splitは分割方向の破線の中央線を持つ文書全体を、Dockはドッキングする側の半分の文書と、既存のcontentが移る場所の小さな四角を示す。root端の対象は、面の端に接し、各端の中央に置く。つながったコンパスの下地は、外側に2ピクセルの余白を持ち、5つのセルを枠線付きの1つの丸い十字としてつなぐ。対象の選択は、セルを選択色で大きく塗るのではなく、プレビューの矩形で示す。対象の図は入力を所有せず、ドロップを解決しない。コンパスは、面ではなく、解決した対象group（入れ子やフローティングのgroupを含む）の配置済みboundsの中央に置く。
 
-The four root-edge targets (`DockLeft`, `DockTop`, `DockRight`, `DockBottom`) are a separate,
-surface-relative target set; a root-edge target never aliases or highlights its similarly
-oriented group Split target. Both sets are non-hit-testable.
+root端の4つの対象（`DockLeft`、`DockTop`、`DockRight`、`DockBottom`）は、面を基準とする別の対象の集合である。root端の対象が、同じ向きのgroupのSplit対象と混同されたり、それを強調したりすることはない。どちらの集合もhit testの対象にならない。
 
-For an individual Document drag, a pointer inside the target group's arranged tab-header rectangle
-resolves Center insertion for that group. This makes the actual header midpoint available for
-Center insertion and same-group reorder, while the same document drag resolves compass targets only
-inside their cells.
+個々のDocumentのドラッグでは、対象groupの配置済みのtab headerの矩形の内側にポインタがあると、そのgroupのCenterへの挿入に決まる。これにより、Centerへの挿入と同じgroup内の並べ替えで、実際のheaderの中点を使える。同じドラッグでも、コンパスの対象はセルの内側でだけ決まる。
 
-A Center drop may also have a tab insertion index, resolved from the midpoints of the shown
-headers: the left side of
-a midpoint inserts before that header, the right side proceeds to the next header, and a point in the
-content body has no insertion index. Empty strips resolve index zero. A same-group move removes the
-source once before applying the resolved index. Preview, highlight, insertion marker, and release
-commit all use this same index.
+Centerへのドロップは、tabの挿入位置も持てる。挿入位置は、表示中のheaderの中点から決まる。中点の左側ならそのheaderの前に挿入し、右側なら次のheaderへ進む。content本体の点には挿入位置がない。空のstripでは位置0になる。同じgroup内の移動では、決まった位置を適用する前に、移動元を1回取り除く。プレビュー、強調、挿入marker、離したときの確定は、すべて同じ位置を使う。
 
-Center tab insertion displays one two-logical-pixel semantic-accent marker at the exact
-resolved boundary. The marker disappears when the target changes and when the drag ends in any way;
-it never participates in layout or hit testing.
+Centerへのtabの挿入では、決まった境界の正確な位置に、2論理ピクセルの意味的なaccentのmarkerを1つ表示する。markerは、対象が変わったとき、またドラッグがどのように終わったときも消える。layoutやhit testingには参加しない。
 
-## Auto-hide and floating
+## Auto-hideとフローティング
 
-Every surface has four auto-hide strips and a single overlay pane. An auto-hide entry opens in the one overlay pane; opening
-another entry closes only the previous presentation. Pinning uses the item's runtime preferred side
-when one exists, the side of its last root-edge drop or the side it was last unpinned from, and
-appends the entry to that side's strip. Otherwise the side follows the item's arranged bounds on its surface: a narrower than
-tall item chooses the nearer of Left and Right, any other item the nearer of Top and Bottom. The
-pane's pin action docks the item to the root edge of the same side, makes it the active item, and
-records that side as preferred. The preferred side is runtime-only state; V2 snapshot shape
-is unchanged, and stored return-state fields remain accepted but are not consulted by unpinning.
-Visible strips reserve their extent in the surface layout; the surface's main root is arranged
-inside them and is never covered by a strip.
+すべての面は、4つのauto-hide stripと1つの重ね表示paneを持つ。auto-hideの項目は、その1つのpaneに開く。別の項目を開くと、前の表示だけを閉じる。pinは、項目の実行時の優先側（最後にroot端へドロップした側、または最後にunpinした側）があればそれを使い、項目をその側のstripの末尾に加える。なければ、面の上での項目の配置済みboundsで側を決める。縦長の項目はLeftとRightの近い方、それ以外の項目はTopとBottomの近い方を選ぶ。paneのpin操作は、項目を同じ側のroot端にドッキングし、activeな項目にし、その側を優先側として記録する。優先側は実行時だけの状態である。V2のsnapshotの形は変わらず、保存された復帰状態のフィールドは引き続き受け付けるが、unpinでは参照しない。表示中のstripは、面のlayoutの中に自身の幅を確保する。面のmain rootはstripの内側に配置され、stripに覆われることはない。
 
-Auto-hide strip entries are title-first, content-sized side tabs with sixteen logical pixels between
-entries and a four-logical-pixel marker on the strip's outer edge. Like WinUI.Dock's sidebar
-buttons, the strip has no background, the marker is always shown in the separator color, and the
-marker and title turn to the accent brush only while the pointer is over or pressing the entry; an
-open or active item does not recolor them. Left and Right titles are rotated clockwise so both read
-top to bottom; Top and Bottom titles remain horizontal. The strip does not show a document icon.
+auto-hide stripの項目は、タイトルを先頭にした、contentの大きさの側面tabである。項目の間隔は16論理ピクセルで、stripの外側の端に4論理ピクセルのmarkerを持つ。WinUI.Dockのサイドバーのボタンと同じく、stripには背景がなく、markerは常に区切り線の色で表示する。markerとタイトルは、ポインタが項目の上にあるか押している間だけaccentのbrushになる。開いている項目やactiveな項目でも色は変わらない。LeftとRightのタイトルは時計回りに回転し、どちらも上から下へ読む。TopとBottomのタイトルは水平のままである。stripは文書のアイコンを表示しない。
 
-Docking's active/accent chrome (active frame and marker, target glyphs, drop preview, auto-hide
-marker and pane border) uses the application Theme's `Primary` brush when it resolves to a value.
-When `Primary` resolves to `PlatformDefault`, this chrome uses the platform accent color (the
-Windows user accent, the macOS control accent) and re-reads it on theme refresh.
+Dockingのactive/accentの装飾（activeの枠とmarker、対象の記号、ドロッププレビュー、auto-hideのmarkerとpaneの枠）は、アプリケーションのThemeの `Primary` brushが値に解決される場合、それを使う。`Primary` が `PlatformDefault` に解決される場合は、プラットフォームのaccent色（Windowsの利用者のaccent、macOSのcontrol accent）を使い、themeの更新時に読み直す。
 
-An open pane fills the usable center area on its perpendicular axis. Its initial width for Left/Right
-or height for Top/Bottom is one third of the available center extent, unless that item has a remembered
-extent in the current `DockingControl`. A resize grip sits on the pane's inner edge;
-Right and Bottom resize directions are inverted. The extent is retained by `DockItemId` across
-close/reopen and pin/unpin for the lifetime of the `DockingControl`. A pane cannot consume the full surface and make its remaining content unusable.
+開いたpaneは、直交軸の方向では使える中央領域を満たす。Left/Rightの幅、Top/Bottomの高さの初期値は、使える中央の長さの3分の1である。ただし、現在の `DockingControl` がその項目の長さを記憶していれば、それを使う。リサイズ用のgripはpaneの内側の端にある。RightとBottomではリサイズの方向が反転する。長さは `DockItemId` ごとに保持し、`DockingControl` の寿命の間、閉じて開き直しても、pin・unpinしても保つ。paneが面全体を占めて残りのcontentを使えなくすることはない。
 
-Clicking a strip entry opens its pane and makes that item active. Clicking outside the pane and strip
-on the same surface dismisses its presentation without moving or closing the item, and like a
-light-dismiss popup the press does not reach the content underneath; when the item was
-active, the model has no active item afterward. The pane's close action closes the item under its
-`can_close` capability. Escape dismisses it when the existing input route can deliver the key. Opening another
-entry, pinning, closing, or starting a drag dismisses the prior pane. The pane body is the reference's opaque popup base under its translucent dock fill, with the
-header drawn in the same fill again. The pane has an active border, rounded outer corner, and a forty-logical-pixel
-title header for its Document with pin/close actions and page content below it. The non-action
-portion of that header may start a drag for the open Document only.
+stripの項目をクリックすると、paneが開き、その項目がactiveになる。同じ面でpaneとstripの外側をクリックすると、項目を動かしたり閉じたりせずに表示を閉じる。light-dismissのpopupと同じく、その押下は下のcontentに届かない。その項目がactiveだった場合、モデルにはactiveな項目がなくなる。paneの閉じる操作は、`can_close` の能力に従って項目を閉じる。Escapeは、既存の入力経路がキーを届けられる場合に表示を閉じる。別の項目を開く、pinする、閉じる、ドラッグを始める操作は、前のpaneを閉じる。paneの本体は、参照実装の不透明なpopupの下地に半透明のdockの塗りを重ねたもので、headerには同じ塗りをもう一度重ねる。paneは、activeの枠線、丸い外側の角、Documentの40論理ピクセルのタイトルheader（pin・closeの操作付き）を持ち、その下にページcontentを置く。headerの操作以外の部分からは、開いているDocumentだけのドラッグを始められる。
 
-On macOS and Windows, a floating model root is hosted by a real backend `Window`. Bounds are the
-model's normalized logical desktop `Rect`. The window is shown only after the model change is
-committed. An interactive floating root is 400 by 400 logical
-pixels, positioned from the individual drag's pointer offset, with a minimum size of 160 by 120;
-only the dragged Document moves into the resulting floating root. A floating-host
-failure returns `DockLayoutError::FloatingHostUnavailable` and leaves the source layout
-unchanged.
+macOSとWindowsでは、floatingのモデルrootは、backendの実際の `Window` に載る。boundsは、モデルの正規化済みの論理デスクトップ `Rect` である。ウィンドウは、モデルの変更が確定した後にだけ表示する。対話操作で作るfloating rootは400×400論理ピクセルで、位置は個々のドラッグのポインタのオフセットから決まり、最小サイズは160×120である。作られたfloating rootに移るのは、ドラッグしたDocumentだけである。フローティングウィンドウの作成に失敗すると `DockLayoutError::FloatingHostUnavailable` を返し、元のレイアウトは変わらない。
 
-Native close requests are intercepted: any non-closeable contained item vetoes the close; otherwise
-all contained items are closed in one model transaction and the host is removed. A close
-request always applies to the window it came from, also after other floating windows were removed.
+nativeのクローズ要求は横取りする。閉じられない項目が1つでも含まれていれば、クローズを拒否する。そうでなければ、含まれるすべての項目を1つのモデルtransactionで閉じ、ウィンドウを取り除く。クローズ要求は、他のフローティングウィンドウが取り除かれた後でも、常に要求元のウィンドウに適用される。
 
-The current GTK4 baseline has no equivalent usable `Window` surface. Pure model floating snapshots
-remain valid there, while an interactive request to create a floating native host reports
-`FloatingHostUnavailable`.
+現在のGTK4には、同等に使える `Window` の面がない。モデルだけのfloatingのsnapshotはGTK4でも有効だが、対話操作でnativeのフローティングウィンドウを作る要求は `FloatingHostUnavailable` を報告する。
 
-## Snapshots and lifetime
+## snapshotと寿命
 
-`DockLayoutSnapshot::VERSION` is 2. Snapshots contain model state only, including the optional
-globally active item; authored controls, capabilities, native windows, callbacks,
-and remembered auto-hide pane extents are not serialized. Only version-2
-snapshots are accepted. Older and
-unknown versions are rejected as typed errors; there is no version-1 migration or defaulting path.
-Removed authored groups are repaired during normalization: surviving items move to the current
-authored default or deterministic root fallback, including closed and auto-hide return states.
+`DockLayoutSnapshot::VERSION` は2である。snapshotは、全体でactiveな項目（省略可能）を含む、モデルの状態だけを持つ。宣言したcontrol、能力、native window、callback、記憶したauto-hide paneの長さは直列化しない。受け付けるのはversion 2のsnapshotだけである。古いversionと未知のversionは、型付きのエラーとして拒否する。version 1からの移行や既定値への置き換えはない。取り除かれた宣言のgroupは、正規化の間に修復する。残った項目は、閉じた状態とauto-hideの復帰状態を含めて、現在の宣言の既定値、または決定的に選ぶ代替のrootへ移る。
 
-Unmount cancels gestures, clears previews, and closes floating windows. Callbacks do not keep the
-`DockingControl` alive. Runtime structure, target resolution, and window hosting are described in
-[`docking_design.md`](../design/runtime/docking_design.md).
+unmountは、操作を取り消し、プレビューを消し、フローティングウィンドウを閉じる。callbackが `DockingControl` の寿命を延ばすことはない。runtimeの構造、対象の解決、ウィンドウの扱いは [`docking_design.md`](../design/runtime/docking_design.md) で述べる。

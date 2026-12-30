@@ -1,29 +1,16 @@
-# ViewFactory: generic deferred View factory
+# ViewFactory: 汎用の遅延View factory
 
-Normative contract: [`../../specs/ui_spec.md`](../../specs/ui_spec.md) (`context_popup`)
+規範となる仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md)（`context_popup`）
 
-Tracking: [#161](https://github.com/puchinya/elwindui/issues/161) (this document's own scope — the
-`ViewFactory` runtime/backend foundation); declarative `context_popup: view! { .. }` DSL codegen
-sugar (§3) was split out to [#162](https://github.com/puchinya/elwindui/issues/162) and is now
-implemented — see `docs/design/runtime/popup_context_menu_design.md`'s "Declarative `context_popup:
-view! { .. }` DSL" subsection for the lowering mechanism in full; §3/§4 below are kept as a shorter
-summary from this document's own, narrower perspective.
+追跡Issue: [#161](https://github.com/puchinya/elwindui/issues/161)（本書自身の範囲である `ViewFactory` のruntime・backendの基盤）。宣言的な `context_popup: view! { .. }` のDSL codegenの糖衣構文（§3）は [#162](https://github.com/puchinya/elwindui/issues/162) に分割し、実装済みである。変換の仕組みの全体は、`docs/design/runtime/popup_context_menu_design.md` の「Declarative `context_popup: view! { .. }` DSL」の節を参照。以下の§3・§4は、本書のより狭い観点からの短い要約として残す。
 
-## 1. Relationship to `ControlTemplate<C>`
+## 1. `ControlTemplate<C>` との関係
 
-`ViewFactory` and `ControlTemplate<C>` (`docs/design/runtime/control_template_design.md`) are
-**separate public types** — neither an alias nor a shared public supertype of the other, and this is
-deliberate, not an oversight to unify later.
+`ViewFactory` と `ControlTemplate<C>`（`docs/design/runtime/control_template_design.md`）は、**別々の公開型**である。一方が他方の別名でも、共通の公開上位型を持つものでもない。これは意図的であり、後で統合すべき見落としではない。
 
-`ControlTemplate<C>` carries Control-specific semantics that `ViewFactory` does not share:
-the declared template-parent alias (a strongly-typed `Weak<C>`), the `ContentPresenter`/logical-content vs.
-template-visual split, and template selection fixed for the owning Control's entire mount lifetime
-(selected once, in `mount()`, never re-evaluated). `ViewFactory` has none of these — it exists for
-content whose lifecycle is independent of any single owner's mount lifetime and may be built again on
-each new demand (a popup opened a second time gets a second, unrelated `ViewFactory::build` call, not
-a re-selection of the same template instance).
+`ControlTemplate<C>` は、`ViewFactory` が共有しない、Control固有の意味を持つ。宣言したtemplateの親の別名（強く型付けされた `Weak<C>`）、`ContentPresenter`・論理contentとtemplateのvisualの分離、所有するControlのmountの寿命全体で固定されるtemplateの選択（`mount()` で1回選び、再評価しない）である。`ViewFactory` はこのどれも持たない。lifecycleが1つの所有者のmountの寿命から独立しており、新しい要求のたびに再び構築されうるcontentのためのものである（2回目に開いたpopupは、同じtemplate instanceの再選択ではなく、無関係な2回目の `ViewFactory::build` の呼び出しを得る）。
 
-What the two types share is only the shape of their private storage:
+2つの型が共有するのは、非公開の格納領域の形だけである。
 
 ```rust
 struct DeferredViewFactory<C> {
@@ -31,13 +18,7 @@ struct DeferredViewFactory<C> {
 }
 ```
 
-(`crates/elwindui-core/src/ui/view_factory.rs`, `pub(crate)`, not exported). `ControlTemplate<C>`
-wraps `DeferredViewFactory<ControlTemplateContext<C>>` and unwraps the `Option` in `__build` (its own
-contract guarantees a factory always produces a root — building is infallible from a caller's
-perspective, since `ControlTemplateContext<C>::control: Rc<C>` is always alive during a build).
-`ViewFactory` wraps `DeferredViewFactory<ViewBuildContext>` and stays `Option`-returning end to end,
-since its `ViewBuildContext::owner: Weak<dyn UIElementExt>` may have already been dropped by build
-time.
+（`crates/elwindui-core/src/ui/view_factory.rs`、`pub(crate)`、exportしない）。`ControlTemplate<C>` は `DeferredViewFactory<ControlTemplateContext<C>>` を包み、`__build` で `Option` を外す（自身のcontractが、factoryが常にrootを作ることを保証する。構築の間 `ControlTemplateContext<C>::control: Rc<C>` は常に生存しているので、呼び出し側から見て構築は失敗しない）。`ViewFactory` は `DeferredViewFactory<ViewBuildContext>` を包み、端から端まで `Option` を返す。`ViewBuildContext::owner: Weak<dyn UIElementExt>` は、構築時にはすでに破棄されていることがあるためである。
 
 ## 2. `ViewFactory` / `ViewBuildContext`
 
@@ -62,201 +43,67 @@ impl ViewFactory {
 }
 ```
 
-`ViewBuildContext` carries no popup-specific field (no dismiss handle) — a popup-specific value
-(`PopupDismissAction`) is threaded through the popup-scoped `EnvironmentContext` instead
-(`docs/design/runtime/popup_context_menu_design.md` §6), never through `ViewBuildContext` itself, so
-that `ViewFactory` stays a genuinely general primitive: today `context_popup`
-(`crate::ui::element::UIElement::context_popup`) and `TrayIcon::popup`
-(`crate::ui::controls::tray_icon::TrayIcon`, which is not a `UIElement` and therefore uses
-`build_for_any_owner` to keep mechanical owner-liveness enforcement without breaking
-`ViewBuildContext::owner`'s existing `Weak<dyn UIElementExt>` signature), and potentially in the
-future lazy tab content, dialogs, sheets, or popovers.
+`ViewBuildContext` は、popup固有のフィールド（閉じるためのhandle）を持たない。popup固有の値（`PopupDismissAction`）は、`ViewBuildContext` 自体ではなく、popupのscopeを持つ `EnvironmentContext` を通じて渡す（`docs/design/runtime/popup_context_menu_design.md` §6）。これにより `ViewFactory` は、本当に汎用のprimitiveに留まる。現在の利用者は、`context_popup`（`crate::ui::element::UIElement::context_popup`）と `TrayIcon::popup`（`crate::ui::controls::tray_icon::TrayIcon`。`UIElement` ではないため `build_for_any_owner` を使い、`ViewBuildContext::owner` の既存の `Weak<dyn UIElementExt>` のシグネチャを壊さずに、所有者の生存の確認を保つ）である。将来は、遅延するtabのcontent、dialog、sheet、popoverが使う可能性がある。
 
-`owner` is always `Weak`: a `ViewFactory` value is typically stored as a property of the very element
-it is a deferred view *for* (e.g. `context_popup` on the element that opens the popup), so a factory
-that captured its owner strongly would create an ownership cycle through that property. `build`
-upgrading a dead `owner` and returning `None` (rather than panicking or falling back to some default)
-is the documented, tested contract for "the owner went away between template capture and build time."
+`owner` は常に `Weak` である。`ViewFactory` の値は、通常、その遅延viewの*対象*である要素自身のプロパティとして保存される（例えば、popupを開く要素の `context_popup`）。このため、所有者を強参照でcaptureしたfactoryは、そのプロパティを通じて所有の循環を作る。`build` が、破棄済みの `owner` を解決できずに `None` を返すこと（panicしたり、何らかの既定に切り替えたりしないこと）は、「templateの取得から構築までの間に所有者がなくなった」場合の、文書化・テスト済みのcontractである。
 
-## 3. Declarative `context_popup: view! { .. }` — implemented (Issue #162)
+## 3. 宣言的な `context_popup: view! { .. }`（Issue #162で実装済み）
 
-The durable architecture for compiling `context_popup: view! { .. }` (the same `view!` grammar as an
-ordinary Component body, deferred to popup-open time, reusing `view!`'s existing parser/AST/codegen
-construction pipeline rather than a separate DSL) is implemented, tracked by Issue
-[#162](https://github.com/puchinya/elwindui/issues/162).
+`context_popup: view! { .. }`（通常のComponent本体と同じ `view!` 文法を、popupを開く時点まで遅延したもの。別のDSLではなく、`view!` の既存のparser・AST・codegenの構築経路を再利用する）をコンパイルする恒久的なarchitectureは実装済みであり、Issue [#162](https://github.com/puchinya/elwindui/issues/162) で追跡する。
 
-The design question the original investigation (recorded on #162) identified was precise: unqualified
-identifiers written inside `context_popup: view! { .. }` (e.g. `item: selected_item`, referencing the
-*enclosing* Component's own field) need to resolve exactly the way any other bare name inside an
-ordinary `view!` body already does — through the same `self`/`vm` accessor-rewriting mechanism
-ordinary nested elements already use — rather than through a template parent's declared-alias
-convention. The shipped solution lowers the
-whole `view! { .. }` block, at macro-expansion time, into its own hidden `ComponentDef`/`ViewDef` — a
-real, ordinary Component whose single synthetic field (`__view_owner: Weak<Owner>`) is treated exactly
-like a template's weak parent for weak-owner and Environment-propagation purposes.
-Because the lowered body is a genuinely ordinary Component, every existing *DSL-attribute-value*
-bare-name-resolution code path in `codegen.rs` (`emit_expr`'s own `ViewExpr::Path` handling —
-`on_mount`/`lets`/`if`/`match`/`for` as *structural* `view!` constructs, element/value codegen) already
-handles the body's interior correctly with no new `ViewExpr`/`ClosureBody` match arms needed there.
-The implicit-owner fallback that handling applies is schema-gated (PR #165 final rereview
-remediation, A2 — `ImplicitOwnerDef::readable_fields`, computed once from the source Component's own
-effective fields): only a bare name that is actually a real, readable field of the source Component
-falls back to `__view_owner.<name>()` — an ordinary Rust name with no relation to the source Component
-is never rewritten.
+元の調査（#162に記録）が示した設計上の問いは明確である。`context_popup: view! { .. }` の中に書かれた修飾なしの識別子（例えば `item: selected_item` は、*外側*のComponent自身のフィールドを参照する）は、templateの親の、宣言した別名の規約ではなく、通常の `view!` 本体の中の裸の名前とまったく同じように、つまり通常の入れ子の要素がすでに使う `self`/`vm` のアクセサ書き換えの仕組みを通じて解決しなければならない。採用した解決策は、`view! { .. }` のblock全体を、macro展開時に、自身の隠れた `ComponentDef`/`ViewDef` へ変換する。これは本物の通常のComponentであり、唯一の合成フィールド（`__view_owner: Weak<Owner>`）を、weakな所有者とEnvironmentの伝播について、templateのweakな親とまったく同じように扱う。変換した本体は本当に通常のComponentなので、`codegen.rs` にある、*DSLの属性値*の裸の名前を解決する既存の経路（`emit_expr` 自身の `ViewExpr::Path` の処理。*構造的な* `view!` の構文としての `on_mount`/`lets`/`if`/`match`/`for`、要素・値のcodegen）は、新しい `ViewExpr`/`ClosureBody` の分岐なしに、すでに本体の内部を正しく扱う。その処理が適用する暗黙の所有者へのfallbackは、schemaで条件付ける（PR #165。`ImplicitOwnerDef::readable_fields`。元のComponent自身の有効なフィールドから1回計算する）。元のComponentの、実際に読み取り可能なフィールドである裸の名前だけが、`__view_owner.<name>()` に切り替わる。元のComponentと関係のない通常のRustの名前を書き換えることはない。
 
-This does **not** extend to the *raw Rust* inside `on_mount { .. }`/`on_unmount { .. }`/`on_update { ..
-}` blocks and `on_*` event-handler closure bodies — an arbitrary, unconstrained Rust statement
-sequence, not DSL grammar, walked by a separate `syn::visit_mut::VisitMut` pass
-(`ViewClosureRewriter`/`rewrite_view_closure_block`/`rewrite_view_closure_expr`) that already existed
-for event handlers before this Issue. That pass genuinely did need generalizing (PR #165 review
-remediation, A2, further tightened by PR #165 final rereview remediation, A2): it gained an
-implicit-owner fallback (`ViewClosureRewriter::resolved_implicit_owner_field`, reusing the same
-2-segment `owner.field` machinery `resolved_owner` already uses) so a bare name inside one of these
-raw blocks that is a known-readable field of the source Component (the exact same
-`ImplicitOwnerDef::readable_fields` schema the DSL-attribute-value path above consults, so both paths
-agree on membership) falls back to `__view_owner` the same way a DSL attribute value's bare name
-already did. An unshadowed bare name that is *not* in that schema — a module constant, `None`, a free
-function call, anything unrelated to the source Component — is left as ordinary Rust, never rewritten;
-an earlier revision fell back to the owner for *any* unshadowed bare name regardless of whether it was
-actually a source-Component field at all, which silently miscompiled such names into bogus
-`__view_owner` getter calls. Assignment to a bare name that is a known-*writable* source-Component
-field (`Prop`/`State` only — `ImplicitOwnerDef::writable_fields`) is likewise routed through that
-owner's own generated `set_<name>` setter (`resolved_implicit_owner_setter`), so `selected = true;`
-inside a popup event closure actually mutates the enclosing Component's own state, not a no-op. Since
-raw Rust (unlike `view!`'s own attribute-value grammar) can contain arbitrary nested scopes, a real
-lexical scope stack (not a single flat per-block set — an earlier revision's own bug, changing source
-semantics for a block combining an outer-field read with a same-named local shadow) tracks `let`/`if
-let`/`while let`/`match`/`for`/nested-closure bindings, so a local binding shadows the implicit owner
-— for both reads and writes — only exactly where real Rust scoping would consider it in scope. This is
-still "no second popup binding engine" in the sense the original design intended — it is the *same*
-rewriter every `on_click` handler already went through, generalized (twice) rather than replaced by a
-parallel mechanism built specifically for `context_popup`.
+これは、`on_mount { .. }`/`on_unmount { .. }`/`on_update { .. }` のblockと、`on_*` イベントhandlerのclosure本体の中の*生のRust*には**及ばない**。それらはDSLの文法ではなく、任意の制約のないRustの文の並びであり、イベントhandlerのためにすでに存在した別の `syn::visit_mut::VisitMut` のパス（`ViewClosureRewriter`/`rewrite_view_closure_block`/`rewrite_view_closure_expr`）が走査する。このパスには一般化が必要だった。暗黙の所有者へのfallback（`ViewClosureRewriter::resolved_implicit_owner_field`。`resolved_owner` がすでに使う、2要素の `owner.field` の仕組みを再利用する）を加えた。これにより、これらの生のblockの中の裸の名前が、元のComponentの読み取り可能なフィールドだと分かっている場合（上のDSL属性値の経路が参照するのとまったく同じ `ImplicitOwnerDef::readable_fields` のschemaなので、両方の経路の判断が一致する）、DSLの属性値の裸の名前と同じように `__view_owner` へ切り替わる。schemaに*ない*、隠されていない裸の名前（moduleの定数、`None`、自由関数の呼び出しなど、元のComponentと無関係なもの）は、通常のRustのまま残し、書き換えない。元のComponentのフィールドかどうかを確認せずに、隠されていない*すべての*裸の名前を所有者へ切り替えると、そのような名前が、見せかけの `__view_owner` のgetter呼び出しへ誤ってコンパイルされるためである。*書き込み可能*だと分かっている元のComponentのフィールド（`Prop`/`State` だけ。`ImplicitOwnerDef::writable_fields`）である裸の名前への代入も、その所有者の生成済み `set_<name>` setterを通す（`resolved_implicit_owner_setter`）。このため、popupのイベントclosureの中の `selected = true;` は、何も起こさないのではなく、外側のComponent自身の状態を実際に変更する。生のRustは（`view!` 自身の属性値の文法と違って）任意の入れ子のscopeを含みうるため、実際の字句scopeのstackが、`let`/`if let`/`while let`/`match`/`for`/入れ子のclosureの束縛を追跡する。blockごとに1つの平坦な集合では、外側のフィールドの読み取りと同名のローカルによる隠蔽を組み合わせたblockの意味が変わってしまう。ローカルの束縛は、読み取りと書き込みの両方で、実際のRustのscopeが有効とみなす範囲だけ、暗黙の所有者を隠す。これは、元の設計が意図した意味で、引き続き「popup用の第2のバインディングの仕組みを持たない」ものである。`context_popup` 専用の並行した仕組みに置き換えたのではなく、すべての `on_click` handlerがすでに通っていた*同じ*書き換え処理を一般化した。
 
-The same schema also covers *source-qualified* 2-segment paths (`vm.label`, `vm.save`) and direct
-bare source-field reactivity, not just the 1-segment fallback above (PR #165 post-final rereview
-remediation, A8/A9): `ImplicitOwnerDef::bindable_fields` lets `emit_path_get`/`emit_setter`/
-`ViewClosureRewriter` bridge a `#[bindable]` owner through `__view_owner` instead of the nonexistent
-`self.vm` an earlier revision emitted, and `ImplicitOwnerDef::reactive_fields` lets the dependency
-scanners (`collect_view_expr_owner_properties`/`view_expr_has_reactive_dependency`/`view_expr_
-depends_on`) recognize a direct bare source field as a real dependency of the hidden Component's
-existing `__view_owner` subscription — before this, such a field could read correctly at popup-open
-time but never live-update while the popup stayed open. A `#[bindable]` owner referenced this way
-gets its own real `ObservableExt` subscription too (bridged through `__view_owner`, since the hidden
-Component has no physical field to subscribe through directly), reusing the exact same resync-method
-shape a physical bind owner already gets. See `docs/design/tools/codegen_design.md` §3.35 for the
-full derivation and emission detail.
+同じschemaは、上の1要素のfallbackだけでなく、*元のComponentで修飾した*2要素のpath（`vm.label`、`vm.save`）と、直接の裸のフィールドの反応性も扱う。`ImplicitOwnerDef::bindable_fields` により、`emit_path_get`/`emit_setter`/`ViewClosureRewriter` は、`#[bindable]` の所有者を、存在しない `self.vm` ではなく `__view_owner` を通じて橋渡しする。`ImplicitOwnerDef::reactive_fields` により、依存の走査（`collect_view_expr_owner_properties`/`view_expr_has_reactive_dependency`/`view_expr_depends_on`）は、直接の裸のフィールドを、隠れたComponentの既存の `__view_owner` 購読の実際の依存として認識する。これがなければ、そのようなフィールドは、popupを開く時点では正しく読めても、popupが開いている間に更新されない。このように参照した `#[bindable]` の所有者も、自身の実際の `ObservableExt` の購読を得る（隠れたComponentには直接購読できる物理的なフィールドがないため、`__view_owner` を通じて橋渡しする）。物理的なbindの所有者がすでに持つものとまったく同じ形の再同期methodを再利用する。導出と出力の詳細は `docs/design/tools/codegen_design.md` §3.35 を参照。
 
-Only the small amount of new surface area needed to recognize a `view! { .. }` token sequence in
-`context_popup` position, extract it into the hidden pair, and emit a `ViewFactory::new(..)` factory
-that constructs a fresh instance of it per popup open is genuinely new. See
-`docs/design/runtime/popup_context_menu_design.md`'s "Declarative `context_popup: view! { .. }` DSL"
-subsection for the full three-part mechanism (lowering / weak-owner codegen / factory emission), and
-`docs/design/tools/codegen_design.md` §3.35 for the lowering pass and the raw-block rewriter's own
-lexical-scope-stack mechanism.
+本当に新しいのは、`context_popup` の位置にある `view! { .. }` のtoken列を認識し、隠れた組に取り出し、popupを開くたびに新しいinstanceを構築する `ViewFactory::new(..)` のfactoryを出力するための、小さな範囲だけである。3つの部分（変換、weakな所有者のcodegen、factoryの出力）からなる仕組みの全体は、`docs/design/runtime/popup_context_menu_design.md` の「Declarative `context_popup: view! { .. }` DSL」の節を、変換のパスと、生のblockの書き換え処理が持つ字句scopeのstackの仕組みは、`docs/design/tools/codegen_design.md` §3.35 を参照。
 
-`context_popup` may still be authored via the low-level `ViewFactory::new(|ctx| ...)` API directly
-when full manual control is wanted (see `crates/elwindui/tests/context_menu_and_popup.rs` for
-examples) — the declarative sugar above compiles down to exactly that API.
+完全に手動で制御したい場合は、引き続き、低水準の `ViewFactory::new(|ctx| ...)` APIで `context_popup` を直接書ける（例は `crates/elwindui/tests/context_menu_and_popup.rs`）。上の宣言的な糖衣構文は、まさにそのAPIへコンパイルされる。
 
-## 4. Two distinct contracts — do not conflate them
+## 4. 2つの異なるcontract（混同しない）
 
-This document's own scope (§§1–2) and #162's scope (§3) are both delivered, but they make different
-guarantees, and the difference matters enough to state explicitly rather than leave implicit:
+本書自身の範囲（§1〜§2）と#162の範囲（§3）は、どちらも実現済みだが、保証する内容が違う。この違いは、暗黙のままにせず明示するだけの重要性がある。
 
-**The `ViewFactory` runtime contract (delivered, this document)** guarantees only:
+**`ViewFactory` のruntimeのcontract（本書で実現）**が保証するのは、次だけである。
 
-- the factory closure is invoked at deferred build/open time, not at any earlier declaration time;
-- `ViewBuildContext::owner` is supplied as `Weak<dyn UIElementExt>`;
-- a popup-scoped, `derive()`-d `EnvironmentContext` is supplied;
-- the owner may already be gone by build time, in which case `build` returns `None` — mechanically
-  enforced by `ViewFactory::build` itself (`context.owner.upgrade()?` before the factory ever runs),
-  not merely documented intent a factory could still bypass by never checking `ctx.owner`.
+- factoryのclosureは、宣言時ではなく、遅延した構築・表示の時点で呼び出される。
+- `ViewBuildContext::owner` は `Weak<dyn UIElementExt>` として与えられる。
+- `derive()` した、popupのscopeを持つ `EnvironmentContext` が与えられる。
+- 構築時に所有者がすでにないことがあり、その場合 `build` は `None` を返す。これは、`ctx.owner` を確認しないfactoryが迂回できる文書上の意図ではなく、`ViewFactory::build` 自体が機械的に強制する（factoryを実行する前の `context.owner.upgrade()?`）。
 
-It does **not** guarantee that a hand-written `ViewFactory::new(|ctx| ...)` closure automatically
-reads the owner's *current* field/state value — `ViewFactory::new` takes arbitrary Rust code, and a
-caller can just as easily capture a stale value by mistake (e.g. `move |_ctx| { /* uses `selected_item`
-captured by value before this closure was even stored */ }`) as read it correctly through `ctx.owner`.
-The runtime type cannot enforce an authoring discipline it has no visibility into.
+手書きの `ViewFactory::new(|ctx| ...)` のclosureが、所有者の*現在*のフィールド・状態の値を自動的に読むことは**保証しない**。`ViewFactory::new` は任意のRustのコードを受け取る。呼び出し側は、`ctx.owner` を通じて正しく読むことも、誤って古い値をcaptureすること（例えば `move |_ctx| { /* uses `selected_item` captured by value before this closure was even stored */ }`）も、同じように簡単にできる。runtimeの型は、見えない書き方の規律を強制できない。
 
-**The declarative `context_popup: view! { .. }` DSL contract (§3, #162)** additionally guarantees:
+**宣言的な `context_popup: view! { .. }` のDSLのcontract（§3、#162）**は、さらに次を保証する。
 
-- bare identifiers referencing the *enclosing* Component's own fields/state are read fresh, at
-  popup-open time, not snapshotted at any earlier point;
-- the generated capture of that enclosing Component is `Weak`, matching this document's own
-  no-strong-cycle rule;
-- bindings/subscriptions the generated popup content creates belong to that popup instance's own
-  lifetime, not the enclosing Component's.
+- *外側*のComponent自身のフィールド・状態を参照する裸の識別子は、それより前の時点の記録ではなく、popupを開く時点で新しく読む。
+- 外側のComponentに対する生成したcaptureは `Weak` であり、本書の、強い循環を作らないという規則に一致する。
+- 生成したpopupのcontentが作るバインディング・購読は、外側のComponentではなく、そのpopup instance自身の寿命に属する。
 
-`docs/specs/ui_spec.md`'s "owner の現在値を評価する" wording describes the second (declarative)
-contract's behavior specifically — not a guarantee the first (low-level `ViewFactory`) contract
-enforces mechanically, since a hand-written closure can always capture a stale value by mistake as
-§4's first contract already notes.
+`docs/specs/ui_spec.md` の「ownerの現在値を評価する」という表現は、2番目の（宣言的な）contractの挙動を述べたものである。1番目の（低水準の `ViewFactory` の）contractが機械的に強制する保証ではない。1番目のcontractで述べたとおり、手書きのclosureは、誤って古い値をcaptureしうるためである。
 
-## 5. `popup_dismiss` — a framework built-in Environment key
+## 5. `popup_dismiss`: フレームワーク組み込みのEnvironment Key
 
-`PopupDismissAction`/`PopupDismissActionKey` (`crates/elwindui-core/src/ui/popup/mod.rs`) are
-resolvable through the ordinary `#[environment(name)]` DSL field syntax under the fixed name
-`popup_dismiss`, via `component_frontend::lookup_builtin_popup_dismiss_key` — the same
-"framework-owned built-in key, no `#[elwindui::environment_key]` declaration needed" resolution path
-the Semantic Style Brush keys (`primary`/`secondary`/.../`link`, `theme_environment_spec.md` §7) already
-use, just with a different (non-`BrushStyle`) `Value` type:
+`PopupDismissAction`/`PopupDismissActionKey`（`crates/elwindui-core/src/ui/popup/mod.rs`）は、通常の `#[environment(name)]` のDSLフィールド構文で、固定の名前 `popup_dismiss` により解決できる。`component_frontend::lookup_builtin_popup_dismiss_key` を使う。これは、Semantic StyleのBrushのKey（`primary`/`secondary`/.../`link`、`theme_environment_spec.md` §7）がすでに使う「フレームワークが所有する組み込みKeyで、`#[elwindui::environment_key]` の宣言が不要」な解決経路と同じであり、`Value` の型が（`BrushStyle` でない）別の型であるだけである。
 
 ```rust
 #[environment(popup_dismiss)]
 dismiss: Option<elwindui::core::ui::popup::PopupDismissAction>,
 ```
 
-The framework key defaults to `None` (`PopupDismissActionKey::default_value()`).
-`ContextMenuService::open_custom_popup` installs `Some(..)` into the derived popup-scoped
-Environment (`docs/design/runtime/popup_context_menu_design.md` §6). The framework's DSL-managed
-path does not install an active dismiss action outside popup scope; low-level typed Rust
-(`EnvironmentContext::set::<PopupDismissActionKey>(..)`) remains capable of explicitly overriding
-the public key, per `theme_environment_spec.md` §2 — this is not an absolute "always `None` outside
-popup" runtime guarantee, only what the DSL-managed popup machinery itself does. This works today,
-independent of #162 — see
-`crates/elwindui/tests/context_menu_and_popup.rs`'s `popup_dismiss_environment_field_*` tests for a
-Component using it end to end via the low-level `ViewFactory` API (§4's first contract).
+フレームワークのKeyの既定値は `None` である（`PopupDismissActionKey::default_value()`）。`ContextMenuService::open_custom_popup` は、派生した、popupのscopeを持つEnvironmentに `Some(..)` を設定する（`docs/design/runtime/popup_context_menu_design.md` §6）。フレームワークのDSL管理の経路は、popupのscopeの外に有効な閉じる操作を設定しない。低水準の型付きRust（`EnvironmentContext::set::<PopupDismissActionKey>(..)`）は、`theme_environment_spec.md` §2 に従い、引き続き公開Keyを明示的に上書きできる。これは「popupの外では常に `None`」という絶対的なruntimeの保証ではなく、DSL管理のpopupの仕組み自体が行うことを述べたものである。この機能は#162とは独立に動作する。低水準の `ViewFactory` API（§4の1番目のcontract）を通じて、Componentがそれを端から端まで使う例は、`crates/elwindui/tests/context_menu_and_popup.rs` の `popup_dismiss_environment_field_*` テストを参照。
 
-## 6. What this revision changed at the `elwindui-core`/backend layer
+## 6. `elwindui-core`・backend層の規則
 
-The popup path is built on these rules, independent of the DSL question above:
+popupの経路は、上のDSLの問題とは独立に、次の規則の上に作る。
 
-- `ViewFactory::build` enforces owner liveness itself (`context.owner.upgrade()?` before invoking the
-  factory), so a factory is never called for a dead owner.
-- `ContextMenuService::open_custom_popup` takes the owner element, derives a popup-scoped
-  `EnvironmentContext`, installs a `PopupDismissAction` (also resolvable declaratively, §5), and returns
-  `Option<Rc<dyn PopupSurfaceHandle>>`: `None` when the factory declines to build, when a dismiss
-  arrives before the popup is shown, or when the backend cannot show it.
-- `PopupDismissAction` holds a private `PopupDismissState` (`Building` / `Open(Weak<..>)` /
-  `Dismissed`). A dismiss during `Building` (including from the content's own `on_mount`) aborts the
-  show and unmounts the content. The transition out of `Building` is one mutable borrow: `Building` →
-  `Open`, or `Dismissed` stays `Dismissed` and the just-created handle is closed instead of published,
-  because a backend's native "show" can dispatch synchronously.
-- `PopupHost::show_popup` is fallible. On failure Core unmounts the already-built content and returns
-  `None`, rather than leaking a mounted-but-never-shown subtree. A backend must not return a handle
-  that wraps nothing.
-- Both backends' popup close paths call `unmount_subtree`. The portable, cross-backend guarantee is
-  unmount-before-ElwindUI-host-tree-detach (`TreeHost::clear_tree()`) on every dismissal path. Each
-  backend's *framework-initiated* close additionally unmounts before the native visibility/detach call
-  it itself issues (`removeChildWindow`/`orderOut` on AppKit, `SetIsOpen(false)` on WinUI3). WinUI3 has
-  one exception: its native `Popup.Closed` event fires only *after* WinUI has changed `Popup.IsOpen`,
-  so `on_native_closed` (distinct from `close()`) offers only the portable ordering. See
-  [`popup_context_menu_design.md`](popup_context_menu_design.md) §6/§7 for the branch-by-branch
-  sequence.
-- Both backends' `InnerPopupSurface` hold the content root as
-  `RefCell<Option<Rc<dyn UIElementExt>>>` and take it when `close()` completes, so a
-  closed-but-still-reachable `PopupSurfaceHandle` does not keep the unmounted subtree alive.
-- WinUI3's `InnerPopupSurface::show` attaches `request.content` (`TreeHost::set_tree`) only after every
-  fallible native setup step (coordinate conversion, `Popup::new()`, property setters, `Closed`
-  registration, `SetIsOpen(true)`) has succeeded, and reports any failure as `None`. It checks
-  `is_open` after `SetIsOpen(true)` and again after content attachment, to detect a synchronous native
-  `Closed` event racing the open/attach sequence.
-- `component_frontend::lookup_environment_key` (read) and `lookup_writable_environment_key`
-  (`EnvironmentScope`/`#[elwindui::theme]`) are separate, so `popup_dismiss` is readable through
-  `#[environment(popup_dismiss)]` but not writable through either DSL write path. Semantic Style Brush
-  keys resolve through both; a same-crate user key named `popup_dismiss` shadows the builtin and is
-  writable. The normative contract is `docs/specs/dsl_spec.md` §4/§13 (rules 34–36) and
-  `docs/specs/theme_environment_spec.md` §2.
+- `ViewFactory::build` 自体が、所有者の生存を強制する（factoryを呼び出す前の `context.owner.upgrade()?`）。このため、破棄済みの所有者に対してfactoryが呼ばれることはない。
+- `ContextMenuService::open_custom_popup` は、所有者の要素を受け取り、popupのscopeを持つ `EnvironmentContext` を派生し、`PopupDismissAction` を設定し（§5のとおり宣言的にも解決できる）、`Option<Rc<dyn PopupSurfaceHandle>>` を返す。factoryが構築を断った場合、popupの表示前に閉じる要求が届いた場合、backendが表示できない場合は `None` である。
+- `PopupDismissAction` は、非公開の `PopupDismissState`（`Building` / `Open(Weak<..>)` / `Dismissed`）を持つ。`Building` の間の閉じる要求（content自身の `on_mount` からのものを含む）は、表示を中止し、contentをunmountする。`Building` からの遷移は、1回の可変借用で行う。`Building` → `Open`、または `Dismissed` は `Dismissed` のままで、作ったばかりのhandleを公開せずに閉じる。backendのnativeの「表示」が同期的に配送することがあるためである。
+- `PopupHost::show_popup` は失敗しうる。失敗すると、Coreは構築済みのcontentをunmountして `None` を返し、mountされたのに一度も表示されない部分木を残さない。backendは、中身のないhandleを返してはならない。
+- 両方のbackendのpopupを閉じる経路は、`unmount_subtree` を呼ぶ。移植可能な、backend共通の保証は、閉じるすべての経路で、ElwindUIのhostの木の切り離し（`TreeHost::clear_tree()`）より前にunmountすることである。各backendの*フレームワークが始めた*closeは、さらに、自身が発行するnativeの表示・切り離しの呼び出し（AppKitの `removeChildWindow`/`orderOut`、WinUI3の `SetIsOpen(false)`）より前にunmountする。WinUI3には例外が1つある。nativeの `Popup.Closed` イベントは、WinUIが `Popup.IsOpen` を変えた*後*にだけ発生する。このため、（`close()` とは別の）`on_native_closed` が提供するのは、移植可能な順序だけである。分岐ごとの順序は [`popup_context_menu_design.md`](popup_context_menu_design.md) §6・§7 を参照。
+- 両方のbackendの `InnerPopupSurface` は、contentのrootを `RefCell<Option<Rc<dyn UIElementExt>>>` として持ち、`close()` が完了すると取り出す。このため、閉じられたが到達可能な `PopupSurfaceHandle` が、unmount済みの部分木を生かし続けることはない。
+- WinUI3の `InnerPopupSurface::show` は、失敗しうるnativeの準備（座標変換、`Popup::new()`、プロパティのsetter、`Closed` の登録、`SetIsOpen(true)`）がすべて成功した後にだけ `request.content` を接続し（`TreeHost::set_tree`）、失敗はすべて `None` として報告する。`SetIsOpen(true)` の後と、contentの接続の後に `is_open` を確認し、表示・接続の途中に割り込む同期的なnativeの `Closed` イベントを検出する。
+- `component_frontend::lookup_environment_key`（読み取り）と `lookup_writable_environment_key`（`EnvironmentScope`/`#[elwindui::theme]`）は別である。このため `popup_dismiss` は、`#[environment(popup_dismiss)]` で読めるが、どちらのDSLの書き込み経路でも書き込めない。Semantic StyleのBrushのKeyは両方で解決する。同じcrateの利用者が `popup_dismiss` という名前のKeyを宣言すると、組み込みを隠し、書き込み可能になる。規範となるcontractは、`docs/specs/dsl_spec.md` §4・§13（規則34〜36）と `docs/specs/theme_environment_spec.md` §2 である。
 
-Regression coverage: `elwindui-core`'s popup unit tests and
-`crates/elwindui/tests/context_menu_and_popup.rs`.
+回帰テスト: `elwindui-core` のpopupの単体テストと `crates/elwindui/tests/context_menu_and_popup.rs`。

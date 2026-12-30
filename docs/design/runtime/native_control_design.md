@@ -1,29 +1,29 @@
-# Native control design
+# native controlの設計
 
-Related specification: [`../../specs/ui_spec.md`](../../specs/ui_spec.md).
+関連仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md)。
 
-## Boundary
+## 境界
 
-`NativeControl` represents an ElwindUI element whose leaf presentation is owned by an OS widget. Common code owns public properties, logical relationships, and events; backend code owns widget creation, property translation, native event targets, and disposal.
+`NativeControl` は、末端の表示をOSのwidgetが所有するElwindUIの要素を表す。共通コードは、公開プロパティ、論理的な関係、イベントを所有する。backendのコードは、widgetの作成、プロパティの変換、nativeイベントのtarget、破棄を所有する。
 
-Each native builtin is a single Core concrete Component plus a backend-implemented peer created through a registered factory (Issue #313). See [`native_peer_design.md`](native_peer_design.md) for the peer contract, realization lifecycle, and failure boundary.
+各native組み込みcontrolは、Coreの単一の具象Componentと、登録済みのfactoryを通じて作る、backendが実装するpeerからなる（Issue #313）。peerのcontract、実体化のlifecycle、失敗の境界は、[`native_peer_design.md`](native_peer_design.md) を参照。
 
-The backend layering remains `native_ui -> inner -> host -> render -> ffi`. Public UI modules do not expose AppKit, WinUI, WinRT, or Objective-C types.
+backendの階層は `native_ui -> inner -> host -> render -> ffi` のままである。公開のUI moduleは、AppKit、WinUI、WinRT、Objective-Cの型を公開しない。
 
-## Hosting and owner mapping
+## hostと所有者の対応付け
 
-A host maps each native widget to exactly one ElwindUI owner. Helper views used for clipping, scrolling, or content roots are backend implementation nodes and forward ownership to the public control.
+hostは、各native widgetを、ちょうど1つのElwindUIの所有者に対応付ける。clip、スクロール、content rootに使うhelperのviewは、backendの実装上のノードであり、所有を公開controlへ転送する。
 
-`ScrollView` uses a native scroll host, an ElwindUI content root, and the public content subtree. This isolates native viewport mechanics from the public content model and provides an independent layout/render boundary.
+`ScrollView` は、nativeのスクロールhost、ElwindUIのcontent root、公開contentの部分木を使う。これにより、nativeのviewportの仕組みを公開のcontentモデルから分離し、独立したlayout・描画の境界を提供する。
 
-## Reconciliation
+## 差分反映
 
-Native children are reconciled from the active visual tree. Stable controls retain their widget handles across ordinary property updates and host deactivation. Removed controls detach targets/subscriptions and release handles.
+nativeの子は、活性なvisual treeから差分を反映する。安定したcontrolは、通常のプロパティ更新とhostの非活性化をまたいで、widgetのhandleを保持する。取り除かれたcontrolは、targetと購読を切り離し、handleを解放する。
 
-Property synchronization is either push-based for direct properties or pull/revision-based when inherited Theme or text values must be resolved. Each property has one authoritative synchronization path.
+プロパティの同期は、直接のプロパティでは送信型であり、継承するThemeやtextの値を解決する必要がある場合は、取得型またはrevisionに基づく。各プロパティには、正となる同期の経路が1つある。
 
-## Events and layout
+## イベントとlayout
 
-Native callbacks are translated to backend-neutral events and dispatched through the input router. Native natural size participates in the common measure pass; arrange applies final bounds without redefining the public layout contract.
+nativeのcallbackは、backendに依存しないイベントへ変換し、入力routerを通じて配送する。nativeの自然サイズは共通の計測パスに参加し、arrangeは、公開のlayout contractを再定義せずに、最終的なboundsを適用する。
 
-Control templates and fully custom-drawn controls remain common runtime concerns. A native widget is selected only where the public control contract intentionally maps to OS behavior.
+control templateと、完全に自前描画のcontrolは、引き続き共通runtimeの関心事である。native widgetを選ぶのは、公開controlのcontractが、意図してOSの挙動に対応付ける場合だけである。

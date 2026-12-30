@@ -1,10 +1,10 @@
-# TrayIcon Runtime & Backend Architecture
+# TrayIcon のruntimeとbackendの設計
 
 規範仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md) §4 `TrayIcon`, [`../../specs/platform_spec.md`](../../specs/platform_spec.md) §3, [`../../specs/dsl_spec.md`](../../specs/dsl_spec.md)
 
 関連 Issue: [#401](https://github.com/puchinya/elwindui/issues/401)
 
-## 1. Core Component & Peer Boundary
+## 1. Coreのcomponentとpeerの境界
 
 `elwindui::ui::TrayIcon` (`crates/elwindui-core/src/ui/controls/tray_icon.rs`) は `Window` と同格の Core 所有トップレベル host component（非 `UIElement`）であり、遅延実現される [`TrayIconPeer`](../../../crates/elwindui-core/src/ui/native.rs) を持つ。
 
@@ -14,7 +14,7 @@
   3. ネイティブクリックコールバック（`Weak<dyn TrayIconExt>` のみ捕捉）を最後に登録。
 - Core は peer 呼び出しやユーザーコールバック（`on_click`, `MenuItem::on_select`, `ViewFactory`, `on_unmount`）をまたいで `RefCell` 借用を保持しない。
 
-## 2. Click Routing (Core Single Source of Truth)
+## 2. クリックの経路（Coreを唯一の正本とする）
 
 バックエンドの `TrayIconPeer` は OS 固有のイベントを platform-neutral な `TrayClickEvent { kind: TrayClickKind, anchor: PopupAnchor, work_area: Rect, popup_dismissed_by_this_click: bool }` に変換して Core へ通知する。ルーティング規則は Core の `TrayIcon::handle_click` に一元化する:
 
@@ -25,7 +25,7 @@
    - 開いているアクティブポップアップを先に閉じる。
    - `self.menu` の借用を解放してから、`menu` が `Some` なら `Native`（`peer.show_native_menu`）または `Custom`（`ContextMenuService::open_custom_menu_with_cancel`）で表示する。
 
-## 3. Non-`UIElement` `ViewFactory` & Popup Lifecycle
+## 3. `UIElement` でない `ViewFactory` とpopupのライフサイクル
 
 - `ViewBuildContext { owner: Weak<dyn UIElementExt>, environment }` と `ViewFactory::build` は既存契約を維持する。
 - 非 `UIElement` ホスト（`TrayIcon`）向けに `ViewFactory::build_for_any_owner(&self, owner: &Weak<dyn Any>, environment: EnvironmentContext)` を追加し、`owner.upgrade()?` による機械的な生存保証を維持する。宣言的 `popup: view! { .. }` は `context_popup: view! { .. }` と同一の `elwindui-codegen` lowering 経路を使い、`Weak<LexicalOwner>` を直接捕捉する。
@@ -34,7 +34,7 @@
 - `TrayIcon::close()` は最初に終端状態（`TrayCloseState::Closing`）へ遷移し、`close()` 後の `show()` や peer 生成を禁止する。`TrayIcon::unmount_override()` と `TrayIcon::hide()` はアクティブまたは生成中のトレイポップアップを閉じる。ポップアップの生成中・表示中・通常 dismiss/teardown 中（Core 起点・バックエンド起点の双方を `PopupRequest::teardown_scope` で括る）に `TrayIcon::close()` が呼ばれた場合、終端・取消状態を即座に確定しつつ最終 teardown（`tray:on_unmount` → `peer.close()` / 保持解除）はポップアップの全 `unmount_subtree` とネイティブ detach 完了後まで遅延し、常に `popup:child_unmount` → `popup:root_unmount` → `popup:native_detach` → `tray:on_unmount` → `peer:close` の順序を維持する。`TrayCloseState::Closing` の全期間（`__is_close_in_progress() == true`）を通じて AppKit / WinUI 3 の `application::exit()` は当該トレイを強制除去・早期終了せず、実際の `release_tray_icon` 完了後に終了する。
 - バックエンドが `content` をアタッチした後に同期ネイティブクローズが発生した場合は `is_open() == false` のハンドルを返すことで「バックエンド側で 1 回 `unmount_subtree` 済み」であることを Core へ伝達し、Core の失敗時 `unmount_subtree`（未アタッチ時のみ）との二重 traversal を防ぐ。
 
-## 4. Application Retention & Termination
+## 4. アプリケーションの保持と終了
 
 - AppKit / WinUI 3 の双方が `WINDOWS` と並列に `TRAYS: RefCell<Vec<RetainedTrayIcon>>` を管理する（Issue #254 と同一の strong retention + 短借用取り出し後 drop 規則）。
 - 自動終了条件は **`WINDOWS.is_empty() && TRAYS.is_empty()`** とする。
@@ -44,7 +44,7 @@
 - `elwindui::application::exit()` は保持中の全 `TrayIcon`（および `Window`）をクローズ・破棄してからネイティブイベントループを終了し、ゴーストアイコン残存を防ぐ。
 - `elwindui::application::set_activation_policy(ActivationPolicy)` / `activation_policy()` は `elwindui-core` が定義するプラットフォーム中立 enum `ActivationPolicy::{Regular, Accessory}` を受け取り、AppKit では `NSApplication::setActivationPolicy`（`Regular` / `Accessory`）へ反映して macOS Dock 表示を制御し、WinUI 3 では論理値を保持する（Windows では通常ウィンドウ 0 個＋`IsShownInSwitchers = false` ポップアップで既にタスクバー非表示となる）。
 
-## 5. Backend Realization
+## 5. backendでの実体化
 
 ### AppKit (`crates/elwindui-backend-appkit`)
 

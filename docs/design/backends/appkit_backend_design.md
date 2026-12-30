@@ -1,88 +1,64 @@
-# AppKit backend design
+# AppKit backendの設計
 
-Related specifications: [`../../specs/ui_spec.md`](../../specs/ui_spec.md), [`../../specs/graphics_spec.md`](../../specs/graphics_spec.md), and [`../../specs/theme_environment_spec.md`](../../specs/theme_environment_spec.md).
+関連仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md)、[`../../specs/graphics_spec.md`](../../specs/graphics_spec.md)、[`../../specs/theme_environment_spec.md`](../../specs/theme_environment_spec.md)。
 
-## Layering
+## 階層
 
-The backend follows `native_ui -> inner -> host -> render -> ffi`.
+backendは `native_ui -> inner -> host -> render -> ffi` の順に依存する。
 
-- `native_ui` translates public control properties and events;
-- `inner` owns Objective-C target/delegate objects and low-level view behavior;
-- `host` owns root trees, viewport, layout scheduling, activation, and owner mapping;
-- `render` replays retained groups through Core Graphics and Core Animation;
-- `ffi` contains narrow Objective-C/runtime calls not provided by safe wrappers.
+- `native_ui` は、公開controlのプロパティとイベントを変換する。
+- `inner` は、Objective-Cのtarget・delegateオブジェクトと、viewの低水準の挙動を所有する。
+- `host` は、rootの木、viewport、layoutの予約、activeの状態、ownerの対応を所有する。
+- `render` は、保持したgroupをCore GraphicsとCore Animationで再生する。
+- `ffi` は、安全なwrapperが提供しないObjective-C・runtimeの呼び出しを、狭い範囲で持つ。
 
-Native AppKit types never cross the common `elwindui-core` API.
+nativeのAppKitの型が、共通の `elwindui-core` APIを越えることはない。
 
-## Application and host
+## アプリケーションとhost
 
-Application startup runs on the main thread. Window and tree hosts own AppKit views and schedule coalesced layout/render passes on that thread. An independently hosted subtree, such as TabView content, has its own `TreeHost` and activation state.
+アプリケーションの起動はmain threadで行う。ウィンドウと木のhostはAppKitのviewを所有し、layout・描画のパスをまとめて同じthreadに予約する。TabViewのcontentのように独立したhostを持つ部分木は、自身の `TreeHost` とactiveの状態を持つ。
 
-`Window.backdrop` (and legacy `Window.transparent`, resolved by Core to an effective `SurfaceBackdrop`) and `PopupSurface` (`InnerPopupSurface` for both `Window`-owned borderless `NSWindow` and `TrayIcon`-owned `ElwinduiTrayPopupPanel`) share `inner::backdrop` (Issue #405). On macOS 26+, `System` and `Glass` resolve `NSGlassEffectView` dynamically at runtime (`AnyClass::get(c"NSGlassEffectView")` gated by OS major version `>= 26`, avoiding hard link dependencies) and host `TreeHost` as its `contentView` with `NSWindow.opaque = false` and `NSColor::clearColor()`. On older macOS or for `Translucent`, the backdrop falls back to `NSVisualEffectView` (`UnderWindowBackground` + `FollowsWindowActiveState` for `Window`; `Popover` + `Active` for `Popup`) with `BehindWindow` blending. Borderless popups apply a `12.0pt` continuous corner radius (`kCACornerCurveContinuous` + `masksToBounds = true` on `NSGlassEffectView`, `NSVisualEffectView`, and `SolidPopupContainerView`, plus `NSGlassEffectView.cornerRadius = 12.0`, so both the effect and WindowServer's key-panel shadow rim follow the rounded corners without a square outline, Issue #410) and shadow for `Glass`/`Translucent`/`Solid` (`Solid` via an appearance-aware `SolidPopupContainerView` with `NSWindow` clear background so corners remain rounded), and clear background with `hasShadow = false` for `Transparent`. Dynamic `set_backdrop` transitions use a window-scoped reparenting guard so all `TreeHost`s (top-level and nested inside `TabView`/`ScrollView`) in that window skip spurious same-window detach cancellations and focus loss, unwrap/restore AppKit field editors and `firstResponder` when focus was inside `TreeHost`, keep frames synchronized, and call `invalidateShadow()`. `Window.always_on_top` switches the same native window between `NSFloatingWindowLevel` and `NSNormalWindowLevel`, so both backdrop and window level can change before or after display without recreating the host tree.
+`Window.backdrop`（および、Coreが有効な `SurfaceBackdrop` に解決する旧来の `Window.transparent`）と `PopupSurface`（`Window` が所有する枠なしの `NSWindow` と、`TrayIcon` が所有する `ElwinduiTrayPopupPanel` の両方のための `InnerPopupSurface`）は、`inner::backdrop` を共有する（Issue #405）。macOS 26+では、`System` と `Glass` は `NSGlassEffectView` を実行時に動的に解決し（OSのメジャーversionが `>= 26` のときの `AnyClass::get(c"NSGlassEffectView")`。固定のlink依存を避けるため）、`NSWindow.opaque = false` と `NSColor::clearColor()` の下で、`TreeHost` をその `contentView` として載せる。それより古いmacOS、または `Translucent` では、`BehindWindow` のblendingを使う `NSVisualEffectView` へ切り替える（`Window` では `UnderWindowBackground` + `FollowsWindowActiveState`、`Popup` では `Popover` + `Active`）。枠なしのpopupは、`Glass`/`Translucent`/`Solid` で `12.0pt` の連続的な角丸と影を適用する。角丸は、`NSGlassEffectView`、`NSVisualEffectView`、`SolidPopupContainerView` の `kCACornerCurveContinuous` + `masksToBounds = true` と、`NSGlassEffectView.cornerRadius = 12.0` で設定する。これにより、効果とWindowServerのkey panelの影の縁の両方が、四角い輪郭を出さずに丸い角に沿う（Issue #410）。`Solid` は、外観に追従する `SolidPopupContainerView` と、背景を透明にした `NSWindow` を使い、角を丸いまま保つ。`Transparent` は、透明な背景と `hasShadow = false` を使う。動的な `set_backdrop` の切り替えは、ウィンドウ単位の付け替えguardを使う。これにより、そのウィンドウのすべての `TreeHost`（最上位と、`TabView`/`ScrollView` に入れ子のもの）は、同じウィンドウ内の見かけ上の切り離しによる取り消しとfocusの喪失を避ける。focusが `TreeHost` の中にあった場合は、AppKitのfield editorと `firstResponder` を外して元に戻し、frameを同期したまま、`invalidateShadow()` を呼ぶ。`Window.always_on_top` は、同じnative windowを `NSFloatingWindowLevel` と `NSNormalWindowLevel` の間で切り替える。このため、backdropとウィンドウのlevelは、どちらも表示の前後に、hostの木を作り直さずに変えられる。
 
-Native appearance (`theme_environment_spec.md` §6a): `init()` subscribes to the application environment's `appearance` and sets `NSApp.appearance` (`nil` for `System`, Aqua, DarkAqua). The subscription lives for the main thread's lifetime. Windows, popups and menus inherit the application appearance natively. After each apply, and on `AppleInterfaceThemeChangedNotification` (observed for the process on the main operation queue), it calls `notify_platform_appearance_changed()` so self-drawn chrome re-selects its palette (Issue #370). Self-drawn text with no `foreground` follows the same appearance per host (Issue #384): each replay pass resolves `NSColor::labelColor()` to concrete sRGB under the `TreeHost`'s own `effectiveAppearance` and bakes it into the `CATextLayer` string. The resolved color is part of `GroupCacheKey`, so a change rebuilds every group once and an unchanged one keeps cache hits. `viewDidChangeEffectiveAppearance` (sent for an OS change and for a forced `NSApp.appearance`) only requests a paint-only pass; inside `relayout()` it defers through `needs_another_pass` like a reentrant `request_relayout`, and a root with no retained render tree is always measured first, so a pending paint-only request cannot skip a new root's first `Measure`. The dynamic color is not left in the layer because the time `CATextLayer` resolves it is not under our control.
+nativeの外観（`theme_environment_spec.md` §6a）: `init()` は、application Environmentの `appearance` を購読し、`NSApp.appearance` を設定する（`System` では `nil`、ほかはAqua、DarkAqua）。購読はmain threadの寿命の間続く。ウィンドウ、popup、menuは、アプリケーションの外観をnativeに継承する。適用のたび、および `AppleInterfaceThemeChangedNotification`（プロセスについてmainのoperation queueで監視）を受けたときに `notify_platform_appearance_changed()` を呼び、自前描画の装飾が配色を選び直す（Issue #370）。`foreground` を持たない自前描画の文字は、hostごとに同じ外観に従う（Issue #384）。再生のパスごとに、`TreeHost` 自身の `effectiveAppearance` の下で `NSColor::labelColor()` を具体的なsRGBに解決し、`CATextLayer` の文字列に焼き込む。解決した色は `GroupCacheKey` の一部なので、変化すると全groupを1回作り直し、変化しなければcacheが有効なままになる。`viewDidChangeEffectiveAppearance`（OSの変化と、強制した `NSApp.appearance` の両方で届く）は、paintだけのパスを要求する。`relayout()` の中では、再入した `request_relayout` と同じく `needs_another_pass` で先送りする。保持済みの描画木を持たないrootは常に先に計測するため、保留中のpaintだけの要求が、新しいrootの最初の `Measure` を飛ばすことはない。動的な色をlayerに残さないのは、`CATextLayer` がそれを解決する時点を制御できないためである。
 
-Owner mapping associates native views and event targets with weak ElwindUI owners. Disposal removes delegates, notifications, and mappings before releasing the view.
+ownerの対応表は、native viewとイベントのtargetを、ElwindUIのownerへのweak参照と対応付ける。破棄では、viewを解放する前に、delegate、notification、対応を取り除く。
 
-`crate::app`'s `WINDOWS` registry (Issue #254) is the application-layer strong lifetime authority for the final most-derived `Rc<dyn WindowExt>` once a `Window` has been shown for the first time — retained via `retain_window` on first `show()` (keyed off `__self_weak`, captured at `Window::construct()`), with the retention id stored on `ElwinduiWindowIvars`. Release happens from a new `ElwinduiWindow::windowWillClose:` delegate method, deliberately distinct from the pre-close veto hook (`windowShouldClose:`, below) — `windowWillClose:` holds a temporary strong native retain across the release call so releasing the Rust owner cannot free `InnerWindow`'s `Retained<NSWindow>` while AppKit is still inside the native close callback. Application termination remains `applicationShouldTerminateAfterLastWindowClosed:`, unaffected by this registry. See `docs/design/runtime/component_lifecycle_design.md` §4j for the full cross-backend invariant and rationale.
+`crate::app` の `WINDOWS` registry（Issue #254）は、`Window` が最初に表示された後、最も派生した型の最終的な `Rc<dyn WindowExt>` の寿命を強参照で保つ、アプリケーション層の正本である。最初の `show()` で `retain_window` により保持し（`Window::construct()` で取得した `__self_weak` を使う）、保持IDを `ElwinduiWindowIvars` に保存する。解放は、delegate methodの `ElwinduiWindow::windowWillClose:` で行う。これは、閉じる前の拒否hook（後述の `windowShouldClose:`）とは意図的に分けている。`windowWillClose:` は、解放の呼び出しの間、nativeを一時的に強参照で保持する。このため、AppKitがまだnativeのclose callbackの中にいる間に、Rustのownerの解放が `InnerWindow` の `Retained<NSWindow>` を解放することはない。アプリケーションの終了は引き続き `applicationShouldTerminateAfterLastWindowClosed:` が扱い、このregistryの影響を受けない。backendに共通する不変条件と理由は `docs/design/runtime/component_lifecycle_design.md` §4j を参照。
 
-`TreeHost` forwards self-drawn mouse press/move/release through the common `PointerDispatcher`; AppKit's drag event overrides preserve delivery during an active press. A self-drawn press also makes the host the window's first responder so Escape reaches the same host during the gesture. Escape, key-window/application deactivation, host suppression, view detachment/window transfer, and hosted-tree replacement/clear cancel the Core gesture before teardown. A weak `AppKitPointerGestureHost` lets common subtree unmount perform the same ordered cancellation without retaining the native view.
+`TreeHost` は、自前描画のマウスの押下・移動・解放を、共通の `PointerDispatcher` へ転送する。AppKitのdragイベントのoverrideは、押下中の配送を保つ。自前描画の押下は、hostをウィンドウのfirst responderにもするため、操作の間のEscapeは同じhostに届く。Escape、key window・アプリケーションの非活性化、hostの抑止、viewの切り離し・ウィンドウの移動、hostの木の置き換え・クリアは、破棄の前にCoreのgestureを取り消す。weakな `AppKitPointerGestureHost` により、共通の部分木のunmountも、native viewを保持せずに、同じ順序の取り消しを行える。
 
-A weak `AppKitCoordinateHost` converts between flipped view-root coordinates and Core's top-left/Y-down logical desktop coordinates using `NSWindow` point conversion and the primary-screen-height flip. Context requests and ordinary pointer payloads share this conversion.
+weakな `AppKitCoordinateHost` は、上下を反転したview rootの座標と、左上原点でYが下向きのCoreの論理デスクトップ座標を、`NSWindow` の点の変換と主画面の高さによる反転を使って変換する。context requestと通常のポインタのpayloadは、この変換を共有する。
 
-## Layout and native controls
+## layoutとnative control
 
-Common layout measures native controls through AppKit fitting/intrinsic size and applies arranged rectangles in host coordinates. Scroll content is wrapped by the native scroll view plus an ElwindUI content root; the public content tree remains backend-neutral.
+共通のlayoutは、native controlをAppKitのfitting・intrinsicサイズで計測し、配置した矩形をhostの座標で適用する。scrollのcontentは、nativeのscroll viewとElwindUIのcontent rootで包む。公開するcontentの木はbackendに依存しないままである。
 
-Native control properties are synchronized from local, text-style, and Theme revisions. Clearing a Theme-backed property restores system font, label color, appearance, or other AppKit default instead of assigning a common hard-coded value.
+native controlのプロパティは、ローカル、text style、Themeのrevisionから同期する。Themeに基づくプロパティを解除すると、共通の固定値を代入するのではなく、システムのfont、label色、外観など、AppKitの既定値に戻る。
 
-`NSSecureTextField` uses the system secure-entry font cascade. Ordinary text-style synthesis is not applied when it can break secure mask glyphs.
+`NSSecureTextField` は、システムのsecure入力用のfont cascadeを使う。secureの伏せ字を壊す可能性がある場合、通常のtext styleの合成は適用しない。
 
-AppKit `TabView` is a standard `NSTabView` with the embedded top-tab bezel appearance (Issue #334, replacing the custom chip strip adopted by #167). Native TabView is page switching only, so the add/close affordances that motivated the custom strip no longer exist; documents use `CustomTabView`. `NSWindow` window tabs and drawn imitations are not used, and tab appearance, truncation and overflow are AppKit's.
+AppKitの `TabView` は、上tabの埋め込み枠を持つ標準の `NSTabView` である（Issue #334。#167で採用した独自のchip stripを置き換えた）。nativeのTabViewはページの切り替えだけを行うため、独自stripの理由だった追加・閉じる操作はもうない。文書には `CustomTabView` を使う。`NSWindow` のウィンドウtabや、描画による模倣は使わず、tabの外観、省略、あふれの扱いはAppKitに任せる。
 
-- **Content area.** `NSTabView` removes an unselected item's `view` from the window, which would detach and reattach a page `TreeHost` on every switch. Each `NSTabViewItem` therefore carries an empty placeholder view, and a content container is laid over the `NSTabView` as a sibling inside a root view. The root's `layout`/`resizeSubviewsWithOldSize:` keep the container's frame equal to `NSTabView.contentRect`, the size authority for the pages. Every page keeps its persistent `TreeHost` in that container. Only the selected host is unhidden and active; the others stay hidden and suppressed. `measure` is `NSTabView.minimumSize`.
-- **Selection.** `NSTabView` selects on its own when an item is inserted into an empty control, when the selected item is removed, and on reinsertion, and its delegate callbacks fire synchronously. While the peer makes a structural change (insert, remove, reorder via remove+insert, since there is no move) or a programmatic selection, `tabView:shouldSelectTabViewItem:` vetoes every selection except the one item the peer permits. Core's selection is therefore the only one shown, and `didSelect` reports only user selections (show the page, then notify). `selectTabViewItem(nil)` is ignored. An empty or out-of-range index is shown as no selection by reinserting the selected item with selection vetoed, so the native control is left with nothing selected.
-- **Lifetime.** The delegate holds only a `Weak` to the peer state and is owned by the peer, because `NSTabView.delegate` does not retain it. `dispose` and drop detach the delegate and the user-selection callback.
-- The AppKit `unmount_content` is still a no-op (unchanged since #313); replacing the strip did not add hosted-content retirement.
+- **content領域。** `NSTabView` は、選択されていない項目の `view` をウィンドウから取り除く。そのままでは、切り替えのたびにページの `TreeHost` が切り離され、再接続される。このため、各 `NSTabViewItem` は空の代理viewを持ち、content用のコンテナを、root viewの中で `NSTabView` の兄弟として上に重ねる。rootの `layout`/`resizeSubviewsWithOldSize:` は、コンテナのframeを、ページのサイズの正本である `NSTabView.contentRect` に一致させる。すべてのページは、そのコンテナに恒久的な `TreeHost` を持つ。表示されてactiveなのは選択中のhostだけで、他は非表示かつ抑止されたままである。`measure` は `NSTabView.minimumSize` である。
+- **選択。** `NSTabView` は、空のcontrolに項目を挿入したとき、選択中の項目を取り除いたとき、再挿入したときに、自ら選択を行い、delegateのcallbackを同期的に呼ぶ。peerが構造の変更（挿入、削除、並べ替え。移動の操作がないため、並べ替えは削除と挿入で行う）またはプログラムからの選択を行う間、`tabView:shouldSelectTabViewItem:` は、peerが許可した1項目以外の選択をすべて拒否する。このため、表示される選択は常にCoreの選択だけであり、`didSelect` は利用者の選択だけを報告する（ページを表示してから通知する）。`selectTabViewItem(nil)` は無視される。空または範囲外の添字は、選択を拒否したまま選択中の項目を再挿入し、native controlに何も選択されていない状態にすることで、選択なしとして表示する。
+- **寿命。** delegateはpeerの状態への `Weak` だけを持ち、`NSTabView.delegate` がdelegateを保持しないため、peerが所有する。`dispose` とdropは、delegateと利用者の選択のcallbackを切り離す。
+- AppKitの `unmount_content` は、引き続き何もしない（#313から変わらない）。stripの置き換えは、hostに載ったcontentの退役を追加していない。
 
-## Rendering and cache lifetime
+## 描画とcacheの寿命
 
-Render groups replay into Core Graphics/layers with balanced clip, transform, and opacity state. Layer/image resources are owned by the corresponding render node and pruned when reconciliation removes or deactivates it. A group outside its inherited `clip_to_bounds` clip is hidden, and one across the clip's edge gets a rectangular layer mask at that edge; clips that do not overlap combine to an empty clip. Under a presentation transform a crossing group is only culled by bounding box, because clips are kept in layout space.
+描画groupは、clip、transform、opacityの状態の対応を保って、Core Graphics・layerへ再生する。layerと画像の資源は対応する描画ノードが所有し、reconcileがノードを取り除くか非活性化すると破棄する。継承した `clip_to_bounds` のclipの外にあるgroupは非表示にし、clipの端をまたぐgroupは、その端に矩形のlayer maskを付ける。重ならないclipを組み合わせると空のclipになる。presentation transformの下で端をまたぐgroupは、外接矩形による除外だけを行う。clipをlayoutの空間で保持するためである。
 
-Memory measurement reports are Issue evidence, not durable architecture. Durable cache ownership decisions belong here; current measured results belong in backend status.
+メモリの計測報告はIssueの証跡であり、永続的なarchitectureではない。永続的なcacheの所有の決定はここに置き、現在の計測結果はbackendのstatusに置く。
 
-## Animation projection
+## animationの投影
 
-The host's existing native-island container is the transform and input boundary
-for a `NativeControl`. Core supplies presentation transform and effective
-opacity; AppKit applies them to the island without changing the common
-animation model or permanently layer-backing every native control. Paint/native
-Z-order reconciliation remains the existing traversal order.
+hostの既存のnative islandのコンテナが、`NativeControl` のtransformと入力の境界になる。Coreはpresentation transformと有効なopacityを渡す。AppKitは、共通のanimationモデルを変えず、すべてのnative controlを恒久的にlayer-backedにすることもなく、それをislandに適用する。paintとnativeのZ順の反映は、既存の走査順のままである。
 
-During exit, the island remains visible for rendering but suppresses pointer,
-default-action, accessibility, and focus participation. Suppression is
-synchronous; if the native suppression operation fails, the host removes the
-island immediately rather than leaving an interactive outgoing control.
+退場中、islandは描画のために表示されたままだが、ポインタ、既定の動作、accessibility、focusへの参加を抑止する。抑止は同期的である。nativeの抑止の操作に失敗した場合、hostは操作可能な退場中のcontrolを残さず、islandを直ちに取り除く。
 
-A native control that is not live in a replay pass (not rendered: for example it or an ancestor is collapsed, such as an unselected `CustomTabView` page) is not left at its previous frame. While its Core owner is still in the hosted tree its island stays attached and is hidden in place (`setHidden`, first responder moved to the host first), keeping its native state like a hidden `NSView`, and is shown again when rendered; an island whose owner left the tree is detached immediately ([#350](https://github.com/puchinya/elwindui/issues/350)). Native islands always stack above paint: when paint containers are reordered, each island is re-added and its backing layer is moved back to the top of the host layer, because `addSubview:` of an existing subview does not reorder that layer (Issue #334).
+再生のパスで有効でない（描画されない）native controlは、以前のframeに残さない。例えば、そのcontrolまたは祖先がcollapsedの場合や、選択されていない `CustomTabView` のページの場合である。Coreのownerがまだhostの木にある間、islandは接続したまま、その場で非表示にする（`setHidden`。先にfirst responderをhostへ移す）。非表示の `NSView` と同じくnativeの状態を保ち、描画されるときに再び表示する。ownerが木を離れたislandは、直ちに切り離す（[#350](https://github.com/puchinya/elwindui/issues/350)）。native islandは、常にpaintの上に重なる。paintのコンテナを並べ替えるときは、各islandを再び追加し、その背後のlayerをhostのlayerの最上部へ戻す。既存のsubviewへの `addSubview:` は、そのlayerを並べ替えないためである（Issue #334）。
 
-Each native island is a stable backend-owned `NativeIslandView` object for the
-whole Active -> Exiting -> removed lifetime. It remains the transform/input/native
-containment boundary, but it is not a public semantic child of `TreeHost`.
-`TreeHost` exposes cached synthetic `NSAccessibilityElement` objects keyed by
-Core `AccessibilityId`; their children, order, role/name/value/state, bounds,
-focus, hit testing, and actions come only from the Core snapshot. The island
-returns no public accessibility children in both Active and Exiting states, so
-raw inner native controls cannot duplicate Core semantics. AX focus follows the
-same rule: while a native view (or its field editor) inside an island is first
-responder, `ElwinduiWindow.accessibilityFocusedUIElement`, and so the application's,
-reports the owner's synthetic element, or the host when the owner has no current
-node, never the hidden native view
-([#387](https://github.com/puchinya/elwindui/issues/387)). Exiting still
-synchronously suppresses accessibility and hit testing while retaining visual
-transition geometry. Cache pruning and advisory notifications follow effective
-snapshot changes, and cache/callback teardown happens before native host release.
+各native islandは、Active -> Exiting -> 削除という寿命全体を通じて、backendが所有する安定した `NativeIslandView` オブジェクトである。transform、入力、nativeの格納の境界であり続けるが、`TreeHost` の公開の意味的な子ではない。`TreeHost` は、Coreの `AccessibilityId` をキーとする、cache済みの合成 `NSAccessibilityElement` オブジェクトを公開する。その子、順序、role・名前・値・状態、bounds、focus、hit testing、actionは、Coreのsnapshotだけから得る。islandは、ActiveとExitingのどちらの状態でも公開のaccessibilityの子を返さないため、内側の生のnative controlがCoreの意味と重複することはない。AXのfocusも同じ規則に従う。islandの中のnative view（またはそのfield editor）がfirst responderの間、`ElwinduiWindow.accessibilityFocusedUIElement`、したがってアプリケーションのそれは、ownerの合成要素を報告する。ownerに現在のノードがなければhostを報告し、非表示のnative viewを報告することはない（[#387](https://github.com/puchinya/elwindui/issues/387)）。Exitingは、引き続きaccessibilityとhit testingを同期的に抑止し、transitionの見た目の形状を保つ。cacheの整理と通知は、有効なsnapshotの変化に従う。cacheとcallbackの破棄は、nativeのhostの解放より前に行う。
 
-CVDisplayLink is only a frame source. Its callback schedules a main-thread host
-tick and never mutates Core UI state off the main thread. The link is stopped
-and released when the per-host runtime becomes idle or the host tears down.
+CVDisplayLinkは、フレームの供給元にすぎない。そのcallbackは、main threadでのhostのtickを予約するだけで、main threadの外でCoreのUI状態を変えることはない。hostごとのruntimeがidleになるか、hostが破棄されると、linkを止めて解放する。

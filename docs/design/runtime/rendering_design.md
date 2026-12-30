@@ -1,27 +1,27 @@
-# Rendering design
+# 描画の設計
 
-Related specifications: [`../../specs/graphics_spec.md`](../../specs/graphics_spec.md) and [`../../specs/ui_spec.md`](../../specs/ui_spec.md).
+関連仕様: [`../../specs/graphics_spec.md`](../../specs/graphics_spec.md)、[`../../specs/ui_spec.md`](../../specs/ui_spec.md)。
 
-## Retained model
+## 保持モデル
 
-Each active element builds a `RenderGroup` containing its local commands and child groups. A `RenderTree` retains the previous group hierarchy and reconciles it with the next hierarchy so unchanged backend resources can be reused.
+活性な各要素は、自身のローカルのcommandと子のgroupを含む `RenderGroup` を構築する。`RenderTree` は、前回のgroupの階層を保持し、次の階層との差分を反映する。これにより、変わっていないbackendの資源を再利用できる。
 
-`RenderContext`, `RenderCommand`, `RenderGroup`, and `RenderTree` form the public backend-extension recording seam described by the graphics contract. The concrete reconciliation algorithm, replay resource graph, and cache policy remain internal architecture.
+`RenderContext`、`RenderCommand`、`RenderGroup`、`RenderTree` は、graphicsのcontractが説明する、backend拡張のための公開の記録の接合面を形成する。具体的な差分反映のアルゴリズム、再生の資源graph、cacheの方針は、内部の構造のままである。
 
-## Reconciliation
+## 差分反映
 
-Node identity follows the UI tree identity. Reconciliation updates changed groups, creates new groups, and removes groups that disappeared or became inactive. Removal prunes backend caches associated with the removed node; caches must not outlive the owning render node indefinitely.
+ノードのidentityは、UI treeのidentityに従う。差分反映は、変わったgroupを更新し、新しいgroupを作り、なくなった、または不活性になったgroupを取り除く。取り除くときは、そのノードに関連するbackendのcacheを刈り取る。cacheが、所有する描画ノードより無期限に長く残ってはならない。
 
-Re-recording a group's commands increments its persistent `generation`; `is_dirty` is only a transient scheduling signal. Backend leaf diffing may use `CommandFingerprint` to reject unlike geometry or paint cheaply, but equality is confirmed with `RenderCommand::visually_eq` before native resources are reused.
+groupのcommandを記録し直すと、その永続的な `generation` を加算する。`is_dirty` は、一時的なスケジュールの信号にすぎない。backendの末端の差分検出は、`CommandFingerprint` を使って、異なる形状や塗りを安価に除外してよい。ただし、native資源を再利用する前に、`RenderCommand::visually_eq` で等しいことを確認する。
 
-Clip, transform, and opacity are applied in a deterministic parent-to-child stack. Backend replay must restore state after a group so sibling groups cannot inherit transient state.
+clip、transform、opacityは、決定的な親から子へのstackで適用する。backendの再生は、groupの後に状態を復元しなければならず、兄弟のgroupが一時的な状態を引き継ぐことはない。
 
-## Backend seam
+## backendの接合面
 
-The common runtime produces retained groups and invalidation signals. AppKit replays them into Core Graphics / layer resources; WinUI 3 replays them into Win2D / Composition resources. Backend documents define those mappings and lifetime details.
+共通runtimeは、保持するgroupとinvalidationの信号を生成する。AppKitは、それらをCore Graphics・layerの資源へ再生し、WinUI 3は、Win2D・Compositionの資源へ再生する。それらの対応付けと生存期間の詳細は、backendの文書が定める。
 
-Image and vector caches key by stable resource identity plus the rendering parameters that affect the raster result. Automatic raster sizes may shrink after demand falls; pruning is driven by tree ownership rather than global age alone.
+画像とvectorのcacheのキーは、安定した資源のidentityと、raster結果に影響する描画パラメータである。自動のrasterサイズは、需要が下がった後に縮小してよい。刈り取りは、全体での経過時間だけではなく、木の所有に基づいて行う。
 
-## Activation
+## 活性化
 
-Deactivating a hosted subtree drops its `RenderTree` and backend drawing caches but retains the UI tree and native-control state. Reactivation creates a fresh tree after layout with the current viewport.
+hostの部分木を非活性化すると、その `RenderTree` とbackendの描画cacheを捨てるが、UI treeとnative controlの状態は保持する。再活性化は、現在のviewportでのlayoutの後に、新しい木を作る。

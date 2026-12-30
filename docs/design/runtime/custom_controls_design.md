@@ -1,340 +1,78 @@
-# Custom controls runtime design
+# カスタムコントロールのruntimeの設計
 
-`elwindui-custom-controls` is the component-layer prerequisite for Docking. It
-uses Core’s tree, lifecycle, property, layout, render-tree, and routed-event
-machinery. There is no second observable system and no backend-specific code.
+`elwindui-custom-controls` は、Dockingの前提となるcomponent層である。Coreの木、lifecycle、プロパティ、layout、描画木、routed eventの仕組みを使う。第2の監視の仕組みも、backend固有のコードも持たない。
 
-## Templated component architecture
+## templateを持つcomponentの構成
 
-`CustomTabView` and `CustomGridSplitter` are
-`#[component(inherits = Control)]` controls. `CustomTabViewItem` is a
-`#[component(inherits = ContentControl)]`. Their authored
-`template: template_view! { ... }` is the default visual composition, using the
-same shared view grammar as ordinary `view!`. Standard `Grid`, `HorizontalLayout`,
-`Rectangle`, `TextBlock`, and `IconSourceElement` nodes provide the chrome.
-None of these controls, nor their private presenters, implements `render()` to
-draw chrome through `RenderContext`.
+`CustomTabView` と `CustomGridSplitter` は `#[component(inherits = Control)]` のcontrolである。`CustomTabViewItem` は `#[component(inherits = ContentControl)]` である。宣言した `template: template_view! { ... }` が既定の視覚の合成であり、通常の `view!` と共通のview文法を使う。標準の `Grid`、`HorizontalLayout`、`Rectangle`、`TextBlock`、`IconSourceElement` のノードが装飾を構成する。これらのcontrolも、その非公開presenterも、`RenderContext` で装飾を描くために `render()` を実装することはない。
 
-`CustomTabViewItem` keeps the inherited `ContentControl::content` as its single
-logical page-content property. Its authored `template_view!` is header
-presentation only and is installed through the Control template-root path,
-without replacing the inherited `#[content(content)]` destination or
-introducing a second content property. The template root and the inherited
-logical content slot therefore remain separate ownership paths.
+`CustomTabViewItem` は、継承した `ContentControl::content` を、唯一の論理的なページcontentのプロパティとして保つ。宣言した `template_view!` は見出しの表示だけを担い、Controlのtemplate rootの経路で設置する。継承した `#[content(content)]` の宛先を置き換えず、第2のcontentプロパティも導入しない。このため、template rootと、継承した論理contentの枠は、別々の所有の経路のままである。
 
-The generated class declaration forwards the component's own `#[prop]` fields
-and `#[content]` designation into the cross-crate class-shape macro. This is
-metadata transport only: `#[computed]`, `#[state]`, and environment fields are
-not exposed as ordinary writable properties, and no runtime property registry
-is introduced. Generated component setters retain their owned Rust field types;
-the shape metadata marks that conversion boundary separately from the borrowed
-string setters of hand-written builtins.
+生成したclass宣言は、component自身の `#[prop]` フィールドと `#[content]` の指定を、crateをまたぐclass形状macroへ転送する。これはmetadataの受け渡しだけである。`#[computed]`、`#[state]`、environmentのフィールドを通常の書き込み可能なプロパティとして公開せず、実行時のプロパティregistryも導入しない。生成したcomponentのsetterは、所有するRustのフィールド型を保つ。形状のmetadataは、その変換の境界を、手書きの組み込みcontrolが借用した文字列を受け取るsetterとは別に示す。
 
-Each `#[component]` in `elwindui-custom-controls` is maintained in its own source
-file. `lib.rs` is the public facade and module root. `types.rs` contains only
-the public shared value/event types and their public aliases; component- and
-presenter-private state is owned by the implementation file that uses it:
-`custom_tab_view.rs` owns tab gesture state and item pointer events,
-`custom_tab_content_presenter.rs` owns `ContentEntry`, and
-`custom_grid_splitter.rs` owns the private resize session. Those implementation modules stay
-private, and their state types are not crate-root API. The facade lists the
-intended public `types.rs` names explicitly rather than re-exporting the module
-wildcard. Non-component cross-cutting implementation support is limited to
-`support.rs`.
+`elwindui-custom-controls` の各 `#[component]` は、それぞれのソースファイルで管理する。`lib.rs` は公開の窓口でありmodule rootである。`types.rs` は、公開する共有の値・イベントの型と、その公開別名だけを含む。componentとpresenterの非公開の状態は、それを使う実装ファイルが所有する。`custom_tab_view.rs` はtabのgestureの状態と項目のポインタイベントを、`custom_tab_content_presenter.rs` は `ContentEntry` を、`custom_grid_splitter.rs` は非公開のサイズ変更sessionを所有する。これらの実装moduleは非公開のままであり、状態の型はcrate rootのAPIではない。窓口は、moduleのワイルドカードを再exportせず、公開する `types.rs` の名前を明示的に列挙する。componentでない横断的な実装の補助は `support.rs` に限る。
 
-The generic tab view uses a 40-pixel strip row (8-pixel outer inset and 32-pixel
-item); Docking uses the connected 32-pixel presentation. The doc-hidden `set_on_tab_pressed` integration hook reports every left
-header press, including one on the selected header that changes no selection. One doc-hidden
-`CustomTabView::set_connected_chrome` integration setter propagates presentation
-to retained strip/items without exposing a DSL property or depending on Docking.
-An item moved to a generic host resets this state. The presentation changes
-dimensions and paint, never page ownership, callback authority or selection
-invalidation. Normal generic widths are 100–240 pixels and close actions are
-32×24; connected widths retain the 200-pixel maximum. Header outlines are
-independently constructed vector geometry rather than copied native XAML paths.
-Fixed edge pieces preserve corner radii while the center track stretches.
-The generic strip host starts with an 8-pixel leading inset, rounds equal header
-widths down to whole pixels so the edge pieces never meet on a fractional pixel
-(where antialiasing shows a seam), and arranges each generic header 4 pixels wider
-on both sides. That overhang carries the selected outline's feet past the logical
-edge; header insets, hover fill, intrinsic width and insertion boundaries subtract
-it, so content and insertion geometry keep their logical positions; within the
-4-pixel overlap between neighbours the later header receives pointer input. Both
-presentations retain their separate radii and seam dimensions. Docking installs
-a weak document pin callback on each stable item; generic hosts hide that action,
-and close/pin input is consumed before the tab gesture route. Application
-foreground environment changes select the light/dark palette through component
-notification rather than replacing items or retaining stale colors. A concrete
-application foreground decides the palette by its brightness; a platform-default
-foreground follows `core::theme::platform_prefers_dark()`, falling back to the
-text backend's default foreground only when no backend provides it. Close, add and
-pin glyphs are painted with the palette's concrete text color rather than the
-text backend's fixed default (Issue #347). The Docking runtime chrome shares both decisions: the
-light/dark rule through `chrome_palette_is_dark()`, and the glyph color through `chrome_icon` /
-`repaint_chrome_icon` without a foreground (Issue #398). An explicit `CustomTabView::refresh_theme` re-evaluates
-the view's own palette, every item and its close/pin buttons, and the add button,
-so a platform appearance change is picked up on refresh even when the foreground
-style is unchanged. Collapsed
-presentation subtrees do not invalidate a measured strip pass merely because
-their unmeasured descendants have no metrics; making them visible still
-invalidates measurement through the normal visibility setter.
-With connected (Docking) chrome and a visible strip, the content frame is open on the strip side:
-the strip's baseline rule is that edge, as in WinUI.Dock's content border
-(`BorderThickness="1,0,1,1"`, `CornerRadius="0,0,4,4"`). A private `Image`-derived frame drawn above
-the page paints the sides and the far edge with square strip-side corners; its vector contour is
-rebuilt during paint only when its size, side or separator brush changes, and the
-`#[environment(separator)]` field re-records it on theme changes. A collapsed strip and the generic
-TabView keep the closed rounded frame. Docking marks its active group with the doc-hidden
-`set_active_chrome`, which switches the connected strip rules and both frames to the accent, and
-places its content header with the doc-hidden `set_content_header` in an Auto row of the content
-area above the page, inside the frame.
-The content presenter retains the last arranged content size as well as selected
-identity. A viewport/style change with the same selection rearranges the selected
-page once; it does not revisit unchanged hidden pages. Selection-only updates
-continue to arrange only the previous and current page.
-The same-size shortcut also requires valid arrangement throughout the selected
-page's participating visual subtree. A subtree invalidated after a splitter
-commit must be arranged again even when the final size matches the last preview.
+汎用のtab viewは40ピクセルのstrip行（8ピクセルの外側の余白と32ピクセルの項目）を使い、Dockingは連結した32ピクセルの表示を使う。doc-hiddenの `set_on_tab_pressed` 統合hookは、選択を変えない選択中の見出しへの押下も含めて、見出しの左ボタンの押下をすべて報告する。doc-hiddenの `CustomTabView::set_connected_chrome` 統合setter 1つが、DSLのプロパティを公開せず、Dockingにも依存せずに、保持したstripと項目へ表示方法を伝える。汎用のhostへ移した項目は、この状態を元に戻す。表示方法は寸法と描画を変えるが、ページの所有、callbackの権限、選択のinvalidationは変えない。通常の汎用の幅は100〜240ピクセル、閉じる操作は32×24である。連結表示の幅は、最大200ピクセルを保つ。見出しの輪郭は、nativeのXAML pathの複製ではなく、独自に構築したベクター形状である。固定の端の部品が角の半径を保ち、中央のトラックが伸びる。汎用のstripのhostは、8ピクセルの先頭の余白から始める。等幅の見出しの幅は整数ピクセルに切り捨て、端の部品が端数ピクセルで接して、アンチエイリアスの継ぎ目が見えることを防ぐ。汎用の各見出しは、両側に4ピクセルずつ広く配置する。このはみ出しが、選択中の輪郭の裾を論理的な端の外まで運ぶ。見出しの余白、hoverの塗り、固有幅、挿入の境界は、これを差し引くので、contentと挿入の形状は論理的な位置を保つ。隣り合う見出しの4ピクセルの重なりでは、後の見出しがポインタ入力を受け取る。2つの表示方法は、それぞれの半径と継ぎ目の寸法を保つ。Dockingは、安定した各項目に、文書のpin用のweakなcallbackを設定する。汎用のhostはその操作を非表示にする。閉じる・pinの入力は、tabのgestureの経路より前に消費する。applicationのforegroundのEnvironmentの変化は、項目を置き換えたり古い色を残したりせず、componentの通知を通じてライト・ダークの配色を選ぶ。applicationのforegroundが具体的な色の場合は、その明るさで配色を決める。プラットフォーム既定のforegroundの場合は `core::theme::platform_prefers_dark()` に従い、それを提供するbackendがない場合だけ、text backendの既定のforegroundへ切り替える。閉じる・追加・pinのglyphは、text backendの固定の既定色ではなく、配色の具体的な文字色で描く（Issue #347）。Dockingのruntimeの装飾は、両方の判断を共有する。ライト・ダークの規則は `chrome_palette_is_dark()` を、glyphの色はforegroundなしの `chrome_icon` / `repaint_chrome_icon` を通じて使う（Issue #398）。明示的な `CustomTabView::refresh_theme` は、view自身の配色、すべての項目とその閉じる・pinボタン、追加ボタンを再評価する。このため、foregroundのstyleが変わらなくても、更新時にプラットフォームの外観の変化が反映される。collapsedの表示部分木は、計測していない子孫に寸法がないというだけでは、計測済みのstripのパスを無効にしない。表示状態にすると、通常の表示状態のsetterを通じて、引き続き計測を無効にする。連結（Docking）の装飾で、stripが表示されているとき、content枠はstrip側が開いている。WinUI.Dockのcontent border（`BorderThickness="1,0,1,1"`、`CornerRadius="0,0,4,4"`）と同じく、stripのbaselineの線がその端になる。ページの上に描く非公開の `Image` 派生の枠が、側面と遠い端を、strip側の角を直角にして描く。そのベクターの輪郭は、サイズ、側、区切りのbrushが変わったときだけ描画中に作り直し、themeが変わったときは `#[environment(separator)]` フィールドが記録し直す。collapsedのstripと汎用のTabViewは、閉じた角丸の枠を保つ。Dockingは、doc-hiddenの `set_active_chrome` でactiveなgroupを示す。これは、連結したstripの線と両方の枠をaccentに切り替える。またdoc-hiddenの `set_content_header` で、content headerを、枠の内側でページの上にあるcontent領域のAuto行に置く。content presenterは、選択中のidentityに加えて、最後に配置したcontentのサイズを保持する。同じ選択のままviewportやstyleが変わると、選択中のページを1回だけ再配置し、変化のない非表示のページは再訪問しない。選択だけの更新は、引き続き以前と現在のページだけを配置する。同じサイズのときの省略は、選択中のページで参加しているvisual部分木全体の配置が有効であることも条件とする。splitterの確定後に無効になった部分木は、最終サイズが最後のpreviewと同じでも、再び配置しなければならない。
 
-The connected tab view template is a `Grid` with a 32-pixel strip row and a content row.
-The default tab-title template uses a 12-pixel font, matching the pinned WinUI TabView header
-resource; page text and bottom content-header text keep their independent inherited styles.
-Its declarative content field is exactly `#[content(children)] children:
-Vec<Rc<CustomTabViewItem>>`. The private `CustomTabStripPresenter` is a
-`HorizontalLayout` that owns the ordered item controls; it retains an ordinary
-lifecycle-only `body: view!` because it has no authored root of its own. A strip
-host places a 6-pixel leading baseline segment beside one bounded star track.
-The remaining baseline spans that track behind the presenter, which measures
-and arranges its headers within the finite width. This preserves equal widths
-for non-compact headers, allows an empty strip to retain its full hit area, and
-shows the baseline after compact headers. The private
-`CustomTabContentPresenter` owns the visual presentation of every current item
-content, and a rounded frame composes its outer border with the selected tab's
-top outline. Top uses `Fixed(32)` then `Star(1)`; Bottom uses `Star(1)` then
-`Fixed(32)`, except a Bottom view with exactly one item and no add button uses
-`Fixed(0)` for the strip row. The presenters’ attached `Grid::row` values are updated together,
-leaving the selected content in the full available rectangle when that strip
-collapses.
+連結したtab viewのtemplateは、32ピクセルのstrip行とcontent行を持つ `Grid` である。既定のtab titleのtemplateは、固定した版のWinUI TabViewの見出しの資源に合わせて、12ピクセルのfontを使う。ページの文字と下部のcontent headerの文字は、それぞれ独立に継承したstyleを保つ。宣言的なcontentフィールドは、正確に `#[content(children)] children: Vec<Rc<CustomTabViewItem>>` である。非公開の `CustomTabStripPresenter` は、順序付きの項目controlを所有する `HorizontalLayout` である。自身の宣言したrootを持たないため、lifecycleだけの通常の `body: view!` を保つ。stripのhostは、6ピクセルの先頭baseline区間を、幅が限られた1つのstarトラックの隣に置く。残りのbaselineは、presenterの背後でそのトラックに広がる。presenterは、有限の幅の中で見出しを計測・配置する。これにより、compactでない見出しは等幅を保ち、空のstripは全体の当たり領域を保ち、compactな見出しの後ろにbaselineが見える。非公開の `CustomTabContentPresenter` は、現在のすべての項目のcontentの視覚的な表示を所有し、角丸の枠は、外側のborderと、選択中のtabの上の輪郭を合成する。Topは `Fixed(32)`、`Star(1)` の順、Bottomは `Star(1)`、`Fixed(32)` の順に使う。ただし、項目がちょうど1つで追加ボタンのないBottomのviewは、strip行に `Fixed(0)` を使う。presenterのattachedな `Grid::row` の値は同時に更新するため、そのstripが畳まれると、選択中のcontentが利用可能な矩形全体を占める。
 
-The add button (Issue #334) is a private `CustomTabCloseButton` with the `Add` chrome glyph that the
-strip presenter keeps as its last visual child exactly while `show_add_button` is true. It is not a
-tab: the presenter's item list, the content presenter, selection, drag and insertion positions never
-include it. Measure and Arrange subtract its gap and slot width from the strip before the headers
-share the rest, then place it after the last header's logical edge. Its logical parent is the
-owning `CustomTabView`, so template accessibility traversal exposes it (a Button named by
-`add_button_label`, Activate forwarding to the same request) while it is a visual child; a
-hidden button is not a visual child and is not exposed.
+追加ボタン（Issue #334）は、`Add` の装飾glyphを持つ非公開の `CustomTabCloseButton` である。strip presenterは、`show_add_button` がtrueの間だけ、それを最後のvisualの子として保つ。これはtabではない。presenterの項目一覧、content presenter、選択、drag、挿入位置に含まれることはない。MeasureとArrangeは、見出しが残りを分け合う前に、その間隔と枠の幅をstripから差し引き、最後の見出しの論理的な端の後に配置する。論理的な親は所有する `CustomTabView` なので、visualの子である間、templateのaccessibilityの走査がそれを公開する（`add_button_label` を名前とするButtonで、Activateは同じ要求へ転送する）。非表示のボタンはvisualの子ではなく、公開もされない。
 
-Header items follow the same rule (Issue #359). The strip adds each `CustomTabViewItem` as its own
-visual child, which makes the strip the item's logical parent; `reconcile_items` then re-adopts
-every item under the owning `CustomTabView` (`adopt_items`), so template accessibility traversal
-finds the items and, through their logical edge, the selected page's content. Environment
-resolution and routed events follow the visual parent, so they are unchanged. The item supplies
-its own `Tab` semantics (header, selected state, Activate/Select through an owner callback that
-calls `select_index`), and `sync_close_button` makes the item the close button's logical parent
-with Button semantics named "Close <header>" (re-evaluated on every sync, so a header edit
-renames it) and an Activate that runs the
-current close callback; a hidden close slot is `accessibility_hidden`. Unselected pages stay out
-of the snapshot because Core's template traversal does not descend below their collapsed
-wrappers. Unchanged add-button state never
-invalidates the strip's measure. A click forwards through the
-presenter to `CustomTabView`'s add callback, which only notifies. The `on_add_request` and
-`on_close_request` event fields are exported in the component's class shape (no generated storage),
-so `view!` callers in other crates wire them to `set_on_add_request`/`set_on_close_request`.
+見出しの項目も同じ規則に従う（Issue #359）。stripは、各 `CustomTabViewItem` を自身のvisualの子として追加するため、stripが項目の論理的な親になる。その後 `reconcile_items` が、すべての項目を所有する `CustomTabView` の下へ付け直す（`adopt_items`）。これにより、templateのaccessibilityの走査は項目を見つけ、その論理的な辺を通じて選択中のページのcontentを見つける。Environmentの解決とrouted eventはvisualの親に従うため、変わらない。項目は自身の `Tab` の意味（見出し、選択状態、`select_index` を呼ぶowner callbackを通じたActivate/Select）を提供する。`sync_close_button` は、項目を閉じるボタンの論理的な親とする。ボタンは「Close <header>」という名前のButtonの意味を持ち（同期のたびに再評価するため、見出しを編集すると名前も変わる）、Activateは現在のcloseのcallbackを実行する。非表示の閉じる枠は `accessibility_hidden` である。選択されていないページは、Coreのtemplateの走査がcollapsedのwrapperの下へ降りないため、snapshotに含まれない。追加ボタンの状態が変わらなければ、stripの計測を無効にしない。クリックは、presenterを通じて `CustomTabView` の追加callbackへ転送され、そこでは通知だけを行う。`on_add_request` と `on_close_request` のイベントフィールドはcomponentのclass形状でexportする（格納領域は生成しない）。このため、他のcrateの `view!` の呼び出し側は、それらを `set_on_add_request`/`set_on_close_request` に接続する。
 
-The strip presenter derives each pass's item width from that pass's available or final width and
-passes the result to child `measure`/`arrange`. It does not write persistent item `min_width` or
-`max_width` properties during layout: those setters invalidate measure, and deriving their values
-from transient parent constraints can feed back when the retained tree alternates between bounded
-and unbounded measurements.
+strip presenterは、各パスの項目の幅を、そのパスで利用可能な幅または最終的な幅から求め、結果を子の `measure`/`arrange` に渡す。layout中に、項目の `min_width` や `max_width` という永続的なプロパティへ書き込むことはない。これらのsetterは計測を無効にし、一時的な親の制約から求めた値は、保持した木が有限と無限の計測を行き来するときに循環しうるためである。
 
-The strip follows WinUI TabView widths (Issue #288 Revision 3): headers are never reduced to fit.
-Headers are Visual children of a private clipping viewport (`TabStripViewport`) whose Measure and
-Arrange are the strip's header layout. Measure measures each visible header once, with the
-constraint Arrange gives it: compact headers against a fixed ceiling (200 pixels connected, 240
-generic), equal headers at their equal width (connected: an equal share capped at 200; generic:
-`clamp(floor(width / count), 100, 240)`). A header's width is then its DesiredSize, so a header
-change reaches the strip through Core's DesiredSize notification; there is no natural-width memo.
-Arrange never measures: it places the headers left to right at those widths. The connected strip
-reports its full content width and its owning tab view clips the overflow, as WinUI.Dock's
-template (no ScrollViewer). The generic strip decides overflow in Arrange, from the width it is
-actually allocated (WinUI updates its buttons from the items presenter's arranged size), so a
-Measure/Arrange width difference never strands headers without scrolling. While it overflows it
-shows the two scroll buttons and arranges the viewport between them, shifted by a scroll offset
-kept in `[0, content − viewport]`; Measure never toggles the buttons. A button at its end is
-disabled (pointer input and Activate ignored, accessibility `disabled`, drawn dimmed), as WinUI's
-`IsEnabled(false)`. A scroll changes only arrangement (`invalidate_arrange` on the viewport); the
-selected header is brought into view on selection, strip-width and viewport-width changes. A
-width-mode or chrome change invalidates the viewport's Measure as well as the strip's, because the
-viewport's header Measure reads them from the strip.
-Header hit testing and insertion points use the viewport's offset plus the header's own. Each header uses a Grid with a Star title column and
-Auto marker/icon/action columns between fixed edge insets, so Arrange constrains the title to
-the remaining tab width instead of preserving an unbounded horizontal-stack width. Header bounds
-also clip their chrome; labels and action slots cannot paint over neighboring tabs.
+stripは、WinUI TabViewの幅の規則に従う（Issue #288）。見出しを、収めるために縮めることはない。見出しは、非公開のclip用viewport（`TabStripViewport`）のVisualの子であり、そのMeasureとArrangeがstripの見出しのlayoutになる。Measureは、表示中の各見出しを、Arrangeが与えるのと同じ制約で1回計測する。compactな見出しは固定の上限（連結は200ピクセル、汎用は240）に対して、等幅の見出しはその等幅で計測する（連結: 200を上限とする均等な割り当て、汎用: `clamp(floor(width / count), 100, 240)`）。見出しの幅は、そのDesiredSizeになる。このため、見出しの変化はCoreのDesiredSizeの通知を通じてstripに届き、固有幅のcacheは持たない。Arrangeが計測することはなく、その幅で見出しを左から右へ配置する。連結したstripは、WinUI.Dockのtemplate（ScrollViewerなし）と同じく、contentの全幅を報告し、所有するtab viewがはみ出しをclipする。汎用のstripは、はみ出しを、実際に割り当てられた幅からArrangeで判断する（WinUIは、items presenterの配置後のサイズからボタンを更新する）。このため、MeasureとArrangeの幅が違っても、スクロールできないまま見出しが取り残されることはない。はみ出している間は、2つのスクロールボタンを表示し、その間にviewportを配置する。viewportは、`[0, content − viewport]` に保つスクロールoffsetだけずらす。Measureがボタンを切り替えることはない。端に達したボタンは、WinUIの `IsEnabled(false)` と同じく無効にする（ポインタ入力とActivateを無視し、accessibilityは `disabled`、薄く描く）。スクロールは配置だけを変える（viewportの `invalidate_arrange`）。選択中の見出しは、選択、strip幅、viewport幅が変わったときに表示範囲へ入れる。幅のmodeまたは装飾の変化は、stripの計測に加えてviewportの計測も無効にする。viewportの見出しの計測が、それらをstripから読むためである。見出しのhit testingと挿入点は、viewportのoffsetと見出し自身のoffsetの和を使う。各見出しは、固定の端の余白の間に、Starのtitle列とAutoの目印・アイコン・操作列を持つGridを使う。これによりArrangeは、水平に積んだ無制限の幅を残さず、titleを残りのtab幅に制約する。見出しのboundsは装飾もclipするので、labelと操作の枠が隣のtabの上に描かれることはない。
 
-## CustomGridSplitter transaction ownership
+## CustomGridSplitterのtransactionの所有
 
-`CustomGridSplitter` is the only owner of live Grid mutation for splitter input.
-At transaction start it walks the visual-parent chain according to
-`parent_level`, resolves the target's resize Grid, and reads the target placement
-from its attached `Grid::row` or `Grid::column`. Normally the resize Grid is the
-target's visual-parent Grid. Docking's full-span splitter overlay supplies a
-weak reference to its pane Grid, allowing the overlaid hit target to resize the
-Grid that owns the split tracks without extending that Grid's lifetime. The
-splitter snapshots the exact active-axis definitions, the Grid-owned
-constraints, and the authoritative resolved sizes from that Grid. Direction,
-behavior, indices, and effective increments are frozen in the private session.
+splitterの入力によってGridをその場で変更するのは、`CustomGridSplitter` だけである。transactionの開始時に、`parent_level` に従ってvisualの親の連鎖をたどり、対象のサイズ変更用Gridを解決し、対象のattachedな `Grid::row` または `Grid::column` から配置を読む。通常、サイズ変更用Gridは対象のvisualの親のGridである。Dockingの全幅のsplitterのoverlayは、pane Gridへのweak参照を与える。これにより、重ねて置いた当たり領域が、分割トラックを所有するGridの寿命を延ばさずに、そのGridのサイズを変えられる。splitterは、そのGridから、対象軸の定義、Gridが所有する制約、解決済みの正しいサイズをそのまま記録する。方向、挙動、添字、有効な増分は、非公開のsessionの中で固定する。
 
-Pointer moves calculate one cumulative axis delta from the original press,
-truncate it to the effective drag increment, clamp it using the two baseline
-actual sizes and their effective min/max values, and derive a complete preview
-from the baseline definitions. The pure definition transformation preserves
-Star/Star semantics by using every Star track's baseline resolved size as its
-weight basis. A valid preview updates definitions, invalidates the Grid, and
-uses the existing interactive relayout path before the delta callback is
-invoked. The callback is therefore a notification and cannot be the owner of
-the preview.
+ポインタの移動では、最初の押下からの累積した軸方向の変化量を1つ計算し、有効なdrag増分に切り捨て、基準となる2つの実サイズとその有効なmin/maxで制限し、基準の定義から完全なpreviewを求める。純粋な定義の変換は、すべてのStarトラックの基準の解決済みサイズを重みの基準に使うことで、Star/Starの意味を保つ。有効なpreviewは、変化量のcallbackを呼ぶ前に、定義を更新し、Gridを無効にし、既存の対話的な再layoutの経路を使う。このため、callbackは通知であり、previewの所有者にはならない。
 
-Cancellation clears the session before restoring the exact original
-definitions, relayouts the Grid, and then emits one canceled completion.
-Release applies the final cumulative position if needed, clears the session,
-keeps the preview, and emits one non-canceled completion. Late release or
-cancellation is a no-op. Keyboard arrows call the same pure transformation in
-one atomic transaction, with no pointer positions; pointer-active sessions
-suppress keyboard resizing. Routed handlers and callback closures use weak
-owners, and mutable session/Grid borrows are released before notifications.
+取り消しは、sessionを消してから元の定義をそのまま復元し、Gridを再layoutし、取り消しの完了を1回発行する。解放は、必要なら最後の累積位置を適用し、sessionを消し、previewを残し、取り消しでない完了を1回発行する。遅れて届いた解放や取り消しは何もしない。キーボードの矢印は、ポインタの位置なしで、1つの不可分なtransactionの中で同じ純粋な変換を呼ぶ。ポインタのsessionが有効な間は、キーボードによるサイズ変更を抑止する。routed handlerとcallbackのclosureはweakなownerを使い、sessionとGridの可変借用は通知の前に解放する。
 
-The splitter's appearance is also composed from ordinary template visuals. Its
-centered grip is 24 by 4 logical pixels for row resizing and 4 by 24 for column
-resizing; the control fills its hit target. Docking positions a 12-pixel hit
-target in a 12-pixel `Grid` row/column spacing gap by placing it at the following
-pane track and translating it -12 pixels along the split axis. There is no extra
-splitter track; the gap remains between adjacent pane bounds. `Auto` keeps a
-centered six-by-six grip until an explicit direction is selected. The template
-is a single-cell Star Grid holding a full-size state background (4-pixel corner)
-under the grip, following the WinUI 3 CommunityToolkit Sizers `GridSplitter`:
-the background is transparent at rest, uses the subtle secondary fill on
-pointer-over or focus and the subtle tertiary fill while pressed, and the grip
-keeps the control strong fill. Light/dark values come from the live foreground
-the same way as the custom tab palette. `measure_override` reports the grip's
-desired size so the background never inflates the splitter's natural size.
-These visual states are private component state and do not change the resize
-transaction or public API. No
-backend cursor, native GridSplitter wrapper, or VisualStateManager is involved.
+splitterの外観も、通常のtemplateのvisualから構成する。中央のgripは、行のサイズ変更では24×4、列のサイズ変更では4×24の論理ピクセルであり、controlは当たり領域を満たす。Dockingは、12ピクセルの `Grid` の行・列の間隔に、12ピクセルの当たり領域を置く。次のpaneのトラックに置き、分割軸に沿って-12ピクセル平行移動する。splitter用の追加のトラックはなく、間隔は隣り合うpaneのboundsの間に残る。`Auto` は、明示的な方向が選ばれるまで、中央の6×6のgripを保つ。templateは、gripの下に全面の状態背景（角4ピクセル）を持つ、1セルのStarのGridであり、WinUI 3 CommunityToolkit Sizersの `GridSplitter` に従う。背景は、静止時は透明、ポインタが乗っているときまたはfocus時はsubtle secondaryの塗り、押下中はsubtle tertiaryの塗りを使い、gripはcontrol strongの塗りを保つ。ライト・ダークの値は、カスタムtabの配色と同じく、その時点のforegroundから得る。`measure_override` はgripの希望サイズを報告するため、背景がsplitterの自然サイズを膨らませることはない。これらの見た目の状態は、非公開のcomponentの状態であり、サイズ変更のtransactionや公開APIを変えない。backendのカーソル、nativeのGridSplitterのwrapper、VisualStateManagerは使わない。
 
-## Visual ownership and reconciliation
+## visualの所有と差分反映
 
-`CustomTabView` strongly owns the ordered `Rc<CustomTabViewItem>` list. The
-strip presenter attaches the item controls without recreating them. The item
-content remains logically owned by `CustomTabViewItem`; the content presenter
-attaches each current content visual exactly once and keeps it attached while
-selection changes. `CustomTabView` caches weak references to its private strip and content
-presenters after template application. When item identity/order is unchanged, selection and
-presentation updates use those references without rewriting presenter item lists, repeating
-visual-tree discovery, or entering structural validation/reconciliation. Structural changes still
-validate duplicate identity and visual-parent ownership before rebinding. The selected content is
-arranged to the full presenter rect. Each page is hosted in a private page wrapper (Visual parent of the content; the logical parent stays the item) that clips it, and every unselected wrapper is `Visibility::Collapsed` rather than arranged to an empty rect, the usual keep-alive tab pattern: Core then excludes the page from layout, rendering, hit testing, tab order and focus requests, and the backends hide its native controls in place instead of recreating them ([#350](https://github.com/puchinya/elwindui/issues/350)).
-Replacing content detaches the old visual before attaching the new one, marks one structural
-geometry pass, and preserves the presenter and unrelated page entries. Removing an item drops
-its weak subscription and detaches its content without destroying external
-`Rc` ownership.
+`CustomTabView` は、順序付きの `Rc<CustomTabViewItem>` の一覧を強参照で所有する。strip presenterは、項目controlを作り直さずに接続する。項目のcontentの論理的な所有者は、引き続き `CustomTabViewItem` である。content presenterは、現在の各contentのvisualをちょうど1回接続し、選択が変わる間も接続したままにする。`CustomTabView` は、template適用後に、非公開のstrip presenterとcontent presenterへのweak参照を保存する。項目のidentityと順序が変わらない場合、選択と表示の更新はその参照を使い、presenterの項目一覧の書き換え、visual treeの再探索、構造の検証・差分反映を行わない。構造の変更では、再束縛の前に、引き続き重複したidentityとvisualの親の所有を検証する。選択中のcontentは、presenterの矩形全体に配置する。各ページは、それをclipする非公開のページwrapper（contentのVisualの親。論理的な親は項目のまま）に載せる。選択されていないwrapperは、空の矩形に配置するのではなく、すべて `Visibility::Collapsed` にする。tabを保持する一般的な方式である。これによりCoreは、そのページをlayout、描画、hit testing、tab順序、focus要求から除外し、backendは、native controlを作り直さずその場で非表示にする（[#350](https://github.com/puchinya/elwindui/issues/350)）。contentの置き換えは、新しいvisualを接続する前に古いvisualを切り離し、構造の形状パスを1回必要とする印を付け、presenterと無関係なページの項目を保つ。項目の削除は、外部の `Rc` の所有を破棄せずに、そのweakな購読を解除し、contentを切り離す。
 
-The content presenter measures only the selected page. A structural item/content change marks a
-full hidden-page zero-arrange pass for the next arrange; a later selection-only arrange updates
-only the previous and current selected pages. Hidden pages remain attached and subscribed, but
-retention does not cause them to be measured on the selection hot path.
+content presenterが計測するのは、選択中のページだけである。項目・contentの構造の変更は、次の配置で、非表示の全ページを0の矩形に配置するパスが必要という印を付ける。以降の選択だけの配置は、以前と現在の選択中のページだけを更新する。非表示のページは接続・購読されたままだが、保持しているという理由で、選択の処理中に計測されることはない。
 
-All reconciliation validates one visual owner and duplicate item identity.
-Callbacks and content subscriptions capture weak owners. If cancellation or a
-content callback mutates the public children/content property, internal state
-is committed before the callback and reconciliation restarts from the current
-authoritative value.
+すべての差分反映は、visualの所有者が1つであることと、項目のidentityに重複がないことを検証する。callbackとcontentの購読は、weakなownerをcaptureする。取り消しまたはcontentのcallbackが、公開のchildren・contentプロパティを変更する場合、callbackの前に内部の状態を確定し、その時点の正しい値から差分反映をやり直す。
 
-## Header template and close affordance
+## 見出しのtemplateと閉じる操作
 
-Each item header is a composed `Grid` containing a header row with 12-pixel leading and 8-pixel
-trailing insets, an optional `IconSourceElement`, a left-aligned bound `TextBlock`, a private
-`CustomTabCloseButton`, and a separator. A 4-by-16 active marker with a two-pixel corner radius is
-owned by an explicitly active item header, after the 12-pixel leading inset and before its title.
-When inactive, the marker and its following spacer are collapsed; compact width measurement
-includes the marker slot only while active, along with measured title text, so a document label
-remains visible at the arranged width. The marker is not arranged by a group overlay over page
-content. A
-`Rectangle` in a fixed two-pixel seam slot matches the content background and covers the selected
-header's lower stroke so the rounded top outline joins the content frame. Unselected headers keep
-their bottom separator and pointer-over background. The close helper uses a vector glyph in a
-32-by-24-pixel button with a 4-pixel leading gap for generic tabs, or a 24-by-24-pixel button for
-Docking's connected chrome. `Always` and `OnPointerOver` reserve identical width; hover changes
-the glyph's paint without changing that slot. The glyph stays structurally present with a
-transparent brush while hidden. `Never` collapses the slot and invalidates normal measure/arrange
-state. The private vector helper owns the close glyph geometry.
+各項目の見出しは、合成した `Grid` である。先頭12ピクセル、末尾8ピクセルの余白を持つ見出し行、省略可能な `IconSourceElement`、左揃えで束縛した `TextBlock`、非公開の `CustomTabCloseButton`、区切り線を含む。明示的にactiveな項目の見出しは、2ピクセルの角丸を持つ4×16のactiveの目印を、先頭12ピクセルの余白の後、titleの前に持つ。inactiveのとき、目印とその後の間隔は畳む。compactな幅の計測は、計測したtitleの文字に加えて、activeの間だけ目印の枠を含めるため、配置した幅で文書のlabelが見えたままになる。目印を、ページcontentの上のgroupのoverlayで配置することはない。固定2ピクセルの継ぎ目枠にある `Rectangle` は、contentの背景と一致し、選択中の見出しの下側の線を覆う。これにより、丸い上の輪郭がcontent枠につながる。選択されていない見出しは、下の区切り線と、ポインタが乗っているときの背景を保つ。閉じるhelperは、汎用のtabでは、先頭に4ピクセルの間隔を置いた32×24ピクセルのボタン、Dockingの連結した装飾では24×24ピクセルのボタンの中で、ベクターglyphを使う。`Always` と `OnPointerOver` は同じ幅を確保し、hoverは枠を変えずにglyphの描画だけを変える。glyphは、非表示の間も透明なbrushで構造に残る。`Never` は枠を畳み、通常の計測・配置の状態を無効にする。閉じるglyphの形状は、非公開のベクターhelperが所有する。
 
-The item binds routed pointer handlers on its header root. The close helper
-handles its own press/release first and marks the routed event handled, so a
-close press cannot select or start a tab drag. Core’s `PointerDispatcher`
-provides implicit capture; release outside and cancellation clear the helper
-state without requesting close. Parent callbacks carry item identity rather
-than cached rectangles or indices.
+項目は、見出しのrootにrouted pointer handlerを束縛する。閉じるhelperは、自身の押下・解放を先に処理し、routed eventを処理済みにする。このため、閉じる押下がtabを選択したり、dragを始めたりすることはない。Coreの `PointerDispatcher` が暗黙のcaptureを提供する。外側での解放と取り消しは、閉じる要求を出さずにhelperの状態を消す。親のcallbackは、cacheした矩形や添字ではなく、項目のidentityを運ぶ。
 
-## Selection and gestures
+## 選択とgesture
 
-Source `selected_index` assignments do not echo. User selection writes back
-once only when the numeric value changes. Out-of-range values are preserved and
-produce no selected page. Tab drag state is owned by `CustomTabView`; item
-identity is the authority and indices are resolved at dispatch time. A
-threshold-crossing callback sets `Dragging` before invoking external code,
-then re-reads gesture state and current index before emitting `moved`. Removal
-or cancellation emits one canceled completion. Grid splitter direction,
-behavior, indices, and increments are frozen per transaction; pointer deltas
-are baseline-derived cumulative values, while keyboard input uses the same
-engine. Grid mutation or rollback and session clear precede notifications.
+供給元からの `selected_index` の代入は、折り返して通知しない。利用者の選択は、数値が変わったときだけ1回書き戻す。範囲外の値は保持し、選択中のページなしとする。tabのdragの状態は `CustomTabView` が所有する。項目のidentityが正本であり、添字は配送時に解決する。しきい値を越えたときのcallbackは、外部のコードを呼ぶ前に `Dragging` を設定し、`moved` を発行する前にgestureの状態と現在の添字を読み直す。削除または取り消しは、取り消しの完了を1回発行する。Grid splitterの方向、挙動、添字、増分は、transactionごとに固定する。ポインタの変化量は基準から求めた累積値であり、キーボード入力も同じ処理を使う。Gridの変更または復元と、sessionの消去は、通知より前に行う。
 
-## CustomListView virtualization
+## CustomListViewの仮想化
 
-Three layers (Issue #416); only the last is public.
+3つの層からなり（Issue #416）、公開するのは最後の層だけである。
 
-1. **Lazy `for`** (codegen and Core, doc-hidden). `#[content(children, lazy)]` makes the generated
-   code hand the list a `LazyItemsSource` (the items and a builder for one item) instead of built
-   elements. It arrives as one `LazyItems` placeholder in `children`, so order, fixed elements and
-   `if`/`match` regions work as in any other container. See
-   [`../tools/codegen_design.md`](../tools/codegen_design.md).
-2. **Row window** (`row_window.rs`, private, no elements). `RowHeights` keeps measured heights and
-   estimates the rest with their average; `row_window` turns a scroll position into the rows to
-   show. The position is "row index plus offset into that row", not a pixel offset, so replacing an
-   estimate with a measured height above the viewport does not move what is on screen.
-3. **`CustomListView`** (`custom_list_view.rs`, with the private visuals in `list_rows.rs`).
+1. **遅延 `for`**（codegenとCore。doc-hidden）。`#[content(children, lazy)]` を指定すると、生成コードは、構築済みの要素の代わりに `LazyItemsSource`（項目の列と、1項目用のbuilder）をリストに渡す。これは `children` の中の1つの `LazyItems` の代理として届くため、順序、固定要素、`if`/`match` の領域は、他のコンテナと同じように働く。[`../tools/codegen_design.md`](../tools/codegen_design.md) を参照。
+2. **行の範囲**（`row_window.rs`。非公開で、要素を持たない）。`RowHeights` は計測した高さを保持し、残りをその平均で推定する。`row_window` は、スクロール位置を表示すべき行に変換する。位置は、ピクセルのoffsetではなく「行の添字とその行の中のoffset」である。このため、viewportより上で推定値を計測値に置き換えても、画面に見えているものは動かない。
+3. **`CustomListView`**（`custom_list_view.rs`。非公開のvisualは `list_rows.rs`）。
 
 ```text
 CustomListView -> template Grid -> ListViewport (clips) -> ListRow* , ListScrollBar
                                                             `-> item content
 ```
 
-Rows are realized in the viewport's Measure and only there. A change of the items, the scroll
-position or a height only invalidates that Measure; Core ignores an invalidation an element makes
-while it is being measured, so `measure_again` repeats the pass (bounded) when a selection callback
-changes the list. If Arrange gives another height than Measure assumed, that height is kept for the
-next Measure.
+行の実体化は、viewportのMeasureの中だけで行う。項目、スクロール位置、高さの変化は、そのMeasureを無効にするだけである。Coreは、要素が計測中に自ら行ったinvalidationを無視する。そのため、選択のcallbackがリストを変えた場合、`measure_again` が（回数を制限して）パスを繰り返す。ArrangeがMeasureの想定と違う高さを与えた場合、その高さを次のMeasureのために保持する。
 
-`Segments` maps row numbers to children and items. When the items change, the old and the new
-`Segments` are compared: a row is followed by its child element, or by the `Rc` of its item, and
-realized rows are re-filed rather than rebuilt. Input settles pending changes first, so a number
-reported to the application always means the current items. Until the next layout a realized row may
-stand for an item that has moved or left, so every input that names a realized row (tap, `Activate`,
-`Select`) resolves it with `resolve_row`: remember the item (`RowTarget`), settle, look the item up
-again. A callback that changes the items makes later reports of the same input look it up again too.
+`Segments` は、行番号を子と項目に対応付ける。項目が変わると、古い `Segments` と新しい `Segments` を比較する。行は、その子要素、または項目の `Rc` で追跡し、実体化済みの行は作り直さずに整理し直す。入力は、先に保留中の変更を確定するため、アプリケーションに報告する番号は、常に現在の項目を指す。次のlayoutまで、実体化済みの行は、移動または消えた項目を表していることがある。このため、実体化済みの行を指す入力（タップ、`Activate`、`Select`）は、すべて `resolve_row` で解決する。項目を記憶し（`RowTarget`）、確定し、項目を再び検索する。callbackが項目を変えた場合、同じ入力の以降の報告も再び検索する。
 
-Application code (a row builder or a callback) runs with no `RefCell` of the list borrowed. A fixed
-element out of range is parked: its row is detached, not unmounted, because its owner may place it
-again. Parked and never-shown fixed elements are unmounted by the list's own unmount hook,
-which also drops the realized items' records and so their subscriptions. Before a row is detached or
-parked, `release_input_in_subtree` cancels its pointer gesture and releases its focus: Core finds
-both hosts through the Visual ancestry, so it must run while the row is still in the tree.
+アプリケーションのコード（行のbuilderまたはcallback）は、リストの `RefCell` をどれも借用していない状態で動かす。範囲外の固定要素は待避させる。所有者が再び配置することがあるため、その行はunmountせずに切り離す。待避中の固定要素と、一度も表示されていない固定要素は、リスト自身のunmount hookがunmountする。このhookは、実体化した項目の記録と、したがってその購読も破棄する。行を切り離すか待避させる前に、`release_input_in_subtree` が、そのポインタgestureを取り消し、focusを解除する。Coreは両方のhostをVisualの祖先を通じて見つけるため、行がまだ木にある間に実行しなければならない。
 
-A row's logical parent is the list, so the accessibility tree is `List -> ListItem`; the scrollbar
-and the template Grid stay private chrome.
+行の論理的な親はリストなので、accessibilityの木は `List -> ListItem` になる。スクロールバーとtemplateのGridは、非公開の装飾のままである。
 
-## Scope boundary
+## 範囲の境界
 
-Common pointer cancellation/capture-loss semantics are owned by Issue #179/PR
-#181. These controls consume Core cancellation events and do not add capture
-APIs. Docking remains a downstream crate with no dependency from this crate.
+共通のポインタの取り消し・captureの喪失の意味は、Issue #179/PR #181が扱う。これらのcontrolはCoreの取り消しイベントを使い、capture用のAPIを追加しない。Dockingは下流のcrateのままであり、このcrateからの依存はない。

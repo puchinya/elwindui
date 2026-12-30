@@ -1,10 +1,10 @@
-# ElwindUI Graphics Specification
+# ElwindUI Graphics 仕様
 
 本仕様書は、ElwindUI のグラフィックス描画サブシステムにおける公開値型（Value Types）、幾何データ構造、ブラシ・カラーモデル、および画像描画意味論を定義する規範仕様（Normative Specification）である。
 
 ---
 
-## 1. Scope
+## 1. 範囲
 
 本書は `elwindui::core::graphics` モジュールが公開するグラフィックス表現型（Color, Brush, Path, BitmapImage, VectorImage 等）とbackend-neutralな描画記録型の公開意味論を規定する。
 
@@ -12,7 +12,7 @@
 
 ---
 
-## 2. Public API and Canonical Paths
+## 2. 公開APIと正準パス
 
 グラフィックス型は `elwindui::core::graphics` から提供される。主な公開型は以下の通りである。
 
@@ -27,7 +27,7 @@ use elwindui::core::graphics::{
 
 ---
 
-## 3. Coordinate and unit conventions
+## 3. 座標と単位の規約
 
 - **座標系**: 左上を原点 `(0.0, 0.0)` とし、右方向を正の X 軸、下方向を正の Y 軸とする。
 - **単位**: 原則論理ピクセル（Device-Independent Pixels / DIPs）単位とする。
@@ -41,7 +41,7 @@ use elwindui::core::graphics::{
 
 RGBA 各要素を 8bit 整数 (`u8`) または 32bit 浮動小数点数 (`f32`) で保持する色表現。
 
-#### Representation
+#### 表現
 
 ```rust
 pub struct Color {
@@ -52,7 +52,7 @@ pub struct Color {
 }
 ```
 
-#### Constructors and Parsing
+#### コンストラクタと解析
 
 - `Color::rgb(r, g, b)` / `Color::rgba(r, g, b, a)`
 - `Color::from_rgba_f32(r, g, b, a)` / `to_rgba_f32(&self) -> (f32, f32, f32, f32)`
@@ -73,17 +73,17 @@ pub enum Brush {
 }
 ```
 
-### 5.1 Solid Color Brush
+### 5.1 単色Brush
 
 単色塗り表現。`Color` 値または 16進数カラーコード文字列から `Brush::Solid` へ変換される。
 
-### 5.2 Linear Gradient Brush (`LinearGradientBrush`)
+### 5.2 線形グラデーションBrush（`LinearGradientBrush`）
 
 始点と終点のベクトルに沿って色が連続的に変化する線形グラデーション。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `start` | `Point` | グラデーション始点 |
 | `end` | `Point` | グラデーション終点 |
@@ -93,13 +93,13 @@ pub enum Brush {
 | `transform` | `AffineTransform` | アフィン変換行列 |
 | `opacity` | `f32` | 不透明度 |
 
-### 5.3 Radial Gradient Brush (`RadialGradientBrush`)
+### 5.3 放射グラデーションBrush（`RadialGradientBrush`）
 
 中心点から外周方向へ放射状に色が変化する円形グラデーション。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `center` | `Point` | 放射の中心点 |
 | `gradient_origin` | `Point` | グラデーションの起点 |
@@ -111,13 +111,13 @@ pub enum Brush {
 | `transform` | `AffineTransform` | アフィン変換行列 |
 | `opacity` | `f32` | 不透明度 |
 
-### 5.4 Image Brush (`ImageBrush`)
+### 5.4 画像Brush（`ImageBrush`）
 
 画像パターンを用いて塗りつぶすブラシ。
 
-#### Properties
+#### プロパティ
 
-| Name | Type | Description |
+| 名前 | 型 | 説明 |
 |---|---|---|
 | `image` | `BitmapImage` | パターン画像 |
 | `stretch` | `Stretch` | フィット伸長方式（`None`, `Fill`, `Uniform`, `UniformToFill`） |
@@ -133,7 +133,7 @@ pub enum Brush {
 
 ### `elwindui::core::graphics::StrokeStyle`
 
-| Property | Type | Description |
+| プロパティ | 型 | 説明 |
 |---|---|---|
 | `width` | `f32` | 線幅 |
 | `start_cap` | `LineCap` | 始点の端点形状（`Butt`, `Round`, `Square`） |
@@ -146,15 +146,15 @@ pub enum Brush {
 
 ---
 
-## 7. Geometry
+## 7. ジオメトリ
 
 幾何パス表現とブーリアン演算の抽象化。
 
-### 7.1 Path & PathBuilder
+### 7.1 PathとPathBuilder
 
 2次元ベクターパス構造。`PathBuilder` により命令的に構築される。
 
-#### Path Commands
+#### Pathのコマンド
 
 - `move_to(point)`: 開始点の移動
 - `line_to(point)`: 直線の追加
@@ -170,7 +170,7 @@ pub enum Brush {
 - `EvenOdd`: 奇偶ルール
 - `NonZero`: 非ゼロ巻き数ルール
 
-### 7.3 Geometry Combination (`GeometryCombineMode`)
+### 7.3 ジオメトリの合成（`GeometryCombineMode`）
 
 複数のパスに対する幾何学ブーリアン演算。
 
@@ -212,7 +212,8 @@ pub enum ImageData {
 
 ---
 
-## 9. Icons
+<a id="9-icons"></a>
+## 9. アイコン（Icons）
 
 ### `elwindui::core::graphics::IconSource` / `SystemIcon`
 
@@ -239,7 +240,7 @@ pub enum SystemIcon {
 
 ---
 
-## 10. Vector graphics
+## 10. ベクターグラフィックス
 
 SVG等のベクター文書の保持・レンダリング構造。
 
@@ -247,7 +248,7 @@ SVG等のベクター文書の保持・レンダリング構造。
 
 解像度非依存のベクターシーングラフを保持するオブジェクト。
 
-#### Concepts
+#### 概念
 - **`VectorNode`**: パスノード、グループノード、テキストノードなどの階層要素
 - **`VectorPaint`**: ベクター用の塗り・ストローク定義
 - **`VectorFilter`**: ドロップシャドウ、ガウシアンブラー等のベクターフィルター効果
@@ -255,7 +256,7 @@ SVG等のベクター文書の保持・レンダリング構造。
 
 ---
 
-## 11. SVG loading
+## 11. SVGの読み込み
 
 Cargo feature `svg` が有効な場合、facadeは `elwindui::svg` を公開する。
 
@@ -266,7 +267,7 @@ Cargo feature `svg` が有効な場合、facadeは `elwindui::svg` を公開す�
 
 ---
 
-## 12. Drawing recording and retained tree
+## 12. 描画の記録とretained tree
 
 - `RenderContext` は1つのVisualのlocal drawing commandsを記録する。fill/stroke、text、raster/vector imageに加え、clip、transform、opacityのpush/popとscope guardを提供する。
 - `RenderCommand` はそのbackend-neutralな記録を表し、backendはvariantの順序とstack操作を保持してreplayする。
@@ -276,7 +277,7 @@ Cargo feature `svg` が有効な場合、facadeは `elwindui::svg` を公開す�
 
 ---
 
-## 13. Related specifications
+## 13. 関連仕様
 
 - [UI Specification](ui_spec.md) - 本グラフィックス型を利用するUI要素仕様
 - [DSL Specification](dsl_spec.md) - DSLにおける属性指定ルール

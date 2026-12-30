@@ -1,12 +1,10 @@
-# Animation and transition specification
+# Animation と transition の仕様
 
-This document is the normative public contract for ElwindUI animation and
-transition behavior. It is intentionally backend-neutral; backend documents
-only describe frame delivery and projection.
+本書は、ElwindUI の animation と transition の挙動を定める規範的な公開contractである。特定のbackendに依存しない内容だけを述べる。backendの文書は、フレームの供給と投影だけを扱う。
 
-## Public API
+## 公開API
 
-`elwindui_core::ui` and the facade `elwindui::ui` expose:
+`elwindui_core::ui` とファサードの `elwindui::ui` は次を公開する。
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,13 +26,9 @@ pub fn with_transaction<R>(transaction: Transaction, body: impl FnOnce() -> R) -
 pub fn with_animation<R>(animation: Animation, body: impl FnOnce() -> R) -> R;
 ```
 
-The constructors `linear`, `ease_in`, `ease_out`, `ease_in_out`, and `spring`
-are convenience constructors. A zero duration or response is immediate.
-Spring damping must be finite and strictly positive; invalid values panic as
-programmer errors. Curves use monotonic elapsed time and are deterministic for
-the same initial value, velocity, and sample times.
+`linear`、`ease_in`、`ease_out`、`ease_in_out`、`spring` は簡易コンストラクタである。durationまたはresponseが0の場合は即時に完了する。springのdampingは有限かつ正でなければならず、不正な値はプログラマのエラーとしてpanicする。カーブは単調増加する経過時間を使い、初期値・速度・サンプル時刻が同じなら結果は決定的である。
 
-The common visual types are:
+共通のvisual型は次のとおり。
 
 ```rust
 pub struct VisualTransform {
@@ -46,35 +40,21 @@ pub struct VisualTransform {
 pub struct UnitPoint { pub x: f32, pub y: f32 }
 ```
 
-`UnitPoint::new` accepts finite values, including values outside `0..=1`;
-`CENTER` and useful edge/corner constants are provided. Scale is uniform and
-non-negative in v1. Translation and rotation must be finite.
+`UnitPoint::new` は有限の値を受け付け、`0..=1` の範囲外も許す。`CENTER` と、辺・角を表す定数を提供する。v1のscaleは縦横均一で、負の値は取れない。translationとrotationは有限でなければならない。
 
-## Target and presentation values
+## target値とpresentation値
 
-Application state and public property getters always expose target values.
-Animation never mutates application state frame by frame. Measure, Arrange,
-Render, hit testing, and native projection consume presentation values for the
-animatable common properties. Without an active animation, presentation snaps
-to target synchronously. An unhosted element cannot schedule frames and also
-snaps synchronously. Initial mount never implicitly animates.
+アプリケーションの状態と公開プロパティのgetterは、常にtarget値を返す。animationがアプリケーションの状態をフレームごとに書き換えることはない。Measure、Arrange、Render、hit testing、nativeへの投影は、アニメーション可能な共通プロパティについてpresentation値を使う。実行中のanimationがなければ、presentation値は同期的にtarget値へ一致する。hostに載っていない要素はフレームを予約できないため、これも同期的に一致する。初回のmountが暗黙にanimationすることはない。
 
-The common visual defaults are `opacity = 1.0`, identity
-`visual_transform`, and `UnitPoint::CENTER` as `transform_origin`.
-The v1 animatable layout properties are `margin`, `width`, `height`,
-`min_width`, `min_height`, `max_width`, and `max_height`.
+共通visualプロパティの既定値は、`opacity = 1.0`、恒等の `visual_transform`、`transform_origin` が `UnitPoint::CENTER` である。v1でアニメーション可能なlayoutプロパティは `margin`、`width`、`height`、`min_width`、`min_height`、`max_width`、`max_height` である。
 
-`Visible` participates normally; `Collapsed` participates in neither layout,
-rendering nor input. Opacity zero is transparent but remains hit-testable when
-otherwise enabled. `hit_test_visible = false` affects input only.
+`Visible` は通常どおり参加する。`Collapsed` はlayout、描画、入力のいずれにも参加しない。opacityが0の要素は透明だが、他の条件で有効ならhit testの対象のままである。`hit_test_visible = false` は入力だけに影響する。
 
-Transform origin is composed in local coordinates as
-`T(pivot) * R(rotation) * S(scale) * T(-pivot) * T(translation)` where
-`pivot = (width * origin.x, height * origin.y)`.
+transform originは、ローカル座標で `T(pivot) * R(rotation) * S(scale) * T(-pivot) * T(translation)` と合成する。ここで `pivot = (width * origin.x, height * origin.y)` である。
 
-## Implicit animation DSL
+## 暗黙的animationのDSL
 
-The modifier is not an ordinary property:
+この修飾は通常のプロパティではない。
 
 ```rust
 #[animation(
@@ -84,117 +64,54 @@ The modifier is not an ordinary property:
 Button { width: if expanded { 280.0 } else { 140.0 } }
 ```
 
-`animation` accepts an animation expression and `value` accepts only the
-approved bare trigger field kinds. Initial mount does not trigger it. Scoped
-transactions apply only to the dependent expression/dynamic region;
-unrelated siblings are not animated. Nested scopes use the innermost active
-scope, and dynamic regions inherit the transaction without duplicate refresh.
-There is no generic user-property animation metadata in v1.
+`animation` はanimationの式を受け取り、`value` は認められた種類の裸のtriggerフィールドだけを受け取る。初回のmountでは発火しない。スコープ付きtransactionは、依存する式・動的領域だけに適用され、無関係な兄弟はanimationしない。スコープが入れ子の場合は、最も内側の有効なスコープを使う。動的領域はtransactionを引き継ぎ、更新が重複することはない。v1には、利用者が定義したプロパティを汎用的にanimationさせるmetadataはない。
 
-## Transitions
+## Transition
 
-The public transition values are `identity`, `opacity`, `scale(f32)`,
-`offset(Vector)`, `combined(self, other)`, and
-`asymmetric(insertion, removal)`. Combined transforms compose in
-the same way as base transforms, and opacity contributions multiply.
+公開するtransitionの値は `identity`、`opacity`、`scale(f32)`、`offset(Vector)`、`combined(self, other)`、`asymmetric(insertion, removal)` である。combinedのtransformはbaseのtransformと同じ方法で合成し、opacityの寄与は乗算する。
 
-`#[transition(...)]` is valid only on a literal `UIElement` child structurally
-owned by an `if`, `match`, or `for` dynamic region whose host is a visual
-`UIElementCollection`. It is rejected for static children, menu/non-visual
-collections, and other non-UIElement list entries. Validation is based on
-resolved content capability, not concrete control names.
+`#[transition(...)]` は、visualな `UIElementCollection` をhostとする `if`、`match`、`for` の動的領域が構造的に所有する、リテラルの `UIElement` の子にだけ書ける。静的な子、menuなどvisualでないcollection、その他のUIElementでないリスト要素には拒否される。検証は具体的なcontrol名ではなく、解決したcontentの能力に基づく。
 
-Transition overlay presentation is separate from base presentation:
+transitionの上乗せpresentationは、baseのpresentationとは別に持つ。
 
 ```text
 effective opacity   = base opacity * transition opacity
 effective transform = base transform composed with transition transform
 ```
 
-Transition timing comes from the active transaction. On insertion, the child is
-mounted, inserted into logical and Visual ownership, initialized at the
-insertion effect, made active for input, and animated to identity. If no
-animation is active it is inserted immediately at identity.
+transitionの時間は、有効なtransactionから決まる。挿入時、子はmountされ、logicalとVisualの所有に加わり、insertion効果の状態で初期化され、入力を受け付けるようになり、identityへ向けてanimationする。有効なanimationがなければ、直ちにidentityの状態で挿入される。
 
-On animated removal, logical ownership is dropped immediately while the child
-remains in the Visual collection as `Exiting`. Pointer capture is cancelled,
-focus is cleared, and shortcuts and native input are suppressed before any
-further input is processed.
-The exiting Visual remains renderable until the overlay reaches its removal
-effect, then it is removed and unmounted exactly once. It never participates in
-layout, hit testing, focus traversal, or shortcuts.
+animationを伴う削除では、logicalの所有は直ちに外れ、子は `Exiting` としてVisual collectionに残る。以降の入力が処理される前に、pointer captureを取り消し、focusを解除し、ショートカットとnativeの入力を抑止する。退場中のVisualは、上乗せpresentationがremoval効果に達するまで描画され、その後ちょうど1回だけ取り除かれてunmountされる。退場中は、layout、hit testing、focusの移動、ショートカットに参加しない。
 
-An exiting child stays at its former Visual z-position. A replacement inserted
-at the same logical position is placed after the outgoing Visual so it is
-topmost in normal painter order. Reappearance after the old child leaves the
-dynamic slot creates a new child; it never resurrects the old exiting child.
-Owner teardown is immediate and does not play exit transitions.
+退場中の子は、元のVisualのz位置に留まる。同じlogical位置に挿入された代わりの子は、退場するVisualの後ろに並ぶため、通常の描画順で最前面になる。以前の子が動的slotを離れた後に再び現れる場合は、新しい子を作る。退場中の古い子を復活させることはない。ownerの破棄は即時であり、退場transitionを再生しない。
 
-## Layout reflow
+<a id="layout-reflow"></a>
+## レイアウトのreflow（Layout reflow）
 
-A structural mutation changes which children participate in layout: adding,
-inserting, removing, or reordering a Visual child, beginning an exit
-transition, or changing `visibility` between `Visible` and `Collapsed`. Layout
-always resolves the resulting target structure immediately; it never keeps
-space for an exiting child and never solves intermediate structural layouts.
+構造の変更とは、layoutに参加する子が変わることである。Visualの子の追加、挿入、削除、並べ替え、退場transitionの開始、`visibility` の `Visible` と `Collapsed` の切り替えが当たる。layoutは常に、変更後の目標の構造を直ちに解決する。退場中の子のために場所を残すことも、途中の構造でlayoutを解くこともない。
 
-When such a mutation runs inside an animated transaction, every *pre-existing*
-Active, Visible element whose arranged position within its parent changes as a
-direct layout consequence animates only its position (x/y) from the location
-it was last rendered at to its new target location. The implicit-scope rule
-that unrelated siblings are not animated refers to property mutations; it does
-not exclude the layout consequence of a structural mutation made inside the
-scope. Size changes caused by a structural mutation snap to target. Explicit
-property animations of `width`, `height`, `margin`, and min/max continue to
-move siblings through ordinary layout and never start an additional reflow.
+この変更をanimation付きのtransactionの中で行うと、layoutの直接の結果として親の中での配置位置が変わった*既存の* ActiveかつVisibleな要素は、最後に描画された位置から新しい目標位置へ、位置（x/y）だけをanimationする。無関係な兄弟はanimationしないという暗黙的スコープの規則は、プロパティの変更についての規則である。スコープ内で行った構造の変更がlayoutに及ぼす結果は除外しない。構造の変更によるサイズの変化は、直ちに目標値になる。`width`、`height`、`margin`、min/maxの明示的なプロパティanimationは、これまでどおり通常のlayoutを通じて兄弟を動かし、追加のreflowを始めない。
 
-The following never reflow: newly inserted or newly visible elements (they use
-only their own insertion transition, if any), exiting elements (they keep
-rendering at their last position under their removal transition), collapsed
-elements, and the initial mount of a hosted tree. An element whose parent
-moves does not additionally reflow by the parent's displacement.
+次のものはreflowしない: 新しく挿入された、または新しく表示された要素（自身の挿入transitionがあれば、それだけを使う）、退場中の要素（削除transitionの下で、最後の位置に描画され続ける）、collapsedの要素、host木の初回mount。親が動いた要素が、親の移動量の分だけさらにreflowすることはない。
 
-Reflow is a presentation translation applied before the element's own base
-and transition transforms, in the parent's layout axes:
+reflowは、要素自身のbaseとtransitionのtransformより前に、親のlayout軸で適用するpresentationの平行移動である。
 
 ```text
 T(arranged offset) * T(layout reflow) * local_transform(base composed with transition)
 ```
 
-Public getters, layout participation, and application state remain target
-values. Rendering, hit testing, clipping, native projection, and accessibility
-bounds use the same composed presentation, so a moving Active element receives
-input at its visible position. Exiting elements remain non-interactive.
+公開getter、layoutへの参加、アプリケーションの状態はtarget値のままである。描画、hit testing、クリッピング、nativeへの投影、accessibilityのboundsは同じ合成済みpresentationを使うため、移動中のActiveな要素は見えている位置で入力を受け取る。退場中の要素は操作できないままである。
 
-Retargeting is continuous: if an element already shows a reflow translation
-`D` and a new structural change moves its target from `L_old` to `L_new`, the
-new translation starts at `D + (L_old - L_new)`, so the visible position does
-not jump, and a spring keeps its current velocity. A structural mutation
-outside an animated transaction, with `disables_animations`, a zero duration,
-or `reduce_motion = true` snaps the moved elements to their target and cancels
-their reflow. Turning `reduce_motion` on during a reflow snaps it to target and
-schedules no further reflow frames. Non-finite geometry snaps instead of
-animating. When several structural mutations happen before the next layout,
-the last one decides whether the change animates, and the starting point is
-the last rendered position.
+目標の変更は連続的に行う。要素がすでにreflowの平行移動 `D` を示しており、新しい構造の変更で目標が `L_old` から `L_new` に動いた場合、新しい平行移動は `D + (L_old - L_new)` から始まる。このため見える位置は飛ばず、springは現在の速度を保つ。animation付きtransactionの外での構造の変更、`disables_animations`、durationが0、または `reduce_motion = true` の場合は、動いた要素を直ちに目標位置に置き、reflowを取り消す。reflowの途中で `reduce_motion` を有効にすると、直ちに目標位置になり、以降のreflowフレームは予約されない。有限でない座標はanimationせず、直ちに目標位置になる。次のlayoutまでに構造の変更が複数回起きた場合、animationするかどうかは最後の変更が決め、始点は最後に描画された位置である。
 
-## Input, clipping, and reduced motion
+## 入力、クリッピング、reduced motion
 
-Hit testing follows the rendered presentation transform and every effective
-clipping ancestor. Rotated clips are not approximated by an axis-aligned
-rectangle. A singular transform makes that subtree non-hit-testable;
-opacity zero does not. Exiting Visuals are never hit-testable.
+hit testingは、描画されたpresentation transformと、有効なすべてのクリッピング祖先に従う。回転したクリップを軸平行の矩形で近似することはない。特異なtransformを持つ部分木はhit testの対象外になる。opacityが0でも対象外にはならない。退場中のVisualは決してhit testの対象にならない。
 
-`Environment` key `reduce_motion = true` makes common animations and
-transitions snap immediately and schedules no frame. No automatic platform
-accessibility bridge is implied by this key.
+`Environment` のキー `reduce_motion = true` は、共通のanimationとtransitionを直ちに完了させ、フレームを予約しない。このキーは、プラットフォームのaccessibility設定との自動連携を意味しない。
 
-## Backend guarantees and v1 boundary
+## backendの保証とv1の範囲
 
-Curve and lifecycle semantics are the same on every backend; how a backend
-delivers frames is described in
-[`animation_design.md`](../design/runtime/animation_design.md). Native controls must match self-drawn transform/opacity behavior and
-cannot remain interactive while exiting.
+カーブとlifecycleの意味は、どのbackendでも同じである。backendがフレームを供給する方法は [`animation_design.md`](../design/runtime/animation_design.md) で述べる。native controlは、自前描画と同じtransform・opacityの挙動を示さなければならず、退場中に操作可能なままであってはならない。
 
-Keyframe/phase animation, generic user-property animation, non-uniform/skew
-transforms, and Brush/Gradient interpolation are explicitly deferred.
+キーフレーム・フェーズanimation、利用者定義プロパティの汎用animation、縦横不均一・skewのtransform、Brush・Gradientの補間は、明示的に対象外とする。

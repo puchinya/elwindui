@@ -25,7 +25,7 @@ LSP、preview、hot reloadのプロセス制御は、それぞれの設計文書
 
 出力はmacro展開位置へ直接埋め込むRust token streamである。中間source fileは生成しない。生成物は共通runtime traitを参照し、使用backendはfacade crateのCargo featureとlink対象backend crateで決まる。code generator自身はbackendごとのsource branchを持たない。
 
-## 3. Pipeline
+## 3. パイプライン
 
 ```text
 Rust attribute input / view! tokens
@@ -39,7 +39,7 @@ static validation and dependency analysis
 backend-independent Rust token generation
 ```
 
-### 3.1 Frontend normalization
+### 3.1 フロントエンドの正規化
 
 `component_frontend` と `attr_frontend` は `struct`、`mod`、`enum` を共通ASTへ変換する。`view!` fieldの内側だけは `parser` がDSL grammarとして解析する。この境界より後のvalidationとgenerationは、どの属性macroから入力されたかに依存しない。
 
@@ -54,14 +54,7 @@ replacementだけを担当する。targetはRustのexpected typeから推論せ�
 許可し、standalone/reusable function formはconcrete targetをheaderに明記する。生成されたtemplate subtreeの
 component descendantsはfactoryへ渡されたEnvironmentを明示的にmountへ伝播する。
 
-Host-composition components (`inherits Window` and `inherits TrayIcon`) remain
-`Created` after `new()` and build their body only from the first `show()`.
-Consequently, generated `#[id]` accessors for body children are only valid after
-that mount; pre-mount content must flow through constructor Params or initial
-`content:` lowering (for `Window`) so it is attached before the target
-component's own mount. `TrayIcon` host composition uses `TrayIconExt::mount_override`
-/ `TrayIconExt::unmount_override` and omits `Window`-only `content_element` and
-`WindowLifecycleHost` wiring.
+host合成のcomponent（`inherits Window` と `inherits TrayIcon`）は、`new()` の後も `Created` のままで、最初の `show()` で初めて本体を構築する。このため、本体の子に対する生成済みの `#[id]` アクセサは、そのmountの後でだけ有効である。mount前のcontentは、コンストラクタのParam、または（`Window` では）最初の `content:` の変換を通じて渡し、対象component自身のmountより前に接続されるようにする。`TrayIcon` のhost合成は `TrayIconExt::mount_override` / `TrayIconExt::unmount_override` を使い、`Window` 専用の `content_element` と `WindowLifecycleHost` の接続を省く。
 
 Template propertyの`KEY`はfield-name literalから生成時に計算するcompile-time 64-bit FNV-1a-style token
 であり、runtime registryやstring lookupは持たない。衝突は同一targetへの重複trait impl/associated type
@@ -108,13 +101,13 @@ Self override → Self default → 継承defaultとなる。
 したがってcapability不在はcompile-time boundaryであり、runtime reflection、string lookup、fake no-op
 subscription/setter、または`#[class]`全体のreactive redesignで補完しない。
 
-### 3.2 Registry resolution
+### 3.2 レジストリの解決
 
 同一crate内のcomponent、viewmodel、DSL enumのmetadataはmacro展開中のregistryへ登録する。後続の展開はregistryから宣言済みmetadataを参照するため、DSLのcross-item検証は宣言順に依存する。
 
 Rust pathそのものの最終的な名前解決は生成後のrustcへ委譲する。別crateの型情報をmacro process内registryへ複製しない。
 
-#### Qualified external component resolution (#191)
+#### 修飾された外部componentの解決（#191）
 
 DSL elementの型pathは、各emitterが個別に推測せず、共通のtype-origin resolverで一度だけ分類する。
 分類は`Builtin`、`Local`、`ExternalQualified`、`UnresolvedUnqualified`の4種類である。二つ以上のsegmentを
@@ -160,7 +153,7 @@ mount前初期値をhidden initial setterで適用してからmountする。こ�
 notification、resync、user callbackを発火しない。mount後のresyncはParam/Bindableを固定fieldとして扱い、
 ordinary Propだけを通常のsetterへ委譲する。
 
-#### Named construction planner (#193)
+#### 名前付き構築の計画（#193）
 
 `elwindui::new!`のparserはtarget pathと`Ident: Expr`の列だけを受け取り、位置引数、`=`、children、dynamic
 region、bindingを受け付けない。field名の重複はcodegenへ式を渡す前に診断するため、重複した引数のRust式は
@@ -179,7 +172,7 @@ Option fieldも宣言されたOption型のまま扱う。builtinは従来の`Typ
 rustcへ渡すものである。したがって、外部componentのunqualified imported shorthandを自動的に定義crateへ
 解決する機能は含まれない。
 
-#### Constructor/content ABI boundary (#193 review remediation)
+#### コンストラクタとcontentのABIの境界（#193）
 
 `#[content(field)]`は`view!`内のbare childを通常のproperty/content protocolへ振り分けるためのmetadataであり、
 constructor categoryではない。`elwindui::new!`はnamed `Param`/`Bindable`、defaulted `Param`、および公開された
@@ -187,7 +180,7 @@ writable `Prop`の値だけを受け取り、bare childrenや`children`引数を
 writable `Prop`として存在する場合は、他のPropと同じ初期property ABIで格納する。`view!`のbare childは従来通り
 `@children` protocolで処理し、constructor専用のcontent conversionやcontent argument macroを追加しない。
 
-#### Generated-component basename identity boundary (C1 follow-up)
+#### 生成componentのbasenameによる識別の境界
 
 現在のsame-crate component identityは`same_crate_components()`の
 `(compiling_crate_key(), bare component name)` keyと`registered_component_parts(...)`のbare-name
@@ -256,7 +249,7 @@ templateのRust入力は専用のnamed-template markerやRA shadowを生成し�
 
 真に外部(ローカル`TypeInfo`なし)なbaseを`inherits`し、自前の`view`内でbaseの属性を同名のまま裸参照している(`padding: padding`)component(Refs #90)については、baseの完全な field 一覧を持たないため、`resolve_effective_fields`は代わりにview自身の裸参照を唯一の証拠として当該fieldを合成する(`codegen.rs`の`synthesize_external_base_fields`)。合成されたfieldの型は具体的なRust型文字列ではなく、`{Base}!(@field_type {name})`という型位置macro呼び出し文字列——実際の型解決はconsumer crate側での`__elwindui_props_*!`展開(`class_macro_design.md`)まで遅延する、この節の冒頭の方針そのものの型情報版である。合成fieldの宣言元(`declaring_types`)は、辿れる祖先が存在しない以上、component自身とする。
 
-### 3.3 Static validation
+### 3.3 静的検証
 
 validatorは [`dsl_spec.md`](../../specs/dsl_spec.md) のcompile-time ruleをASTに適用する。代表的な対象は次である。
 
@@ -285,7 +278,7 @@ fallbackする。validation側はこのresolverのfactsを既存のdiagnosticと
 ControlTemplateのcross-crate target、Environment Key Value、declared parent alias getter、
 `ContentPresenter` targetはそれぞれ生成した`ControlExt`、型一致、method resolution、`ContentControlExt` boundで検査する。
 
-### 3.35 Deferred view lowering (`context_popup: view! { .. }`, #162)
+### 3.35 遅延viewの変換（`context_popup: view! { .. }`、#162）
 
 `context_popup`属性に`ViewFactory`型の通常式ではなく裸の`view! { .. }`ブロックが与えられた場合、staticvalidation(3.3、`check_vm_references`をenclosing scopeの`vm_fields`/`component_name`/`table`で再利用して検証済み——validationは常に元の(lowering前の)`ViewExpr::DeferredView`ノードに対して行われ、enclosing lexical Componentのscopeに対する検証が可能)の直後、`codegen::build_symbol_table`より前に、`lower_deferred_views_in_module`が該当moduleを一度だけ走査し変換する。この変換は新しいruntime binding機構を導入せず、既存のComponent/View構築pipelineへ委譲する:
 
@@ -302,13 +295,13 @@ ControlTemplateのcross-crate target、Environment Key Value、declared parent a
 
 `context_popup`のように`elwindui-codegen`内にlocal `TypeInfo`を持つ対象(このcrate自身のtest fixture)向けの代入は、`is_option`に基づき`factory`または`Some(factory)`を直接emitする(3.5のlocal-TypeInfo経路)。一方、実際の`TextBlock`/`Window`など real builtin(local `TypeInfo`を持たない)向けの代入は、`__elwindui_props_{Type}!(@field_type {field})`という既存のcross-crate field-type transport(Refs #90、`synthesize_external_base_fields`と共有)を通じて実際の宣言型を読み取り、`elwindui::core::ui::__coerce_deferred_view_assignment_target::<@field_type ...>(factory)`へ変換する(PR #165 A4)。この関数は`ViewFactory`/`Option<ViewFactory>`のみを実装するsealed trait `DeferredViewAssignmentTarget`の`from_view_factory`を呼び出し、宣言された型が受け付けない場合は`#[diagnostic::on_unimplemented]`付きのcompile-time errorとなる——`Some(factory)`を無条件でemitすることは決してない(型がまだ分かっていない段階で形を決め打ちしないため)。
 
-### 3.4 Dependency analysis
+### 3.4 依存解析
 
 binding式からdependencyを抽出し、initial assignment、sourceからtargetへのsubscription、必要ならtargetからsourceへのwrite-backを生成できる形へ正規化する。
 
 動的 `for` のitem bindingでは、安定したitem identityと書込み可能fieldを検証する。生成したsubscriptionは各dynamic childが所有し、childの削除・置換と同時にdropされる。汎用runtime Binding objectへ意味論を移さず、静的に解決した型付き経路を生成する。
 
-### 3.5 Code generation
+### 3.5 コード生成
 
 generatorは検証済みASTから次を組み立てる。
 
@@ -336,7 +329,7 @@ event名とpayload型は宣言metadataから導出する。特定event名をcode
 
 componentが自分で宣言したプロパティのsetterは、生成時に求めた依存関係に従い、該当する再同期を直接呼び出す。購読オブジェクトを経由するのは、祖先・ViewModel・store・Environmentなど、変更元が自分のsetterではない場合だけである([`observable_reference_design.md`](observable_reference_design.md))。
 
-#### Effective content lowering
+#### 有効なcontentの変換
 
 裸の子要素の格納先は、要素の実効 `#[content(field)]` metadata と、その field の型だけから
 決める。generator は型名 (`Control` など) を検査して lowering 経路を選択してはならない。
@@ -391,7 +384,7 @@ shapeのexported `@set` protocolへ渡し、generated componentが`__mount`す�
 値のtrait-object化は宣言側shape macroの型情報で一度だけ行うため、consumer側にreflectionや別の
 content-binding engineは導入しない。
 
-#### Inherited field access from a derived view (#166)
+#### 派生viewから継承フィールドへのアクセス（#166）
 
 自前の`view`を持つshape合成component(`is_shape_composition`)は、祖先が宣言したフィールドを
 **宣言元が唯一所有する**(Model A)。派生側は継承フィールドについてgetter/setter・
@@ -571,7 +564,7 @@ accessorを呼ぶ。
   `mount_as_base`/`wire_embedded`/`mount_embedded`を行う。これで生成→手書き→生成の多段でも、
   手書きの段の下の生成componentのviewが組み立てられる。
 
-#### Component override bridge
+#### componentのoverrideの橋渡し
 
 `#[elwindui::component]` の companion `impl` にある `#[overridable]` / `#[overrides]` は
 `ComponentDef.methods` / `MethodDef` の metadata として保持し、view を持つ component の
@@ -595,7 +588,7 @@ Language Serverはparserとvalidationを再利用できるが、document lifecyc
 
 `#[class]` macroは別pipelineであり、token rewriting、継承metadata、rust-analyzer向け展開上の配慮は [`class_macro_design.md`](class_macro_design.md) が定める。
 
-## 6. Invariants
+## 6. 不変条件
 
 - 公開DSL semanticsは [`dsl_spec.md`](../../specs/dsl_spec.md) から導出する。
 - backend固有APIやbackend選択を生成コードへ埋め込まない。
@@ -603,24 +596,10 @@ Language Serverはparserとvalidationを再利用できるが、document lifecyc
 - validationをruntime panicへ遅延させない。
 - subscriptionのownerとdrop境界を生成時に明示する。
 - LSP、preview、hot reloadの状態をcompiler内部へ持ち込まない。
-- Real `#[component]` generation must not emit statically unreachable statements.
-  Generated control flow must satisfy normal rustc warning-free compilation
-  without lint suppression; rust-analyzer-only shadow bodies remain analysis-only
-  and may use diverging placeholders.
+- 実際の `#[component]` の生成は、静的に到達不能な文を出力してはならない。生成する制御フローは、lintの抑止なしに、rustcの通常の警告が出ない状態でコンパイルできなければならない。rust-analyzer専用のshadow本体は解析専用であり、値を返さない仮の式を使ってよい。
 
-## Animation and transition metadata
+## Animationとtransitionのmetadata
 
-The animation modifier is stored as AST metadata on the authored dynamic
-region, with a stable scope ID, a bare trigger-field identity, and the parsed
-animation expression. It is not lowered as a fake ordinary UI property.
-Planning gives each scope a trigger cache and dependent expression set. A
-refresh enters the matching transaction only for that scope and its dynamic
-region; nested scopes use the innermost transaction and do not refresh
-unrelated siblings twice.
+animation修飾は、宣言した動的領域のAST metadataとして、安定したscope ID、裸のtriggerフィールドのidentity、解析済みのanimation式とともに保持する。通常のUIプロパティに見せかけた変換は行わない。計画では、scopeごとにtriggerのcacheと依存する式の集合を持たせる。更新は、そのscopeと動的領域に対してだけ対応するtransactionに入る。入れ子のscopeは最も内側のtransactionを使い、無関係な兄弟を二重に更新しない。
 
-Transition metadata is retained on a literal dynamic `UIElement` child and is
-validated against resolved content capability and the host collection type.
-Lowering emits insertion/removal transition descriptors consumed by Core's
-collection lifecycle. Static children and non-visual/list semantic entries are
-diagnostics, not runtime fallbacks. Rust-analyzer shadow generation preserves
-the same metadata shape without introducing a second runtime lowering path.
+transitionのmetadataは、リテラルの動的な `UIElement` の子に保持し、解決したcontentの能力とhost collectionの型に対して検証する。変換では、Coreのcollection lifecycleが使う挿入・削除のtransition記述子を出力する。静的な子や、visualでない・リスト用の項目は診断になり、実行時のfallbackにはならない。rust-analyzerのshadow生成も同じmetadataの形を保ち、第2の実行時変換経路は作らない。

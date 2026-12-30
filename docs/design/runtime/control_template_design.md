@@ -1,31 +1,18 @@
-# ControlTemplate runtime and codegen design
+# ControlTemplate のruntimeとcodegenの設計
 
-Normative contract: [`../../specs/control_template_spec.md`](../../specs/control_template_spec.md)
+規範となる仕様: [`../../specs/control_template_spec.md`](../../specs/control_template_spec.md)
 
-Tracking: [#187](https://github.com/puchinya/elwindui/issues/187)
+追跡Issue: [#187](https://github.com/puchinya/elwindui/issues/187)
 
-## 1. Runtime values and ownership
+## 1. 実行時の値と所有
 
-`ControlTemplate<C>` privately stores a deferred typed factory
-`ControlTemplateContext<C> -> Rc<dyn UIElementExt>`. The target is statically
-constrained by `C: ControlExt + 'static`; no target strings, `Any`, reflection,
-or downcast are used. The context carries the strong target only during factory
-execution and the effective `EnvironmentContext`.
+`ControlTemplate<C>` は、遅延された型付きfactory `ControlTemplateContext<C> -> Rc<dyn UIElementExt>` を非公開で保持する。対象は `C: ControlExt + 'static` で静的に制約され、対象の文字列、`Any`、reflection、downcastは使わない。contextは、factoryの実行中だけ対象を強参照で運び、有効な `EnvironmentContext` も運ぶ。
 
-`Control` owns one private `template_root`, a single-assignment typed provider,
-and the private `Unapplied`/`Applying`/`Applied`/`Failed` application state.
-Installation remains centralized in `__set_template_root()` and removes the
-old Visual edge before attaching the new one. `__prepare_template_presentation()`
-remains the virtual hook; the ContentControl override enables template mode and
-preserves logical content. The provider captures only a `Weak<C>` and exposes
-the Core-internal prepare, build, and post-application operations; it never
-owns the target strongly.
+`Control` は、非公開の `template_root` 1つ、1回だけ代入できる型付きprovider、非公開の適用状態 `Unapplied`/`Applying`/`Applied`/`Failed` を所有する。設置は引き続き `__set_template_root()` に集約し、新しいVisualの辺を接続する前に古い辺を取り除く。`__prepare_template_presentation()` は引き続き仮想hookであり、ContentControlのoverrideはtemplate modeを有効にして論理contentを保つ。providerは `Weak<C>` だけをcaptureし、Core内部の準備、構築、適用後の操作を公開する。対象を強参照で所有することはない。
 
-## 2. Authoring pipeline
+## 2. 宣言の処理経路
 
-The component frontend recognizes two presentation pseudo-fields. They are
-mutually exclusive, except that a `body:` holding only top-level settings may
-sit next to a `template:`:
+componentのフロントエンドは、表示用の擬似フィールドを2つ認識する。両者は排他だが、最上位の設定だけを持つ `body:` は `template:` と並べてよい。
 
 ```text
 body: view! { ... }
@@ -39,105 +26,30 @@ body: view! { settings only } + template: template_view!(..)
        and its typed ControlTemplate<Self> default factory
 ```
 
-The settings-only `body:` adds no runtime and no reserved name. The frontend
-parses it with the ordinary view-body parser and stores its settings as the
-template `ViewDef`'s root-level attributes, the same position they take in a
-composed `body: view!`. The
-composed-root wiring that applies root-level settings to a composed component
-itself at construction (initial values in `construct`, field resync, `on_*` and
-`#[shortcut]` wiring) is therefore the single application path. The template
-compiler receives only the visual tree (`template_visual_body`). Because a
-template component's `__build_view` returns after installing its template
-provider, it wires the composed root's own node (and only that node) there,
-after forwarding to its generated base levels, and subscribes to its own and its
-base's property changes; an embedded template level wires the same node from
-`__elwindui_wire_embedded`. Its resync methods touch only that node: the
-template instance owns the template body's nodes. A setting that reads a field
-gets its initial value at the end of `construct`, through those resync methods,
-since the value it reads exists only then. Base settings therefore apply before
-derived ones, and use-site settings after both.
+設定だけの `body:` は、runtimeも予約名も追加しない。フロントエンドは、通常のview本体のparserでそれを解析し、その設定を、templateの `ViewDef` のroot階層の属性として保存する。これは、合成する `body: view!` での位置と同じである。このため、合成componentの構築時にroot階層の設定をcomponent自身に適用する、合成rootの配線（`construct` での初期値、フィールドの再同期、`on_*` と `#[shortcut]` の配線）が、唯一の適用経路になる。templateのコンパイラは、visual tree（`template_visual_body`）だけを受け取る。template componentの `__build_view` は、template providerを設置した後に戻る。そのため、生成した基底の階層へ転送した後、合成root自身のノード（それだけ）をそこで配線し、自身と基底のプロパティの変化を購読する。埋め込まれたtemplateの階層は、同じノードを `__elwindui_wire_embedded` から配線する。その再同期methodは、そのノードだけに触れる。template本体のノードはtemplate instanceが所有するためである。フィールドを読む設定は、読む値がその時点で初めて存在するため、`construct` の最後に、その再同期methodを通じて初期値を得る。したがって、基底の設定は派生の設定より前に適用され、利用箇所の設定は両方の後に適用される。
 
-These settings observe their sources with the ordinary root mechanisms, at every
-composed level:
+これらの設定は、合成のすべての階層で、通常のrootの仕組みで供給元を監視する。
 
-- `#[bindable]` and store owner paths are subscribed, rebound and released through
-  an owner graph built from the `body:` settings alone.
-- An `#[environment(..)]` field is resolved at mount and subscribed. The Control
-  then applies the settings that read it through that field's own property
-  resync, with no help from a parent. A setting that reads it therefore takes the
-  mounted (possibly scoped) value, as on an ordinary composed root, and follows
-  later changes until unmount.
-- Semantic-brush settings are left out of the construct-time pass.
-  `__elwindui_apply_control_brushes` resolves them against the mount Environment
-  at mount, and again on every theme change. A theme change refreshes only these
-  brush settings. It never replays other settings, so a use-site value keeps
-  winning until its own source changes.
-- Whether a setting is a semantic brush is asked of the declaring class's props
-  macro when the property is inherited from an ancestor the expansion cannot
-  resolve, the same path its setter takes.
+- `#[bindable]` とstoreのowner pathは、`body:` の設定だけから構築したowner graphを通じて、購読、再束縛、解放する。
+- `#[environment(..)]` フィールドは、mount時に解決して購読する。その後Controlは、親の助けなしに、そのフィールド自身のプロパティの再同期を通じて、それを読む設定を適用する。このため、それを読む設定は、通常の合成rootと同じく、mountされた（scopeを持つこともある）値を取り、unmountまで以降の変化に従う。
+- semantic brushの設定は、構築時の適用から除く。`__elwindui_apply_control_brushes` が、mount時と、themeが変わるたびに、mountのEnvironmentに対して解決する。themeの変化は、これらのbrushの設定だけを更新する。他の設定を再適用することはないので、利用箇所の値は、自身の供給元が変わるまで優先される。
+- 設定がsemantic brushかどうかは、プロパティが、展開が解決できない祖先から継承されている場合、宣言したclassのprops macroに問い合わせる。setterと同じ経路である。
 
-A property the expansion cannot resolve, because it is inherited from a
-class-backed or external ancestor, goes through the declaring class's props
-macro, both on an ordinary element and in a `for` item. Resync uses
-`@set_with_environment` and two-way binding uses `@set_on_change`, which is
-forwarded up the chain. A name that no ancestor declares, and `<=>` on a
-property that is not two-way, remain compile errors.
+展開が解決できないプロパティ（classに基づく祖先または外部の祖先から継承したもの）は、通常の要素でも `for` の項目でも、宣言したclassのprops macroを通る。再同期は `@set_with_environment` を、双方向バインディングは連鎖を上へ転送される `@set_on_change` を使う。どの祖先も宣言していない名前と、双方向でないプロパティへの `<=>` は、引き続きコンパイルエラーである。
 
-A template body cannot carry top-level settings. Before #362 they were folded
-into the template root and also applied to the Control, so a self-drawn Control
-had two tab stops and its handlers ran only on the template root: Tab reached
-the root while `focus()` reached the Control without a got-focus. Mirroring
-WinUI, where a `ControlTemplate` is visual tree only and `IsTabStop`/input
-handlers belong to the Control, the lowerer rejects them for component defaults
-and standalone templates alike, with a diagnostic naming both destinations.
+template本体は、最上位の設定を持てない。#362より前は、設定がtemplate rootに畳み込まれ、Controlにも適用されていた。このため、自前描画のControlが2つのtab stopを持ち、handlerはtemplate rootだけで動いた。Tabはrootに届き、`focus()` はgot-focusなしでControlに届いた。WinUIでは、`ControlTemplate` はvisual treeだけであり、`IsTabStop` と入力のhandlerはControlに属する。それに合わせて、変換処理は、componentの既定値でも単独のtemplateでも同じようにこれらを拒否し、両方の移動先を示す診断を出す。
 
-A generated component's `TypeInfo` knows only the ancestors the current
-expansion resolves. An attribute it does not declare, such as `tab_stop` or
-`on_got_focus` inherited from `UIElement`, is applied through the component's
-props macro, which reaches the declaring ancestor, exactly as for an external
-element; it is never dropped.
+生成componentの `TypeInfo` は、現在の展開が解決した祖先だけを知っている。自身が宣言していない属性（`UIElement` から継承した `tab_stop` や `on_got_focus` など）は、外部の要素とまったく同じく、宣言した祖先に届くcomponentのprops macroを通じて適用する。捨てることはない。
 
-`template_view!` reuses the existing View AST/parser and enters the same
-semantic planner/emitter used by ordinary `view!`. The shared lowerer owns
-construction, metadata/property and content lowering, event/lifecycle wiring,
-dynamic regions, ContentPresenter handling, ownership, and Environment
-propagation. There is no recursive `TemplateBackend` compiler. Only the
-template adapter differs: it acquires the typed parent, records the
-`TemplateProperty`/`WritableTemplateProperty` capability bounds, wraps the
-compiled body in the deferred factory, and performs template-root replacement.
-Standalone expressions declare their target in the same lambda header:
-`template_view!(|alias: ConcreteTarget| { ... })`. Component defaults use
-`Self` in that position. A reusable template is an ordinary Rust function
-returning `ControlTemplate<ConcreteTarget>`; there is no separate named-template
-frontend or marker attribute. All forms produce the same deferred factory
-semantics and do not infer the target from Rust's expected type.
+`template_view!` は、既存のView AST・parserを再利用し、通常の `view!` と同じ意味planner・emitterに入る。共有の変換処理が、構築、metadata・プロパティとcontentの変換、イベント・lifecycleの配線、動的領域、ContentPresenterの処理、所有、Environmentの伝播を担う。再帰的な `TemplateBackend` コンパイラはない。異なるのはtemplate用のadapterだけである。型付きの親を取得し、`TemplateProperty`/`WritableTemplateProperty` の能力境界を記録し、コンパイルした本体を遅延factoryで包み、template rootの置き換えを行う。単独の式は、同じlambdaの頭部で対象を宣言する: `template_view!(|alias: ConcreteTarget| { ... })`。componentの既定値は、その位置で `Self` を使う。再利用可能なtemplateは、`ControlTemplate<ConcreteTarget>` を返す通常のRust関数であり、名前付きtemplate用の別のフロントエンドや目印の属性はない。どの形も同じ遅延factoryの意味になり、Rustの期待型から対象を推論することはない。
 
-The template body uses the declared parent alias. Its property reads are
-statically keyed `TemplateProperty` bounds on the explicit target; updates use
-the same subscription/resync contract as component defaults and standalone
-templates. Write sites add the stronger `WritableTemplateProperty` bound, so a
-read-only target fails at compile time. Dynamic `if`/`match`/supported `for`
-regions, root replacement, ContentPresenter validation, lifecycle hooks, and
-nested component mounting are not separate runtime features of the standalone
-form.
+template本体は、宣言した親の別名を使う。そのプロパティの読み取りは、明示的な対象に対する、静的にキー付けされた `TemplateProperty` 境界である。更新は、componentの既定値と単独のtemplateで同じ購読・再同期のcontractを使う。書き込み箇所は、より強い `WritableTemplateProperty` 境界を加えるため、読み取り専用の対象はコンパイル時に失敗する。動的な `if`/`match`/対応する `for` の領域、rootの置き換え、ContentPresenterの検証、lifecycle hook、入れ子のcomponentのmountは、単独の形に固有のruntime機能ではない。
 
-`on_update(field, ...)` keeps the existing unqualified selector list: `field` is
-the property name such as `label`, not a parent-alias path such as
-`alias.label`. Alias-qualified paths remain the syntax for reads, setters, and
-bindings in the template body.
+`on_update(field, ...)` は、既存の修飾なしの選択子の一覧を保つ。`field` は `label` のようなプロパティ名であり、`alias.label` のような親の別名のpathではない。別名で修飾したpathは、引き続きtemplate本体での読み取り、setter、バインディングの構文である。
 
-The target bound remains `C: ControlExt + 'static` for any valid non-
-`NativeControl` target. A property-free template can therefore target a raw
-framework/class-managed `Control` or `ContentControl`. A typed
-`<alias>.<property>` path additionally requires the matching
-`TemplateProperty<KEY>`, while `<alias>.set_<property>(...)` and two-way
-bindings require `WritableTemplateProperty<KEY>`. Generated
-Control-derived `#[component]` types provide these bridges from effective
-property metadata; raw framework/class-managed `ControlExt` types are not
-required to provide them in #187. No fake non-reactive bridge, runtime
-reflection, or class-wide reactive-property redesign is introduced here.
+対象の境界は、`NativeControl` でない有効な対象すべてについて `C: ControlExt + 'static` のままである。このため、プロパティを使わないtemplateは、フレームワークが提供する生の、またはclassで管理する `Control` や `ContentControl` を対象にできる。型付きの `<alias>.<property>` pathは、さらに対応する `TemplateProperty<KEY>` を必要とし、`<alias>.set_<property>(...)` と双方向バインディングは `WritableTemplateProperty<KEY>` を必要とする。生成したControl派生の `#[component]` 型は、有効なプロパティmetadataからこれらの橋渡しを提供する。フレームワークの生の、またはclassで管理する `ControlExt` 型は、#187では提供する必要がない。反応しない見せかけの橋渡し、実行時reflection、class全体の反応的プロパティの再設計は導入しない。
 
-The generated and runtime flows are:
+生成と実行時の流れは次のとおり。
 
 ```text
 component parser
@@ -162,111 +74,38 @@ first explicit apply_template() or participating measure()
       -> provider.on_applied() / on_apply_template
 ```
 
-The default factory is not executed if an Environment override supplies
-`Some`. A cheap factory value may be stored in generated type metadata, but
-template nodes, bindings, dynamic regions, and subscriptions are created only
-by the selected factory. The generated mount path installs the provider; it
-does not select, build, or attach the template root.
+Environmentの上書きが `Some` を与える場合、既定のfactoryは実行しない。軽量なfactoryの値を生成した型のmetadataに保存してよいが、templateのノード、バインディング、動的領域、購読を作るのは、選択されたfactoryだけである。生成したmountの経路はproviderを設置するだけで、template rootの選択、構築、接続は行わない。
 
-## 3. Environment selection
+## 3. Environmentによる選択
 
-`EnvironmentContext` stores a generic `ControlTemplateEnvironment<C>` entry
-whose value is `Option<ControlTemplate<C>>`. The key is distinguished by the
-typed `C`/`TypeId`, so exact-type lookup has no base-type fallback or covariance.
-`set_control_template::<C>(None)` is a real local entry and shadows an ancestor
-`Some`; it selects the component default without removing the local cell.
+`EnvironmentContext` は、値が `Option<ControlTemplate<C>>` である汎用の `ControlTemplateEnvironment<C>` の項目を保存する。キーは型付きの `C`/`TypeId` で区別するため、完全一致の検索に基底型へのfallbackや共変性はない。`set_control_template::<C>(None)` は実際のローカル項目であり、祖先の `Some` を隠す。ローカルのcellを取り除かずに、componentの既定値を選ぶ。
 
-Selection occurs once at the first successful application after mount. The
-provider performs the exact `C` lookup in Core generic code, preserving local
-`None` shadowing and the existing `Environment::derive()` inheritance. The
-template slot is not subscribed for runtime replacement. An Environment change
-before first application can affect selection; a change after application
-cannot replace the committed root or rerun the factory.
+選択は、mount後の最初に成功した適用のときに1回行う。providerは、Coreの汎用コードで `C` の完全一致の検索を行い、ローカルの `None` による隠蔽と、既存の `Environment::derive()` の継承を保つ。template枠を、実行時の置き換えのために購読することはない。最初の適用より前のEnvironmentの変化は選択に影響しうるが、適用後の変化が、確定したrootを置き換えたり、factoryを再実行したりすることはない。
 
-## 4. ContentControl presentation
+## 4. ContentControlの表示
 
-Raw ContentControl uses direct presentation: logical content is also a Visual
-child. Template mode removes that direct edge while preserving the logical
-parent. `ContentPresenter` subscribes to the inherited content change surface,
-owns the Visual edge, and never changes logical ownership. The existing
-validator allows zero or one static presenter and rejects multiple or dynamic
-presenters. Content replacement and pre-mount transitions remain handled by the
-existing weak/cancelable subscription and template-root paths.
+生のContentControlは直接表示を使い、論理contentはVisualの子でもある。template modeは、論理的な親を保ったまま、その直接の辺を取り除く。`ContentPresenter` は、継承したcontentの変化を購読し、Visualの辺を所有し、論理的な所有を変えることはない。既存の検証は、静的なpresenterを0または1つ許可し、複数または動的なpresenterを拒否する。contentの置き換えとmount前の遷移は、引き続き既存のweakで取り消し可能な購読とtemplate rootの経路が扱う。
 
-`__prepare_template_presentation()` runs before provider factory build and
-wiring so that logical content is no longer directly presented before a
-`ContentPresenter` can acquire the Visual edge. Root attachment commits before
-`on_apply_template`; descendant mount hooks triggered by attachment therefore
-complete before that ordinary overridable hook runs.
+`__prepare_template_presentation()` は、providerのfactoryの構築と配線より前に動く。これにより、`ContentPresenter` がVisualの辺を得る前に、論理contentの直接表示が終わる。rootの接続は `on_apply_template` より前に確定する。このため、接続が起こす子孫のmount hookは、通常のオーバーライド可能なそのhookが動く前に完了する。
 
-For template application, the successful return from `__set_template_root()` is
-the root-commit boundary. Attachment-triggered mount hooks are part of the
-pre-commit operation. If one unwinds, the Control-local transaction runs the
-existing subtree teardown, removes the failed root, clears any stale parent or
-template-root reference, and resumes the original panic; the application state
-becomes terminally `Failed`. `on_apply_template` begins only after that commit.
+templateの適用では、`__set_template_root()` が正常に戻る時点がrootの確定の境界である。接続が起こすmount hookは、確定前の操作の一部である。そのいずれかがunwindした場合、Controlローカルのtransactionは、既存の部分木の破棄を行い、失敗したrootを取り除き、古い親またはtemplate rootの参照を消し、元のpanicを再開する。適用状態は終端の `Failed` になる。`on_apply_template` は、その確定の後にだけ始まる。
 
-When the target is nested in a Window host-composition body, the Window stays
-unmounted until its first `show()`, and its generated named child accessors are
-not readable during that interval. A demo or application that needs logical
-content pre-mount passes it through the initial `content:`/Param construction
-path; the target receives it before this template's provider installation and first application. This
-preserves the lifecycle boundary instead of adding a special pre-mount
-template-accessor path.
+対象がWindowのhost合成の本体に入れ子になっている場合、Windowは最初の `show()` までmountされず、その間、生成した名前付きの子アクセサは読めない。mount前に論理contentが必要なデモやアプリケーションは、最初の `content:`/Paramの構築経路でそれを渡す。対象は、このtemplateのproviderの設置と最初の適用より前に、それを受け取る。mount前専用のtemplateアクセサの経路を追加せずに、lifecycleの境界を保つためである。
 
-For a generated component whose scalar content slot is supplied by an external
-base shape, codegen forwards a named `content:` value through that shape's
-exported setter protocol before the generated component mounts. The slot is not
-duplicated into local component metadata, and the defining shape performs the
-single concrete-to-trait conversion.
+単一のcontent枠が外部の基底の形状から与えられる生成componentでは、codegenは、生成componentがmountされる前に、名前付きの `content:` の値を、その形状がexportしたsetterのプロトコルを通じて転送する。枠をローカルのcomponent metadataに複製せず、具象型からtraitへの変換は、定義した形状が1回だけ行う。
 
-## 5. Validation boundaries
+## 5. 検証の境界
 
-Frontend validation rejects a composed body next to a template, template on a non-
-Control or NativeControl target, `Self` in a standalone template, legacy
-`#[component(template = key)]`, invalid ContentPresenter placement, top-level
-settings in a template body, and a `body:` next to a `template:` that
-contains more than top-level settings.
-Control-derived `body` declarations get a migration diagnostic. Cross-crate
-trait and getter resolution remains a normal generated-Rust/rustc constraint;
-no type-name dispatch is introduced.
+フロントエンドの検証は、templateと並んだ合成本体、ControlでないかNativeControlである対象へのtemplate、単独のtemplateでの `Self`、旧式の `#[component(template = key)]`、不正なContentPresenterの配置、template本体の最上位の設定、`template:` と並んだ `body:` が最上位の設定以外を含む場合を拒否する。Control派生の `body` 宣言には、移行の診断を出す。crateをまたぐtraitとgetterの解決は、引き続き、生成したRustとrustcの通常の制約であり、型名による振り分けは導入しない。
 
-## 6. Removed protocol
+## 6. 取り除いたプロトコル
 
-`component_body_presentation` is deleted rather than retained as a dormant
-compatibility layer. The class macro emits no presentation query arm, and
-generated props metadata contains no body-presentation mode. Any forwarding
-macro infrastructure added solely for that protocol is removed or moved to a
-separate issue if an independent generic use is proven.
+`component_body_presentation` は、休眠した互換層として残さずに削除した。class macroは表示の問い合わせの分岐を出力せず、生成したprops metadataは本体の表示modeを含まない。そのプロトコルのためだけに追加した転送macroの基盤は取り除く。独立した汎用の用途が示された場合は、別のIssueに移す。
 
-## 7. Lifetime and dynamic content
+## 7. 寿命と動的content
 
-Template instances use the existing weak-owner dependency and property
-resynchronization machinery. The declared parent alias followed by `.foo` is a
-typed getter with the same notification wiring as ordinary view bindings; the corresponding
-`WritableTemplateProperty<KEY>` setter capability is emitted only when the
-effective property has a real setter. Dynamic `if`/`match` and
-supported `for` subtrees use the established ControlTemplate reconciliation;
-ContentPresenter remains forbidden in dynamic regions. There is one active
-template root and no runtime re-template operation. Every generated descendant
-is mounted with the `ControlTemplateContext.environment` passed to the
-selected factory rather than an ambient application context.
+template instanceは、既存のweakなownerの依存と、プロパティの再同期の仕組みを使う。宣言した親の別名に `.foo` を続けたものは型付きgetterであり、通常のviewのバインディングと同じ通知の配線を持つ。対応する `WritableTemplateProperty<KEY>` のsetterの能力は、有効なプロパティが実際のsetterを持つ場合だけ出力する。動的な `if`/`match` と対応する `for` の部分木は、確立済みのControlTemplateの差分反映を使う。動的領域でのContentPresenterは、引き続き禁止する。有効なtemplate rootは1つであり、実行時にtemplateを付け直す操作はない。生成したすべての子孫は、暗黙のapplication contextではなく、選択されたfactoryに渡した `ControlTemplateContext.environment` でmountする。
 
-The dynamic-child host is resolved from the host's effective `#[content(...)]`
-metadata and field shape. Scalar content materializes exactly one active branch
-and replaces it through the effective setter. Collection content uses the
-effective collection getter with `DynamicChildSlot`; this applies equally to
-`Layout` and non-`Layout` collection hosts, including external shapes selected
-through exported props metadata. No dynamic template path assumes
-`LayoutExt::children` merely because a node is nested in a template.
+動的な子のhostは、hostの有効な `#[content(...)]` metadataとフィールドの形から解決する。単一のcontentは、有効な分岐をちょうど1つ実体化し、有効なsetterで置き換える。collectionのcontentは、有効なcollectionのgetterと `DynamicChildSlot` を使う。これは、exportされたprops metadataから選んだ外部の形状を含め、`Layout` のcollection hostとそれ以外のcollection hostに等しく適用する。ノードがtemplateに入れ子になっているという理由だけで、動的なtemplateの経路が `LayoutExt::children` を仮定することはない。
 
-For a generated component that directly declares a `Vec<Rc<T>>` content field,
-the generated `DynamicChildHost<T>` mutates storage only while the slot is
-reconciling, then calls the host's single commit hook after all slot borrows are
-released. The hook shares the generated content setter's post-mutation helper:
-dependent computed fields are recomputed and the content property is published
-once. An unchanged concrete sequence does not publish. A derived component
-that only inherits such a field has no generated forwarding host;
-that inherited shape is intentionally outside this implementation boundary and
-is tracked in [follow-up Issue #194](https://github.com/puchinya/elwindui/issues/194).
-It must not be made to work with a fake notification bridge.
+`Vec<Rc<T>>` のcontentフィールドを直接宣言する生成componentでは、生成した `DynamicChildHost<T>` は、枠が差分を反映している間だけ格納領域を変更し、枠の借用をすべて解放した後に、hostの唯一の確定hookを呼ぶ。このhookは、生成したcontent setterの変更後helperを共有する。依存するcomputedフィールドを再計算し、contentプロパティを1回公開する。具体的な並びが変わらなければ公開しない。そのようなフィールドを継承するだけの派生componentは、生成した転送hostを持たない。継承した形は意図的にこの実装の範囲外であり、[後続のIssue #194](https://github.com/puchinya/elwindui/issues/194) で追跡する。見せかけの通知の橋渡しで動かしてはならない。

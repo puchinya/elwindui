@@ -1,165 +1,74 @@
-# Layout design
+# layoutの設計
 
-Related specification: [`../../specs/ui_spec.md`](../../specs/ui_spec.md).
+関連仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md)。
 
-## Pipeline
+## パイプライン
 
-Layout is a two-pass process:
+layoutは2つのパスからなる。
 
-1. `measure(available)` computes `DesiredSize` from local constraints and measured children.
-2. `arrange(final_rect)` assigns the final bounds and child offsets.
+1. `measure(available)` は、ローカルの制約と計測済みの子から `DesiredSize` を計算する。
+2. `arrange(final_rect)` は、最終的なboundsと子のoffsetを割り当てる。
 
-Common width, height, alignment, margin, visibility, min/max, and container rules are applied around element-specific `measure_override` / `arrange_override` behavior. Rendering consumes arranged bounds and does not perform layout.
+共通の幅、高さ、alignment、margin、表示状態、min/max、コンテナの規則は、要素固有の `measure_override` / `arrange_override` の前後で適用する。描画は配置済みのboundsを使い、layoutを行わない。
 
-During Arrange, explicit width and height constrain the element's own arranged size without
-shrinking the parent-assigned slot. Alignment positions that size within the remaining slot;
-explicit size combined with `Stretch` uses leading-edge placement (`Left` / `Top`) on that axis.
+Arrangeでは、明示的な幅と高さは、親が割り当てた枠を縮めずに、要素自身の配置サイズを制約する。alignmentは、残りの枠の中でそのサイズの位置を決める。明示的なサイズと `Stretch` の組み合わせは、その軸で先頭側の配置（`Left` / `Top`）を使う。
 
-## Constraints
+## 制約
 
-An unconstrained axis is represented explicitly rather than by an arbitrary large number. `ScrollView` measures content without the viewport constraint on scrollable axes while constraining the cross axis. Native measurement adapters translate this contract into each toolkit's natural-size mechanism.
+制約のない軸は、任意の大きな数ではなく、明示的に表現する。`ScrollView` は、スクロール可能な軸ではviewportの制約なしに、直交軸では制約してcontentを計測する。nativeの計測adapterは、このcontractを各toolkitの自然サイズの仕組みに変換する。
 
-Arrange may set explicit native width/height for positioning. A backend whose native measure caches those arranged values must clear them back to its `Auto` sentinel before the next natural measurement.
+Arrangeは、位置決めのためにnativeの幅・高さを明示的に設定することがある。nativeの計測が配置済みの値をcacheするbackendは、次の自然サイズの計測の前に、それを `Auto` の目印へ戻さなければならない。
 
-## Grid measurement
+## Gridの計測
 
-`Grid::measure_override` follows WinUI `CGrid::MeasureOverride` (`crate::layout::grid_measure`).
+`Grid::measure_override` は、WinUIの `CGrid::MeasureOverride` に従う（`crate::layout::grid_measure`）。
 
-- A missing definition is an implicit Auto track. On an axis measured with infinite space, Star
-  tracks are treated as Auto.
-- Each track starts with an effective min size: its constraint `min`, or for a Fixed track its
-  size clamped by the constraint. Every measured cell raises its track's effective min to its
-  DesiredSize, capped by the size the cell was measured with, because WinUI
-  `CLayoutElement::MeasureCore` clamps a DesiredSize to the available size. A Star cell therefore
-  never raises its track beyond the resolved Star size, and Fixed tracks keep their size.
-- A cell is measured with infinity on an Auto axis, the Fixed size on a Fixed axis, and the
-  resolved size on a Star axis. Star tracks are resolved from what remains after Fixed sizes and
-  Auto effective mins, never below their effective min or above their max.
-- Cells are grouped by row × column kind: group 1 = non-Star × non-Star, group 2 = Star × Auto,
-  group 3 = non-Star × Star, group 4 = Star × (Star or Fixed). Group 1 is measured first and group
-  4 last. Without an Auto-row × Star-column cell, Star rows are resolved, then group 2 is measured,
-  then Star columns are resolved and group 3 is measured. With such a cell and group-2 cells
-  present (the cyclic case), group 2 is measured with infinite height (contributing widths only),
-  Star columns are resolved, group 3 is measured, Star rows are resolved, and group 2 is measured
-  again without contributing widths. Only group-2 cells can be measured twice; every other cell is
-  measured once.
-- The Grid's DesiredSize is the sum of its tracks' effective min sizes plus spacing, Star tracks
-  included. A Star Grid therefore reports its content size, and fills its slot only when its
-  parent stretches it.
+- 定義がない場合は、暗黙のAutoトラックになる。無限の空間で計測する軸では、StarトラックをAutoとして扱う。
+- 各トラックは、有効な最小サイズから始まる。制約の `min`、Fixedトラックでは制約で制限したサイズである。計測した各セルは、トラックの有効な最小サイズを自身のDesiredSizeまで引き上げる。ただし、セルを計測したサイズを上限とする。WinUIの `CLayoutElement::MeasureCore` が、DesiredSizeを利用可能なサイズに制限するためである。このため、StarのセルがトラックをStarの解決済みサイズより大きくすることはなく、Fixedトラックはサイズを保つ。
+- セルは、Autoの軸では無限、Fixedの軸では固定サイズ、Starの軸では解決済みサイズで計測する。Starトラックは、FixedのサイズとAutoの有効な最小サイズを除いた残りから解決し、有効な最小サイズを下回らず、最大サイズを上回らない。
+- セルは、行 × 列の種類で分類する。group 1 = 非Star × 非Star、group 2 = Star × Auto、group 3 = 非Star × Star、group 4 = Star × (Star または Fixed)。group 1を最初に、group 4を最後に計測する。Auto行 × Star列のセルがない場合は、Star行を解決してからgroup 2を計測し、次にStar列を解決してgroup 3を計測する。そのようなセルとgroup 2のセルの両方がある場合（循環する場合）は、group 2を無限の高さで計測し（幅だけを反映する）、Star列を解決し、group 3を計測し、Star行を解決し、幅を反映せずにgroup 2を再び計測する。2回計測されうるのはgroup 2のセルだけであり、他のセルはすべて1回だけ計測する。
+- GridのDesiredSizeは、Starトラックを含む、トラックの有効な最小サイズの合計に間隔を加えたものである。このため、StarのGridはcontentのサイズを報告し、親が引き伸ばしたときだけ枠を満たす。
 
-Arrange resolves tracks from the final size and the effective min sizes the last Measure
-retained, as WinUI `CGrid::SetFinalSize` reads each definition's `EffectiveMinSize`: Fixed tracks
-take their size, Auto tracks their effective min, and Star tracks share the remainder by weight,
-never below their effective min. User min/max constraints clamp non-Star tracks. Reading the
-retained minima rather than the children's latest DesiredSize matters for a cyclic group-2 cell:
-its Auto column keeps the width of the first, width-contributing measurement, not the second one,
-whose width Measure ignores. A Grid without a Measure result for its current definitions falls
-back to the children's DesiredSize.
+Arrangeは、WinUIの `CGrid::SetFinalSize` が各定義の `EffectiveMinSize` を読むのと同じく、最終サイズと、最後のMeasureが保持した有効な最小サイズからトラックを解決する。Fixedトラックは自身のサイズ、Autoトラックは有効な最小サイズを取り、Starトラックは残りを重みで分け合い、有効な最小サイズを下回らない。利用者のmin/max制約は、Starでないトラックを制限する。子の最新のDesiredSizeではなく、保持した最小サイズを読むことは、循環するgroup 2のセルで重要になる。そのAuto列は、幅を反映する最初の計測の幅を保ち、Measureが幅を無視する2回目の計測の幅は使わない。現在の定義に対するMeasureの結果を持たないGridは、子のDesiredSizeへ切り替える。
 
-Star space follows WinUI `DistributeStarSpace` in both Measure and Arrange: Star tracks are
-visited in a stable order of ascending max-size-to-weight ratio, each takes its weight's share of
-what remains, clamped to its effective min and user max, and a zero-weight Star takes its
-effective min. When the tracks then exceed the final size, Arrange takes the difference away in a
-stable order of ascending room above the effective min
-(`SortDefinitionsForOverflowSizeDistribution`), never below a track's effective min. A Fixed
-track's effective min is its clamped size and an Auto track sits at its effective min, so only
-Star tracks above their min shrink; otherwise the Grid overflows.
+Starの空間は、MeasureとArrangeの両方で、WinUIの `DistributeStarSpace` に従う。Starトラックを、最大サイズと重みの比の昇順（安定な順序）で訪問し、それぞれが残りのうち重みに応じた分を取り、有効な最小サイズと利用者の最大サイズで制限する。重み0のStarは、有効な最小サイズを取る。その結果トラックが最終サイズを超える場合、Arrangeは、有効な最小サイズまでの余裕の昇順（安定な順序。`SortDefinitionsForOverflowSizeDistribution`）で差を取り除き、トラックの有効な最小サイズを下回らせない。Fixedトラックの有効な最小サイズは制限済みのサイズであり、Autoトラックは有効な最小サイズにあるため、縮むのは最小サイズを上回るStarトラックだけである。それ以外の場合、Gridははみ出す。
 
-## Grid inter-track spacing
+## Gridのトラック間隔
 
-`Grid.row_spacing` and `Grid.column_spacing` describe gaps between adjacent tracks, not edge padding.
-For an axis with N tracks, Measure and Arrange reserve `(N - 1) * spacing` from the available
-track area. Desired size includes that gap total; arranged child origins include the gaps preceding
-their tracks. Resolved track-size queries report only track extents, so callers that resize or
-constrain tracks do not accidentally include spacing in pane sizes. Spacing values are normalized
-to zero when negative or non-finite. The default is zero, preserving existing Grid layouts.
+`Grid.row_spacing` と `Grid.column_spacing` は、端の余白ではなく、隣り合うトラックの間隔を表す。N個のトラックを持つ軸では、MeasureとArrangeは、利用可能なトラック領域から `(N - 1) * spacing` を確保する。希望サイズはその間隔の合計を含み、配置した子の原点は、そのトラックより前の間隔を含む。解決済みのトラックサイズの問い合わせは、トラックの範囲だけを報告する。このため、トラックのサイズを変えたり制約したりする呼び出し側が、誤って間隔をpaneのサイズに含めることはない。間隔の値は、負または有限でない場合に0へ正規化する。既定は0であり、既存のGridのlayoutを保つ。
 
 ## Invalidation
 
-Property changes declare whether they affect measure, arrange, or paint. `RelayoutHost` coalesces repeated requests and runs a new root pass; elements do not synchronously recurse into layout from a setter. The root pass reuses every result that is still valid; see "Layout result reuse".
+プロパティの変化は、measure、arrange、paintのどれに影響するかを宣言する。`RelayoutHost` は、繰り返された要求をまとめて新しいrootパスを実行する。要素がsetterからlayoutへ同期的に再帰することはない。rootパスは、まだ有効な結果をすべて再利用する。「Layout result reuse（layout結果の再利用）」を参照。
 
-Inactive subtrees do not schedule independent layout. Reactivation invalidates from their host boundary.
+inactiveな部分木は、独立したlayoutを予約しない。再活性化は、そのhostの境界から無効にする。
 
-## Layout result reuse
+## layout結果の再利用（Layout result reuse）
 
-Each `UIElement` owns a `LayoutCacheState` (`crates/elwindui-core/src/ui/layout_cache.rs`) that
-follows WinUI's per-element layout flags:
+各 `UIElement` は、WinUIの要素ごとのlayoutフラグに従う `LayoutCacheState`（`crates/elwindui-core/src/ui/layout_cache.rs`）を所有する。
 
-- `measure_valid` / `arrange_valid`, plus the last `available`, desired size, and `final_rect`.
-- `measure_dirty_path` / `arrange_dirty_path`: some Visual descendant is invalid.
-- A generation stamp combining `text_backend_generation()` with a bump from
-  `invalidate_all_layout_caches()`, so a backend-wide metric change makes every result stale
-  without walking a tree.
+- `measure_valid` / `arrange_valid` と、最後の `available`、希望サイズ、`final_rect`。
+- `measure_dirty_path` / `arrange_dirty_path`: Visualの子孫のどれかが無効である。
+- `text_backend_generation()` と、`invalidate_all_layout_caches()` による加算を組み合わせたgenerationの印。backend全体の寸法の変化が、木を走査せずにすべての結果を古くする。
 
-`measure(available)` returns immediately when the element is valid, the generation is current,
-and `available` is bit-identical to the last call (WinUI `MeasureInternal`'s same-constraint
-bypass). A valid element on a measure dirty path re-measures only its dirty children, each with
-that child's own previous constraint. As in WinUI `CUIElement::Measure` / `Arrange`, the path
-flag is cleared before the children are walked, and the walk repeats while an invalidation raised
-during it (for example a child's override invalidating an earlier sibling) has set the flag
-again, so that invalidation is not lost. It runs its own `measure_override` only when a dirty child
-was never measured or reports a different DesiredSize (WinUI `OnChildDesiredSizeChanged` →
-`InvalidateMeasure`). A full Measure always invalidates the element's arrangement. `arrange`
-mirrors this with the previous `final_rect` and the arrange dirty path. As in WinUI
-`ArrangeInternal`, a pending Measure runs before Arrange, with the element's previous constraint
-(the final size if it was never measured). A pending Measure means a missing or invalid
-measurement, or a measure dirty path below. When that Measure changes a previously consumed
-DesiredSize, the parent's Measure becomes invalid. With reuse disabled, Arrange measures only an
-element whose measurement is missing, and with its final size, as the pre-#288 full pass did.
+`measure(available)` は、要素が有効で、generationが現在のもので、`available` が前回とbit単位で同じなら、直ちに戻る（WinUIの `MeasureInternal` の同じ制約での省略）。計測のdirty path上にある有効な要素は、無効な子だけを、それぞれその子自身の前回の制約で計測し直す。WinUIの `CUIElement::Measure` / `Arrange` と同じく、pathのフラグは子を走査する前に消し、走査中に起きたinvalidation（例えば、子のoverrideが前の兄弟を無効にする）がフラグを再び立てた場合は走査を繰り返す。このため、そのinvalidationは失われない。自身の `measure_override` を実行するのは、無効な子が一度も計測されていないか、異なるDesiredSizeを報告したときだけである（WinUIの `OnChildDesiredSizeChanged` → `InvalidateMeasure`）。完全なMeasureは、常に要素の配置を無効にする。`arrange` は、前回の `final_rect` と配置のdirty pathで同じことを行う。WinUIの `ArrangeInternal` と同じく、保留中のMeasureは、Arrangeの前に、要素の前回の制約（一度も計測されていなければ最終サイズ）で実行する。保留中のMeasureとは、計測がないか無効であること、または下に計測のdirty pathがあることをいう。そのMeasureが、すでに使われたDesiredSizeを変えた場合、親のMeasureが無効になる。再利用を無効にした場合、Arrangeが計測するのは計測のない要素だけであり、#288より前の完全なパスと同じく最終サイズを使う。
 
-`layout_root` repeats the measure and arrange pass while the root still has pending work, up to
-eight passes, like WinUI's `UpdateLayout`. The work it repeats for is an invalidation raised
-during the pass, such as a DesiredSize change found by a Measure during Arrange. With reuse
-disabled it runs the single full pass.
+`layout_root` は、WinUIの `UpdateLayout` と同じく、rootに保留中の作業がある間、計測と配置のパスを最大8回まで繰り返す。繰り返しの対象は、Arrange中のMeasureで見つかったDesiredSizeの変化など、パスの間に起きたinvalidationである。再利用を無効にした場合は、完全なパスを1回だけ実行する。
 
-Invalidation:
+invalidationの規則は次のとおり。
 
-- `invalidate_measure` marks the element measure- and arrange-invalid, and every Visual ancestor
-  on both dirty paths.
-- Setting an attached property (`set_attached`, and `set_attached_if_changed` when the value
-  changes) invalidates the element's Measure and its Visual parent's Measure. The parent owns and
-  reads the value (`Grid` places children by `Grid::row` / `Grid::column`), as WinUI
-  `CFrameworkElement::OnPropertyChanged` invalidates the parent Grid when `Grid.Row` /
-  `Grid.Column` changes. `invalidate_arrange` does the same for arrange only. `invalidate()`
-  is arrange-only, like WPF's `InvalidateVisual`; a measure-affecting change calls
-  `invalidate_measure` (audited in #288). Ancestors receive flags only; their observable `measured_size` /
-  `arranged_*` stay intact.
-- Inputs inherited through the Visual tree mark the whole subtree stale: a non-`Foreground`
-  text-style change, `set_environment_context`, and attaching to a new Visual parent. Starting an
-  exit transition marks the element measure-invalid without clearing its retained arrangement.
-- A native measurement that becomes available only after a backend readiness event must
-  invalidate the owning element when that event fires. The WinUI 3 Loaded barrier invalidates
-  every loaded native owner, whose pre-Loaded measurement was zero, not only the root. On AppKit
-  a control's `fittingSize` is rounded for the window's backing scale only once the control's own
-  `layout` has run in that window, and a content change makes it provisional again. Before and
-  after each pass `TreeHost` therefore lays out the native controls measured since their last
-  check and invalidates each owner whose size changed. A change found after the pass runs another
-  one before anything is drawn, whose measurements are checked the same way, so an update ends with
-  every measurement checked and the next unchanged pass reads no native size. A size that still
-  changes after a fixed number of passes is reported once, and its owner stays measure-invalid for
-  the next update; requests that other elements deferred meanwhile still get their own follow-up
-  update. The check is remembered per backing scale, so a control is checked again after a scale
-  change, or once its page is shown again if it was hidden then. Outside a window AppKit returns to
-  the provisional size. A host therefore pairs that reading with the settled size at the moment its
-  controls leave the window, only for controls whose content Core has measured, and Measure reports
-  the settled size for it: a page measured before it is back in the window agrees with a full pass.
-- While an element measures itself (template application and `measure_override`), an
-  invalidation of that element is ignored, and dirty-path propagation stops at it (WinUI
-  `GetIsMeasuringSelf`): the Measure in progress produces the current result. A dirty-path flag with no dirty child
-  is stale (a descendant was invalidated and then measured later in the same pass) and is
-  cleared. Every Visual-parent edge comes from the Visual collection, so the shortcut walks that
-  collection, not the overridable `visual_children()`.
+- `invalidate_measure` は、要素を計測・配置とも無効にし、すべてのVisualの祖先を両方のdirty pathに載せる。
+- attached propertyの設定（`set_attached`、および値が変わったときの `set_attached_if_changed`）は、要素のMeasureと、そのVisualの親のMeasureを無効にする。親が値を所有して読むためである（`Grid` は `Grid::row` / `Grid::column` で子を配置する）。WinUIの `CFrameworkElement::OnPropertyChanged` が、`Grid.Row` / `Grid.Column` の変化で親のGridを無効にするのと同じである。`invalidate_arrange` は、配置だけについて同じことを行う。`invalidate()` は、WPFの `InvalidateVisual` と同じく配置だけである。計測に影響する変更は `invalidate_measure` を呼ぶ（#288で点検済み）。祖先が受け取るのはフラグだけであり、観測できる `measured_size` / `arranged_*` はそのまま残る。
+- Visual treeを通じて継承する入力は、部分木全体を古いものとする。`Foreground` 以外のtext styleの変化、`set_environment_context`、新しいVisualの親への接続が該当する。退場transitionの開始は、保持した配置を消さずに、要素の計測を無効にする。
+- backendの準備完了イベントの後で初めて得られるnativeの計測は、そのイベントの発生時に、所有する要素を無効にしなければならない。WinUI 3のLoadedの待ち合わせは、rootだけでなく、Loadedになったすべてのnativeのowner（Loaded前の計測は0だった）を無効にする。AppKitでは、controlの `fittingSize` がウィンドウのbacking scaleに丸められるのは、control自身の `layout` がそのウィンドウで動いた後だけであり、contentが変わると再び暫定値になる。このため `TreeHost` は、各パスの前後で、前回の確認以降に計測したnative controlをlayoutし、サイズが変わったownerを無効にする。パスの後に見つかった変化は、何かを描く前にもう1回パスを実行し、その計測も同じ方法で確認する。このため、更新はすべての計測を確認した状態で終わり、次の変化のないパスはnativeのサイズを読まない。固定回数のパスの後も変わり続けるサイズは1回報告し、そのownerは次の更新まで計測が無効のままになる。その間に他の要素が先送りした要求は、引き続き自身の後続の更新を得る。確認はbacking scaleごとに記憶するため、scaleが変わった後、またはそのとき非表示だったページが再び表示されたときに、controlを再び確認する。ウィンドウの外では、AppKitは暫定のサイズに戻る。そのためhostは、controlがウィンドウを離れる時点で、Coreがcontentを計測済みのcontrolについてだけ、その読み取り値を確定サイズと対にする。Measureは、その読み取り値に対して確定サイズを報告する。これにより、ウィンドウに戻る前に計測したページが、完全なパスと一致する。
+- 要素が自身を計測している間（templateの適用と `measure_override`）、その要素のinvalidationは無視し、dirty pathの伝播もそこで止まる（WinUIの `GetIsMeasuringSelf`）。進行中のMeasureが現在の結果を作るためである。無効な子のないdirty pathのフラグは古いもの（子孫が無効になり、同じパスの後で計測された）であり、消す。Visualの親の辺はすべてVisual collectionから来るため、この省略は、オーバーライド可能な `visual_children()` ではなく、そのcollectionを走査する。
 
-As in WinUI, a parent's Measure depends only on its children's DesiredSize. An override never
-reads a grandchild's geometry. For example, a `CustomTabViewItem` reports its natural header width
-as its own DesiredSize, and `CustomGridSplitter` reports its template Grid's DesiredSize.
+WinUIと同じく、親のMeasureは子のDesiredSizeだけに依存する。overrideが孫の形状を読むことはない。例えば `CustomTabViewItem` は、見出しの自然な幅を自身のDesiredSizeとして報告し、`CustomGridSplitter` は、templateのGridのDesiredSizeを報告する。
 
-Diagnostics: `ELWINDUI_LAYOUT_CACHE=off` restores the full pass. `ELWINDUI_LAYOUT_CACHE=verify`
-re-runs a full pass after every `layout_root` and panics if any geometry differs. Under
-`ELWINDUI_PERF_TRACE`, each `layout_root` reports how many overrides it ran.
+診断: `ELWINDUI_LAYOUT_CACHE=off` は完全なパスに戻す。`ELWINDUI_LAYOUT_CACHE=verify` は、`layout_root` のたびに完全なパスを再実行し、形状が1つでも異なればpanicする。`ELWINDUI_PERF_TRACE` の下では、各 `layout_root` が、実行したoverrideの数を報告する。
 
-## Host boundary
+## hostの境界
 
-Every root or independently hosted subtree has one layout host that owns the current viewport, pending invalidation, and backend application of final rectangles. Container implementations such as `TabView` delegate page layout to those boundaries instead of mixing two root coordinate systems.
+すべてのroot、または独立したhostを持つ部分木は、1つのlayout hostを持つ。このhostが、現在のviewport、保留中のinvalidation、最終矩形のbackendへの適用を所有する。`TabView` のようなコンテナの実装は、2つのrootの座標系を混ぜず、ページのlayoutをその境界に委ねる。
 
-A host consumes a viewport supplied by its owner. Native size changes produced by that same host's own layout/presentation must never feed back as a viewport invalidation to itself. Nested hosts receive viewport changes only from their parent/native-container authority (e.g. a window, a tab strip, a scroll viewport, a popup placement) — never from observing their own native output. A backend that lets a host's own presentation size double as its next layout input creates a same-host feedback cascade: each layout's own size output re-triggers another layout of the same host, one step per event-loop turn, with no natural termination.
+hostは、所有者が与えたviewportを使う。同じhost自身のlayout・表示が起こしたnativeのサイズの変化を、自身へのviewportのinvalidationとして戻してはならない。入れ子のhostがviewportの変化を受け取るのは、親・nativeコンテナの正本（ウィンドウ、tab strip、scrollのviewport、popupの配置など）からだけであり、自身のnativeの出力の観測からではない。host自身の表示サイズを次のlayoutの入力に流用するbackendは、同じhostでの循環を作る。各layoutのサイズの出力が、イベントループの1回ごとに同じhostの次のlayoutを起こし、自然に終わることがない。

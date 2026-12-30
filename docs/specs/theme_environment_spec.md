@@ -1,6 +1,6 @@
-# ElwindUI Theme and Environment Specification
+# ElwindUI ThemeとEnvironmentの仕様
 
-## 1. Scope
+## 1. 範囲
 
 本仕様はEnvironment value、lookup、override、および Environment valuesをまとめて設定するPresetとしてのThemeの公開contractを定義する。runtimeの実現方式は [`../design/runtime/theme_environment_design.md`](../design/runtime/theme_environment_design.md) を参照する。
 
@@ -20,24 +20,16 @@
 - Environment値にObservable(`viewmodel`/`store`の`Rc`)を格納してよい(Issue #138)。Environmentが追跡するのはeffective valueの変化(参照先インスタンスの交換)だけで、そのインスタンス内部のproperty変化はObservable自身の`PropertyChanged`で伝わる。`#[environment]` fieldを起点とするowner pathがこの2つをどう区別して購読・張り替えするかは[`dsl_spec.md`](dsl_spec.md)§4・§9を参照。overrideされていないKeyの既定値は一度だけ生成されるため、既定のObservableインスタンスは全subtreeで共有される。
 - EnvironmentとThemeの責務は分離する。Theme(§3–§6)はEnvironmentのlookup/継承機構を再定義せず、`EnvironmentContext`のoverride経路を呼び出すのみである。
 
-## 2a. Typed ControlTemplate Environment slots
+## 2a. 型付きControlTemplateのEnvironment枠
 
-ControlTemplate selection uses a generic typed Environment slot rather than a
-per-control key declaration. For every `C: ControlExt + 'static`, the framework
-provides one slot whose value is `Option<ControlTemplate<C>>` and whose default
-is `None`. It is set with:
+ControlTemplateの選択には、controlごとのKey宣言ではなく、汎用の型付きEnvironment枠を使う。すべての `C: ControlExt + 'static` について、フレームワークは値が `Option<ControlTemplate<C>>`、既定値が `None` の枠を1つ提供する。設定には次を使う。
 
 ```rust
 environment.set_control_template::<C>(Some(template));
 environment.set_control_template::<C>(None);
 ```
 
-`Some` overrides the component's `template: template_view!` default. `None` is an explicit local
-entry that shadows an ancestor value and selects the default; it does not
-remove the local entry. Lookup is exact by target type: a
-`ControlTemplate<Base>` never satisfies a `ControlTemplate<Derived>` slot.
-There is no string lookup, covariance, or runtime re-templating. The same
-derived-context inheritance and shadowing rules as other Environment keys apply.
+`Some` は、componentの `template: template_view!` の既定値を上書きする。`None` は、祖先の値を隠して既定値を選ぶ明示的なローカルの項目であり、ローカルの項目を取り除くものではない。検索は対象型の完全一致で行い、`ControlTemplate<Base>` が `ControlTemplate<Derived>` の枠を満たすことはない。文字列検索、共変性、実行時のtemplateの付け直しはない。派生contextの継承と、値を隠す規則は、他のEnvironment Keyと同じである。
 
 ## 3. Theme
 
@@ -45,25 +37,25 @@ derived-context inheritance and shadowing rules as other Environment keys apply.
 - UIコードはTheme型を直接参照しない。Themeが設定したEnvironment値(`#[environment(name)]`)またはsemantic valueを参照する。
 - Theme適用は概念的に「Environment overrideの一括適用」である: `trait Theme { fn apply(&self, env: &EnvironmentContext); }`。`EnvironmentContext::set`(§2)を直接呼び出す以外の専用overrides型を公開APIに導入しない。
 
-## 4. Theme definition
+## 4. Themeの定義
 
 - `#[elwindui::theme] struct Name { #[theme(value = expr)] field: Type, .. }` はTheme Presetを生成する公開定義方法である。
 - 各fieldの識別子は、**書き込み可能なEnvironment Key解決規則**で解決される: (1) 同一crate内で先に宣言された `#[elwindui::environment_key(name = <field識別子>, ..)]` のKey、(2) 上記に該当しなければ書き込み可能な組み込みKey——Semantic Styleの組み込みKey名(§7)のみ、宣言不要でframework Keyへ解決される。それ以外の解決できないfield名はcompile-time errorとなる([`dsl_spec.md`](dsl_spec.md) §13ルール36参照)。この解決規則は`#[environment(name)]`（読み取り、§2）とは**異なる**——読み取り側は上記に加えて`popup_dismiss`（§2）にも解決されるが、Theme・`EnvironmentScope`（§2）はいずれも書き込み可能な集合のみを用いるため`popup_dismiss`には解決されない。
 - `value` 式の型はそのKeyの `Value` 型と一致しなければならない。不一致はcompile-time errorとなる。
 - Themeはvariantを持たない。異なる見た目ごとに別個の `#[elwindui::theme]` 型(またはインスタンス)を定義する。「切り替え」は同一 `EnvironmentContext` へ別のTheme instanceを適用することであり、1つの型が持つvariant selectionではない。
 
-## 5. Theme application boundary
+## 5. Themeの適用境界
 
 - Themeはapplication-level(`EnvironmentContext::application_environment()`、§2の一種)へ適用できる。
 - Window単位のTheme override(旧`Window.theme`)は提供しない。任意のsubtree単位でのTheme適用は `EnvironmentScope` (§2) で各Keyを上書きして行う。
 - Theme適用はEnvironmentの通常のoverride・通知経路(§2)をそのまま用いる。Theme専用の通知は存在しない。
 
-## 6. Application to UI properties
+## 6. UIプロパティへの適用
 
 - Theme適用の効果はEnvironment値のoverrideとして観測される。公開propertyの意味はTheme適用によって変化しない。
 - NativeControlの既定外観(背景色・フォント等)はThemeの適用対象ではない。ElwindUIはNativeControlへ既定のnative外観以外の値を自動供給しない。個別のNative Control外観のEnvironment経由での上書きは別仕様(Native Style / Control Style)の対象である。ただしnative外観のライト/ダークの別は§6aの`appearance`で選択できる。
 
-## 6a. Native appearance
+## 6a. nativeの外観（Native appearance）
 
 ```rust
 pub enum Appearance { System, Light, Dark } // 既定値 System
@@ -103,7 +95,7 @@ pub enum BrushStyle {
 - Environment値は別のsemantic variantを参照してよい。解決は`Value`または`PlatformDefault`へ到達するまで再帰し、循環参照はpanic・無限再帰ではなく`PlatformDefault`へ解決する。
 - `BrushStyle::resolve(&EnvironmentContext) -> ResolvedValue<Brush>` は、引数で明示されたeffective Environmentだけを読む。application-globalなambient lookupは行わない。
 
-## 8. ResolvedValue and Brush properties
+## 8. ResolvedValueとBrushプロパティ
 
 ```rust
 pub enum ResolvedValue<T> {

@@ -1,77 +1,43 @@
-# Input and focus design
+# 入力とfocusの設計
 
-Related specification: [`../../specs/ui_spec.md`](../../specs/ui_spec.md).
+関連仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md)。
 
-## Input routing
+## 入力の経路
 
-Backends normalize pointer and keyboard messages into backend-neutral event arguments. Hit testing starts at arranged, visible, active roots and walks visual children in reverse paint order. NativeControl messages first resolve their ElwindUI owner.
+backendは、ポインタとキーボードのmessageを、backendに依存しないイベント引数へ正規化する。hit testingは、配置済みで表示中のactiveなrootから始め、visualの子を描画順の逆にたどる。NativeControlのmessageは、先に対応するElwindUIのownerを解決する。
 
-Each self-drawn host owns one `PointerDispatcher`. Native pressed/moved/released/canceled events carry both a root-relative point and an optional normalized screen point into that dispatcher. The dispatcher performs implicit capture: after a press, moved/released route to the pressed element until every held button is released, while hover transitions continue to use the current hit test.
+自前描画のhostは、それぞれ1つの `PointerDispatcher` を所有する。nativeのpressed/moved/released/canceledイベントは、root相対の点と、省略可能な正規化済みのスクリーン座標の両方をこのdispatcherに渡す。dispatcherは暗黙のcaptureを行う。押下の後は、押されているすべてのボタンが離されるまで、moved/releasedを押下した要素へ届ける。hoverの遷移は、引き続き現在のhit testを使う。
 
-Cancellation atomically takes the active press state and clears pending tap/double-tap recognition before bubbling `on_pointer_canceled` to the captured target. The payload uses the last observed root/screen position and modifiers with `button = None`. Taking state first makes cancellation idempotent and safe when a handler re-enters cancellation. The next move uses a fresh hit test.
+取り消しは、captureした対象へ `on_pointer_canceled` をbubbleする前に、有効な押下の状態を不可分に取り出し、保留中のtap・double-tapの認識を消す。payloadには、最後に観測したroot・スクリーン座標と修飾キーを使い、`button = None` とする。先に状態を取り出すので、取り消しは冪等であり、handlerが取り消しに再入しても安全である。次の移動は、新しいhit testを使う。
 
-`PointerGestureHost` is installed on the hosted root alongside the other host capabilities and holds only weak backend links. `unmount_subtree` consults it before lifecycle teardown; a matching captured subtree is canceled and the backend releases native capture before any element unmounts. Tree replacement, host clearing, and host deactivation use the same ordering.
+`PointerGestureHost` は、他のhostの能力と並んでhost rootに設定し、backendへのweakな参照だけを持つ。`unmount_subtree` は、lifecycleの破棄の前にこれを確認する。captureが部分木に含まれる場合は取り消し、いずれかの要素がunmountされる前に、backendがnativeのcaptureを解放する。木の置き換え、hostのクリア、hostの非活性化も同じ順序を使う。
 
-AppKit forwards its `NSView` mouse overrides directly and cancels on Escape, window/application deactivation, host detachment, and tree replacement/clear. WinUI3 listens on the root `Canvas`, where a permanent transparent host-owned input surface supplies the native hit-test source for blank/self-drawn content. For an uncaptured stream, its `OriginalSource` classifier admits only the exact root Canvas or that exact surface; a native XAML child and unrelated XAML descendants remain native-owned. Once a self-drawn press has been accepted and native capture succeeds, the same captured pointer ID remains Core-owned through move/release and continues through a later native-child `OriginalSource` until release, cancellation, capture loss, or teardown. An unrelated pointer ID routed from a native child remains native-owned. Native pointer capture keeps move/release delivery working outside the Canvas, and `PointerCanceled`/`PointerCaptureLost` enter the common cancellation path before native capture is released. Host deactivation cancels/releases first, then gates the root Canvas's hit testing; reactivation restores it before relayout. The surface remains attached and hit-testable independently of `Window.transparent`.
+AppKitは、`NSView` のマウスのoverrideを直接転送し、Escape、ウィンドウ・アプリケーションの非活性化、hostの切り離し、木の置き換え・クリアで取り消す。WinUI3は、root `Canvas` で待ち受ける。そこでは、hostが所有する恒久的な透明の入力面が、空白や自前描画のcontentのためのnativeのhit test元になる。captureしていない入力列では、`OriginalSource` の分類が、root Canvas自身またはその入力面だけを受け入れる。nativeのXAMLの子と無関係なXAMLの子孫は、nativeの所有のままである。自前描画の押下を受理してnativeのcaptureに成功した後は、captureした同じpointer IDを、移動・解放までCoreが所有する。後でnativeの子が `OriginalSource` になっても、解放、取り消し、captureの喪失、破棄まで続く。nativeの子から届く無関係なpointer IDは、nativeの所有のままである。nativeのpointer captureにより、Canvasの外でも移動・解放が届く。`PointerCanceled`/`PointerCaptureLost` は、nativeのcaptureを解放する前に共通の取り消し経路へ入る。hostの非活性化は、先に取り消し・解放を行い、その後root Canvasのhit testingを止める。再活性化は、再layoutの前にhit testingを戻す。入力面は、`Window.transparent` とは独立に、接続されたままhit test可能である。
 
-Wheel deltas reach Core in logical pixels: AppKit passes precise scrolling deltas through and scales line deltas by 16, WinUI3 scales a 120-unit notch to 48. `PointerDispatcher::handle` returns whether a wheel handler set `handled`. Both backends let the tree go first and pass the event on to the enclosing native scroll view only when it was not handled (AppKit by calling `super`, WinUI3 by leaving `Handled` unset), so one wheel step never scrolls two levels.
+ホイールの変化量は、論理ピクセルでCoreへ届く。AppKitは精密なスクロール量をそのまま渡し、行単位の量を16倍する。WinUI3は120単位の1段を48に換算する。`PointerDispatcher::handle` は、ホイールのhandlerが `handled` を設定したかどうかを返す。どちらのbackendも木を先に処理させ、処理されなかったときだけ外側のnativeのscroll viewへイベントを渡す（AppKitは `super` を呼び、WinUI3は `Handled` を設定しない）。このため、ホイールの1段が2つの階層をスクロールすることはない。
 
-`CoordinateHost` is installed on the hosted root parallel to `RelayoutHost` and `FocusHost`. Descendants discover it by walking the Visual-parent chain. The host owns all platform conversion: Core and custom controls only see top-left/Y-down logical desktop coordinates and receive `None` on conversion failure. The same promoted backend conversion is shared with Context Menu placement; Window position/titlebar estimation is forbidden.
+`CoordinateHost` は、`RelayoutHost` や `FocusHost` と並んでhost rootに設定する。子孫はVisualの親の連鎖をたどって見つける。プラットフォームの変換はすべてhostが所有する。Coreとカスタムコントロールが扱うのは、左上原点でYが下向きの論理デスクトップ座標だけであり、変換に失敗すると `None` を受け取る。同じbackendの変換をContext Menuの配置と共有する。Windowの位置やタイトルバーを推定することは禁止する。
 
-Routed events use one precomputed route so tree mutation during a handler does not change the current dispatch. Tunnel travels root-to-target, direct dispatches only to the target, and bubble travels target-to-root. `handled` prevents later ordinary handlers while explicitly opt-in handled-event observers may still run.
+routed eventは、事前に計算した1つの経路を使うため、handlerの途中で木が変わっても現在の配送は変わらない。tunnelはrootから対象へ、directは対象だけへ、bubbleは対象からrootへ進む。`handled` は以降の通常のhandlerを止めるが、処理済みイベントの監視を明示的に選んだものは動くことがある。
 
 ## Focus
 
-One focus tracker per host owns the focused element and its acquisition-mode `FocusState`. Focus
-changes validate that the target is active, focusable, and attached; they dispatch loss before gain
-and synchronize the native widget where one exists. Backends do not create a second focus owner.
+hostごとに1つのfocus trackerが、focus中の要素と、それを得た方法を示す `FocusState` を所有する。focusの変更は、対象がactiveで、フォーカス可能で、接続されていることを検証し、獲得より前に喪失を配送し、native widgetがあれば同期する。backendが第2のfocusの所有者を作ることはない。
 
-WinUI3 native acquisition mode comes from the synchronous `GettingFocusEventArgs.FocusState`
-notification. `GettingFocus` records only transient event metadata; it does not commit Core focus
-because the movement can still be canceled or redirected. `GotFocus` confirms the movement,
-consumes that metadata, resolves the same Core owner, and dispatches the native focus transition.
-If the correlation is missing, the backend may use the later native property only as a diagnostic
-compatibility fallback; the post-hoc `UIElement.FocusState` value is not required to equal a Core
-programmatic request.
+WinUI3のnativeの獲得方法は、同期的な `GettingFocusEventArgs.FocusState` の通知から得る。`GettingFocus` は、一時的なイベントのmetadataだけを記録する。移動はまだ取り消し・転送されうるため、Coreのfocusを確定しない。`GotFocus` が移動を確認し、そのmetadataを消費し、同じCoreのownerを解決し、nativeのfocusの遷移を配送する。対応付けが見つからない場合、backendは後から読んだnativeのプロパティを、診断のための互換fallbackとしてだけ使ってよい。後から読む `UIElement.FocusState` の値が、Coreのプログラムからの要求と一致する必要はない。
 
-Native focus callbacks resolve back to the same owner mapping. Re-entrant callbacks caused by
-programmatic native focus must converge on the already selected owner rather than producing a
-second transition. Same-target requests remain idempotent and do not rewrite the acquisition mode
-or dispatch another loss/gain pair.
+nativeのfocusのcallbackは、同じowner対応表で解決する。プログラムからのnativeのfocusが起こす再入callbackは、第2の遷移を起こさず、すでに選ばれたownerへ収束しなければならない。同じ対象への要求は冪等であり、獲得方法を書き換えず、喪失・獲得の組を再び配送しない。
 
-AppKit can move first responder to the window itself and straight back to the same native leaf
-within one event (a text field ending and re-beginning editing on Return). A focus-out to the window
-(rather than to another view) is therefore reported on the next main-queue turn and dropped if the
-same owner holds first responder again by then; focus-outs to another view stay synchronous.
+AppKitは、1つのイベントの中で、first responderをウィンドウ自身へ移し、すぐ同じnativeの末端へ戻すことがある（テキストフィールドがReturnで編集を終えて再開する場合）。このため、（別のviewではなく）ウィンドウへのfocus-outは、main queueの次の回に通知し、その時点で同じownerが再びfirst responderなら破棄する。別のviewへのfocus-outは同期のままである。
 
-On AppKit, a Core focus request for a native control also makes its native view first responder
-(a self-drawn target takes first responder back to its host), and the bridge reports that gain as
-`Programmatic`. Tab and Shift+Tab traversal handled by a host does the same for the element it
-focused: Core moves focus first (`Keyboard`), then the first responder follows, and the bridge's
-re-entry is a same-target no-op ([#383](https://github.com/puchinya/elwindui/issues/383)). Tab and
-Shift+Tab typed while a native text control (`TextBox`, `PasswordBox`, `TextArea`) is first
-responder arrive as the editor's `insertTab:`/`insertBacktab:` command instead of a key event. The
-control's delegate hands them to the nearest enclosing host, which runs the same path as a Tab on
-the host (`on_key_down` first, `move_focus` if unhandled, then the first responder follows). AppKit's
-own key-view loop and tab insertion do not run
-([#381](https://github.com/puchinya/elwindui/issues/381)). A native control that does not consume a navigation key in `keyDown:` (an
-`NSSlider` with an arrow) lets it bubble to the host: Core still sees it, and then arrows,
-Home/End and Page Up/Down go straight to the window, which turns them into the control's command
-(`moveRight:` and so on); they skip any ancestor host, whose Core focus must not see them again. Tab stays with Core's focus navigation and Return with
-the default-button forwarding, so neither is handled twice.
+AppKitでは、native controlへのCoreのfocus要求が、そのnative viewをfirst responderにする（自前描画の対象は、first responderをhostへ戻す）。橋渡しは、その獲得を `Programmatic` として報告する。hostが処理するTabとShift+Tabの移動も、focusした要素に対して同じことを行う。先にCoreがfocusを動かし（`Keyboard`）、次にfirst responderが従い、橋渡しからの再入は同じ対象なので何も起こさない（[#383](https://github.com/puchinya/elwindui/issues/383)）。nativeのテキストcontrol（`TextBox`、`PasswordBox`、`TextArea`）がfirst responderの間に入力されたTabとShift+Tabは、キーイベントではなく、editorの `insertTab:`/`insertBacktab:` コマンドとして届く。controlのdelegateはそれを最も近い外側のhostへ渡し、hostはhost上のTabと同じ経路を実行する（先に `on_key_down`、処理されなければ `move_focus`、その後first responderが従う）。AppKit自身のkey-viewの巡回とtabの挿入は動かない（[#381](https://github.com/puchinya/elwindui/issues/381)）。`keyDown:` で移動キーを消費しないnative control（矢印キーを受けた `NSSlider`）は、キーをhostへbubbleさせる。Coreはこれまでどおりそれを受け取り、その後、矢印、Home/End、Page Up/Downは直接ウィンドウへ渡す。ウィンドウはそれをcontrolのコマンド（`moveRight:` など）に変える。途中の祖先hostは飛ばす。そのCoreのfocusが同じキーを再び見てはならないためである。TabはCoreのfocus移動に、Returnは既定ボタンへの転送に留まるので、どちらも二重に処理されない。
 
-## Keyboard navigation
+## キーボード移動
 
-Tab order is derived from active visual traversal plus `is_tab_stop` and explicit ordering metadata. Collapsed or inactive subtrees are excluded. An element with the doc-hidden `skips_descendant_tab_stops` keeps its own place and leaves out its descendants (WinUI `TabNavigation="Once"`; used by `CustomListView`). While such a descendant has focus, `Tab` continues from the element and `Shift+Tab` goes to it. Directional and shortcut dispatch share the same participation predicate, and so does focus itself: `FocusTracker::set_focus` (and so every programmatic, accessibility or native focus request) refuses a target that is collapsed or under a collapsed ancestor, the way WinUI `Control.Focus` does, and a focused element that later becomes collapsed is released before the next key or text input is dispatched, so input never reaches a hidden element and `Tab` restarts from the reachable order ([#350](https://github.com/puchinya/elwindui/issues/350)). Clipping is presentation only and does not change focus eligibility.
+tabの順序は、activeなvisualの走査と、`is_tab_stop`、明示的な順序のmetadataから決まる。collapsedまたはinactiveな部分木は除外する。doc-hiddenの `skips_descendant_tab_stops` を持つ要素は、自身の位置を保ち、子孫を除外する（WinUIの `TabNavigation="Once"`。`CustomListView` が使う）。その子孫がfocusを持つ間、`Tab` はその要素の次へ進み、`Shift+Tab` はその要素へ移る。方向キーとショートカットの配送は、同じ参加の判定を共有する。focus自体も同じである。`FocusTracker::set_focus`（したがって、プログラム、accessibility、nativeからのすべてのfocus要求）は、WinUIの `Control.Focus` と同じく、collapsedの対象、またはcollapsedの祖先の下にある対象を拒否する。focus中の要素が後でcollapsedになった場合は、次のキーまたはテキスト入力を配送する前にfocusを解除する。このため、入力が非表示の要素に届くことはなく、`Tab` は到達可能な順序から再開する（[#350](https://github.com/puchinya/elwindui/issues/350)）。クリッピングは表示だけのもので、focusの可否を変えない。
 
-Shortcut registration belongs to the mounted host. Unmounting or deactivating a subtree makes its shortcuts unavailable without destroying component state. A shortcut raises its event with no payload (`ShortcutRegistry::try_dispatch` dispatches `()`), like WinUI `KeyboardAccelerator` invoking a Click rather than a Tapped. Codegen therefore rejects `#[shortcut]` on an event that carries a payload (a declared `fn(T)`, a common typed `UIElement` event such as `on_tapped`, or a handler closure with a parameter) with a compile error, instead of letting the first key press hit the routed-handler payload-type check ([#362](https://github.com/puchinya/elwindui/issues/362)).
+ショートカットの登録は、mountされたhostに属する。部分木をunmountまたは非活性化すると、componentの状態を破棄せずに、そのショートカットが使えなくなる。ショートカットは、payloadなしでイベントを発生させる（`ShortcutRegistry::try_dispatch` は `()` を配送する）。WinUIの `KeyboardAccelerator` が、TappedではなくClickを起こすのと同じである。このためcodegenは、payloadを持つイベント（宣言した `fn(T)`、`on_tapped` のような共通の型付き `UIElement` イベント、引数を持つhandlerのclosure）への `#[shortcut]` を、コンパイルエラーで拒否する。最初のキー入力で、routed handlerのpayload型の検査に失敗することを防ぐためである（[#362](https://github.com/puchinya/elwindui/issues/362)）。
 
 ## Accessibility
 
-The Core-owned semantic accessibility runtime is specified in
-[`accessibility_design.md`](accessibility_design.md) and
-[`../../specs/accessibility_spec.md`](../../specs/accessibility_spec.md). Accessibility focus uses
-the same per-host Core focus tracker described above; it does not create a second focus owner.
-Semantic traversal is independent from native widget hierarchies and excludes collapsed,
-inactive, exiting, and accessibility-hidden subtrees immediately. Backend-only helper views remain
-hidden unless Core exposes them as an independently meaningful semantic element.
+Coreが所有する意味的なaccessibility runtimeは、[`accessibility_design.md`](accessibility_design.md) と [`../../specs/accessibility_spec.md`](../../specs/accessibility_spec.md) で定める。accessibilityのfocusは、上で述べたhostごとのCoreのfocus trackerを使い、第2のfocusの所有者を作らない。意味の走査はnative widgetの階層とは独立しており、collapsed、inactive、退場中、accessibilityで非表示の部分木を直ちに除外する。backendだけの補助viewは、Coreが独立した意味を持つ要素として公開しない限り、非表示のままである。

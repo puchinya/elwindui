@@ -1,14 +1,14 @@
-# `#[elwindui_macros::class]` Specification
+# `#[elwindui_macros::class]` 仕様
 
-## 1. Scope
+## 1. 範囲
 
 本仕様は `#[class]` を利用する側から観測できるclass形態、継承、生成API、override、construction、compile-time diagnosticsを定義する。macro expansionの内部方式は [`../design/tools/class_macro_design.md`](../design/tools/class_macro_design.md) を参照する。
 
-## 2. Class forms
+## 2. classの形
 
 `#[class]` は次の形態を公開する。
 
-| Form | Declaration | Meaning |
+| 形 | 宣言 | 意味 |
 |---|---|---|
 | ordinary class | paired `struct` and inherent `impl` | storageと公開extension surfaceを持つclass |
 | root class | ordinary class without an ancestor | hierarchyのroot |
@@ -18,7 +18,7 @@
 
 **削除済み(Issue #313)**: `trait_only`・`struct_only`・`no_ancestor_forward`(および`#[component]`の`abi_props`)は削除された。これらを指定するとcompile-time errorになり、そのerrorは指定されたmode名を示す。`trait`項目に`#[class]`/`#[component]`を付けてもcompile-time errorになる。native builtinの公開型(`elwindui::ui::Button`など)、`view!`/`new!`、`inherits`による継承、`#[overrides]`は互換のままである。backendの具象型(`elwindui::backend::Button`など)を直接名指しするコードと、利用者自身が書いた`trait_only`/`struct_only` classは移行対象外で、互換を保証しない。内部設計は[`native_peer_design.md`](../design/runtime/native_peer_design.md)を参照する。
 
-## 3. Class arguments
+## 3. classの引数
 
 - `inherits = Path` は一つの直接ancestorを指定する。
 - `implements(...)` は追加interface contractを指定する。
@@ -33,13 +33,13 @@
 
 不明なargument、重複した単一値argument、矛盾するclass formはcompile-time errorとなる。
 
-## 4. Generated public API
+## 4. 生成される公開API
 
 ordinary/root classは、classの公開操作をdyn dispatch可能にするextension traitと、そのclass storageへのaccess pathを生成する。ancestorの公開操作はdescendant handleから利用できる。
 
 生成名はmacroのpublic contractの一部であり、利用側crateやmoduleを跨いでも同じclass chainとして解決されなければならない。
 
-## 5. Methods and override semantics
+## 5. methodとoverrideの意味
 
 - override可能な基底methodは `#[overridable]` として宣言する。
 - descendant実装は `#[overrides]` を付け、同じ公開signatureでancestor slotを置き換える。
@@ -56,7 +56,7 @@ override dispatchは任意のdescendant深さで成立し、ancestorの宣言cra
 
 root class の具象型は、trait method と同じ `as_ui_element(&self) -> &Self` を inherent method としても持つ。これにより、root class を直接 `inherits` する子孫は、宣言箇所で root の `..Ext` trait をimportしなくてもよい(`UIElement` 以外の具象 root class、例: Core `Window`、でも同じ)。
 
-## 6. Construction
+## 6. 構築（Construction）
 
 - instantiable ordinary/root classは `construct` をconstructor inputの正本として宣言する。
 - macroが公開 `new` を生成するため、同じclassでhand-written `new`を競合させてはならない。
@@ -65,7 +65,7 @@ root class の具象型は、trait method と同じ `as_ui_element(&self) -> &Se
 
 required `construct`の欠落、競合する `new`、生成constructorと一致しない宣言はcompile-time errorとなる。
 
-## 7. Inheritance and conversion
+## 7. 継承と変換
 
 descendantは直接ancestorだけでなく完全なancestor chainの公開class contractを満たす。ancestor field/accessorの生成形は内部実装だが、次は公開上保証される。
 
@@ -74,23 +74,23 @@ descendantは直接ancestorだけでなく完全なancestor chainの公開class 
 - sealed restrictionが境界を跨いでも維持されること;
 - UIElement ancestorを持つclassだけがgeneric UIElement childとして変換可能であること。
 
-## 8. Path and module requirements
+## 8. パスとmoduleの要件
 
 macroが生成する公開itemは、宣言moduleの子moduleおよび別crateから通常のvisibility規則に従って利用できる。利用側は内部helper macroやregistryの存在を前提にしてはならない。
 
 ancestor/interface pathが解決不能、必要なgenerated public itemがvisibility上利用不能、または異なるclass chainとして解釈される宣言はcompile-time errorとなる。
 
-## 9. Diagnostics
+## 9. 診断
 
 macroは少なくとも次を宣言地点へ関連付けて診断する。
 
-- unsupported target item or class form;
-- missing/duplicate paired declaration;
-- invalid or conflicting class arguments;
-- unsupported method tag/signature;
-- `#[overrides]` without a matching overridable ancestor;
-- override of a sealed member;
-- missing construction contract or conflicting constructor;
-- unresolved/inaccessible ancestor or interface path.
+- 対応しない対象itemまたはclassの形
+- 対になる宣言の欠落・重複
+- 不正または矛盾するclassの引数
+- 対応しないmethodのtag・シグネチャ
+- 対応するオーバーライド可能な祖先のない `#[overrides]`
+- sealedなmemberのoverride
+- 構築contractの欠落、またはコンストラクタの衝突
+- 解決できない、またはアクセスできない祖先・interfaceのパス
 
 rust-analyzer用shadow、token rewrite、registry、span propagationの実装は公開contractではない。

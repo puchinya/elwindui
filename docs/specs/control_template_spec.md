@@ -1,18 +1,12 @@
-# ControlTemplate specification
+# ControlTemplate 仕様
 
-Tracking: [#187](https://github.com/puchinya/elwindui/issues/187)
+追跡Issue: [#187](https://github.com/puchinya/elwindui/issues/187)
 
-## 1. Scope
+## 1. 範囲
 
-`ControlTemplate<C>` is a typed, deferred factory for the visual subtree of a
-`Control`-derived value. `NativeControl` is excluded because its backend owns
-the native visual structure. Mounting establishes the effective Environment and
-installs the typed template provider, but selection and construction occur at
-the first successful template application after mount. A mounted control is
-not re-templated after successful application when an Environment value
-changes.
+`ControlTemplate<C>` は、`Control` を継承する型のvisual部分木を作る、型付きの遅延factoryである。`NativeControl` は、backendがnativeのvisual構造を所有するため対象外とする。mountは有効なEnvironmentを確立し、型付きのtemplate providerを設定するが、選択と構築は、mount後に最初にtemplateの適用が成功したときに行う。適用が成功した後にEnvironmentの値が変わっても、mount済みのcontrolのtemplateを付け直すことはない。
 
-## 2. Typed authoring
+## 2. 型付きの宣言
 
 ```rust
 let template: ControlTemplate<MyButton> = template_view!(|button: MyButton| {
@@ -22,82 +16,33 @@ let template: ControlTemplate<MyButton> = template_view!(|button: MyButton| {
 });
 ```
 
-`template_view!` is an expression-producing macro returning
-`ControlTemplate<T>`. Its header is the single source of truth for both the
-parent alias used in the body and the exact target type `T`; there is no target
-inference from an expected result type. The alias uses the ordinary typed
-getter/event wiring when the corresponding compile-time capability is present.
-A reusable template is an ordinary Rust function returning the
-appropriate `ControlTemplate<T>`, so it uses that same standalone form.
-Component defaults, standalone templates, and ordinary `view!` bodies share the
-same grammar and semantics for elements, properties, content, events, lifecycle
-blocks, dynamic regions, and Environment propagation. The shared lowering is
-described in [`control_template_design.md`](../design/runtime/control_template_design.md).
+`template_view!` は、`ControlTemplate<T>` を返す式を作るmacroである。本体で使う親の別名と、正確な対象型 `T` は、どちらもheaderが唯一の正本である。期待される結果の型から対象を推論することはない。別名は、対応するコンパイル時の能力がある場合、通常の型付きgetter・イベントの接続を使う。再利用するtemplateは、適切な `ControlTemplate<T>` を返す通常のRust関数であり、同じ単独の形を使う。componentの既定template、単独のtemplate、通常の `view!` の本体は、要素、プロパティ、content、イベント、lifecycleブロック、動的領域、Environmentの伝播について、同じ文法と意味を持つ。共通の変換方式は [`control_template_design.md`](../design/runtime/control_template_design.md) で述べる。
 
-### 2.1 Read and write capabilities
+### 2.1 読み取りと書き込みの能力
 
-Template parent property access is split into two compile-time capabilities:
+templateの親プロパティへのアクセスは、2つのコンパイル時の能力に分かれる。
 
-- `TemplateProperty<KEY>` provides a cloned getter and change subscription;
-- `WritableTemplateProperty<KEY>` extends it with a typed setter.
+- `TemplateProperty<KEY>` は、値をcloneするgetterと変更の購読を提供する。
+- `WritableTemplateProperty<KEY>` は、それに型付きのsetterを加える。
 
-The writable capability exists only for effective `#[prop]`
-and `#[state]` fields that have a real setter. Computed, environment,
-read-only, derived, and otherwise non-settable fields remain readable but do
-not provide `WritableTemplateProperty<KEY>`. A template `<=>` binding or
-`button.set_<field>(...)` therefore fails during Rust trait
-resolution; it cannot become a runtime panic or silent no-op. Inherited
-writable fields write the declaring ancestor's own value.
+書き込みの能力は、実際のsetterを持つ有効な `#[prop]` と `#[state]` のフィールドにだけ存在する。computed、environment、読み取り専用、派生など、設定できないフィールドは読み取れるが、`WritableTemplateProperty<KEY>` を提供しない。したがって、templateの `<=>` bindingや `button.set_<field>(...)` は、Rustのtrait解決で失敗する。実行時のpanicや、何も起きない代入になることはない。継承した書き込み可能なフィールドは、宣言した祖先自身の値を書き込む。
 
-The `on_update(field, ...)` selector list remains an unqualified list of field
-names such as `label` or `source`; a parent alias path such as
-`on_update(button.label, ...)` is not a selector form. Alias-qualified paths
-are used inside the template body for reads, setters, and bindings.
+`on_update(field, ...)` の選択リストは、`label` や `source` のような修飾なしのフィールド名のリストである。`on_update(button.label, ...)` のような親の別名を使うパスは、選択の形ではない。別名で修飾したパスは、template本体の中での読み取り、setter、bindingに使う。
 
-`KEY` is a compile-time token derived from the field name. If two field names of
-one type ever produced the same token, compilation fails; a collision is never
-resolved silently.
+`KEY` は、フィールド名から導くコンパイル時のtokenである。1つの型の2つのフィールド名が同じtokenになった場合は、コンパイルが失敗する。衝突が黙って解決されることはない。
 
-### 2.2 Target capability boundary
+### 2.2 対象の能力の境界
 
-`ControlTemplate<C>` accepts any valid non-`NativeControl` target satisfying
-`C: ControlExt + 'static`. A property-free `template_view!` therefore works for
-raw framework or class-managed targets such as `Control` and `ContentControl`.
+`ControlTemplate<C>` は、`C: ControlExt + 'static` を満たす、`NativeControl` でない任意の対象を受け付ける。このため、プロパティを使わない `template_view!` は、`Control` や `ContentControl` のような、フレームワークまたはclassが管理する生の対象でも使える。
 
-Typed template-parent property paths are capability-gated:
+templateの親プロパティの型付きパスは、能力で制限される。
 
-- `<alias>.<property>` requires `TemplateProperty<KEY>`;
-- `<alias>.set_<property>(...)` and two-way bindings require
-  `WritableTemplateProperty<KEY>`.
+- `<alias>.<property>` には `TemplateProperty<KEY>` が必要である。
+- `<alias>.set_<property>(...)` と双方向bindingには `WritableTemplateProperty<KEY>` が必要である。
 
-Generated Control-derived `#[component]` types export these capabilities from
-their effective properties. These cover the target's own fields
-and every property a generated component ancestor declares, whether the target
-authors its own view, a typed template, or inherits an ordinary view. As in
-WinUI, a derived control exposes its inherited properties to templates without
-re-declaring or referencing them. A generated component that authors no
-presentation of its own but derives from a generated Control is itself a
-Control (a composition over its base), whether its base authors an ordinary
-view or a typed template, and it exposes the same own and inherited properties.
-Reading, writing, and subscribing to an inherited property act on the declaring
-ancestor's value. A subscription fires only for its own property. Properties
-declared by raw framework/class-managed classes (for example `Control` or
-`UIElement` properties) have no per-property change notification, so they are
-bridged only for a target whose own view references them. "Control-derived" means that the target's
-class chain carries the explicit `#[class(capabilities(template_properties))]`
-declaration ([`macro_class_spec.md`](macro_class_spec.md) §3); the framework's
-`Control` declares it, so every class inheriting `Control` has it. A class
-outside such a chain receives no automatic bridge, whatever its name, and a
-class inheriting the declaration receives the bridge once. An explicit
-`template_view!` target keeps its bridge regardless. Raw framework/class-managed `ControlExt`
-types are not required by this contract to export a template-property bridge;
-using a property without that capability is a compile-time error.
+Controlから派生した生成 `#[component]` の型は、有効なプロパティからこれらの能力を公開する。対象自身のフィールドと、生成componentの祖先が宣言したすべてのプロパティを含む。対象が自身のviewや型付きtemplateを宣言する場合も、通常のviewを継承する場合も同じである。WinUIと同じく、派生controlは、再宣言や参照をしなくても、継承したプロパティをtemplateに公開する。自身のpresentationを宣言せず、生成Controlから派生した生成componentは、baseが通常のviewを宣言していても型付きtemplateを宣言していても、それ自体がControl（baseの上の合成）であり、同じ自身のプロパティと継承したプロパティを公開する。継承したプロパティの読み取り、書き込み、購読は、宣言した祖先の値に作用する。購読は、自身のプロパティについてだけ発火する。フレームワークまたはclassが管理する生のclassが宣言したプロパティ（例: `Control` や `UIElement` のプロパティ）には、プロパティごとの変更通知がない。このため、対象自身のviewが参照する場合にだけ橋渡しする。「Controlから派生した」とは、対象のclassの連鎖が、明示的な `#[class(capabilities(template_properties))]` の宣言（[`macro_class_spec.md`](macro_class_spec.md) §3）を持つことを意味する。フレームワークの `Control` がこれを宣言しているため、`Control` を継承するすべてのclassが持つ。この連鎖の外のclassは、名前が何であっても自動の橋渡しを受けない。宣言を継承するclassは、橋渡しを1回だけ受ける。明示的な `template_view!` の対象は、これに関わらず橋渡しを保つ。フレームワークまたはclassが管理する生の `ControlExt` の型が、templateプロパティの橋渡しを公開することは、このcontractでは要求しない。その能力がないプロパティを使うと、コンパイルエラーになる。
 
-Inside a `#[component]` declaration, the reserved pseudo-field
-`template: template_view!(|alias: Self| { ... })` declares the component
-type's default `ControlTemplate<Self>`. Component defaults must use `Self` as
-their target; the alias is chosen explicitly by the author. It is not a
-`#[prop]`, instance field, observable property, or runtime setter.
+`#[component]` の宣言の中では、予約された擬似フィールド `template: template_view!(|alias: Self| { ... })` が、component型の既定の `ControlTemplate<Self>` を宣言する。componentの既定templateは、対象に `Self` を使わなければならない。別名は作者が明示的に選ぶ。これは `#[prop]`、instanceのフィールド、監視可能なプロパティ、実行時のsetterのいずれでもない。
 
 ```rust
 #[elwindui::component(inherits ContentControl)]
@@ -113,14 +58,7 @@ struct CustomButton {
 }
 ```
 
-A `template_view!` body (component default or standalone) holds only the
-visual tree. Top-level settings before its root element — `key: value`,
-`<=>` bindings, `on_*` handlers, attached properties, and `#[shortcut]` —
-are a compile error. A setting meant for the root element is written inside
-that element. A setting meant for the Control itself is written at the top
-level of the component's `body: view! { .. }`, next to its `template:`, where
-a top-level setting already means the component itself (WinUI: the Control's
-own behavior is declared on the Control, never inside its template):
+`template_view!` の本体（componentの既定でも単独でも）は、visual treeだけを持つ。root要素より前のトップレベルの設定（`key: value`、`<=>` binding、`on_*` handler、attached property、`#[shortcut]`）は、コンパイルエラーになる。root要素のための設定は、その要素の中に書く。Control自身のための設定は、componentの `body: view! { .. }` のトップレベルに、`template:` と並べて書く。そこでは、トップレベルの設定はもともとcomponent自身を意味する（WinUIでも、Control自身の挙動はControl側に宣言し、templateの中には書かない）。
 
 ```rust
 #[elwindui::component(inherits ContentControl)]
@@ -139,27 +77,13 @@ struct CustomCheckBox {
 }
 ```
 
-Next to a `template:`, `body:` contains top-level settings only, with their
-ordinary syntax and semantics; elements, `let`, `if`/`match`/`for`, and
-lifecycle blocks are compile errors there (they belong in `template:`). The
-settings are applied to the Control itself at construction, independently of
-template selection and application: they hold before the template is applied
-and after an Environment override replaces the template. The Control is
-therefore its single focus target, and programmatic focus and Tab traversal
-deliver the same got-focus/lost-focus. Settings apply the base component's
-`body:` first, then the derived component's, then the use site, the later
-value winning. A setting that reads a field follows that field: a later change
-of the field re-applies it, replacing a use-site value set at construction.
+`template:` と並ぶ `body:` には、トップレベルの設定だけを、通常の構文と意味で書ける。要素、`let`、`if`/`match`/`for`、lifecycleブロックは、そこではコンパイルエラーになる（`template:` に書く）。設定は、templateの選択や適用とは独立に、構築時にControl自身へ適用する。templateが適用される前も、Environmentのoverrideがtemplateを置き換えた後も有効である。したがって、Controlが唯一のfocus対象になり、プログラムからのfocusとTabの移動は、同じgot-focus/lost-focusを届ける。設定は、基底componentの `body:`、派生componentの `body:`、使用箇所の順に適用し、後の値が優先される。フィールドを読む設定はそのフィールドに追従する。フィールドが後で変わると設定を再適用し、構築時に使用箇所で指定した値を置き換える。
 
-`body: view!` with a root element remains ordinary component composition, and
-a component may declare `body:` with a root element or `template:`, never
-both. Control-derived authored chrome must use `template`; using a `body` with
-elements on a Control-derived component is rejected with migration guidance.
-Layout-derived ordinary components continue to use `body`.
+root要素を持つ `body: view!` は、通常のcomponentの合成のままである。componentは、root要素を持つ `body:` と `template:` のどちらか一方だけを宣言でき、両方は宣言できない。Controlから派生した宣言的な装飾には `template` を使わなければならない。Controlから派生したcomponentで、要素を持つ `body` を使うと、移行方法を示すエラーで拒否する。Layoutから派生した通常のcomponentは、引き続き `body` を使う。
 
-## 3. Content independence
+## 3. contentの独立性
 
-The template declaration and caller content are independent:
+templateの宣言と、呼び出し側のcontentは独立している。
 
 ```rust
 CustomButton {
@@ -168,24 +92,15 @@ CustomButton {
 }
 ```
 
-The template subtree is the visual root. The bare caller child goes to the
-field named by the effective `#[content(...)]` and, for `ContentControl`,
-becomes its single logical `content`. It never becomes the template root.
+templateの部分木がvisual rootになる。呼び出し側の裸の子は、有効な `#[content(...)]` が指定するフィールドに入り、`ContentControl` では唯一の論理 `content` になる。template rootになることはない。
 
-Dynamic template children use the same effective content-shape rule. A scalar
-content destination requires one active element; a collection destination
-accepts any number. `Layout` is not a special template host: any control may
-provide either shape through its `#[content(...)]`.
+templateの動的な子も、同じ有効なcontentの形の規則に従う。scalarのcontent先には、activeな要素がちょうど1つ必要である。collectionのcontent先は任意の数を受け付ける。`Layout` は特別なtemplateの置き場所ではない。どのcontrolも、`#[content(...)]` によってどちらの形も提供できる。
 
-For a generated component that directly declares a `Vec<Rc<T>>` content field,
-one dynamic update publishes one property change for that field, after the
-update is complete, with the same effect as its normal setter. Dynamic children
-in a `Vec<Rc<T>>` content field that is only inherited are a compile-time error
-([Issue #194](https://github.com/puchinya/elwindui/issues/194)).
+`Vec<Rc<T>>` のcontentフィールドを直接宣言する生成componentでは、1回の動的な更新は、完了後にそのフィールドのプロパティ変更を1回だけ公開する。効果は通常のsetterと同じである。継承しただけの `Vec<Rc<T>>` のcontentフィールドに動的な子を書くと、コンパイルエラーになる（[Issue #194](https://github.com/puchinya/elwindui/issues/194)）。
 
-## 4. Core API and Environment lookup
+## 4. Core APIとEnvironmentの検索
 
-The existing typed values remain:
+既存の型付きの値は変わらない。
 
 ```rust
 pub struct ControlTemplate<C: ControlExt + 'static> { /* private factory */ }
@@ -196,8 +111,7 @@ pub struct ControlTemplateContext<C: ControlExt + 'static> {
 }
 ```
 
-The framework provides one typed Environment slot per target type `C`, with value
-`Option<ControlTemplate<C>>` ([`theme_environment_spec.md`](theme_environment_spec.md) §2a).
+フレームワークは、対象型 `C` ごとに、値が `Option<ControlTemplate<C>>` の型付きEnvironment枠を1つ提供する（[`theme_environment_spec.md`](theme_environment_spec.md) §2a）。
 
 ```rust
 impl EnvironmentContext {
@@ -208,62 +122,25 @@ impl EnvironmentContext {
 }
 ```
 
-`Some` overrides the component default at that exact context. `None` is an
-explicit entry that shadows an ancestor value and selects the component
-default; it does not remove the local entry. Lookup is exact target type:
-`ControlTemplate<Base>` does not satisfy `ControlTemplate<Derived>`. This
-matches WinUI implicit styles, which are keyed by the exact type.
+`Some` は、そのcontextでcomponentの既定templateを上書きする。`None` は、祖先の値を隠してcomponentの既定templateを選ぶ明示的な項目であり、ローカルの項目を取り除くものではない。検索は対象型の完全一致で行う。`ControlTemplate<Base>` が `ControlTemplate<Derived>` を満たすことはない。これは、正確な型をキーとするWinUIの暗黙的styleと同じである。
 
-A generated Control that declares no default template of its own inherits the
-nearest generated ancestor's component-declared default template, as WinUI
-derived controls inherit their base's default style. The inherited template is
-the ancestor's template body instantiated for the derived target type, so reads, writes,
-bindings, and resynchronization act on the derived instance. Only a default
-template whose body reaches the parent alias solely as `<alias>.<property>`
-reads and `<alias>.set_<property>(...)` writes can be inherited. If the nearest
-ancestor's template uses the alias in any other way (a method call, or the
-alias as a value), deriving a template-less control from it is a compile-time
-error that asks the derived component to declare its own template. The
-classification is deliberately conservative: a call to an `Ext`-trait method,
-which would compile for the derived type, also makes a template
-non-inheritable (widening is tracked by
-[#378](https://github.com/puchinya/elwindui/issues/378)). Unlike WinUI, where
-template logic lives in the control class and is inherited with it, logic that
-needs the concrete parent type belongs in the class (for example
-`on_apply_template`) for the template to stay inheritable
-([#379](https://github.com/puchinya/elwindui/issues/379)). A derived component
-that declares its own template is unaffected by the base's classification. A raw
-framework/class-managed class has no component default template to inherit.
+自身の既定templateを宣言しない生成Controlは、WinUIの派生controlが基底の既定styleを継承するのと同じく、最も近い生成祖先のcomponentが宣言した既定templateを継承する。継承したtemplateは、祖先のtemplate本体を派生した対象型で具体化したものなので、読み取り、書き込み、binding、再同期は派生instanceに作用する。継承できるのは、親の別名を `<alias>.<property>` の読み取りと `<alias>.set_<property>(...)` の書き込みだけで使う既定templateに限る。最も近い祖先のtemplateが別名をそれ以外の方法（methodの呼び出し、値としての使用）で使う場合、templateを持たないcontrolをそこから派生させるとコンパイルエラーになり、派生component自身のtemplateを宣言するよう求める。この分類は意図的に保守的である。派生型でもコンパイルできるはずの `Ext` traitのmethod呼び出しも、templateを継承不可にする（拡大は [#378](https://github.com/puchinya/elwindui/issues/378) で扱う）。WinUIではtemplateの論理がcontrolのclassにあり、一緒に継承される。ここでは、具体的な親の型を必要とする論理は、templateを継承可能に保つためにclass（例えば `on_apply_template`）へ置く（[#379](https://github.com/puchinya/elwindui/issues/379)）。自身のtemplateを宣言する派生componentは、基底の分類の影響を受けない。フレームワークまたはclassが管理する生のclassには、継承するcomponentの既定templateがない。
 
-Selection is evaluated when the control first successfully applies its
-template, either through explicit `UIElement::apply_template()` or through a
-participating `measure()` call. A control that is not mounted, has no provider,
-or has already started or completed application does not apply a template.
+選択は、controlが最初にtemplateの適用に成功するときに評価する。適用は、明示的な `UIElement::apply_template()`、またはlayoutに参加する `measure()` の呼び出しで起きる。mountされていない、providerがない、適用をすでに開始または完了したcontrolは、templateを適用しない。
 
-Selection order at that first application is:
+最初の適用での選択順は次のとおり。
 
-1. the effective Environment slot for `Self`, when it contains `Some`;
-2. otherwise the component-declared default template;
-3. otherwise the nearest generated ancestor's default template, instantiated
-   for `Self`.
+1. `Self` の有効なEnvironment枠が `Some` を持つ場合、その値。
+2. なければ、componentが宣言した既定template。
+3. それもなければ、最も近い生成祖先の既定templateを `Self` で具体化したもの。
 
-The selected factory receives the effective Environment. If an Environment
-override wins, the default factory is not executed.
+選ばれたfactoryは、有効なEnvironmentを受け取る。Environmentのoverrideが選ばれた場合、既定のfactoryは実行しない。
 
-`UIElement::apply_template() -> bool` is a virtual class method whose default
-implementation returns `false`. For a `Control` it returns `true` only when that call performs
-the first successful application. It returns `false` before mount, when no
-typed provider exists, while application is reentrant, after a successful
-application, or after a terminal application failure. A participating
-`measure()` implicitly performs the same application before measuring the
-control's template root; a non-participating (for example, collapsed) measure
-does not realize the template. Non-Control elements retain the default
-`false` implementation and have no template state.
+`UIElement::apply_template() -> bool` は仮想のclass methodで、既定の実装は `false` を返す。`Control` では、その呼び出しが最初の適用に成功したときだけ `true` を返す。mount前、型付きproviderがない場合、適用中の再入、適用の成功後、適用が最終的に失敗した後は `false` を返す。layoutに参加する `measure()` は、controlのtemplate rootを計測する前に、同じ適用を暗黙に行う。参加しない（例えばcollapsedの）measureは、templateを実体化しない。Controlでない要素は、既定の `false` の実装のままで、templateの状態を持たない。
 
-## 5. Lifecycle and ownership
+## 5. lifecycleと所有
 
-Mounting establishes the effective Environment and typed provider before
-template selection. Template realization is lazy and the lifecycle is:
+mountは、templateの選択より前に、有効なEnvironmentと型付きproviderを確立する。templateの実体化は遅延し、lifecycleは次のとおりである。
 
 ```text
 logical construction
@@ -279,45 +156,24 @@ logical construction
  -> on_apply_template
 ```
 
-`on_mount` may complete while the template root is absent; code that requires the
-realized template uses `on_apply_template` or explicit `apply_template()`.
-`on_apply_template` is an ordinary overridable method, runs exactly once after
-the root is installed and its attachment-triggered mount hooks have completed,
-and is not a DSL lifecycle block. Its panic does not undo the committed root
-or make application retryable. A panic before root commit is terminal for that
-control instance.
+`on_mount` は、template rootがないまま完了することがある。実体化したtemplateを必要とするコードは、`on_apply_template` または明示的な `apply_template()` を使う。`on_apply_template` は通常のオーバーライド可能なmethodであり、rootを設定し、接続によって起きるmountのhookが完了した後に、ちょうど1回実行される。DSLのlifecycleブロックではない。そのpanicが、確定したrootを取り消したり、適用を再試行可能にしたりすることはない。rootの確定前のpanicは、そのcontrolのinstanceにとって最終的な失敗になる。
 
-Environment template selection can observe a value changed after mount but
-before first application. After successful application, later Environment
-changes do not replace the root or rerun the factory.
+Environmentのtemplateの選択は、mount後、最初の適用前に変わった値を反映できる。適用が成功した後のEnvironmentの変更は、rootを置き換えず、factoryを再実行しない。
 
-For a Window host-composition component, `Window::new()` remains in the
-`Created` state until the first `show()`. Generated `#[id]` child accessors are
-therefore unavailable before that mount. Pre-mount logical content is supplied
-through the initial construction/content path (for example, a constructor
-Param forwarded to the target's `content:` field), so the target owns the
-content before its template is selected; application code must not bypass this
-lifecycle by reading a child accessor before `show()`.
+Windowをhostとするcomponentでは、`Window::new()` は最初の `show()` まで `Created` 状態に留まる。したがって、生成された `#[id]` の子のアクセサは、そのmountより前には使えない。mount前の論理contentは、初期の構築・contentの経路（例えば、対象の `content:` フィールドへ渡すコンストラクタのParam）で渡すので、対象はtemplateが選ばれる前にcontentを所有する。アプリケーションのコードが、`show()` の前に子のアクセサを読んでこのlifecycleを迂回してはならない。
 
-## 6. ContentControl and ContentPresenter
+## 6. ContentControlとContentPresenter
 
-Raw `ContentControl` direct mode remains compatible: logical content is also a
-direct Visual child. Template mode removes that direct Visual edge while
-preserving logical ownership. A template may contain zero or one static
-`ContentPresenter`:
+生の `ContentControl` のdirect modeは互換のままで、論理contentは直接のVisualの子でもある。template modeでは、論理的な所有を保ったまま、その直接のVisualの接続を取り除く。templateは、静的な `ContentPresenter` を0個または1個持てる。
 
-- zero: logical content remains owned by the target but is not displayed;
-- one: the presenter owns the Visual edge while the logical parent remains the
-  target.
+- 0個: 論理contentは対象が所有し続けるが、表示されない。
+- 1個: presenterがVisualの接続を所有し、論理的な親は対象のままである。
 
-Multiple presenters and presenters inside `if`/`match`/`for` regions are
-compile-time errors. Content replacement detaches the old logical/Visual edge
-before attaching the new one, and pre-mount content survives the transition.
+複数のpresenterと、`if`/`match`/`for` の領域の中のpresenterは、コンパイルエラーになる。contentの置き換えは、新しい接続を加える前に、古い論理・Visualの接続を外す。mount前のcontentは、この移行の後も残る。
 
-## 7. Reusable templates
+## 7. 再利用可能なtemplate
 
-Named reusable templates are ordinary Rust functions. There is no dedicated
-template declaration attribute or marker struct API:
+名前付きの再利用templateは、通常のRust関数である。template専用の宣言属性やmarker structのAPIはない。
 
 ```rust
 pub fn compact_button_template() -> ControlTemplate<CustomButton> {
@@ -329,21 +185,15 @@ pub fn compact_button_template() -> ControlTemplate<CustomButton> {
 }
 ```
 
-The function may be called wherever a `ControlTemplate<CustomButton>` value is
-needed, including `EnvironmentContext::set_control_template`.
+この関数は、`EnvironmentContext::set_control_template` を含め、`ControlTemplate<CustomButton>` の値が必要なところならどこでも呼び出せる。
 
-## 8. Removed and forbidden forms
+## 8. 削除・禁止した形
 
-- `#[component_body_presentation]`;
-- per-control Environment Keys used only for template selection;
-- `#[component(template = key)]`;
-- instance-level template properties or runtime re-template;
-- base-type fallback/covariance;
-- TemplatePart, VisualStateManager, triggers, styles, reflection, string
-  lookup, `Any` target erasure, and NativeControl templates.
+- `#[component_body_presentation]`
+- templateの選択だけに使う、controlごとのEnvironment Key
+- `#[component(template = key)]`
+- instance単位のtemplateプロパティ、または実行時のtemplateの付け直し
+- 基底型へのfallback・共変性
+- TemplatePart、VisualStateManager、trigger、style、reflection、文字列検索、`Any` による対象の型消去、NativeControlのtemplate
 
-Legacy `#[component(template = key)]` produces a migration diagnostic directing
-authors to `template: template_view!(|alias: Self| { ... })` and
-`EnvironmentContext::set_control_template::<Target>(...)`. A standalone
-template must use a concrete target in the same header; `Self` is invalid
-outside a component default.
+旧来の `#[component(template = key)]` は、`template: template_view!(|alias: Self| { ... })` と `EnvironmentContext::set_control_template::<Target>(...)` への移行を案内する診断になる。単独のtemplateは、同じheaderで具体的な対象を使わなければならない。`Self` は、componentの既定template以外では無効である。

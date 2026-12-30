@@ -1,8 +1,8 @@
-# Context Menu and PopupSurface Architecture
+# Context MenuとPopupSurfaceの構造
 
 規範仕様: [`../../specs/ui_spec.md`](../../specs/ui_spec.md)
 
-## 1. Overview
+## 1. 概要
 
 ElwindUI のコンテキストメニューおよびポップアップ基盤は、以下の2つの柱で構成される。
 
@@ -13,7 +13,7 @@ ElwindUI のコンテキストメニューおよびポップアップ基盤は�
 
 ---
 
-## 2. Layering & Responsibility Separation
+## 2. 階層と責務の分離
 
 ```text
 [OS / Toolkit Input Layer]
@@ -59,7 +59,7 @@ ElwindUI のコンテキストメニューおよびポップアップ基盤は�
 
 ---
 
-## 3. Context Request Data Model
+## 3. Context Requestのデータモデル
 
 ```rust
 pub enum ContextRequestSource {
@@ -76,7 +76,7 @@ pub struct ContextRequest {
 }
 ```
 
-### Target & Ancestor Lookup Flow
+### targetと祖先の探索の流れ
 
 ```text
 ContextRequest arrives
@@ -97,9 +97,9 @@ Resolve nearest context owner:
 
 ---
 
-## 4. PopupSurface & Host Contract
+## 4. PopupSurfaceとhostのcontract
 
-### Coordinate Layers
+### 座標の層
 
 | レイヤー | 原点 / 単位 | 用途 |
 |---|---|---|
@@ -109,7 +109,7 @@ Resolve nearest context owner:
 | **WinUI XAML Local DIP** | XamlRoot / Window Client 左上 (0,0), Y-down | `Popup.HorizontalOffset` / `VerticalOffset` の設定 |
 | **AppKit Native Screen** | Primary Screen 左下 (0,0), Y-up | `NSWindow.setFrame`, `NSScreen.frame` のネイティブ境界 |
 
-### InWindowOverlay vs PopupSurface
+### InWindowOverlayとPopupSurfaceの比較
 
 | 項目 | InWindowOverlay | PopupSurface |
 |---|---|---|
@@ -120,7 +120,7 @@ Resolve nearest context owner:
 | タスクバー表示 | 表示されない | 表示されない（tool/popup window 扱い） |
 | Global Topmost | なし | なし（owner Window と Z-order 連動） |
 
-### PopupHost Capability Trait
+### PopupHostの能力のtrait
 
 ```rust
 pub enum PopupFocusPolicy {
@@ -164,30 +164,40 @@ pub trait PopupSurfaceHandle {
 }
 ```
 
-`anchor` / `work_area` (Issue #157) carry the inputs `position` was computed from. Core measures the popup content before any native surface exists; WinUI 3 native controls report no natural size until they are `Loaded` inside the popup, so the measured `size` can be too small. The WinUI 3 popup host therefore lets its content host grow to the realized natural size and re-runs `calculate_popup_placement(anchor, realized_size, work_area, AutoFlip)` whenever that size changes, so the same placement rules (flip, work-area clamp) apply to the final size. AppKit measures realized `NSView`s up front and ignores these fields.
+`anchor` / `work_area`（Issue #157）は、`position` の計算に使った入力を運ぶ。Coreは、native surfaceが存在する前にpopupのcontentを計測する。WinUI 3のnative controlは、popupの内側で `Loaded` になるまで自然サイズを報告しないため、計測した `size` が小さすぎることがある。このため、WinUI 3のpopup hostは、contentのhostが実体化後の自然サイズまで大きくなることを許し、そのサイズが変わるたびに `calculate_popup_placement(anchor, realized_size, work_area, AutoFlip)` を再実行する。これにより、最終的なサイズにも同じ配置規則（反転、作業領域への制限）を適用する。AppKitは、実体化した `NSView` を先に計測するため、これらのフィールドを無視する。
 
-### Secondary-click replacement across hosts (WinUI 3, Issue #157)
+### hostをまたぐ右クリックでの置き換え（WinUI 3、Issue #157）
 
-WinUI's native light dismiss consumes the press that dismisses a `Popup` / `MenuFlyout`. When the dismissal happened with the secondary button down, the WinUI 3 host re-dispatches a pointer context request at the cursor on the next dispatcher turn. The target is not the host that opened the popup: the backend hit-tests the window's XAML root (`VisualTreeHelper::FindElementsInHostCoordinatesPoint`) and takes the nearest registered `TreeHost` around the topmost hit element. Every `TreeHost` registers weak handles (canvas, tree, keyboard, active-popup slot, active flag) in a UI-thread registry; a destroyed, inactive (non-selected tab) or empty host never resolves, and XAML hit testing already excludes collapsed and clipped content. The re-dispatch is dropped when the opening host's canvas is gone or when any context request was dispatched after the dismissal (a generation counter), so a click WinUI did deliver is never handled twice. `PopupHost` / `TreeHost` responsibilities are unchanged: the target host dispatches through the same `dispatch_context_request` path, closing its own active popup first.
+WinUI nativeのlight dismissは、`Popup` / `MenuFlyout` を閉じる押下を消費する。副ボタンを押した状態で閉じた場合、WinUI 3のhostは、次のdispatcherの番で、cursorの位置にポインタのcontext要求を再配送する。targetは、popupを開いたhostではない。backendは、WindowのXAML rootをhit testし（`VisualTreeHelper::FindElementsInHostCoordinatesPoint`）、最前面でヒットした要素を囲む、最も近い登録済みの `TreeHost` を選ぶ。すべての `TreeHost` は、weakなhandle（canvas、tree、keyboard、活性なpopupのslot、活性flag）をUI threadのregistryに登録する。破棄済み、不活性（選択していないtab）、または空のhostに解決されることはない。XAMLのhit testは、collapsedのcontentとclipされたcontentをすでに除外している。開いたhostのcanvasがなくなったとき、または閉じた後に別のcontext要求が配送されたとき（generationのcounter）は、再配送を捨てる。このため、WinUIが実際に配送したclickを二重に処理することはない。`PopupHost` / `TreeHost` の責務は変わらない。targetのhostは、同じ `dispatch_context_request` の経路で配送し、先に自身の活性なpopupを閉じる。
 
-### Nested content retirement (WinUI 3, Issue #157)
+### 入れ子のcontentの退役（WinUI 3、Issue #157）
 
-A `TabView` tab and `ScrollView` content are trees of nested `TreeHost`s, outside the owner's Visual children, so `unmount_subtree` of the owner does not reach them. `TreeHost::unmount_hosted_tree` retires the published nested tree in this order: close the host's active popup → `unmount_subtree` the content → clear its logical parent → detach native children and composition (`clear_tree`). The owner's native detach (removing the XAML `TabViewItem`) comes after that.
+`TabView` のtabと `ScrollView` のcontentは、所有者のVisualの子の外にある、入れ子の `TreeHost` の木である。このため、所有者の `unmount_subtree` は届かない。`TreeHost::unmount_hosted_tree` は、公開中の入れ子の木を、次の順序で退役させる。hostの活性なpopupを閉じる → contentを `unmount_subtree` する → logical parentを消す → nativeの子とcompositionを切り離す（`clear_tree`）。所有者のnativeの切り離し（XAMLの `TabViewItem` の削除）は、その後である。
 
-- **TabView removal** (`rebuild`, two phases): phase 1 retires every removed tab's host while its `TabViewItem` and native children are still attached, holding no collection borrow (user `on_unmount` may re-enter; removals made there are picked up by the next pass, a reentrant `rebuild` returns early). Phase 2 then removes the XAML tabs and inserts new ones.
-- **Selection after removal**: a surviving selected tab keeps its selection by identity; a removed selected tab is replaced by the tab now at its index, or the new last tab. Native `SelectedIndex`, `selected_index` and the active host are set from that decision while native selection events are suppressed, and a changed index is reported once to the user/binding callback after the edit. A native tab selection activates the selected host inside `TabView` itself, with or without a `selected_index` binding.
-- **Hosted content transitions** (`set_hosted_tree` / `unmount_hosted_tree`, `HostedPhase`): every change of a host's nested content is one transition with explicit states. `Idle` → `Transition`: (1) *retiring* — the published tree is retired (popup close → `unmount_subtree` → parent cleared → `clear_tree`, so native detach follows its last hook); (2) *superseded cleanup*, one content at a time until nothing is queued and no request is pending: before each single unmount the newest request is re-absorbed as the candidate (the previous candidate is queued unless it is the same `Rc`), and the next queued content is chosen again — the current candidate, already torn-down content and content another owner adopted are dropped from the queue — so a content that becomes the newest request while waiting in the queue is kept live, never torn down; (3) *commit newest* → `Idle`, attaching the candidate only after all teardown, or *terminal closed* → `Closed`. While in `Transition`, a reentrant `set_hosted_tree` only becomes the pending request and a reentrant `unmount_hosted_tree` makes the transition terminal, so no hook can publish a tree mid-transition. `unmount_hosted_tree` (owner unmount, removed tab) is terminal: the candidate is dropped and unmounted, the host ends empty, and in `Closed` every later request is rejected — never attached, unmounted once. Unmount is terminal for the owning control. The invariants (at most one unmount per content, popup before content, published content live and linked, latest request wins, closed host empty, exactly-once teardown of every involved content) are checked exhaustively by a hosted test over all combinations of an outer request/close and up to two `on_unmount` hook actions (nothing / request any content / close) per content. The host records (weakly) every content it has unmounted — retired published trees, superseded and rejected requests — before its unmount starts; such content is never attached again: a newest request naming it is rejected at commit and the host stays empty, and an `Idle` request naming it is ignored. UIElement has no generic lifecycle flag, so content unmounted by a different owner cannot be detected here; that owner must not hand it over. Cross-host ownership: a requested content whose logical parent is a live owner other than the requesting control is adopted elsewhere; it is never taken over — rejected as an `Idle` request (current content stays) and at commit (host stays empty), and never unmounted by this host (superseded cleanup already skips it). A parent equal to the requesting control, or a dead parent, is not an adoption. Because several hosts can share one owner (every `TabView` tab host is owned by the TabView), ownership is also decided per host: a content another live registered host currently publishes is owned elsewhere (`published_by_other_host`, via the context-host registry) and is rejected the same way. A single `UIElement` root is published by at most one host.
-- Owner / Window close walks only the hosts still present, and component begin-unmount guards keep every path exactly-once.
+- **TabViewの削除**（`rebuild`、2段階）: 段階1は、取り除かれたすべてのtabのhostを、`TabViewItem` とnativeの子がまだ接続されている間に、コレクションの借用を保持せずに退役させる（利用者の `on_unmount` が再入しうる。そこで行われた削除は次のパスが拾い、再入した `rebuild` は早く戻る）。その後、段階2が、XAMLのtabを取り除き、新しいものを挿入する。
+- **削除後の選択**: 残っている選択中のtabは、identityで選択を保つ。取り除かれた選択中のtabは、その添字に来たtab、または新しい最後のtabに置き換わる。nativeの `SelectedIndex`、`selected_index`、活性なhostは、nativeの選択イベントを抑止した状態で、その判断から設定する。変わった添字は、編集の後に、利用者・バインディングのcallbackへ1回報告する。nativeのtabの選択は、`selected_index` のバインディングの有無にかかわらず、`TabView` 自身の内側で、選択されたhostを活性化する。
+- **hostするcontentの遷移**（`set_hosted_tree` / `unmount_hosted_tree`、`HostedPhase`）: hostの入れ子のcontentの変更は、すべて、明示的な状態を持つ1つの遷移である。
+  - `Idle` → `Transition` は次の段階からなる。
+    - (1) *退役*: 公開中の木を退役させる（popupを閉じる → `unmount_subtree` → 親を消す → `clear_tree`。このため、nativeの切り離しは最後のhookの後になる）。
+    - (2) *置き換えられたものの後始末*: 待ち行列が空になり、保留中の要求がなくなるまで、contentを1つずつ処理する。個々のunmountの前に、最新の要求を候補として取り込み直し（以前の候補は、同じ `Rc` でない限り待ち行列に入れる）、次のcontentを選び直す。現在の候補、すでに破棄したcontent、別の所有者が引き取ったcontentは、待ち行列から外す。このため、待っている間に最新の要求になったcontentは、生かしたままにし、破棄しない。
+    - (3) *最新のものの確定* → `Idle`: すべての破棄の後にだけ候補を接続する。または*終端の閉鎖* → `Closed`。
+  - `Transition` の間、再入した `set_hosted_tree` は保留中の要求になるだけであり、再入した `unmount_hosted_tree` は遷移を終端にする。このため、hookが遷移の途中で木を公開することはない。
+  - `unmount_hosted_tree`（所有者のunmount、取り除かれたtab）は終端である。候補を捨ててunmountし、hostは空で終わる。`Closed` では、以降のすべての要求を拒否する（接続せず、1回unmountする）。unmountは、所有するcontrolにとっても終端である。
+  - 不変条件は、contentごとに最大1回のunmount、contentより先にpopup、公開中のcontentは生存しリンクされている、最新の要求が優先、閉じたhostは空、関係したすべてのcontentをちょうど1回だけ破棄、である。hostされたテストが、外側の要求・閉鎖と、contentごとに最大2つの `on_unmount` hookの操作（何もしない・任意のcontentを要求・閉鎖）の、すべての組み合わせについて網羅的に確認する。
+  - hostは、unmountしたすべてのcontent（退役した公開中の木、置き換えられた要求、拒否した要求）を、そのunmountが始まる前に（weakに）記録する。そのcontentを再び接続することはない。それを名指しする最新の要求は、確定時に拒否され、hostは空のままになる。それを名指しする `Idle` での要求は無視する。UIElementに汎用のlifecycleのflagはないため、別の所有者がunmountしたcontentをここで検出することはできない。その所有者が、それを渡してはならない。
+  - hostをまたぐ所有: 要求されたcontentのlogical parentが、要求したcontrol以外の生存中の所有者である場合、それは別の場所で引き取られている。引き継ぐことはない。`Idle` の要求としては拒否し（現在のcontentが残る）、確定時にも拒否し（hostは空のまま）、このhostがunmountすることもない（置き換えられたものの後始末は、すでにそれを飛ばす）。要求したcontrolと等しい親、または破棄済みの親は、引き取りではない。
+  - 複数のhostが1つの所有者を共有しうるため（`TabView` のすべてのtabのhostはTabViewが所有する）、所有はhostごとにも判断する。別の生存中の登録済みhostが現在公開しているcontentは、別の場所で所有されており（`published_by_other_host`、context hostのregistryを通じて）、同じように拒否する。1つの `UIElement` rootを公開するhostは、最大1つである。
+- 所有者・Windowを閉じるときは、まだ存在するhostだけをたどり、componentのunmount開始のguardが、すべての経路をちょうど1回に保つ。
 
-`PopupHost::show_popup` became fallible in Issue #161's second review pass (previously `-> Rc<dyn PopupSurfaceHandle>`, unconditionally). Before that, WinUI3's `InnerPopupSurface::show` could already fail, but `WinUI3PopupHost::show_popup` papered over it with a handle wrapping `surface: Option<Rc<InnerPopupSurface>>` — Core saw a successfully-opened popup even when no native surface existed. `WinUI3PopupHandle` no longer has that `Option` layer: it always wraps a live `Rc<InnerPopupSurface>`, and `WinUI3PopupHost::show_popup` returns `None` directly on failure.
+`PopupHost::show_popup` は、Issue #161で、失敗しうるものになった（以前は、無条件に `-> Rc<dyn PopupSurfaceHandle>` だった）。それより前から、WinUI3の `InnerPopupSurface::show` は失敗することがあったが、`WinUI3PopupHost::show_popup` は、`surface: Option<Rc<InnerPopupSurface>>` を包むhandleでそれを隠していた。このため、native surfaceが存在しない場合でも、Coreにはpopupが正常に開いたように見えた。`WinUI3PopupHandle` に、もうその `Option` の層はない。常に生存中の `Rc<InnerPopupSurface>` を包み、`WinUI3PopupHost::show_popup` は、失敗時に直接 `None` を返す。
 
 ---
 
-## 5. Placement & Coordinate Calculation
+## 5. 配置と座標の計算
 
 Placement 計算は Core 内の純粋関数（Pure logic）として実装され、Backend ごとに実装を複製しない。
 
-### Pure Placement Logic
+### 純粋な配置ロジック
 
 Core 座標系は **Top-Left (0, 0), +x: right, +y: down** に統一される。
 
@@ -202,7 +212,7 @@ Core 座標系は **Top-Left (0, 0), +x: right, +y: down** に統一される。
 6. clamp within monitor work area bounds
 ```
 
-### Coordinate Conversion Boundaries
+### 座標変換の境界
 
 - **Core Screen Coordinates**: プライマリモニター左上 (0, 0) を基準とした論理ピクセル座標（Top-Left, Y-down）。
 - **AppKit Backend**: Core の Top-Left 座標系と AppKit の Bottom-Left (Y-up) 座標系との変換を Backend 境界で行う（`appkit_y = primary_screen_height - (core_y + height)`）。
@@ -210,7 +220,7 @@ Core 座標系は **Top-Left (0, 0), +x: right, +y: down** に統一される。
 
 ---
 
-## 6. Lifecycle & Environment Inheritance
+## 6. lifecycleとEnvironmentの継承
 
 `context_popup` の内容は、ターゲット要素の mount 時点ではなく、**表示要求（open）が発生した時点**で構築される。`ViewFactory::build`（`docs/design/runtime/view_factory_design.md`）は owner を `Weak` としてのみ捕捉し、owner が既に解放されていれば（factory クロージャを一切呼ばずに）`None` を返す — その場合 popup は表示されない（`ContextMenuService::open_custom_popup` も `Option<Rc<dyn PopupSurfaceHandle>>` を返す）。
 
@@ -220,7 +230,7 @@ Core 座標系は **Top-Left (0, 0), +x: right, +y: down** に統一される。
 
 `Building` から `Open` への遷移は `host.show_popup` が返った**後**、一度の可変借用の下でアトミックに行う——`show_popup` 自体の中(バックエンドのネイティブ「表示」呼び出しが同期的に再入するケース)で dismiss が呼ばれた場合、状態は `show_popup` が返る前に `Building` → `Dismissed` へ遷移している。この遷移後の状態を確認せずに無条件で `Open` を代入すると、`Dismissed` が `Open` で上書きされ、dismiss 要求が失われる。正しい遷移は: 直前の状態が `Building` なら `Open(Weak(handle))` へ、`Dismissed` なら `Dismissed` のまま据え置いた上でこの `handle` 自体を即座に `close()` して `None` を返す（`Open` は決して経由しない）。
 
-### Build / Mount / Unmount Sequence
+### Build / Mount / Unmountの順序
 
 ```text
 Context Request
@@ -302,126 +312,39 @@ Backend host releases its own strong reference to the content root (`InnerPopupS
 Restore focus to original target if necessary
 ```
 
-**Portable invariant, precisely**: `unmount_subtree` runs exactly once, before the ElwindUI popup
-host detaches/clears the content tree and before the surface releases its own content ownership, on
-*every* dismissal path on *every* backend. The *stronger* claim — unmount before any native
-visibility/detach operation — holds for every ElwindUI-controlled close, but not for a backend-native
-post-dismiss notification whose toolkit only reports the dismissal *after* changing visibility itself
-(currently just WinUI3's `Popup.Closed`, see §7). `on_unmount` must never be documented or assumed to
-require the native popup to still be visible/open while it runs.
+**移植可能な不変条件の正確な内容**: `unmount_subtree` は、*すべての*backendの*すべての*閉じる経路で、ちょうど1回実行する。時点は、ElwindUIのpopup hostがcontentの木を切り離す・消す前であり、surfaceが自身のcontentの所有を解放する前である。より*強い*主張、つまりnativeの表示の変更・切り離しの操作より前にunmountすることは、ElwindUIが制御するすべての閉じる操作で成り立つ。ただし、toolkitが、自身で表示を変えた*後に*だけ閉じたことを報告する、backend nativeの事後通知では成り立たない（現在はWinUI3の `Popup.Closed` だけ。§7を参照）。`on_unmount` の実行中にnative popupがまだ見えている・開いていることを要求すると、文書に書いたり、仮定したりしてはならない。
 
-**Declarative `context_popup: view! { .. }` DSL** (Issue [#162](https://github.com/puchinya/elwindui/issues/162),
-split from [#161](https://github.com/puchinya/elwindui/issues/161), which owns the `ViewFactory`
-runtime/backend foundation this design revision describes) is implemented. A `context_popup`
-attribute may now be assigned a bare `view! { .. }` block — the same grammar/AST/codegen pipeline a
-normal Component body uses — instead of an ordinary `ViewFactory`-typed expression. It desugars
-entirely at macro-expansion time, so no new *runtime* binding system is introduced — but the desugar
-itself runs in the middle of the pipeline, not before it: `validate::validate` runs first, against the
-*original*, unlowered `ViewExpr::DeferredView` node (so it can validate bare names against the
-enclosing lexical Component's own scope, `check_deferred_view_assignment`), and only *after* that does
-`lower_deferred_views_in_module` extract it into the hidden Component/View pair described below,
-before `codegen::build_symbol_table`/code emission ever run — see step 1's own ordering note.
+**宣言的な `context_popup: view! { .. }` DSL（Declarative `context_popup: view! { .. }` DSL）**（Issue [#162](https://github.com/puchinya/elwindui/issues/162)。[#161](https://github.com/puchinya/elwindui/issues/161) から分割した。#161は、この設計が説明する `ViewFactory` のruntime・backendの基盤を所有する）は実装済みである。`context_popup` 属性には、通常の `ViewFactory` 型の式の代わりに、修飾なしの `view! { .. }` のblockを代入できる。通常のComponentの本体が使うのと同じ文法、AST、codegenのパイプラインである。完全にmacro展開時に脱糖するため、新しい*実行時の*バインディングの仕組みは導入しない。ただし、脱糖自体は、パイプラインの前ではなく途中で行う。最初に `validate::validate` が、loweringしていない*元の* `ViewExpr::DeferredView` のノードに対して実行される（このため、修飾なしの名前を、外側のlexical Component自身のscopeに照らして検証できる。`check_deferred_view_assignment`）。その*後で*、`lower_deferred_views_in_module` が、それを後述の隠しComponent・Viewの組へ抽出する。これは、`codegen::build_symbol_table` とコードの出力より前である。順序については手順1の説明も参照。
 
-1. **Lowering** (`elwindui-codegen::lower_deferred_views_in_module`, run once per enclosing module
-   after `validate::validate` and before `codegen::build_symbol_table`): every `view! { .. }` block
-   found in `context_popup` position is extracted into its own hidden, framework-synthesized
-   `ComponentDef`/`ViewDef` pair — `ContentControl`-based, named
-   `__ElwinduiViewFactoryInstanceFor<Owner>_<ordinal>` — carrying exactly one synthetic field,
-   `#[param] __view_owner: Weak<Owner>` (`ViewDef::implicit_owner = Some(ImplicitOwnerDef {
-   field_name: "__view_owner", readable_fields, writable_fields, reactive_fields, bindable_fields
-   })` — PR #165 final/post-final rereview remediation, A2/A8/A9: an explicit schema, computed once
-   from `Owner`'s own effective fields, not a bare owner-field-name string — see
-   `docs/design/tools/codegen_design.md` §3.35 for the exact derivation rule). The original
-   `context_popup` attribute value is replaced with a `ViewExpr::DeferredView` marker referencing
-   the hidden component by name.
-2. **Weak-owner codegen** (reusing, not duplicating, the template parent's declared-alias
-   weak-owner mechanism — see `docs/design/runtime/view_factory_design.md` §3's "why `Weak`, never
-   `Rc`" and `is_template_or_deferred_scope`): the hidden component's generated code treats
-   `__view_owner` exactly like a template parent for bindable-owner and Environment-propagation
-   purposes (`docs/agents/class-model.md`'s "no second binding system" principle — see also
-   `synthesize_external_base_fields`'s explicit `implicit_owner.is_some()` exemption, which stops
-   bare names resolved against the *enclosing* Component's own scope from being mistaken for
-   unresolved external-builtin-base fields needing synthesis).
-3. **Factory emission**: the `context_popup` site emits
-   `ViewFactory::new(move |ctx| { .. })` (`docs/design/runtime/view_factory_design.md` §2 — the
-   same `ViewFactory` every other deferred-view-typed field already uses). The closure recovers a
-   weak reference to the *lexical owner* (`DeferredViewExpr::lexical_owner` — always the original
-   source Component, at any nesting depth, PR #165 review remediation A3) one of two ways, chosen at
-   the point this factory expression is emitted, not by the hidden component's own shape:
-   - **Top-level** (`ctx.implicit_owner.is_none()` — this factory is being emitted inside the true
-     lexical owner's own generated code): `self.__self_weak.borrow().upgrade().and_then(|rc|
-     rc.downcast::<Self>().ok()).map(|rc| Rc::downgrade(&rc))` (the same idiom `__build_view`'s own
-     `__most_derived` local already uses — *not* `Rc::downgrade(self)`, which assumes an ownership
-     shape not every generated component has).
-   - **Nested** (`ctx.implicit_owner.is_some()` — a `context_popup: view! { .. }` written inside
-     *another* `context_popup: view! { .. }`'s own body, so this factory expression is emitted while
-     generating the *outer* hidden Component's own code): `self.__view_owner.clone()` directly — the
-     outer hidden Component's own `__view_owner` field already holds exactly the right
-     `Weak<lexical_owner>` value (by the same A3 guarantee that keeps every nesting level's
-     `lexical_owner` equal to the same original source Component), so it is reused rather than
-     re-derived. The `__self_weak`-downcast approach above cannot work here: `self` at this emission
-     point genuinely *is* an instance of the outer hidden Component's own type, not the lexical
-     owner's, so `downcast::<lexical_owner>()` on it can never succeed.
+1. **lowering**（`elwindui-codegen::lower_deferred_views_in_module`。外側のmoduleごとに1回、`validate::validate` の後、`codegen::build_symbol_table` の前に実行する）: `context_popup` の位置にあるすべての `view! { .. }` のblockを、frameworkが合成する、独立した隠しの `ComponentDef`/`ViewDef` の組へ抽出する。`ContentControl` に基づき、名前は `__ElwinduiViewFactoryInstanceFor<Owner>_<ordinal>` である。合成フィールドを、ちょうど1つ、`#[param] __view_owner: Weak<Owner>` だけ持つ（`ViewDef::implicit_owner = Some(ImplicitOwnerDef { field_name: "__view_owner", readable_fields, writable_fields, reactive_fields, bindable_fields })`。PR #165、A2/A8/A9: 単なる所有者フィールド名の文字列ではなく、`Owner` 自身の有効なフィールドから1回計算する、明示的なschemaである。正確な導出規則は `docs/design/tools/codegen_design.md` §3.35を参照）。元の `context_popup` 属性の値は、隠しcomponentを名前で参照する `ViewExpr::DeferredView` のmarkerに置き換える。
+2. **弱い所有者のcodegen**（templateの親の、宣言した別名による弱い所有者の仕組みを、複製せずに再利用する。`docs/design/runtime/view_factory_design.md` §3の、`Rc` ではなく必ず `Weak` を使う理由と、`is_template_or_deferred_scope` を参照）: 隠しcomponentの生成コードは、bindableの所有者とEnvironmentの伝播について、`__view_owner` をtemplateの親とまったく同じように扱う（`docs/agents/class-model.md` の「2つ目のバインディングの仕組みを作らない」原則。`synthesize_external_base_fields` の、明示的な `implicit_owner.is_some()` の除外も参照。これは、*外側の*Component自身のscopeに照らして解決した修飾なしの名前が、合成の必要な、未解決の外部の組み込み基底のフィールドと誤認されることを防ぐ）。
+3. **factoryの出力**: `context_popup` の箇所は `ViewFactory::new(move |ctx| { .. })` を出力する（`docs/design/runtime/view_factory_design.md` §2。遅延view型の他のすべてのフィールドがすでに使うのと同じ `ViewFactory` である）。closureは、*lexicalな所有者*（`DeferredViewExpr::lexical_owner`。入れ子の深さにかかわらず、常に元のソースのComponentである。PR #165、A3）への弱い参照を、2つの方法のどちらかで取り戻す。どちらを使うかは、隠しcomponent自身の形ではなく、このfactoryの式を出力する時点で選ぶ。
+   - **最上位**（`ctx.implicit_owner.is_none()`。このfactoryを、本物のlexicalな所有者自身の生成コードの内側に出力している）: `self.__self_weak.borrow().upgrade().and_then(|rc| rc.downcast::<Self>().ok()).map(|rc| Rc::downgrade(&rc))`（`__build_view` 自身のローカル変数 `__most_derived` がすでに使うのと同じ書き方である。すべての生成componentが持つとは限らない所有の形を仮定する `Rc::downgrade(self)` では*ない*）。
+   - **入れ子**（`ctx.implicit_owner.is_some()`。*別の* `context_popup: view! { .. }` 自身の本体の内側に書いた `context_popup: view! { .. }` であり、このfactoryの式を、*外側の*隠しComponent自身のコードを生成する間に出力している）: 直接 `self.__view_owner.clone()`。外側の隠しComponent自身の `__view_owner` のフィールドは、すでに、ちょうど正しい `Weak<lexical_owner>` の値を保持している（入れ子のどの段階の `lexical_owner` も、同じ元のソースのComponentに等しく保つ、同じA3の保証による）。このため、導出し直さずに再利用する。前述の `__self_weak` のdowncastの方式は、ここでは機能しない。この出力の時点での `self` は、実際に外側の隠しComponent自身の型のインスタンスで*あり*、lexicalな所有者の型ではないため、`downcast::<lexical_owner>()` が成功することはない。
 
-   Either way, the recovered weak reference returns `None` immediately if that owner has already
-   been dropped, and otherwise constructs a **fresh hidden-component instance on every popup open**
-   (`__ElwinduiViewFactoryInstanceFor<Owner>_<ordinal>::__new_unmounted(owner_weak)`, then
-   `mount(ctx.environment)`) — so bare names inside the `view! { .. }` block resolve directly against
-   the enclosing Component's own schema-listed fields/state/params/computed/environment values and
-   `#[bindable]`-owner-qualified paths (`ImplicitOwnerDef`'s `readable_fields`/`bindable_fields` —
-   *not* arbitrary methods, and *not* every name in scope: a bare name outside that schema is left as
-   ordinary Rust, and an explicit `self` inside the block still means the hidden Component itself,
-   never the enclosing Component), read at the moment the popup is actually opened (not at the
-   enclosing Component's own mount time). A writable schema field (`writable_fields`, `Prop`/`State`
-   only) assigned to inside the block routes through the enclosing Component's own generated setter.
-   Any reactive binding inside the block — including a direct bare schema field or a `#[bindable]`
-   owner's own qualified path — live-updates for as long as the popup instance stays mounted, exactly
-   as an ordinary nested `view!` region would (PR #165 post-final rereview remediation, A9: this
-   applies uniformly to a direct bare reference and a `vm.field`-qualified one alike, each backed by
-   its own real `ObservableExt` subscription — `codegen::implicit_bind_owners`).
+   どちらの場合も、取り戻した弱い参照は、その所有者がすでに破棄されていれば、直ちに `None` を返す。そうでなければ、**popupを開くたびに新しい隠しcomponentのインスタンス**を構築する（`__ElwinduiViewFactoryInstanceFor<Owner>_<ordinal>::__new_unmounted(owner_weak)`、次に `mount(ctx.environment)`）。
+   - `view! { .. }` のblockの内側の修飾なしの名前は、外側のComponent自身の、schemaに載ったfield・state・param・computed・environmentの値と、`#[bindable]` の所有者で修飾したpathへ、直接解決される（`ImplicitOwnerDef` の `readable_fields`/`bindable_fields`）。任意のmethodでは*なく*、scopeにあるすべての名前でも*ない*。そのschemaの外の修飾なしの名前は、通常のRustのまま残す。blockの内側の明示的な `self` は、引き続き隠しComponent自身を指し、外側のComponentを指すことはない。
+   - 値は、（外側のComponent自身のmount時ではなく）popupを実際に開いた時点で読む。
+   - blockの内側で代入する、書き込み可能なschemaのフィールド（`writable_fields`、`Prop`/`State` だけ）は、外側のComponent自身の生成したsetterを経由する。
+   - blockの内側のreactiveなバインディングは、通常の入れ子の `view!` の領域とまったく同じように、popupのインスタンスがmountされている間、更新され続ける。schemaのフィールドの直接の修飾なしの参照も、`#[bindable]` の所有者自身の修飾付きのpathも含む（PR #165、A9: 直接の修飾なしの参照と、`vm.field` で修飾した参照に一様に適用し、それぞれが、自身の本物の `ObservableExt` の購読に支えられる。`codegen::implicit_bind_owners`）。
 
-Environment propagates from the hidden component into *its own* nested children the same way
-`ControlTemplate`'s replaced body already does (`node.environment_scope`,
-`is_template_or_deferred_scope` triggered by `implicit_owner.is_some()`) — without this, nested
-Components inside a declarative popup would silently fall back to `application_environment()`
-instead of inheriting the popup's actual mount-time Environment (including
-`#[environment(popup_dismiss)]`), a correctness gap this design's own implementation found and fixed
-in the same generalized mechanism rather than a `context_popup`-specific special case.
+Environmentは、隠しcomponentから*自身の*入れ子の子へ、`ControlTemplate` の置き換えた本体がすでに行うのと同じように伝播する（`node.environment_scope`、`implicit_owner.is_some()` を契機とする `is_template_or_deferred_scope`）。これがなければ、宣言的なpopupの内側の入れ子のComponentは、popupの実際のmount時のEnvironment（`#[environment(popup_dismiss)]` を含む）を継承せず、黙って `application_environment()` を使うことになる。この問題は、`context_popup` 固有の特別扱いではなく、同じ汎用の仕組みの中で解決している。
 
-Today, popup content may still be authored via the low-level `ViewFactory::new(|ctx| ...)` API
-directly when full manual control is wanted — see `docs/design/runtime/view_factory_design.md` §4
-for exactly what that low-level API does and does not guarantee. Both forms share the same
-`ViewFactory` runtime primitive, but they are not equivalent: the low-level API is just a raw
-closure the author fills in by hand, with no help resolving or capturing an outer owner correctly
-(it is entirely possible to hand-write one that captures a stale value or an accidental strong
-`Rc`). The declarative `context_popup: view! { .. }` sugar additionally provides, at compile time,
-lexical-owner resolution against the enclosing Component's own schema, disciplined weak-owner
-capture (never an accidental strong reference), and the same binding/dependency-tracking codegen
-(including live updates and subscription cleanup) an ordinary `view!` body gets — guarantees the raw
-closure API cannot enforce on its own.
+完全に手動で制御したい場合は、現在も、低レベルの `ViewFactory::new(|ctx| ...)` APIで、popupのcontentを直接書ける。その低レベルAPIが正確に何を保証し、何を保証しないかは、`docs/design/runtime/view_factory_design.md` §4を参照。どちらの形式も、同じ `ViewFactory` のruntimeの基本要素を共有するが、同等ではない。低レベルAPIは、作者が手で書く生のclosureにすぎず、外側の所有者を正しく解決・captureするための助けはない（古い値や、意図しない強い `Rc` をcaptureするものも書けてしまう）。宣言的な `context_popup: view! { .. }` の構文は、加えて、コンパイル時に次を提供する。外側のComponent自身のschemaに照らしたlexicalな所有者の解決、規律のある弱い所有者のcapture（意図しない強参照にはならない）、通常の `view!` の本体が得るのと同じ、バインディングと依存追跡のcodegen（更新の追従と購読の後始末を含む）。これらは、生のclosureのAPIだけでは強制できない保証である。
 
-**Owner-`Window`-close interaction**: closing the owner `Window` while one of its declarative (or
-manually-authored `ViewFactory`) popups is still open must close that popup — and run its
-`unmount_subtree` teardown — *before* the Window's own content unmounts, not leave it to be
-orphaned by the native surface disappearing out from under it. `Window::unmount_override`
-(`docs/design/runtime/component_lifecycle_design.md`'s "Window mount_override/unmount_override
-hooks") calls the backend's own `close_active_popup` (`TreeHost`, a thin
-`take()`-then-`close()` on the same `active_popup` slot §6's Build/Mount/Unmount Sequence already
-tracks) at exactly this point, ahead of the owner's own content teardown — the same portable
-invariant this section already establishes for popup dismissal in isolation now also holds across an
-owning-Window close.
+**所有する `Window` を閉じるときの関係**: 宣言的な（または手書きの `ViewFactory` の）popupがまだ開いている間に、その所有する `Window` を閉じると、Window自身のcontentをunmountする*前に*、そのpopupを閉じ、その `unmount_subtree` の破棄を実行しなければならない。native surfaceが消えて、popupが取り残されることがあってはならない。`Window::unmount_override`（`docs/design/runtime/component_lifecycle_design.md` の、Windowのmount_override/unmount_overrideのhook）は、ちょうどこの時点で、所有者自身のcontentの破棄に先立って、backend自身の `close_active_popup` を呼ぶ（`TreeHost`。§6の「Build / Mount / Unmountの順序」がすでに追跡する、同じ `active_popup` のslotに対する、薄い `take()` 後の `close()`）。この節が、単独のpopupを閉じる場合についてすでに確立したのと同じ移植可能な不変条件が、所有するWindowを閉じる場合にも成り立つ。
 
 ---
 
-## 7. Backend Implementation Strategies
+## 7. backendの実装方針
 
-### AppKit Backend
+### AppKit backend
 - **Native Context Menu**: `NSMenu` を `NSMenu::popUpContextMenu:withEvent:forView:` または `popUpMenuPositioningItem:atLocation:inView:` でポップアップ表示。
 - **PopupSurface**: `NSPanel`（`NSWindowStyleMaskBorderless`, `NSFloatingWindowLevel`, `isFloatingPanel = true`, `hasShadow = true`）。
   - ContentView として `TreeHost` を配置し、メイン Window と全く同じ layout / render / input / focus パイプラインを再利用。
   - `NSEvent::addLocalMonitorForEventsMatchingMask:` または `makeFirstResponder` を用いて Outside Click を検出し、自動 dismiss。
 
-### WinUI 3 Backend
+### WinUI 3 backend
 - **Native Context Menu**: `MenuFlyout` の `ShowAt(target_element, point)` を使用。
 - **PopupSurface**: `Microsoft.UI.Xaml.Controls.Primitives.Popup` を使用して `TreeHost` をホスト。
 - **Coordinate Conversion**:
@@ -434,5 +357,5 @@ owning-Window close.
 - Outside pointer press および `ProcessKeyboardAccelerators` (Escape) で dismiss。
 - **Native light-dismiss の close 経路**: `Popup.IsLightDismissEnabled = true` の場合、outside pointer press や Escape での dismiss は WinUI 自身が検出して自動的に `Popup.IsOpen` を `false` にする——ElwindUI はこの遷移を制御も事前通知も受けない。`Popup.Closed` イベントは `IsOpen` が `false` になった**後**にのみ発火する（[`Popup`](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.xaml.controls.primitives.popup)・[`Popup.Closed`](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.xaml.controls.primitives.popup.closed) 参照）。したがって `InnerPopupSurface` は native-originated close 用に専用の内部ハンドラ（`on_native_closed`、`crates/elwindui-backend-winui3/src/inner/popup.rs`）を持つ: `Popup.Closed` はこのハンドラへルーティングされ、`unmount_subtree` と `TreeHost::clear_tree()` のみを実行し、`SetIsOpen(false)` は呼ばない（WinUI が既に行っているため）。ElwindUI 主導の close（`PopupDismissAction` 等）が使う `close()` はこれとは別に、`unmount_subtree` を native visibility 変更（`SetIsOpen(false)`）より前に実行する、より強い順序を維持する。両者は同一の exactly-once guard（`begin_close`）を共有し、どちらの経路からも teardown は1回だけ実行される。**`Popup.Closed` を「close 前」に発火するイベントとして扱ってはならない** — 常に事後通知である。
 
-### GTK4 Backend
+### GTK4 backend
 - 固有の設計はない。`PopupHost` と context menu は他の backend と同じ公開 API contract に従う。実装状況は [`docs/status/backend_status.md`](../../status/backend_status.md) を参照する。

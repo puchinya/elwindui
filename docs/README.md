@@ -10,6 +10,8 @@ ElwindUIの永続ドキュメントは、答える質問ごとに責務を分け
 | 実装時の技術ルール | [`agents/`](agents/) |
 | Issue phase workflow | [`agent-workflow/`](agent-workflow/) |
 
+ElwindUIでアプリを開発する人のエージェント向けskillは [`skills/elwindui/`](../skills/elwindui/SKILL.md) にある。アプリのリポジトリの `.claude/skills/elwindui/`（Claude Code）または `.agents/skills/elwindui/`（Codex）へディレクトリごとコピーして使う。このリポジトリ自体の開発規則ではない。
+
 通常はこのREADMEからcategory READMEを選び、そこから対象文書を1～少数だけ読む。
 全spec/design/statusを最初から横断してはならない。
 

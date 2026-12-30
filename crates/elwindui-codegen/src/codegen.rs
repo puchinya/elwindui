@@ -4240,31 +4240,119 @@ fn is_copy_type(ty: &str) -> bool {
     }
 }
 
-/// Builds the token sequence a dependency's setter emits for one of its dependent fields, branching
-/// on the dependent's own `FieldKind`: a `Computed` dependent recomputes synchronously inline and
-/// notifies immediately (existing behavior); an `AsyncComputed` dependent only spawns a new
-/// recompute (`__spawn_recompute_<dep>`) — its own `on_property_changed` fires later, inside the
-/// spawned future, only if not superseded by a newer trigger before it resolves. Shared by both
-/// `dependents_of` consumption sites (the scalar `Observable` setter and the `Vec<Rc<T>>` arm) so
-/// they can't drift apart.
-fn dependent_recompute_call(
-    dep: &str,
-    field_kind_by_name: &HashMap<&str, FieldKind>,
-    property_enum: &syn::Ident,
-) -> TokenStream {
-    let property = format_ident!("{}", dep);
-    match field_kind_by_name.get(dep) {
-        Some(FieldKind::AsyncComputed) => {
-            let spawn = format_ident!("__spawn_recompute_{}", dep);
-            quote! { self.#spawn(); }
-        }
-        _ => {
-            let recompute = format_ident!("recompute_{}", dep);
-            quote! {
-                self.#recompute();
-                self.on_property_changed(#property_enum::#property);
+/// Which `#[computed]`/`#[async_computed]` fields follow each field of one item, transitively and in
+/// dependency order. Shared by every generated mutation path (viewmodel/store setters, component
+/// setters, initial setters, content commits).
+struct ComputedDependents {
+    /// Every derived field, each one after the derived fields it reads.
+    order: Vec<(String, FieldKind)>,
+    /// Source field -> the derived fields its change affects, in `order`. An `AsyncComputed`
+    /// dependent ends its chain: its own value changes only when the spawned future completes.
+    by_source: HashMap<String, Vec<(String, FieldKind)>>,
+}
+
+impl ComputedDependents {
+    fn new<'f>(
+        derived_fields: impl IntoIterator<Item = &'f FieldDef>,
+        field_names: &HashSet<&str>,
+    ) -> Self {
+        let mut derived: Vec<(&FieldDef, Vec<String>)> = Vec::new();
+        for field in derived_fields {
+            if let Some(Initializer::Expr(expr)) = &field.initializer {
+                derived.push((field, referenced_fields(expr, field_names)));
             }
         }
+
+        // Depth-first post-order. Marking a field before its dependencies are visited also stops
+        // at a dependency cycle, whose members then keep their visiting order.
+        fn visit(
+            index: usize,
+            derived: &[(&FieldDef, Vec<String>)],
+            visited: &mut [bool],
+            order: &mut Vec<usize>,
+        ) {
+            if std::mem::replace(&mut visited[index], true) {
+                return;
+            }
+            for dependency in &derived[index].1 {
+                if let Some(next) = derived.iter().position(|(f, _)| f.name == *dependency) {
+                    visit(next, derived, visited, order);
+                }
+            }
+            order.push(index);
+        }
+        let mut visited = vec![false; derived.len()];
+        let mut order = Vec::new();
+        for index in 0..derived.len() {
+            visit(index, &derived, &mut visited, &mut order);
+        }
+
+        let sources: HashSet<&String> = derived.iter().flat_map(|(_, deps)| deps).collect();
+        let by_source = sources
+            .into_iter()
+            .map(|source| {
+                let mut affected = vec![false; derived.len()];
+                let mut pending = vec![source];
+                while let Some(changed) = pending.pop() {
+                    for (index, (field, dependencies)) in derived.iter().enumerate() {
+                        if field.name != *source
+                            && dependencies.contains(changed)
+                            && !std::mem::replace(&mut affected[index], true)
+                            && field.kind != FieldKind::AsyncComputed
+                        {
+                            pending.push(&field.name);
+                        }
+                    }
+                }
+                let affected = order
+                    .iter()
+                    .filter(|index| affected[**index])
+                    .map(|index| (derived[*index].0.name.clone(), derived[*index].0.kind))
+                    .collect();
+                (source.clone(), affected)
+            })
+            .collect();
+        Self {
+            order: order
+                .into_iter()
+                .map(|index| (derived[index].0.name.clone(), derived[index].0.kind))
+                .collect(),
+            by_source,
+        }
+    }
+
+    fn of(&self, source: &str) -> &[(String, FieldKind)] {
+        self.by_source.get(source).map_or(&[], Vec::as_slice)
+    }
+
+    /// `self.recompute_<dep>();` for every `Computed` field `source` affects, without notifying.
+    fn recompute_stmts(&self, source: &str) -> TokenStream {
+        self.of(source)
+            .iter()
+            .filter(|(_, kind)| *kind != FieldKind::AsyncComputed)
+            .map(|(dep, _)| {
+                let recompute = format_ident!("recompute_{}", dep);
+                quote! { self.#recompute(); }
+            })
+            .collect()
+    }
+
+    /// What a change of `source` runs before notifying `source` itself. Every affected `Computed`
+    /// field is recomputed before the first notification, so no subscriber or async recompute can
+    /// observe a partly updated chain. An `AsyncComputed` dependent is only spawned: it notifies
+    /// from inside the spawned future, and only if no newer trigger superseded it.
+    fn update_stmts(&self, source: &str, property_enum: &syn::Ident) -> TokenStream {
+        let mut stmts = self.recompute_stmts(source);
+        stmts.extend(self.of(source).iter().map(|(dep, kind)| {
+            if *kind == FieldKind::AsyncComputed {
+                let spawn = format_ident!("__spawn_recompute_{}", dep);
+                quote! { self.#spawn(); }
+            } else {
+                let property = format_ident!("{}", dep);
+                quote! { self.on_property_changed(#property_enum::#property); }
+            }
+        }));
+        stmts
     }
 }
 
@@ -4307,28 +4395,27 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
     // exactly the recompute functions that depend on it (no dynamic subscriber list). An action's
     // own gating condition (what used to be `#[command(can_execute: ...)]`) is now just an
     // ordinary `#[computed]` field the caller writes by hand, so it's already covered here.
-    let mut dependents_of: HashMap<String, Vec<String>> = HashMap::new();
-    for f in &v.fields {
-        if matches!(f.kind, FieldKind::Computed | FieldKind::AsyncComputed) {
-            if let Some(Initializer::Expr(expr)) = &f.initializer {
-                for dep in referenced_fields(expr, &field_names) {
-                    dependents_of.entry(dep).or_default().push(f.name.clone());
-                }
-            }
-        }
-    }
-    // Looked up when a dependency's setter decides how to notify each of its dependents (below):
-    // a `Computed` dependent recomputes synchronously inline, an `AsyncComputed` one only spawns
-    // (its own `on_property_changed` fires later, inside the spawned future, only if not
-    // superseded by a newer trigger in the meantime).
-    let field_kind_by_name: HashMap<&str, FieldKind> =
-        v.fields.iter().map(|f| (f.name.as_str(), f.kind)).collect();
+    let dependents = ComputedDependents::new(
+        v.fields
+            .iter()
+            .filter(|f| matches!(f.kind, FieldKind::Computed | FieldKind::AsyncComputed)),
+        &field_names,
+    );
 
     let mut struct_fields = TokenStream::new();
     let mut ctor_fields = TokenStream::new();
     let mut ctor_bindings = TokenStream::new();
     let mut accessors = TokenStream::new();
-    let mut recompute_calls_after_new = TokenStream::new();
+    // In dependency order, so a field declared before one it reads still starts correct.
+    let recompute_calls_after_new: TokenStream = dependents
+        .order
+        .iter()
+        .filter(|(_, kind)| *kind == FieldKind::Computed)
+        .map(|(name, _)| {
+            let recompute = format_ident!("recompute_{}", name);
+            quote! { __instance.#recompute(); }
+        })
+        .collect();
     // Unlike `recompute_calls_after_new` (run synchronously inside `Rc::new_cyclic`, before
     // `__self_weak` is valid), an async-computed field's first spawn must happen after `new()`'s
     // `Rc::new_cyclic` call has returned — `spawn_local` polls its future once immediately, and
@@ -4359,12 +4446,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                 let getter = format_ident!("{}", f.name);
                 let pusher = format_ident!("{}_push", f.name);
                 let remover = format_ident!("{}_remove", f.name);
-                let recompute_calls: Vec<_> = dependents_of
-                    .get(&f.name)
-                    .into_iter()
-                    .flatten()
-                    .map(|dep| dependent_recompute_call(dep, &field_kind_by_name, &property_enum))
-                    .collect();
+                let update_dependents = dependents.update_stmts(&f.name, &property_enum);
 
                 accessors.extend(quote! {
                     pub fn #getter(&self) -> Vec<std::rc::Rc<#item_ty>> {
@@ -4372,12 +4454,12 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                     }
                     pub fn #pusher(&self, item: std::rc::Rc<#item_ty>) {
                         self.#field_ident.borrow_mut().push(item);
-                        #(#recompute_calls)*
+                        #update_dependents
                         self.on_property_changed(#property_enum::#field_ident);
                     }
                     pub fn #remover(&self, index: usize) {
                         self.#field_ident.borrow_mut().remove(index);
-                        #(#recompute_calls)*
+                        #update_dependents
                         self.on_property_changed(#property_enum::#field_ident);
                     }
                 });
@@ -4425,18 +4507,13 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
 
                 let getter = format_ident!("{}", f.name);
                 let setter = format_ident!("set_{}", f.name);
-                let recompute_calls: Vec<_> = dependents_of
-                    .get(&f.name)
-                    .into_iter()
-                    .flatten()
-                    .map(|dep| dependent_recompute_call(dep, &field_kind_by_name, &property_enum))
-                    .collect();
+                let update_dependents = dependents.update_stmts(&f.name, &property_enum);
 
                 accessors.extend(quote! {
                     pub fn #getter(&self) -> #ty { #get_body }
                     pub fn #setter(&self, value: #ty) {
                         #set_body
-                        #(#recompute_calls)*
+                        #update_dependents
                         self.on_property_changed(#property_enum::#field_ident);
                     }
                 });
@@ -4492,7 +4569,6 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                         #set_cache
                     }
                 });
-                recompute_calls_after_new.extend(quote! { __instance.#recompute(); });
             }
             FieldKind::AsyncComputed => {
                 let field_ident = format_ident!("{}", f.name);
@@ -4821,98 +4897,222 @@ pub fn generate_store(s: &StoreDef, from: &Module, table: &SymbolTable) -> Token
     }
 }
 
-/// Collects identifiers in `expr` that name one of `field_names` (a bare, single-segment path —
-/// `SaveState::Saving` and similar multi-segment paths are never a field reference).
+/// Walks a field initializer expression for the sibling fields it reads, rewriting each read into an
+/// accessor call (`content` -> `self.content()`) and recording its name. [`referenced_fields`] and
+/// [`rewrite_field_refs`] both use this one walk, so a read is a tracked dependency exactly when it
+/// is also rewritten.
 ///
-/// `#[computed]` initializers routinely wrap their real expression in `t!("key", name: expr, ...)`
-/// (e.g. `window_title: String = t!("notepad-window-title", file_name: file_name)`) — since
-/// `syn::visit` never descends into a macro's raw token stream, a field referenced only inside a
-/// `t!(...)` argument would otherwise be invisible here, silently dropping it from
-/// `dependents_of` and leaving the owning setter without the recompute call it needs.
-fn referenced_fields(expr: &syn::Expr, field_names: &HashSet<&str>) -> Vec<String> {
-    struct Collector<'a> {
-        field_names: &'a HashSet<&'a str>,
-        found: Vec<String>,
-    }
-    impl<'a> Visit<'a> for Collector<'a> {
-        fn visit_expr_path(&mut self, node: &'a syn::ExprPath) {
-            if let Some(ident) = node.path.get_ident() {
-                let name = ident.to_string();
-                if self.field_names.contains(name.as_str()) {
-                    self.found.push(name);
-                }
-            }
-            syn::visit::visit_expr_path(self, node);
+/// Besides ordinary expressions it covers the macro arguments `syn` leaves as raw tokens:
+/// `t!("key", name: expr)`, `format!`/`format_args!` (including `{field}` inline captures) and
+/// `vec!`. Any other macro is opaque and left untouched (docs/specs/dsl_spec.md §3). A local
+/// binding (closure parameter, `let`, match arm, ...) hides a field of the same name.
+struct FieldRefRewriter<'a> {
+    field_names: &'a HashSet<&'a str>,
+    receiver: &'a syn::Ident,
+    /// Names bound by the enclosing lexical scopes, innermost last.
+    scopes: Vec<HashSet<String>>,
+    found: BTreeSet<String>,
+}
+
+impl<'a> FieldRefRewriter<'a> {
+    fn new(field_names: &'a HashSet<&'a str>, receiver: &'a syn::Ident) -> Self {
+        Self {
+            field_names,
+            receiver,
+            scopes: vec![HashSet::new()],
+            found: BTreeSet::new(),
         }
-        fn visit_expr_macro(&mut self, node: &'a syn::ExprMacro) {
-            if node.mac.path.is_ident("t") {
-                if let Ok((_, args)) = parse_t_macro_tokens(&node.mac.tokens) {
-                    // `args`' values are owned locally (parsed fresh from the macro's token
-                    // stream), so they can't be visited via `self.visit_expr` — that requires a
-                    // reference living as long as the outer AST's `'a`. Recurse into the
-                    // free function instead, which is happy to build its own short-lived
-                    // `Collector` over these owned exprs.
-                    for (_, value) in &args {
-                        self.found
-                            .extend(referenced_fields(value, self.field_names));
-                    }
+    }
+
+    fn scoped(&mut self, visit: impl FnOnce(&mut Self)) {
+        self.scopes.push(HashSet::new());
+        visit(self);
+        self.scopes.pop();
+    }
+
+    fn bind_pattern(&mut self, pattern: &syn::Pat) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.extend(pattern_bound_names(pattern));
+        }
+    }
+
+    /// The accessor call for `ident`, recorded as a dependency, if it reads a field here.
+    fn field_read(&mut self, ident: &syn::Ident) -> Option<syn::Expr> {
+        let name = ident.to_string();
+        if !self.field_names.contains(name.as_str())
+            || self.scopes.iter().any(|scope| scope.contains(&name))
+        {
+            return None;
+        }
+        self.found.insert(name);
+        let receiver = self.receiver;
+        Some(syn::parse_quote! { #receiver.#ident() })
+    }
+}
+
+impl VisitMut for FieldRefRewriter<'_> {
+    fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
+        if let syn::Expr::Path(path) = node {
+            if let Some(ident) = path.path.get_ident() {
+                if let Some(read) = self.field_read(ident) {
+                    *node = read;
+                    return;
                 }
             }
-            syn::visit::visit_expr_macro(self, node);
+        }
+        syn::visit_mut::visit_expr_mut(self, node);
+    }
+
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        self.scoped(|this| syn::visit_mut::visit_block_mut(this, block));
+    }
+
+    /// The initializer is evaluated before the pattern's names come into scope.
+    fn visit_local_mut(&mut self, local: &mut syn::Local) {
+        if let Some(init) = &mut local.init {
+            self.visit_local_init_mut(init);
+        }
+        self.bind_pattern(&local.pat);
+    }
+
+    /// An `if let`/`while let`/let-chain condition binds into the scope its construct opened.
+    fn visit_expr_let_mut(&mut self, node: &mut syn::ExprLet) {
+        self.visit_expr_mut(&mut node.expr);
+        self.bind_pattern(&node.pat);
+    }
+
+    fn visit_expr_if_mut(&mut self, node: &mut syn::ExprIf) {
+        self.scoped(|this| {
+            this.visit_expr_mut(&mut node.cond);
+            this.visit_block_mut(&mut node.then_branch);
+        });
+        if let Some((_, else_branch)) = &mut node.else_branch {
+            self.visit_expr_mut(else_branch);
+        }
+    }
+
+    fn visit_expr_while_mut(&mut self, node: &mut syn::ExprWhile) {
+        self.scoped(|this| {
+            this.visit_expr_mut(&mut node.cond);
+            this.visit_block_mut(&mut node.body);
+        });
+    }
+
+    fn visit_expr_for_loop_mut(&mut self, node: &mut syn::ExprForLoop) {
+        self.visit_expr_mut(&mut node.expr);
+        self.scoped(|this| {
+            this.bind_pattern(&node.pat);
+            this.visit_block_mut(&mut node.body);
+        });
+    }
+
+    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+        self.scoped(|this| {
+            this.bind_pattern(&arm.pat);
+            if let Some((_, guard)) = &mut arm.guard {
+                this.visit_expr_mut(guard);
+            }
+            this.visit_expr_mut(&mut arm.body);
+        });
+    }
+
+    fn visit_expr_closure_mut(&mut self, closure: &mut syn::ExprClosure) {
+        self.scoped(|this| {
+            for input in &closure.inputs {
+                this.bind_pattern(input);
+            }
+            this.visit_expr_mut(&mut closure.body);
+        });
+    }
+
+    fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
+        if node.path.is_ident("t") {
+            if let Ok((key, mut args)) = parse_t_macro_tokens(&node.tokens) {
+                for (_, value) in &mut args {
+                    self.visit_expr_mut(value);
+                }
+                let args = args.iter().map(|(name, value)| quote! { #name: #value });
+                node.tokens = quote! { #key #(, #args)* };
+            }
+            return;
+        }
+        let Some(mut arguments) = supported_macro_arguments(node) else {
+            return;
+        };
+        let mut named = HashSet::new();
+        for argument in &mut arguments {
+            if let syn::Expr::Assign(assign) = argument {
+                if let syn::Expr::Path(name) = assign.left.as_ref() {
+                    named.extend(name.path.get_ident().map(|ident| ident.to_string()));
+                }
+                self.visit_expr_mut(&mut assign.right);
+            } else {
+                self.visit_expr_mut(argument);
+            }
+        }
+        // An inline capture reads a local of that name, which a field is not. An explicit named
+        // argument satisfies the placeholder without touching the format string.
+        if is_format_macro(node) {
+            let captures = arguments
+                .first()
+                .and_then(expr_as_lit_str)
+                .map(|format| format_str_inline_idents(&format.value()))
+                .unwrap_or_default();
+            for name in captures {
+                if named.contains(&name) {
+                    continue;
+                }
+                let ident = format_ident!("{}", name);
+                if let Some(read) = self.field_read(&ident) {
+                    arguments.push(syn::parse_quote! { #ident = #read });
+                }
+            }
+        }
+        node.tokens = quote! { #(#arguments),* };
+    }
+}
+
+/// Every name `pattern` binds, at any nesting depth.
+fn pattern_bound_names(pattern: &syn::Pat) -> HashSet<String> {
+    struct Collector {
+        found: HashSet<String>,
+    }
+    impl<'ast> Visit<'ast> for Collector {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            self.found.insert(node.ident.to_string());
+            syn::visit::visit_pat_ident(self, node);
         }
     }
     let mut collector = Collector {
-        field_names,
-        found: Vec::new(),
+        found: HashSet::new(),
     };
-    collector.visit_expr(expr);
-    collector.found.sort();
-    collector.found.dedup();
+    collector.visit_pat(pattern);
     collector.found
 }
 
-/// Rewrites bare identifier reads that name a sibling field (`content` inside a `#[computed]`
-/// initializer) into accessor calls (`self.content()`). Does not touch assignment targets —
-/// action bodies use [`rewrite_action_body`] for that.
+/// The sibling fields `expr` reads, sorted and deduplicated. See [`FieldRefRewriter`].
+fn referenced_fields(expr: &syn::Expr, field_names: &HashSet<&str>) -> Vec<String> {
+    let receiver = format_ident!("self");
+    let mut rewriter = FieldRefRewriter::new(field_names, &receiver);
+    rewriter.visit_expr_mut(&mut expr.clone());
+    rewriter.found.into_iter().collect()
+}
+
+/// Rewrites every sibling-field read in `expr` into `<receiver>.<field>()`. See
+/// [`FieldRefRewriter`]. Does not touch assignment targets — action bodies use
+/// [`rewrite_action_body`] for that.
 fn rewrite_field_refs(
     mut expr: syn::Expr,
     field_names: &HashSet<&str>,
     receiver: &syn::Ident,
 ) -> TokenStream {
-    struct Rewriter<'a> {
-        field_names: &'a HashSet<&'a str>,
-        receiver: &'a syn::Ident,
-    }
-    impl<'a> VisitMut for Rewriter<'a> {
-        fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
-            if let syn::Expr::Path(p) = node {
-                if let Some(ident) = p.path.get_ident() {
-                    if self.field_names.contains(ident.to_string().as_str()) {
-                        let receiver = self.receiver;
-                        let call: syn::Expr = syn::parse_quote! { #receiver.#ident() };
-                        *node = call;
-                        return;
-                    }
-                }
-            }
-            syn::visit_mut::visit_expr_mut(self, node);
-        }
-    }
-    let mut rewriter = Rewriter {
-        field_names,
-        receiver,
-    };
-    rewriter.visit_expr_mut(&mut expr);
+    FieldRefRewriter::new(field_names, receiver).visit_expr_mut(&mut expr);
     quote! { #expr }
 }
 
 /// Recognizes `t!("key", name: expr, ...)` (parsed as an opaque `syn::Expr::Macro` by the DSL
 /// parser, since `name: expr` argument lists aren't valid standalone Rust) and rewrites it into a
 /// call to the generated `t()` i18n helper (see `i18n_prelude`). See docs/specs/dsl_spec.md §10.
-///
-/// `syn::visit_mut` never descends into a macro's token stream (it has no structure to visit), so
-/// [`rewrite_field_refs`] alone can't see field references nested inside `t!(...)`'s arguments —
-/// each argument value is re-rewritten here once it's been pulled out as a real `syn::Expr`.
 fn rewrite_t_macro(
     expr: TokenStream,
     field_names: &HashSet<&str>,
@@ -4950,8 +5150,8 @@ fn rewrite_t_macro_bare(expr: syn::Expr) -> TokenStream {
 }
 
 /// Parses a `t!(...)` macro's raw tokens (`"key", name1: expr1, name2: expr2`) into the key and
-/// its named argument expressions. Shared by [`rewrite_t_call`] (codegen) and [`referenced_fields`]
-/// (dependency-graph analysis) — both need to look inside the macro's opaque token stream, since
+/// its named argument expressions. Shared by [`rewrite_t_call`] (codegen) and [`FieldRefRewriter`]
+/// (field reads) — both need to look inside the macro's opaque token stream, since
 /// `syn::visit`/`syn::visit_mut` never descend into a macro's tokens on their own.
 fn parse_t_macro_tokens(
     tokens: &TokenStream,
@@ -5248,14 +5448,7 @@ fn generate_component(
             f.kind == FieldKind::Computed && matches!(f.initializer, Some(Initializer::Expr(_)))
         })
         .collect();
-    let mut dependents_of: HashMap<String, Vec<String>> = HashMap::new();
-    for f in &own_computed_fields {
-        if let Some(Initializer::Expr(expr)) = &f.initializer {
-            for dep in referenced_fields(expr, &field_names) {
-                dependents_of.entry(dep).or_default().push(f.name.clone());
-            }
-        }
-    }
+    let dependents = ComputedDependents::new(own_computed_fields.iter().copied(), &field_names);
     let mut default_let_stmts = TokenStream::new();
     for f in c.fields.iter().filter(|f| {
         matches!(f.initializer, Some(Initializer::Expr(_)))
@@ -5425,22 +5618,14 @@ fn generate_component(
                 } else {
                     quote! { *self.#field_ident.borrow_mut() = value; }
                 };
-                let initial_recompute_calls: Vec<TokenStream> = dependents_of
-                    .get(&f.name)
-                    .into_iter()
-                    .flatten()
-                    .map(|dep| {
-                        let recompute = format_ident!("recompute_{}", dep);
-                        quote! { self.#recompute(); }
-                    })
-                    .collect();
+                let initial_recompute_calls = dependents.recompute_stmts(&f.name);
                 if f.kind == FieldKind::Param {
                     let initial_name = format_ident!("__set_initial_param_{}", f.name);
                     initial_setters.extend(quote! {
                         #[doc(hidden)]
                         pub fn #initial_name(&self, value: #ty) {
                             #set_body
-                            #(#initial_recompute_calls)*
+                            #initial_recompute_calls
                         }
                     });
                 } else if f.kind == FieldKind::Prop {
@@ -5449,23 +5634,11 @@ fn generate_component(
                         #[doc(hidden)]
                         pub fn #initial_name(&self, value: #ty) {
                             #set_body
-                            #(#initial_recompute_calls)*
+                            #initial_recompute_calls
                         }
                     });
                 }
-                let recompute_calls: Vec<TokenStream> = dependents_of
-                    .get(&f.name)
-                    .into_iter()
-                    .flatten()
-                    .map(|dep| {
-                        let recompute = format_ident!("recompute_{}", dep);
-                        let property = format_ident!("{}", dep);
-                        quote! {
-                            self.#recompute();
-                            self.on_property_changed(#component_property_enum::#property);
-                        }
-                    })
-                    .collect();
+                let update_dependents = dependents.update_stmts(&f.name, &component_property_enum);
                 // PR #169 review remediation, round 4 (AD-R4-4/AD-R4-5): for an own field, getter
                 // and setter membership+visibility both come from the shape, not an independent
                 // `f.kind == FieldKind::State` check — `component_public_shape` already applies
@@ -5493,7 +5666,7 @@ fn generate_component(
                         accessors.extend(quote! {
                             #vis fn #set_name(&self, value: #setter_ty) {
                                 #set_body
-                                #(#recompute_calls)*
+                                #update_dependents
                                 self.on_property_changed(#component_property_enum::#field_ident);
                             }
                         });
@@ -5512,7 +5685,7 @@ fn generate_component(
                         #visibility fn #field_ident(&self) -> #ty { #get_body }
                         #visibility fn #set_name(&self, value: #ty) {
                             #set_body
-                            #(#recompute_calls)*
+                            #update_dependents
                             self.on_property_changed(#component_property_enum::#field_ident);
                         }
                     });
@@ -6005,7 +6178,7 @@ fn generate_view(
     // proven out elsewhere in this file rather than inventing a third mechanism: `mutable_required_names`
     // below (Cell/RefCell storage + a generated `{Component}Property` enum + per-property `resync`,
     // for a component's own *required* mutable `prop` fields) and `generate_viewmodel`'s own
-    // `dependents_of`-driven Computed-field cascade (this function's sibling above).
+    // `ComputedDependents`-driven Computed-field cascade (this function's sibling above).
     let field_names: HashSet<&str> = component.fields.iter().map(|f| f.name.as_str()).collect();
     let source_field_names: HashSet<&str> = source_component
         .fields
@@ -6082,22 +6255,12 @@ fn generate_view(
             .chain(own_environment_fields.iter())
             .map(|f| (f.name.clone(), f.ty.clone())),
     );
-    // Dependency graph (mirrors `generate_viewmodel`'s own `dependents_of`, `codegen.rs` above) so
+    // Dependency graph (the same `ComputedDependents` as `generate_viewmodel`'s own) so
     // that setting an own defaulted-prop field cascades into recomputing + notifying every own
     // computed field that depends on it — scoped to this component's own fields only (a computed
     // field's expression may also reference a `#[param]` field, which never changes after
     // construction and so needs no cascade entry).
-    let mut own_dependents_of: HashMap<String, Vec<String>> = HashMap::new();
-    for f in &own_computed_fields {
-        if let Some(Initializer::Expr(expr)) = &f.initializer {
-            for dep in referenced_fields(expr, &field_names) {
-                own_dependents_of
-                    .entry(dep)
-                    .or_default()
-                    .push(f.name.clone());
-            }
-        }
-    }
+    let own_dependents = ComputedDependents::new(own_computed_fields.iter().copied(), &field_names);
     // Own defaulted-prop/computed fields are read as plain bare identifiers (`label`, not
     // `vm.label`) inside this component's own view — including while the view's root element tree
     // is still being *constructed* (`EmitMode::Construction`, before `self`/`Rc<Self>` exists,
@@ -6188,7 +6351,14 @@ fn generate_view(
         // window registry is the owner's strong lifetime authority (Issue #254), so stored callbacks
         // must not keep it alive after close.
         weak_wiring: is_shape_composition || is_inherited_view_composition || is_host_composition,
-        property_dependencies: own_dependents_of.clone(),
+        property_dependencies: own_dependents
+            .by_source
+            .iter()
+            .map(|(source, affected)| {
+                let names = affected.iter().map(|(name, _)| name.clone()).collect();
+                (source.clone(), names)
+            })
+            .collect(),
         bindable_owners: HashSet::new(),
         weak_bindable_owners: HashSet::new(),
         // A component-declared `template: template_view!(|alias: Self| { ... })` is compiled as
@@ -7453,23 +7623,11 @@ fn generate_view(
         .zip(generated_content_commit_method.as_ref())
         .map(|(content, method)| {
             let property = format_ident!("{content}");
-            let recompute_calls: Vec<TokenStream> = own_dependents_of
-                .get(content)
-                .into_iter()
-                .flatten()
-                .map(|dep| {
-                    let recompute = format_ident!("recompute_{dep}");
-                    let property = format_ident!("{dep}");
-                    quote! {
-                        self.#recompute();
-                        self.on_property_changed(#component_property_enum::#property);
-                    }
-                })
-                .collect();
+            let update_dependents = own_dependents.update_stmts(content, &component_property_enum);
             mark_inherent(quote! {
                 #[doc(hidden)]
                 fn #method(&self) {
-                    #(#recompute_calls)*
+                    #update_dependents
                     self.on_property_changed(#component_property_enum::#property);
                 }
             })
@@ -7614,7 +7772,7 @@ fn generate_view(
     // `mutable_required_names`' own getter, except it has no entry in the `param_names` getter loop
     // above at all (these fields are never `new(..)` arguments), and the same `on_property_changed`-
     // driven setter as `mutable_required_names`' own, additionally cascading into any own
-    // `#[computed]` field that depends on it (`own_dependents_of`, collected near the top) —
+    // `#[computed]` field that depends on it (`own_dependents`, collected near the top) —
     // mirroring `generate_viewmodel`'s own Observable-field setter cascade (`recompute_calls`,
     // this function's sibling above).
     for ((name, ty), field) in own_mutable_names
@@ -7634,19 +7792,8 @@ fn generate_view(
         } else {
             quote! { *self.#name.borrow_mut() = value; }
         };
-        let recompute_calls: Vec<TokenStream> = own_dependents_of
-            .get(&name.to_string())
-            .into_iter()
-            .flatten()
-            .map(|dep| {
-                let recompute = format_ident!("recompute_{}", dep);
-                let property = format_ident!("{}", dep);
-                quote! {
-                    self.#recompute();
-                    self.on_property_changed(#component_property_enum::#property);
-                }
-            })
-            .collect();
+        let update_dependents =
+            own_dependents.update_stmts(&name.to_string(), &component_property_enum);
         let post_mutation = generated_content_commit_field
             .as_ref()
             .zip(generated_content_commit_method.as_ref())
@@ -7654,7 +7801,7 @@ fn generate_view(
             .map(|(_, method)| quote! { self.#method(); })
             .unwrap_or_else(|| {
                 quote! {
-                    #(#recompute_calls)*
+                    #update_dependents
                     self.on_property_changed(#component_property_enum::#name);
                 }
             });
@@ -7716,15 +7863,7 @@ fn generate_view(
         } else {
             quote! { *self.#name.borrow_mut() = value; }
         };
-        let initial_recompute_calls: Vec<TokenStream> = own_dependents_of
-            .get(&field.name)
-            .into_iter()
-            .flatten()
-            .map(|dep| {
-                let recompute = format_ident!("recompute_{}", dep);
-                quote! { self.#recompute(); }
-            })
-            .collect();
+        let initial_recompute_calls = own_dependents.recompute_stmts(&field.name);
         let setter_name = if field.kind == FieldKind::Param {
             format_ident!("__set_initial_param_{}", field.name)
         } else {
@@ -7739,7 +7878,7 @@ fn generate_view(
                     panic!("{}: initial value can only be set before mount", stringify!(#name));
                 }
                 #set_body
-                #(#initial_recompute_calls)*
+                #initial_recompute_calls
             }
         });
     }
@@ -11148,7 +11287,7 @@ struct ViewCtx {
     /// `emit_virtual_construction`'s `get_attr`/`get_attr_string` recognize an already-`Option<T>`
     /// own field forwarded as-is, so it isn't double-wrapped in another `Some(..)`.
     own_fields: std::collections::HashMap<String, String>,
-    /// Direct dependencies between this component's own reactive fields.  This lets an implicit
+    /// Transitive dependencies between this component's own reactive fields.  This lets an implicit
     /// `#[animation(value = source)]` scope remain active when the view attribute reads a computed
     /// field that is synchronously recomputed from `source`; otherwise the computed field's
     /// follow-up notification would resync the same attribute outside the animation transaction
@@ -14826,7 +14965,7 @@ fn item_properties(expr: &ViewExpr, item: &str) -> Option<BTreeSet<String>> {
                 self.whole = true;
                 return;
             };
-            self.whole |= is_format_macro(node)
+            self.whole |= is_format_macro(&node.mac)
                 && arguments
                     .first()
                     .and_then(expr_as_lit_str)
@@ -15649,7 +15788,7 @@ fn view_expr_references_closure_parameter(expr: &ViewExpr, parameter: &str) -> b
                     let Some(arguments) = supported_macro_expr_arguments(node) else {
                         return;
                     };
-                    if is_format_macro(node)
+                    if is_format_macro(&node.mac)
                         && arguments
                             .first()
                             .and_then(expr_as_lit_str)
@@ -21256,21 +21395,8 @@ impl<'a> ViewClosureRewriter<'a> {
     /// Adds every name `pat` binds (recursively — a single `syn::Pat::Ident` at any nesting
     /// depth inside a tuple/struct/reference/or-pattern, ...) to the *current* (innermost) scope.
     fn bind_pattern(&mut self, pat: &syn::Pat) {
-        struct Collector {
-            found: HashSet<String>,
-        }
-        impl<'ast> Visit<'ast> for Collector {
-            fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
-                self.found.insert(node.ident.to_string());
-                syn::visit::visit_pat_ident(self, node);
-            }
-        }
-        let mut collector = Collector {
-            found: HashSet::new(),
-        };
-        collector.visit_pat(pat);
         if let Some(scope) = self.scopes.last_mut() {
-            scope.extend(collector.found);
+            scope.extend(pattern_bound_names(pat));
         }
     }
 
@@ -22005,7 +22131,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
             // argument is checked before format_args! ever falls back to scope capture (verified:
             // `format!("{field}!", field = get())` needs no local named `field` at all) — without
             // touching the format string's own text.
-            if is_format_macro(node) {
+            if is_format_macro(&node.mac) {
                 if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                     let already_named: std::collections::HashSet<String> = arguments
                         .iter()
@@ -22161,7 +22287,7 @@ fn collect_view_expr_owner_properties(
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(node) {
+                        if is_format_macro(&node.mac) {
                             if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                                 if let Some(implicit) = implicit_owner_matches(self.ctx, self.owner)
                                 {
@@ -22187,13 +22313,17 @@ fn collect_view_expr_owner_properties(
 }
 
 fn supported_macro_expr_arguments(node: &syn::ExprMacro) -> Option<Vec<syn::Expr>> {
-    let name = node.mac.path.segments.last()?.ident.to_string();
+    supported_macro_arguments(&node.mac)
+}
+
+fn supported_macro_arguments(node: &syn::Macro) -> Option<Vec<syn::Expr>> {
+    let name = node.path.segments.last()?.ident.to_string();
     if !matches!(name.as_str(), "format" | "format_args" | "vec") {
         return None;
     }
     use syn::parse::Parser as _;
     syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-        .parse2(node.mac.tokens.clone())
+        .parse2(node.tokens.clone())
         .ok()
         .map(|arguments| arguments.into_iter().collect())
 }
@@ -22255,9 +22385,8 @@ fn expr_as_lit_str(expr: &syn::Expr) -> Option<&syn::LitStr> {
 /// Whether `node` is specifically a `format!`/`format_args!` call — narrower than
 /// `supported_macro_expr_arguments`'s gate (which also allows `vec!`), since only these two ever
 /// have inline-capture format-string semantics worth scanning for.
-fn is_format_macro(node: &syn::ExprMacro) -> bool {
-    node.mac
-        .path
+fn is_format_macro(node: &syn::Macro) -> bool {
+    node.path
         .segments
         .last()
         .is_some_and(|s| matches!(s.ident.to_string().as_str(), "format" | "format_args"))
@@ -22314,7 +22443,7 @@ fn collect_inherited_dependency_names(
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(node) {
+                        if is_format_macro(&node.mac) {
                             if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                                 for name in format_str_inline_idents(&fmt.value()) {
                                     if is_inherited_reactive_name(self.ctx, &name) {
@@ -22437,7 +22566,7 @@ fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(node) {
+                        if is_format_macro(&node.mac) {
                             if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                                 if format_str_inline_idents(&fmt.value()).iter().any(|name| {
                                     self.ctx.mutable_own_fields.contains(name)
@@ -22731,7 +22860,7 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if self.owner.is_empty() && is_format_macro(node) {
+                        if self.owner.is_empty() && is_format_macro(&node.mac) {
                             if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                                 if format_str_inline_idents(&fmt.value())
                                     .iter()
@@ -22740,7 +22869,7 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
                                     self.found = true;
                                 }
                             }
-                        } else if is_format_macro(node) {
+                        } else if is_format_macro(&node.mac) {
                             if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                                 if format_str_inline_idents(&fmt.value()).iter().any(|name| {
                                     name == self.property
@@ -23872,7 +24001,7 @@ fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(node) {
+                        if is_format_macro(&node.mac) {
                             if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
                                 self.out.extend(
                                     format_str_inline_idents(&fmt.value())
@@ -29307,13 +29436,51 @@ struct NotepadWindow {
     }
 
     #[test]
+    fn computed_dependents_are_transitive_ordered_and_stop_at_cycles() {
+        let field = |name: &str, kind: FieldKind, expr: &str| FieldDef {
+            name: name.to_string(),
+            ty: "i32".to_string(),
+            kind,
+            attrs: Vec::new(),
+            initializer: Some(Initializer::Expr(
+                syn::parse_str(expr).expect("expression parses"),
+            )),
+        };
+        let fields = [
+            field("total", FieldKind::Computed, "plus + doubled"),
+            field("plus", FieldKind::Computed, "base + 1"),
+            field("doubled", FieldKind::Computed, "plus * 2"),
+            field("later", FieldKind::AsyncComputed, "load(plus)"),
+            field("after_later", FieldKind::Computed, "later.is_ready()"),
+            field("ping", FieldKind::Computed, "pong + seed"),
+            field("pong", FieldKind::Computed, "ping"),
+        ];
+        let mut names: HashSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        names.extend(["base", "seed"]);
+        let dependents = ComputedDependents::new(&fields, &names);
+        let affected = |source: &str| -> Vec<&str> {
+            dependents
+                .of(source)
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect()
+        };
+        assert_eq!(affected("base"), ["plus", "doubled", "total", "later"]);
+        assert_eq!(affected("seed"), ["pong", "ping"]);
+        assert!(affected("total").is_empty());
+    }
+
+    #[test]
     fn implicit_animation_scopes_a_computed_dependent_resync() {
         let src = r#"
             struct AnimatedComputedHost {
                 #[state(default = false)]
                 expanded: bool,
 
-                #[computed(expr = if expanded { 440.0 } else { 180.0 })]
+                #[computed(expr = if expanded { 400.0 } else { 140.0 })]
+                content_width: f32,
+
+                #[computed(expr = content_width + 40.0)]
                 expanded_width: f32,
 
                 body: view! {

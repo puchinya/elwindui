@@ -8,6 +8,12 @@ component macroは、構築の引数、可変のプロパティ、privateな状�
 
 状態の変更は、公開の型が明示的に同期を提供しない限り、UI threadに限る。生成した通知は、任意のthreadからbackendのコードを呼ぶのではなく、UIの同期を予約する。
 
+## 計算値の更新順序
+
+生成器は、変更されうるフィールドごとに、それに直接・間接に依存する `#[computed]` を依存順に並べた一覧を作る（`codegen.rs` の `ComputedDependents`）。viewmodel・store・componentのすべてのsetterがこの一覧を使う。setterは、値を書き込み、一覧のすべてを1回ずつ再計算し、その後に通知する。したがって、購読者が更新途中の計算値を読むことはない。`#[async_computed]` は連鎖の終端であり、同期の再計算がすべて終わった後にspawnする。
+
+依存の収集と、参照からaccessorへの書き換えは、同じ1つの走査（`FieldRefRewriter`）が行う。両者を分けると、書き換えたのに追跡しない参照や、その逆が生じる。
+
 ## ViewModelのバインディング
 
 `#[bindable]` のフィールドは、ViewModelのidentityを保持し、プロパティの変更通知を購読する。OneWayとTwoWayのバインディングは、生成した読み取りの経路を共有する。TwoWayは、DSL仕様が定める、targetからsourceへのイベントの経路も設置する。

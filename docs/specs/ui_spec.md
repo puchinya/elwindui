@@ -416,6 +416,8 @@ pub enum SurfaceBackdrop {
 - `SurfaceBackdrop::Transparent`: ブラーなしの完全アルファ透過（従来の `Window.transparent: true` と同等）。
 - ボーダーレスな `PopupSurface`（AppKit）では `System` / `Glass` / `Translucent` / `Solid` で四隅の角丸とシャドウを適用し、`Transparent` では矩形シャドウを無効化する。
 
+<a id="window"></a>
+
 ### `elwindui::ui::Window`
 
 アプリケーションの最上位領域を表すトップレベルウィンドウ。
@@ -525,6 +527,8 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 | 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `spacing` | `Option<f32>` | OneWay | 子要素間の水平スペーシング |
+
+<a id="grid"></a>
 
 ### `elwindui::ui::Grid`
 
@@ -672,6 +676,8 @@ Grid {
 
 ## 7. 図形
 
+<a id="rectangle"></a>
+
 ### `elwindui::ui::Rectangle`
 
 長方形を描画する図形要素。`Shape` を継承し `fill`, `stroke`, `stroke_width` を共有する。
@@ -681,6 +687,8 @@ Grid {
 | 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `corner_radius` | `Option<f32>` | OneWay | 長方形の四角の角丸半径 |
+
+<a id="ellipse"></a>
 
 ### `elwindui::ui::Ellipse`
 
@@ -884,6 +892,8 @@ ON / OFF を切り替えるスイッチコントロール。
 - プログラムから設定した `value`（バインディング元からの値を含む）は刻みに揃えず、そのまま保持する。`step` を後から変更しても、現在の `value` は変えない。
 - アクセシビリティ情報の値範囲には、有効な刻み値を `step` として公開する。
 
+<a id="dropdown"></a>
+
 ### `elwindui::ui::Dropdown`
 
 単一選択を行うドロップダウンリスト（ドロップダウンメニュー）。
@@ -950,6 +960,8 @@ ON / OFF を切り替えるスイッチコントロール。
 |---|---|---|---|
 | `text` | `String` | OneWay | メニュー表示名 |
 | `submenu` | `Menu` | OneWay | クリック時に開く子メニュー |
+
+<a id="menu"></a>
 
 ### `elwindui::ui::Menu`
 

@@ -7,7 +7,7 @@ Guidelines for AI agents modifying `elwindui-backend-winui3` or building/testing
 - Architecture: [`docs/design/backends/winui3_backend_design.md`](../design/backends/winui3_backend_design.md)
 - Backend state: [`docs/status/backend_status.md`](../status/backend_status.md)
 - Control state: [`docs/status/control_status.md`](../status/control_status.md)
-- Native E2E driver and tester procedure: [`winui3-e2e.md`](winui3-e2e.md)
+- Native E2E: [`e2e.md`](e2e.md) and [`winui3-e2e.md`](winui3-e2e.md)
 
 ## Windows Build Environment
 
@@ -17,6 +17,8 @@ Before running commands requiring MSVC or Windows SDK on Windows, import the env
 . .\tools\setup-vs-env.ps1            # x64 (same as -Arch x64)
 . .\tools\setup-vs-env.ps1 -Arch arm64  # native ARM64 host only
 ```
+
+Run subsequent build, check, and test commands in the same PowerShell session.
 
 `-Arch` accepts only `x64` and `arm64` and requires a native host of that architecture (no x86, ARM64EC, cross-compilation or emulation).
 
@@ -95,7 +97,7 @@ unless the test specifically targets elevation.
 ## Command Execution on Windows
 
 - Keep Windows commands short and execute one logical operation per command.
-- Avoid long combined PowerShell pipelines.
+- Avoid long combined PowerShell pipelines, including ones that mix source reading, searching, and formatting.
 - When searching generated bindings, use `rg -F -n -m 1 -A 13 "<pattern>" <file>` with ripgrep's `-m` flag.
 - If a command stalls: cancel, retry once via direct method, and proceed without looping on hanging tools.
 

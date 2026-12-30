@@ -4,7 +4,7 @@ Guidelines for AI agents working on backend implementation crates (`elwindui-bac
 
 ## Layered Module Structure
 
-Backend crates share a file-for-file identical layered module structure with single-direction dependency flow:
+The AppKit and WinUI 3 backends share the same layered module structure with single-direction dependency flow. A new backend implementation, including GTK4 (currently a stub), follows it too:
 
 ```text
 native_ui -> inner -> host -> render -> ffi
@@ -12,7 +12,7 @@ native_ui -> inner -> host -> render -> ffi
 
 ### Layer Responsibilities
 
-1. **`native_ui/`**: Public façade. One `#[class]` per builtin element, delegating calls to `inner`. Must not call OS toolkit APIs directly.
+1. **`native_ui/`**: Implements Core's native peer traits (`elwindui_core::ui::native::*Peer`) and `NativePeerFactory`, delegating calls to `inner`. The public control classes live in Core; see [`native_peer_design.md`](../design/runtime/native_peer_design.md). Must not call OS toolkit APIs directly.
 2. **`inner/`**: Raw per-control plumbing, organized by control family.
 3. **`host/`**: Owns the tree host view and OS window integration.
 4. **`render/`**: Handles drawing only. Must NOT know about `UIElement`, focus, or control logic.

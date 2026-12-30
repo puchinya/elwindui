@@ -99,25 +99,10 @@ Compile-fail fixtures live in `crates/elwindui/tests/ui/*.rs` and run through `c
 ## Visual & UI Verification
 
 - Run relevant examples when UI behavior requires live/visual evidence.
-- For AppKit use `docs/agents/appkit.md`; native AppKit E2E routes to `docs/agents/appkit-e2e.md`.
-- For WinUI 3 / Windows use `docs/agents/winui3.md`; native WinUI3 E2E (process/window control,
-  UIA, real input, screenshots) routes to `docs/agents/winui3-e2e.md`, not ad-hoc scripts.
+- For backend-specific build and capture commands, use [`appkit.md`](appkit.md) or
+  [`winui3.md`](winui3.md).
+- For native E2E acceptance (process/window control, accessibility, real input, screenshots), follow
+  [`e2e.md`](e2e.md) and its platform guide, not ad-hoc scripts. It also defines where durable cases
+  and driver self-tests belong.
 
-Native E2E orchestration architecture, compiled-plan reuse, runtime-value boundaries, visual
-checkpoints, animation capture, classification, budgets, and tester routing are defined in
-[`../design/tools/native_e2e_orchestration_design.md`](../design/tools/native_e2e_orchestration_design.md).
-The current AppKit and WinUI3 guides remain the operational authority until a shared runner is
-implemented; this routing does not claim that runner, plan cache, batch execution, or capture
-sequence exists. Preserve the Rust verification gate above unchanged for Rust-affecting work.
-
-## Durable E2E case ownership
-
-Durable product/application E2E test cases belong under `tests/e2e/`. Platform drivers remain
-under `tools/*-ui-driver/`. Driver contract/self-tests (e.g.
-`tools/windows-ui-driver/tests/driver-contract.ps1`, `tools/macos-ui-driver`'s own tests) are not
-moved to `tests/e2e/` -- they verify the driver itself, not product behavior.
-
-`docs/agents/appkit-e2e.md` and `docs/agents/winui3-e2e.md` route native execution through their
-respective platform driver, while the durable case a tester executes is selected from `tests/e2e/`.
-Case definition ownership (`tests/e2e/`) is not the same thing as platform driver ownership
-(`tools/*-ui-driver/`) -- do not add permanent product E2E scenarios to a driver's own directory.
+E2E never replaces the Rust verification gate above for Rust-affecting work.

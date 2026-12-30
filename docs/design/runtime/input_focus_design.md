@@ -38,6 +38,8 @@ tabの順序は、activeなvisualの走査と、`is_tab_stop`、明示的な順�
 
 ショートカットの登録は、mountされたhostに属する。部分木をunmountまたは非活性化すると、componentの状態を破棄せずに、そのショートカットが使えなくなる。ショートカットは、payloadなしでイベントを発生させる（`ShortcutRegistry::try_dispatch` は `()` を配送する）。WinUIの `KeyboardAccelerator` が、TappedではなくClickを起こすのと同じである。このためcodegenは、payloadを持つイベント（宣言した `fn(T)`、`on_tapped` のような共通の型付き `UIElement` イベント、引数を持つhandlerのclosure）への `#[shortcut]` を、コンパイルエラーで拒否する。最初のキー入力で、routed handlerのpayload型の検査に失敗することを防ぐためである（[#362](https://github.com/puchinya/elwindui/issues/362)）。
 
+backend別のキー表記は、ビルド対象のOS（`target_os`）で選び、1つのビルドに1つだけ登録する。`elwindui` は対象OSごとにbackendを1つに固定するので、対象OSがコンパイルされたbackendを表す。生成コードはアプリのcrateで展開されるため、`backend-*` のfeatureを条件に使ってはならない。それは `elwindui` ではなくアプリ自身のfeatureを指す（[#443](https://github.com/puchinya/elwindui/issues/443)）。
+
 ## Accessibility
 
 Coreが所有する意味的なaccessibility runtimeは、[`accessibility_design.md`](accessibility_design.md) と [`../../specs/accessibility_spec.md`](../../specs/accessibility_spec.md) で定める。accessibilityのfocusは、上で述べたhostごとのCoreのfocus trackerを使い、第2のfocusの所有者を作らない。意味の走査はnative widgetの階層とは独立しており、collapsed、inactive、退場中、accessibilityで非表示の部分木を直ちに除外する。backendだけの補助viewは、Coreが独立した意味を持つ要素として公開しない限り、非表示のままである。

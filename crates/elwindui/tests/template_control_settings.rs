@@ -306,10 +306,10 @@ fn a_use_site_shortcut_is_declared_on_the_control_and_raises_its_event() {
     let page = SlotUseSite::new();
     let control = page.default_stop();
     let root = template_root(&control);
-    // One declaration per enabled backend feature.
+    // One declaration, for the target OS's own backend, however many backend features are enabled.
     let shortcuts = control.declared_shortcuts();
     assert!(
-        !shortcuts.is_empty() && shortcuts.iter().all(|s| s.event_name == "on_toggle"),
+        shortcuts.len() == 1 && shortcuts[0].event_name == "on_toggle",
         "`#[shortcut]` is declared on the Control itself"
     );
     assert!(

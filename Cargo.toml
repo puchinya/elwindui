@@ -5,6 +5,7 @@ members = ["crates/*", "examples/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 # `rust_analyzer` is the cfg rust-analyzer itself sets (true) while evaluating `#[cfg(...)]` on any
 # item it analyzes, including inside proc-macro output — never set by an actual `cargo build`/

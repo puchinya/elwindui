@@ -334,6 +334,15 @@ impl AnimationFrameHost for AppKitAnimationFrameHost {
 /// `TreeHostIvars::keyboard.focus`, the single source of truth for this view's own hosted tree.
 pub(crate) struct AppKitFocusHost(objc2::rc::Weak<TreeHost>);
 
+fn core_rect(rect: NSRect) -> elwindui_core::base::Rect {
+    elwindui_core::base::Rect {
+        x: rect.origin.x as f32,
+        y: rect.origin.y as f32,
+        width: rect.size.width as f32,
+        height: rect.size.height as f32,
+    }
+}
+
 /// Clears `TreeHostIvars::programmatic_focus` when dropped, so the flag never outlives the
 /// `makeFirstResponder:` call it marks, even on unwind.
 struct ProgrammaticFocusGuard<'a>(&'a Cell<bool>);
@@ -369,11 +378,32 @@ impl FocusHost for AppKitFocusHost {
         if !elwindui_core::focus::FocusTracker::can_focus(target) {
             return false;
         }
-        view.sync_first_responder_to(target);
+        if let Some(moved) = view.sync_first_responder_to(target) {
+            // The bridge already focused `target`, or a focus handler it ran moved focus on to
+            // another element. Such a newer request wins.
+            return Rc::ptr_eq(&moved, target);
+        }
         view.ivars()
             .keyboard
             .focus
             .set_focus(target, FocusState::Programmatic)
+    }
+
+    fn is_active(&self) -> bool {
+        self.0.load().is_some_and(|view| view.ivars().active.get())
+    }
+
+    fn focus_tracker(&self) -> Option<Rc<elwindui_core::focus::FocusTracker>> {
+        Some(Rc::clone(&self.0.load()?.ivars().keyboard.focus))
+    }
+
+    /// `Tab` moved Core focus here, possibly from another host: the first responder follows
+    /// (Issue #383), then the target scrolls into view (Issue #342).
+    fn follow_keyboard_focus(&self, target: &Rc<dyn UIElementExt>) {
+        if let Some(view) = self.0.load() {
+            view.sync_first_responder_to(target);
+            view.scroll_into_view(target);
+        }
     }
 
     fn clear_focus_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool {
@@ -1193,10 +1223,22 @@ impl TreeHost {
     /// `ElwinduiWindow::makeFirstResponder:` bridge; when Core already focuses `target` (keyboard
     /// traversal) the bridge's `set_focus` is a same-target no-op, so the acquisition mode and the
     /// once-only got/lost events stay as Core set them. AppKit may refuse the native view (an
-    /// `NSSlider` without keyboard navigation); Core focus is then left as it is.
-    fn sync_first_responder_to(&self, target: &Rc<dyn UIElementExt>) {
-        let Some(window) = self.window() else {
-            return;
+    /// `NSSlider` without keyboard navigation); Core focus is then left as it is, and this host
+    /// becomes first responder so the next key arrives where Core focus is, not in the host or
+    /// control focus came from (Issue #342). Returns the element Core focus moved to meanwhile, if
+    /// it did.
+    fn sync_first_responder_to(
+        &self,
+        target: &Rc<dyn UIElementExt>,
+    ) -> Option<Rc<dyn UIElementExt>> {
+        let window = self.window()?;
+        let before = elwindui_core::focus::window_focus(target);
+        let moved = || {
+            elwindui_core::focus::window_focus(target).filter(|after| {
+                before
+                    .as_ref()
+                    .is_none_or(|before| !Rc::ptr_eq(before, after))
+            })
         };
         let responder: Option<Retained<NSView>> =
             match self.native_view_for_owner(target.render_group_id()) {
@@ -1214,6 +1256,57 @@ impl TreeHost {
         if let Some(responder) = responder {
             let _guard = ProgrammaticFocusGuard::new(&self.ivars().programmatic_focus);
             let _ = window.makeFirstResponder(Some(&responder));
+            // Asked of the window, not `acceptsFirstResponder`: a container such as the TabView's
+            // root view does not claim to accept but takes it, and keys bubble from it to this host.
+            let accepted = window
+                .firstResponder()
+                .and_then(|current| current.downcast::<NSView>().ok())
+                .is_some_and(|current| is_descendant_or_same(&current, &responder));
+            let superseded = moved().is_some_and(|moved| !Rc::ptr_eq(&moved, target));
+            if !accepted && !superseded {
+                let _ = window.makeFirstResponder(Some(self));
+            }
+        }
+        moved()
+    }
+
+    /// Scrolls every enclosing `NSScrollView`, innermost first, by the least amount that shows
+    /// `target`, an element of this host. Axes without a scroller stay where they are.
+    fn scroll_into_view(&self, target: &Rc<dyn UIElementExt>) {
+        // A focus handler may have invalidated layout; the target's bounds must be current.
+        if let Some(window) = self.window() {
+            window.layoutIfNeeded();
+        }
+        let bounds = elwindui_core::focus::focus_bounds(target);
+        let mut rect = NSRect::new(
+            objc2_foundation::NSPoint::new(bounds.x.into(), bounds.y.into()),
+            objc2_foundation::NSSize::new(bounds.width.into(), bounds.height.into()),
+        );
+        let mut view: Retained<NSView> = Retained::into_super(self.retain());
+        while let Some(scroll) = view.enclosingScrollView() {
+            let Some(document) = scroll.documentView() else {
+                return;
+            };
+            rect = document.convertRect_fromView(rect, Some(&view));
+            let clip = scroll.contentView();
+            let viewport = clip.bounds();
+            let offset = elwindui_core::focus::reveal_offset(
+                core_rect(viewport),
+                core_rect(rect),
+                scroll.hasHorizontalScroller(),
+                scroll.hasVerticalScroller(),
+            );
+            if offset.x != 0.0 || offset.y != 0.0 {
+                let mut moved = viewport;
+                moved.origin.x += f64::from(offset.x);
+                moved.origin.y += f64::from(offset.y);
+                clip.scrollToPoint(clip.constrainBoundsRect(moved).origin);
+                scroll.reflectScrolledClipView(&clip);
+            }
+            // Outer scroll views show the part this one shows.
+            rect = objc2_foundation::NSIntersectionRect(rect, clip.bounds());
+            rect = scroll.convertRect_fromView(rect, Some(&document));
+            view = Retained::into_super(scroll);
         }
     }
 
@@ -1277,19 +1370,8 @@ impl TreeHost {
     fn dispatch_raw_key(&self, raw: RawKeyEvent) {
         let tree = self.ivars().tree.borrow().clone();
         let Some(tree) = tree else { return };
-        let focused_before = self.ivars().keyboard.focus.focused();
+        // Tab traversal reaches the target's host through `FocusHost::follow_keyboard_focus`.
         self.ivars().keyboard.handle_key(&tree, raw);
-        // Tab traversal moves Core focus without a `FocusHost` request; make the first responder
-        // follow the element focused now, as `request_focus` does (Issue #383).
-        let focused_after = self.ivars().keyboard.focus.focused();
-        if let Some(after) = focused_after {
-            let moved = focused_before
-                .as_ref()
-                .is_none_or(|before| !Rc::ptr_eq(before, &after));
-            if moved {
-                self.sync_first_responder_to(&after);
-            }
-        }
     }
 
     /// Hands an unmodified Return on to the window's key equivalents after Core has seen it, so a
@@ -1404,6 +1486,9 @@ impl TreeHost {
         self.ivars().keyboard.focus.clear_focus();
         self.ivars().keyboard.shortcuts().clear();
         self.ivars().keyboard.shortcuts().collect_from_tree(&tree);
+        if let Some(owner) = self.hosted_owner() {
+            elwindui_core::ui::link_hosted_content(&tree, &owner);
+        }
         *self.ivars().tree.borrow_mut() = Some(tree);
         *self.ivars().render_tree.borrow_mut() = None;
         self.rebuild_accessibility();
@@ -1439,6 +1524,9 @@ impl TreeHost {
             old_tree.set_pointer_gesture_host(None);
             old_tree.set_animation_frame_host(None);
             old_tree.set_focus_host(None);
+            if let Some(owner) = self.hosted_owner() {
+                elwindui_core::ui::unlink_hosted_content(&old_tree, &owner);
+            }
             old_tree.set_accessibility_host(None);
         }
     }
@@ -1569,6 +1657,18 @@ impl TreeHost {
             self.rebuild_accessibility();
             self.stop_animation_display_link();
             self.ivars().pointer.cancel();
+            // Focus leaves a hidden page for the control owning it (Issue #342). Whatever still
+            // holds first responder in here is handed to the enclosing host, since keys sent to a
+            // hidden view reach no host.
+            let tree = self.ivars().tree.borrow().clone();
+            if let Some(tree) = tree {
+                elwindui_core::focus::release_deactivated_host(&tree, &self.ivars().keyboard.focus);
+            }
+            if self.ivars().active.get() {
+                // A focus handler showed this page again.
+                return;
+            }
+            self.hand_first_responder_to_enclosing_host();
             // `relayout_inner`'s own GC (the `retain` calls below) only runs during a relayout
             // pass, which a suppressed host by definition no longer gets — so every currently-
             // attached CALayer/NSView must be detached here, explicitly, before the caches that
@@ -2327,6 +2427,30 @@ impl TreeHost {
                     (*current_owner == owner_id).then_some(*identity)
                 });
         identity.is_none_or(|identity| self.clear_native_focus_if_needed(identity))
+    }
+
+    /// Makes the nearest enclosing `TreeHost` first responder if this host, or a view in it, is.
+    fn hand_first_responder_to_enclosing_host(&self) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let held = window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<NSView>().ok())
+            .is_some_and(|responder| responder.isDescendantOf(self));
+        if !held {
+            return;
+        }
+        let mut current = unsafe { self.superview() };
+        while let Some(view) = current {
+            match view.downcast::<TreeHost>() {
+                Ok(host) => {
+                    let _ = window.makeFirstResponder(Some(&host));
+                    return;
+                }
+                Err(view) => current = unsafe { view.superview() },
+            }
+        }
     }
 
     fn clear_native_focus_if_needed(&self, identity: usize) -> bool {

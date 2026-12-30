@@ -1,6 +1,7 @@
+use crate::base::{Point, Rect};
 use crate::graphics::RenderTree;
 use crate::input::{FocusState, RoutedEventArgs};
-use crate::ui::UIElementExt;
+use crate::ui::{FocusHost, UIElementExt, hosted_content, hosting_owner};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -18,6 +19,20 @@ pub enum FocusDirection {
     Right,
 }
 
+/// One position in a host's own tab order: a tab stop, an owner of nested hosted trees, or both.
+struct TabEntry {
+    element: Rc<dyn UIElementExt>,
+    is_stop: bool,
+    hosted: Vec<Rc<dyn UIElementExt>>,
+}
+
+/// The tab order of a traversal scope, across nested hosts.
+struct TabOrder {
+    stops: Vec<Rc<dyn UIElementExt>>,
+    /// Where the block of the host that received the key starts in `stops`.
+    key_host_start: usize,
+}
+
 /// `scope`'s own subtree (`scope` included), depth-first over `visual_children()`, filtered to
 /// `is_tab_stop()` elements only, ordered by `(focus_order().unwrap_or(i32::MAX), encounter order)`
 /// — WinUI3's tab order, without needing any element to declare `#[focus(order: ..)]` at all (tree
@@ -28,52 +43,197 @@ pub enum FocusDirection {
 /// recomputed fresh on every `Tab` press (there's no cached order to go stale), so this stays
 /// correct across visibility changes without any extra invalidation plumbing. An element with
 /// `skips_descendant_tab_stops` keeps its own place and leaves out its descendants.
-fn tab_order(scope: &Rc<dyn UIElementExt>) -> Vec<Rc<dyn UIElementExt>> {
-    fn walk(elem: &Rc<dyn UIElementExt>, out: &mut Vec<Rc<dyn UIElementExt>>) {
+///
+/// The content of an active nested host follows its owner as one block. Each host is sorted before
+/// its nested blocks are expanded, so a `focus_order` inside nested content never moves it among
+/// the elements outside.
+fn tab_order(scope: &Rc<dyn UIElementExt>, key_root: &Rc<dyn UIElementExt>) -> TabOrder {
+    fn walk(elem: &Rc<dyn UIElementExt>, out: &mut Vec<TabEntry>) {
         if !elem.participates_in_layout() {
             return;
         }
-        if elem.is_tab_stop() {
-            out.push(Rc::clone(elem));
+        let skips_descendants = elem.as_ui_element().skips_descendant_tab_stops.get();
+        let hosted = if skips_descendants {
+            Vec::new()
+        } else {
+            let mut hosted = hosted_content(elem);
+            hosted.retain(is_active_root);
+            hosted
+        };
+        let is_stop = elem.is_tab_stop();
+        if is_stop || !hosted.is_empty() {
+            out.push(TabEntry {
+                element: Rc::clone(elem),
+                is_stop,
+                hosted,
+            });
         }
-        if elem.as_ui_element().skips_descendant_tab_stops.get() {
+        if skips_descendants {
             return;
         }
         for child in elem.visual_children() {
             walk(&child, out);
         }
     }
-    let mut out = Vec::new();
-    walk(scope, &mut out);
-    out.sort_by_key(|e| e.focus_order().unwrap_or(i32::MAX));
-    out
+    fn expand(scope: &Rc<dyn UIElementExt>, key_root: &Rc<dyn UIElementExt>, order: &mut TabOrder) {
+        if Rc::ptr_eq(scope, key_root) {
+            order.key_host_start = order.stops.len();
+        }
+        let mut entries = Vec::new();
+        walk(scope, &mut entries);
+        entries.sort_by_key(|entry| entry.element.focus_order().unwrap_or(i32::MAX));
+        for entry in entries {
+            if entry.is_stop {
+                order.stops.push(entry.element);
+            }
+            for root in &entry.hosted {
+                expand(root, key_root, order);
+            }
+        }
+    }
+    let mut order = TabOrder {
+        stops: Vec::new(),
+        key_host_start: 0,
+    };
+    expand(scope, key_root, &mut order);
+    order
+}
+
+fn focus_host(root: &Rc<dyn UIElementExt>) -> Option<Rc<dyn FocusHost>> {
+    root.as_ui_element().focus_host.borrow().clone()
+}
+
+/// Whether the host presenting the tree rooted at `root` is active.
+fn is_active_root(root: &Rc<dyn UIElementExt>) -> bool {
+    focus_host(root).is_none_or(|host| host.is_active())
+}
+
+/// The Visual root of the tree `elem` is in.
+fn visual_root(elem: &Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
+    let mut root = Rc::clone(elem);
+    while let Some(parent) = root.visual_parent() {
+        root = parent;
+    }
+    root
+}
+
+/// The trackers of every host in the window `elem` is in, inactive nested hosts included.
+fn window_trackers(elem: &Rc<dyn UIElementExt>) -> Vec<Rc<FocusTracker>> {
+    fn collect(root: &Rc<dyn UIElementExt>, out: &mut Vec<Rc<FocusTracker>>) {
+        out.extend(focus_host(root).and_then(|host| host.focus_tracker()));
+        let mut pending = vec![Rc::clone(root)];
+        while let Some(elem) = pending.pop() {
+            for hosted in hosted_content(&elem) {
+                collect(&hosted, out);
+            }
+            pending.extend(elem.visual_children());
+        }
+    }
+    let mut root = visual_root(elem);
+    while let Some(owner) = hosting_owner(&root) {
+        root = visual_root(&owner);
+    }
+    let mut trackers = Vec::new();
+    collect(&root, &mut trackers);
+    trackers
+}
+
+/// The focused element of the window `elem` is in, in whichever of its nested hosts. A host that
+/// moves platform focus before Core focus compares this before and after, since focus handlers run
+/// in between and may move focus on.
+pub fn window_focus(elem: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
+    window_trackers(elem)
+        .iter()
+        .find_map(|tracker| tracker.focused())
 }
 
 /// The element `Tab` moves on from while `focused` has focus: the outermost ancestor whose
 /// descendants the tab order leaves out, or `focused` itself.
 fn tab_origin(focused: Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
     let mut origin = Rc::clone(&focused);
-    let mut current = focused.visual_parent();
+    let mut current = focused_container(&focused);
     while let Some(node) = current {
         if node.as_ui_element().skips_descendant_tab_stops.get() {
             origin = Rc::clone(&node);
         }
-        current = node.visual_parent();
+        current = focused_container(&node);
     }
     origin
 }
 
+/// The Visual parent of `elem`, or the control hosting its tree when `elem` is a nested root.
+fn focused_container(elem: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
+    elem.visual_parent().or_else(|| hosting_owner(elem))
+}
+
 /// Whether `elem` and every visual ancestor participate in layout (none is
-/// `Visibility::Collapsed` or exiting).
+/// `Visibility::Collapsed` or exiting), up through the owners of nested hosts, all of them active.
 fn is_reachable(elem: &Rc<dyn UIElementExt>) -> bool {
     let mut current = Some(Rc::clone(elem));
     while let Some(node) = current {
         if !node.participates_in_layout() {
             return false;
         }
-        current = node.visual_parent();
+        current = match node.visual_parent() {
+            Some(parent) => Some(parent),
+            None => match hosting_owner(&node) {
+                Some(_) if !is_active_root(&node) => return false,
+                owner => owner,
+            },
+        };
     }
     true
+}
+
+/// Moves focus out of a nested host that stops being presented: to the control owning it, or
+/// nowhere when that control cannot take focus or no longer owns `root`. Backends call it once
+/// `FocusHost::is_active` reports `false`, before releasing the host's native views. Does nothing
+/// when nothing in the host has focus. Runs focus handlers.
+pub fn release_deactivated_host(root: &Rc<dyn UIElementExt>, tracker: &FocusTracker) {
+    let Some(focused) = tracker.focused() else {
+        return;
+    };
+    if let Some(owner) = hosting_owner(root) {
+        crate::ui::request_focus(&owner);
+    }
+    // The request may have been refused, or a handler may have moved focus elsewhere.
+    if tracker
+        .focused()
+        .is_some_and(|current| Rc::ptr_eq(&current, &focused))
+    {
+        tracker.clear_focus();
+    }
+}
+
+/// `target`'s bounds in the coordinates of its own hosted tree's root, transforms applied.
+pub fn focus_bounds(target: &Rc<dyn UIElementExt>) -> Rect {
+    crate::accessibility::bounds_in_root(target)
+}
+
+/// How far a scroll viewport has to move so that `target` is entirely visible: the smallest
+/// movement, zero when it already is. A target larger than the viewport is aligned to its leading
+/// (top or left) edge. Both rectangles are in the scrolled content's coordinates, and an axis that
+/// does not scroll is never moved.
+pub fn reveal_offset(viewport: Rect, target: Rect, horizontal: bool, vertical: bool) -> Point {
+    fn axis(view_start: f32, view_length: f32, start: f32, length: f32) -> f32 {
+        if start < view_start || length > view_length {
+            start - view_start
+        } else {
+            (start + length - view_start - view_length).max(0.0)
+        }
+    }
+    Point {
+        x: if horizontal {
+            axis(viewport.x, viewport.width, target.x, target.width)
+        } else {
+            0.0
+        },
+        y: if vertical {
+            axis(viewport.y, viewport.height, target.y, target.height)
+        } else {
+            0.0
+        },
+    }
 }
 
 /// Tracks which element (if any) currently has keyboard focus within a hosted tree — the
@@ -127,13 +287,17 @@ impl FocusTracker {
         unreachable
     }
 
-    /// Moves focus to `target`. Returns `false` (and does nothing) if `target` cannot take focus
+    /// Moves focus to `target`, an element of this tracker's host. Returns `false` (and does nothing) if `target` cannot take focus
     /// (`Self::can_focus`: not a tab stop, or collapsed itself or under a collapsed ancestor) —
     /// matching WinUI3's `Control.Focus` returning `false` for a non-focusable control. On success, fires `on_lost_focus` (non-bubbling, `dispatch_direct`)
     /// at the previously-focused element (if any) with its own `focus_state` reset to `Unfocused`
     /// first, then `on_got_focus` at `target` with its `focus_state` set to `state` first — matching
     /// real `GotFocus`/`LostFocus`, where the property is already updated by the time the handler
     /// observes it. A no-op (returns `true`) if `target` is already the focused element.
+    ///
+    /// At most one element of a window has focus, nested hosts included: the other hosts' focus is
+    /// released first. If an `on_lost_focus` handler gives focus to another element, that newer
+    /// request wins and this one returns `false`.
     pub fn set_focus(&self, target: &Rc<dyn UIElementExt>, state: FocusState) -> bool {
         if !Self::can_focus(target) {
             return false;
@@ -146,10 +310,26 @@ impl FocusTracker {
         {
             return true;
         }
-        let previous = self.focused.borrow_mut().take();
-        if let Some(previous) = &previous {
-            previous.set_focus_state(FocusState::Unfocused);
-            crate::ui::dispatch_direct(previous, "on_lost_focus", &(), &RoutedEventArgs::default());
+        // Recorded before any handler runs, so focus a handler sets is not taken for old focus.
+        let others: Vec<_> = window_trackers(target)
+            .into_iter()
+            .filter(|tracker| !std::ptr::eq(Rc::as_ptr(tracker), self))
+            .filter_map(|tracker| tracker.focused().map(|focused| (tracker, focused)))
+            .collect();
+        let released = self.focused.borrow().is_some() || !others.is_empty();
+        self.clear_focus();
+        for (tracker, focused) in others {
+            if tracker
+                .focused()
+                .is_some_and(|current| Rc::ptr_eq(&current, &focused))
+            {
+                tracker.clear_focus();
+            }
+        }
+        if released {
+            if let Some(newer) = self.focused().or_else(|| window_focus(target)) {
+                return Rc::ptr_eq(&newer, target);
+            }
         }
         target.set_focus_state(state);
         *self.focused.borrow_mut() = Some(Rc::clone(target));
@@ -191,59 +371,96 @@ impl FocusTracker {
         self.trap_stack.borrow_mut().pop();
     }
 
-    /// Computes `tab_order()` over the current trap scope (if any) or `root`, and moves focus to
-    /// the next/previous entry relative to the currently-focused element — wrapping around at
-    /// either end. If nothing is currently focused, moves to the first (`Next`) or last
-    /// (`Previous`) tab stop. `Up`/`Down`/`Left`/`Right` are not yet implemented (see
-    /// `FocusDirection`'s own doc comment) and always return `false`. Always focuses with
-    /// `FocusState::Keyboard`. Returns `false` if there is no tab stop to move to.
+    /// The innermost pushed focus trap, if any.
+    fn trap(&self) -> Option<Rc<dyn UIElementExt>> {
+        self.trap_stack.borrow().last().cloned()
+    }
+
+    /// The element whose subtree `Tab` cycles through when it arrives in the tree rooted at `root`:
+    /// the first focus trap on the way out through the hosting owners, or the window's root.
+    fn traversal_scope(&self, root: &Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
+        if let Some(trap) = self.trap() {
+            return trap;
+        }
+        let mut scope = Rc::clone(root);
+        while let Some(owner) = hosting_owner(&scope) {
+            scope = visual_root(&owner);
+            let trap = focus_host(&scope)
+                .and_then(|host| host.focus_tracker())
+                .and_then(|tracker| tracker.trap());
+            if let Some(trap) = trap {
+                return trap;
+            }
+        }
+        scope
+    }
+
+    /// Computes `tab_order()` over the current trap scope (if any) or the whole window `root` (the
+    /// tree of this tracker's host) is in, and moves focus to the next/previous entry relative to
+    /// the window's focused element — wrapping around at either end. If nothing is focused, starts
+    /// at the edge of `root`'s own place in that order: a window's root moves to the first
+    /// (`Next`) or last (`Previous`) tab stop. The target may be in another host; that host then
+    /// makes platform focus follow (`FocusHost::follow_keyboard_focus`). `Up`/`Down`/`Left`/`Right`
+    /// are not yet implemented (see `FocusDirection`'s own doc comment) and always return `false`.
+    /// Always focuses with `FocusState::Keyboard`. Returns `false` if there is no tab stop to move
+    /// to.
     pub fn move_focus(&self, root: &Rc<dyn UIElementExt>, direction: FocusDirection) -> bool {
-        let scope = self
-            .trap_stack
-            .borrow()
-            .last()
-            .cloned()
-            .unwrap_or_else(|| Rc::clone(root));
-        let order = tab_order(&scope);
-        if order.is_empty() {
-            return false;
-        }
-        let focused = self.focused();
-        let current = focused.clone().map(tab_origin);
-        // `Shift+Tab` from inside such an element goes to the element itself, which precedes its
-        // content.
-        if direction == FocusDirection::Previous
-            && let (Some(focused), Some(origin)) = (&focused, &current)
-            && !Rc::ptr_eq(focused, origin)
-            && order.iter().any(|stop| Rc::ptr_eq(stop, origin))
-        {
-            return self.set_focus(origin, FocusState::Keyboard);
-        }
-        let next = match direction {
-            FocusDirection::Next => {
-                let index = current
-                    .as_ref()
-                    .and_then(|c| order.iter().position(|e| Rc::ptr_eq(e, c)));
-                match index {
-                    Some(i) => &order[(i + 1) % order.len()],
-                    None => &order[0],
-                }
-            }
-            FocusDirection::Previous => {
-                let index = current
-                    .as_ref()
-                    .and_then(|c| order.iter().position(|e| Rc::ptr_eq(e, c)));
-                match index {
-                    Some(i) => &order[(i + order.len() - 1) % order.len()],
-                    None => order.last().expect("checked non-empty above"),
-                }
-            }
+        let forward = match direction {
+            FocusDirection::Next => true,
+            FocusDirection::Previous => false,
             FocusDirection::Up
             | FocusDirection::Down
             | FocusDirection::Left
             | FocusDirection::Right => return false,
         };
-        self.set_focus(next, FocusState::Keyboard)
+        let TabOrder {
+            stops,
+            key_host_start,
+        } = tab_order(&self.traversal_scope(root), root);
+        if stops.is_empty() {
+            return false;
+        }
+        let focused = self.focused().or_else(|| window_focus(root));
+        let origin = focused.clone().map(tab_origin);
+        let index = origin
+            .as_ref()
+            .and_then(|origin| stops.iter().position(|stop| Rc::ptr_eq(stop, origin)));
+        let count = stops.len();
+        let next = match index {
+            // `Shift+Tab` from inside an element that leaves out its descendants goes to the
+            // element itself, which precedes its content.
+            Some(index)
+                if !forward
+                    && focused
+                        .as_ref()
+                        .is_some_and(|focused| !Rc::ptr_eq(focused, &stops[index])) =>
+            {
+                index
+            }
+            Some(index) if forward => (index + 1) % count,
+            Some(index) => (index + count - 1) % count,
+            None if forward => key_host_start % count,
+            None => (key_host_start + count - 1) % count,
+        };
+        self.focus_by_keyboard(&stops[next])
+    }
+
+    /// Focuses `target` through the tracker of the host it is in, then lets that host follow.
+    fn focus_by_keyboard(&self, target: &Rc<dyn UIElementExt>) -> bool {
+        let host = focus_host(&visual_root(target));
+        let tracker = host.as_ref().and_then(|host| host.focus_tracker());
+        let tracker = tracker.as_deref().unwrap_or(self);
+        if !tracker.set_focus(target, FocusState::Keyboard) {
+            return false;
+        }
+        // A focus handler may have moved focus on; that request already moved platform focus.
+        let still_focused = tracker
+            .focused()
+            .is_some_and(|focused| Rc::ptr_eq(&focused, target));
+        if let Some(host) = host.filter(|_| still_focused) {
+            host.follow_keyboard_focus(target);
+        }
+        true
     }
 }
 
@@ -465,5 +682,388 @@ mod tests {
         // Wraps straight back to `b` — `a` never re-enters tab order just because focus cycled.
         assert!(tracker.move_focus(&root, FocusDirection::Next));
         assert!(Rc::ptr_eq(&tracker.focused().unwrap(), &b_dyn));
+    }
+
+    /// A host as a backend registers it: its own tracker, an active flag, and a record of the
+    /// elements it was asked to follow.
+    struct TestHost {
+        tracker: Rc<FocusTracker>,
+        active: std::cell::Cell<bool>,
+        followed: RefCell<Vec<Rc<dyn UIElementExt>>>,
+    }
+
+    impl FocusHost for TestHost {
+        fn request_focus(&self, target: &Rc<dyn UIElementExt>) -> bool {
+            self.tracker.set_focus(target, FocusState::Programmatic)
+        }
+        fn clear_focus_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool {
+            self.tracker.clear_focus_in_subtree(subtree)
+        }
+        fn is_active(&self) -> bool {
+            self.active.get()
+        }
+        fn focus_tracker(&self) -> Option<Rc<FocusTracker>> {
+            Some(Rc::clone(&self.tracker))
+        }
+        fn follow_keyboard_focus(&self, target: &Rc<dyn UIElementExt>) {
+            self.followed.borrow_mut().push(Rc::clone(target));
+        }
+    }
+
+    type Element = Rc<VerticalLayout>;
+
+    fn as_dyn(element: &Element) -> Rc<dyn UIElementExt> {
+        element.clone()
+    }
+
+    fn host(root: &Element) -> Rc<TestHost> {
+        let host = Rc::new(TestHost {
+            tracker: Rc::new(FocusTracker::new()),
+            active: std::cell::Cell::new(true),
+            followed: RefCell::new(Vec::new()),
+        });
+        root.set_focus_host(Some(host.clone()));
+        host
+    }
+
+    fn container(children: &[&Element]) -> Element {
+        let node = VerticalLayout::new();
+        for child in children {
+            node.children().add((*child).clone());
+        }
+        node
+    }
+
+    /// `before, owner (a tab stop, like TabView) -> page [p1, p2], after`.
+    struct Nested {
+        before: Element,
+        owner: Element,
+        after: Element,
+        root: Element,
+        root_host: Rc<TestHost>,
+        p1: Element,
+        p2: Element,
+        page: Element,
+        page_host: Rc<TestHost>,
+    }
+
+    fn nested() -> Nested {
+        let (before, owner, after) = (tab_stop(), tab_stop(), tab_stop());
+        let root = container(&[&before, &owner, &after]);
+        let (p1, p2) = (tab_stop(), tab_stop());
+        let page = container(&[&p1, &p2]);
+        crate::ui::link_hosted_content(&as_dyn(&page), &as_dyn(&owner));
+        Nested {
+            root_host: host(&root),
+            page_host: host(&page),
+            before,
+            owner,
+            after,
+            root,
+            p1,
+            p2,
+            page,
+        }
+    }
+
+    /// The window's focused element, asserting there is at most one and that every element's
+    /// `focus_state` agrees.
+    fn focused_in(root: &Element) -> Option<Rc<dyn UIElementExt>> {
+        let focused: Vec<_> = window_trackers(&as_dyn(root))
+            .iter()
+            .filter_map(|tracker| tracker.focused())
+            .collect();
+        assert!(focused.len() <= 1, "one focused element per window");
+        focused.into_iter().next()
+    }
+
+    /// Presses Tab in the host that has focus (`root` when none has), as a backend does.
+    fn press(root: &Element, direction: FocusDirection) {
+        let key_root = focused_in(root).map_or_else(|| as_dyn(root), |f| visual_root(&f));
+        let tracker = focus_host(&key_root).unwrap().focus_tracker().unwrap();
+        assert!(tracker.move_focus(&key_root, direction));
+    }
+
+    fn assert_cycle(root: &Element, direction: FocusDirection, expected: &[&Element]) {
+        for (step, stop) in expected.iter().enumerate() {
+            press(root, direction);
+            let focused = focused_in(root).expect("focused");
+            assert!(
+                Rc::ptr_eq(&focused, &as_dyn(stop)),
+                "step {step} of {direction:?}"
+            );
+            assert_eq!(focused.focus_state(), FocusState::Keyboard);
+        }
+    }
+
+    #[test]
+    fn tab_cycles_through_nested_content_after_its_owner() {
+        let n = nested();
+        let forward = [&n.before, &n.owner, &n.p1, &n.p2, &n.after, &n.before];
+        assert_cycle(&n.root, FocusDirection::Next, &forward);
+        let backward = [&n.after, &n.p2, &n.p1, &n.owner, &n.before];
+        assert_cycle(&n.root, FocusDirection::Previous, &backward);
+        // Every target was followed by its own host only.
+        assert_eq!(n.page_host.followed.borrow().len(), 4);
+        assert_eq!(n.root_host.followed.borrow().len(), 7);
+    }
+
+    #[test]
+    fn nested_content_of_a_non_tab_stop_owner_and_nested_in_nested_content() {
+        let n = nested();
+        // A ScrollView (not a tab stop) inside the page, between p1 and p2.
+        let scroll = VerticalLayout::new();
+        n.page.children().insert(1, scroll.clone());
+        let inner = tab_stop();
+        let content = container(&[&inner]);
+        let _content_host = host(&content);
+        crate::ui::link_hosted_content(&as_dyn(&content), &as_dyn(&scroll));
+        let forward = [
+            &n.before, &n.owner, &n.p1, &inner, &n.p2, &n.after, &n.before,
+        ];
+        assert_cycle(&n.root, FocusDirection::Next, &forward);
+        let backward = [&n.after, &n.p2, &inner, &n.p1, &n.owner, &n.before];
+        assert_cycle(&n.root, FocusDirection::Previous, &backward);
+    }
+
+    #[test]
+    fn focus_order_is_compared_within_one_host() {
+        let n = nested();
+        n.p2.set_focus_order(Some(-5));
+        let inner_reordered = [&n.before, &n.owner, &n.p2, &n.p1, &n.after];
+        assert_cycle(&n.root, FocusDirection::Next, &inner_reordered);
+        n.root_host.tracker.clear_focus();
+        n.owner.set_focus_order(Some(0));
+        let block_moved = [&n.owner, &n.p2, &n.p1, &n.before, &n.after];
+        assert_cycle(&n.root, FocusDirection::Next, &block_moved);
+    }
+
+    #[test]
+    fn inactive_collapsed_and_skipped_nested_content_is_left_out() {
+        use crate::layout::Visibility;
+
+        let outer = |n: &Nested| [n.before.clone(), n.owner.clone(), n.after.clone()];
+        let n = nested();
+        n.page_host.active.set(false);
+        let stops = outer(&n);
+        assert_cycle(
+            &n.root,
+            FocusDirection::Next,
+            &stops.iter().collect::<Vec<_>>(),
+        );
+        assert!(!n.p1.focus(), "an element of an inactive page is refused");
+
+        let n = nested();
+        n.owner.as_ui_element().skips_descendant_tab_stops.set(true);
+        assert!(n.p1.focus(), "still focusable from code");
+        assert_cycle(&n.root, FocusDirection::Next, &[&n.after]);
+        assert!(n.p1.focus());
+        assert_cycle(&n.root, FocusDirection::Previous, &[&n.owner, &n.before]);
+
+        let n = nested();
+        n.owner
+            .as_ui_element()
+            .set_visibility(Visibility::Collapsed);
+        assert!(!n.p1.focus(), "content of a collapsed owner is refused");
+        assert_cycle(&n.root, FocusDirection::Next, &[&n.before, &n.after]);
+    }
+
+    #[test]
+    fn empty_nested_content_is_passed_over() {
+        let n = nested();
+        n.p1.set_tab_stop(false);
+        n.p2.set_tab_stop(false);
+        assert_cycle(
+            &n.root,
+            FocusDirection::Next,
+            &[&n.before, &n.owner, &n.after],
+        );
+        assert_cycle(&n.root, FocusDirection::Previous, &[&n.owner, &n.before]);
+    }
+
+    #[test]
+    fn tab_without_focus_starts_where_the_key_arrived() {
+        let page = |n: &Nested| as_dyn(&n.page);
+        let n = nested();
+        n.page_host
+            .tracker
+            .move_focus(&page(&n), FocusDirection::Next);
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.p1)));
+        let n = nested();
+        n.page_host
+            .tracker
+            .move_focus(&page(&n), FocusDirection::Previous);
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.owner)));
+        // The key arrived outside while an element inside has focus: that element is the origin.
+        let n = nested();
+        assert!(n.p1.focus());
+        n.root_host
+            .tracker
+            .move_focus(&as_dyn(&n.root), FocusDirection::Next);
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.p2)));
+    }
+
+    #[test]
+    fn a_focus_trap_limits_traversal_from_nested_content() {
+        let n = nested();
+        n.root_host.tracker.push_trap(as_dyn(&n.owner));
+        assert!(n.p2.focus());
+        assert_cycle(&n.root, FocusDirection::Next, &[&n.owner, &n.p1, &n.p2]);
+        n.root_host.tracker.pop_trap();
+        assert_cycle(&n.root, FocusDirection::Next, &[&n.after]);
+    }
+
+    fn log_focus(name: &'static str, element: &Element, log: &Rc<RefCell<Vec<String>>>) {
+        for event in ["on_lost_focus", "on_got_focus"] {
+            let log = log.clone();
+            element.register_routed_handler::<()>(
+                event,
+                Box::new(move |_, _| log.borrow_mut().push(format!("{name} {event}"))),
+            );
+        }
+    }
+
+    #[test]
+    fn moving_between_hosts_loses_then_gains_once() {
+        let n = nested();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        log_focus("before", &n.before, &log);
+        log_focus("p1", &n.p1, &log);
+        assert!(n.before.focus());
+        assert!(n.p1.focus());
+        assert!(n.before.focus());
+        // A pointer press goes through `set_focus` of the pressed host's own tracker.
+        let p1 = as_dyn(&n.p1);
+        assert!(n.page_host.tracker.set_focus(&p1, FocusState::Pointer));
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &p1));
+        assert_eq!(n.before.focus_state(), FocusState::Unfocused);
+        let (gain_before, gain_p1) = (
+            ["p1 on_lost_focus", "before on_got_focus"],
+            ["before on_lost_focus", "p1 on_got_focus"],
+        );
+        let expected = [
+            &["before on_got_focus"][..],
+            &gain_p1,
+            &gain_before,
+            &gain_p1,
+        ]
+        .concat();
+        assert_eq!(*log.borrow(), expected);
+    }
+
+    #[test]
+    fn focus_requested_by_a_lost_focus_handler_wins() {
+        let n = nested();
+        let p2 = n.p2.clone();
+        n.before.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| {
+                p2.focus();
+            }),
+        );
+        assert!(n.before.focus());
+        assert!(!n.after.focus(), "the newer request wins");
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.p2)));
+        assert_eq!(n.after.focus_state(), FocusState::Unfocused);
+        // A keyboard move that loses the same way is not followed by its host either.
+        assert!(n.before.focus());
+        let root = as_dyn(&n.root);
+        assert!(!n.root_host.tracker.move_focus(&root, FocusDirection::Next));
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.p2)));
+        assert!(n.root_host.followed.borrow().is_empty());
+    }
+
+    #[test]
+    fn deactivating_the_focused_host_moves_focus_to_its_owner() {
+        let n = nested();
+        let page = as_dyn(&n.page);
+        assert!(n.p1.focus());
+        n.page_host.active.set(false);
+        release_deactivated_host(&page, &n.page_host.tracker);
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.owner)));
+        assert_eq!(n.owner.focus_state(), FocusState::Programmatic);
+
+        // An owner that cannot take focus: focus is only released.
+        n.page_host.active.set(true);
+        assert!(n.p1.focus());
+        n.owner.set_tab_stop(false);
+        n.page_host.active.set(false);
+        release_deactivated_host(&page, &n.page_host.tracker);
+        assert!(focused_in(&n.root).is_none());
+
+        // Focus elsewhere is untouched.
+        assert!(n.after.focus());
+        release_deactivated_host(&page, &n.page_host.tracker);
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.after)));
+    }
+
+    #[test]
+    fn relinking_and_unlinking_hosted_content() {
+        use crate::ui::{link_hosted_content, unlink_hosted_content};
+
+        let n = nested();
+        let page = as_dyn(&n.page);
+        // Registering again does not duplicate the block.
+        link_hosted_content(&page, &as_dyn(&n.owner));
+        assert_eq!(hosted_content(&as_dyn(&n.owner)).len(), 1);
+        // Another owner adopts it; the previous owner's late unlink changes nothing.
+        link_hosted_content(&page, &as_dyn(&n.before));
+        unlink_hosted_content(&page, &as_dyn(&n.owner));
+        assert_cycle(
+            &n.root,
+            FocusDirection::Next,
+            &[&n.before, &n.p1, &n.p2, &n.owner, &n.after],
+        );
+        unlink_hosted_content(&page, &as_dyn(&n.before));
+        assert!(hosting_owner(&page).is_none());
+        assert_cycle(
+            &n.root,
+            FocusDirection::Next,
+            &[&n.before, &n.owner, &n.after],
+        );
+        // Both directions are weak.
+        link_hosted_content(&page, &as_dyn(&n.owner));
+        let (owner, weak_page) = (n.owner.clone(), Rc::downgrade(&page));
+        drop((n, page));
+        assert!(weak_page.upgrade().is_none());
+        assert!(hosted_content(&as_dyn(&owner)).is_empty());
+    }
+
+    #[test]
+    fn reveal_offset_is_the_smallest_movement() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let view = rect(0.0, 100.0, 50.0, 100.0);
+        let offset = |target, horizontal, vertical| {
+            let point = reveal_offset(view, target, horizontal, vertical);
+            (point.x, point.y)
+        };
+        assert_eq!(offset(rect(0.0, 120.0, 10.0, 80.0), true, true), (0.0, 0.0));
+        assert_eq!(
+            offset(rect(0.0, 90.0, 10.0, 20.0), true, true),
+            (0.0, -10.0)
+        );
+        assert_eq!(
+            offset(rect(0.0, 190.0, 10.0, 20.0), true, true),
+            (0.0, 10.0)
+        );
+        // Larger than the viewport: the leading edge.
+        assert_eq!(
+            offset(rect(0.0, 150.0, 10.0, 300.0), true, true),
+            (0.0, 50.0)
+        );
+        // Only scrolling axes move.
+        assert_eq!(
+            offset(rect(60.0, 300.0, 10.0, 10.0), false, true),
+            (0.0, 110.0)
+        );
+        assert_eq!(
+            offset(rect(60.0, 300.0, 10.0, 10.0), true, false),
+            (20.0, 0.0)
+        );
     }
 }

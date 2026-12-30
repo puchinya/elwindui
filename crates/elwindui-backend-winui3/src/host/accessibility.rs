@@ -182,6 +182,11 @@ impl WinUI3AccessibilityState {
         self.notify_owner_host();
     }
 
+    /// The control owning this nested host, active or not.
+    pub(crate) fn hosted_owner(&self) -> Option<Rc<dyn UIElementExt>> {
+        self.hosted_owner.borrow().as_ref().and_then(Weak::upgrade)
+    }
+
     /// Mirrors `TreeHost::set_active`.
     pub(crate) fn set_active(&self, active: bool) {
         if self.active.replace(active) != active {
@@ -193,11 +198,11 @@ impl WinUI3AccessibilityState {
         if !self.active.get() {
             return None;
         }
-        self.hosted_owner.borrow().as_ref().and_then(Weak::upgrade)
+        self.hosted_owner()
     }
 
     fn notify_owner_host(&self) {
-        let owner = self.hosted_owner.borrow().as_ref().and_then(Weak::upgrade);
+        let owner = self.hosted_owner();
         if let Some(owner) = owner {
             notify_owning_hosts(self, &owner);
         }

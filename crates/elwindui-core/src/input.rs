@@ -789,6 +789,12 @@ impl ShortcutRegistry {
     }
 }
 
+/// Whether this key moves focus: `Tab` or `Shift+Tab`. With any other modifier `Tab` belongs to
+/// shortcuts.
+pub fn is_focus_traversal_key(key: Key, modifiers: KeyModifiers) -> bool {
+    key == Key::Tab && !(modifiers.control || modifiers.alt || modifiers.meta)
+}
+
 /// Turns raw keyboard input into `elwindui_core::ui::dispatch_routed`/`dispatch_direct` calls
 /// against a hosted tree's currently-focused element — the keyboard counterpart to
 /// `PointerDispatcher`, owned the same way (one instance per hosted tree, fed every native key
@@ -796,7 +802,7 @@ impl ShortcutRegistry {
 /// `FocusManager` (docs/design/runtime/input_focus_design.md).
 #[derive(Default)]
 pub struct KeyboardDispatcher {
-    pub focus: crate::focus::FocusTracker,
+    pub focus: Rc<crate::focus::FocusTracker>,
     shortcuts: ShortcutRegistry,
 }
 
@@ -813,7 +819,8 @@ impl KeyboardDispatcher {
     /// ordering), then — if nothing consumed it — bubbles `on_key_down`/`on_key_up` from the
     /// currently-focused element (a no-op if nothing is focused). If the event is an unhandled
     /// `Down` on `Key::Tab`, moves focus via `FocusTracker::move_focus` (`Previous` if `Shift` is
-    /// held, `Next` otherwise) — WinUI3's default `Tab`-cycles-focus behavior.
+    /// held, `Next` otherwise) — WinUI3's default `Tab`-cycles-focus behavior. `Tab` with any other
+    /// modifier moves nothing; it is left to shortcuts.
     pub fn handle_key(&self, root: &Rc<dyn UIElementExt>, event: RawKeyEvent) {
         let chord = KeyChord {
             key: event.key,
@@ -842,7 +849,7 @@ impl KeyboardDispatcher {
         }
         if !args.handled.get()
             && matches!(event.kind, RawKeyEventKind::Down { .. })
-            && event.key == Key::Tab
+            && is_focus_traversal_key(event.key, event.modifiers)
         {
             let direction = if event.modifiers.shift {
                 crate::focus::FocusDirection::Previous
@@ -1021,6 +1028,47 @@ mod keyboard_tests {
         page.as_ui_element().set_visibility(Visibility::Visible);
         assert!(target.focus());
         assert_eq!(*spy.0.borrow(), vec![target_id]);
+    }
+
+    #[test]
+    fn tab_with_a_command_modifier_does_not_move_focus() {
+        let root = VerticalLayout::new();
+        let (a, b) = (tab_stop(), tab_stop());
+        root.children().add(a.clone());
+        root.children().add(b.clone());
+        let root: Rc<dyn UIElementExt> = root;
+        let a: Rc<dyn UIElementExt> = a;
+        let dispatcher = KeyboardDispatcher::new();
+        let tab = |modifiers| {
+            dispatcher.handle_key(
+                &root,
+                RawKeyEvent {
+                    kind: RawKeyEventKind::Down { is_repeat: false },
+                    key: Key::Tab,
+                    modifiers,
+                    timestamp_ms: 0.0,
+                },
+            );
+            Rc::ptr_eq(&dispatcher.focus.focused().unwrap(), &a)
+        };
+        let none = KeyModifiers::default();
+        assert!(tab(none), "the first Tab focuses the first stop");
+        for (control, alt, meta) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(tab(KeyModifiers {
+                shift: true,
+                control,
+                alt,
+                meta,
+            }));
+        }
+        assert!(!tab(KeyModifiers {
+            shift: true,
+            ..none
+        }));
     }
 
     #[test]

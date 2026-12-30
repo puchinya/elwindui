@@ -47,6 +47,10 @@ Do not add permanent product E2E cases under `tools/`.
 
 ## Current state
 
+Tab traversal through native TabView pages and ScrollView content is covered by
+[`nested-host-tab-traversal.md`](nested-host-tab-traversal.md) (Issue
+[#342](https://github.com/puchinya/elwindui/issues/342)).
+
 The shared durable cases include
 [`self-drawn-pointer-input.md`](self-drawn-pointer-input.md), the first backend-neutral product
 scenario for real self-drawn pointer input. WinUI3 execution is required for Issue #236; AppKit

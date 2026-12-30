@@ -203,17 +203,18 @@ impl TabViewState {
             return;
         }
         let tabs = self.tabs.borrow().clone();
-        if let Some(old) = self.visible.get() {
-            if let Some(position) = displayed.iter().position(|k| *k == old) {
-                self.inner.set_tab_content_visible(&tabs[position].1, false);
-            }
+        // Recorded first: hiding a page that holds focus runs focus handlers, and one that changes
+        // the selection again must see the page it replaces.
+        let old = self.visible.replace(selected_position.and(selected_key));
+        if let Some(position) = old.and_then(|old| displayed.iter().position(|k| *k == old)) {
+            self.inner.set_tab_content_visible(&tabs[position].1, false);
         }
-        let mut visible = None;
+        if self.visible.get() != selected_position.and(selected_key) {
+            return;
+        }
         if let Some(position) = selected_position {
             self.inner.set_tab_content_visible(&tabs[position].1, true);
-            visible = selected_key;
         }
-        self.visible.set(visible);
     }
 
     fn displayed_position(&self, index: usize) -> Option<usize> {

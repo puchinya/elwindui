@@ -125,7 +125,7 @@ semantic brushもその場で`environment`で解決して設定する。手書�
 importしなくても設定できる。
 
 `@set_unless_fixed $recv, name, value, environment`(#458)は同じ連鎖をたどるが、コンストラクタ入力(`#[fixed]`)には何もしない。
-テンプレートの再同期で、templated controlのpropertyを設定し直すときに使う。
+テンプレート本体と`for`の行で、値を設定し直すときに使う。
 
 ### `#[component]`のclass-backed形（PR #312 contract v3）
 

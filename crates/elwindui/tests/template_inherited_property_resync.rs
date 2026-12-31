@@ -6,14 +6,15 @@
 use elwindui::core::environment::EnvironmentContext;
 use elwindui::core::graphics::{Brush, Color};
 use elwindui::core::layout::Visibility;
-use elwindui::core::theme::BrushStyle;
+use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment};
 use elwindui::core::ui::{
     ControlExt, ControlTemplate, ControlTemplateContext, LayoutExt as _, UIElementExt,
 };
 use elwindui::ui::VerticalLayout;
 use elwindui::{component, template_view};
 use elwindui_external_component_fixture::{
-    ExternalDefaultsBaseExt as _, RequiredExternalCard, RequiredExternalCardExt as _,
+    ExternalDefaultsBaseExt as _, ExternalProbeTabs, ExternalProbeTabsExt as _, ExternalShapeProbe,
+    ExternalShapeProbeExt as _, RequiredExternalCard, RequiredExternalCardExt as _,
 };
 use std::rc::Rc;
 
@@ -59,6 +60,88 @@ struct ScopedPart {
 #[component]
 impl ScopedPart {}
 
+/// The control's own inherited, computed and environment properties as sources.
+#[component(inherits Control)]
+struct SourceBase {
+    #[prop(default = 10.0)]
+    base_extent: f32,
+    template: template_view!(|parent: Self| { TextBlock { text: "base" } }),
+}
+
+#[component]
+impl SourceBase {}
+
+#[component(inherits crate::SourceBase)]
+struct SourceHost {
+    #[prop(default = 1.0)]
+    half: f32,
+    #[computed(expr = half * 2.0)]
+    double: f32,
+    #[environment(scoped_extent)]
+    scoped: f32,
+    template: template_view!(|parent: Self| {
+        let side = Part { width: parent.double, height: once!(parent.double) };
+
+        VerticalLayout {
+            Part { width: parent.base_extent, height: parent.scoped }
+            side
+        }
+    }),
+}
+
+#[component]
+impl SourceHost {}
+
+/// A Control's own settings, applied beside its template.
+#[component(inherits ContentControl)]
+struct SettingsHost {
+    #[prop(default = brush(1))]
+    tint: BrushStyle,
+    #[prop(default = 10.0)]
+    extent: f32,
+    body: view! {
+        width: once!(extent)
+        foreground: once!(tint)
+    },
+    template: template_view!(|parent: Self| { TextBlock { text: "settings" } }),
+}
+
+#[component]
+impl SettingsHost {}
+
+/// An ordinary view: `once!` and values for another crate's `Option` Props.
+#[component(inherits VerticalLayout)]
+struct OrdinaryView {
+    #[prop(default = 10.0)]
+    extent: f32,
+    #[prop(default = String::from("a"))]
+    label: String,
+    #[prop(default = brush(1))]
+    tint: BrushStyle,
+    body: view! {
+        #[id("part")]
+        let part = Part {
+            width: once!(extent),
+            height: extent,
+            background: once!(tint),
+            own: once!(format!("{}", extent)),
+        };
+        #[id("role")]
+        let role = VerticalLayout { background: once!(BrushStyle::Primary) };
+        #[id("probe")]
+        let probe = elwindui_external_component_fixture::ExternalShapeProbe { optional: label };
+
+        width: once!(extent)
+        part
+        role
+        probe
+        EnvironmentScope { scoped_extent: once!(extent), ScopedPart {} }
+    },
+}
+
+#[component]
+impl OrdinaryView {}
+
 #[component(inherits Control)]
 struct Host {
     #[prop(default = Visibility::Collapsed)]
@@ -71,6 +154,12 @@ struct Host {
     extents: Vec<f32>,
     #[prop(default = brush(1))]
     tint: BrushStyle,
+    #[prop(default = String::from("a"))]
+    label: String,
+    #[prop(default = Some(String::from("m")))]
+    maybe: Option<String>,
+    #[prop(default = 3)]
+    index: usize,
     template: template_view!(|parent: Self| {
         Part {
             visibility: parent.shown,
@@ -153,6 +242,9 @@ fn change(host: &Host) {
     host.set_shown(Visibility::Visible);
     host.set_flag(true);
     host.set_tint(brush(2));
+    host.set_label("b".to_string());
+    host.set_maybe(Some("n".to_string()));
+    host.set_index(4);
 }
 
 #[test]
@@ -370,4 +462,196 @@ fn once_keeps_the_first_value_of_an_environment_scope() {
     assert_eq!(scoped(), [10.0, 10.0]);
     change(&host);
     assert_eq!(scoped(), [20.0, 10.0]);
+}
+
+#[test]
+fn a_later_value_is_converted_like_the_first_one() {
+    let host = elwindui::new!(Host());
+    let root = build(
+        template_view!(|p: Host| {
+            VerticalLayout {
+                elwindui_external_component_fixture::ExternalShapeProbe { optional: p.label }
+                elwindui_external_component_fixture::RequiredExternalCard {
+                    title: "t",
+                    count: 1,
+                    optional: None,
+                    mutable_label: p.label.as_str(),
+                }
+                for extent in p.extents {
+                    elwindui_external_component_fixture::ExternalShapeProbe {
+                        optional: format!("{}{}", extent, p.label),
+                    }
+                    elwindui_external_component_fixture::ExternalShapeProbe { optional: p.label }
+                }
+            }
+        }),
+        &host,
+    );
+    change(&host);
+    let children = children(&root);
+    let optional = |index: usize| cast::<ExternalShapeProbe>(&children[index]).optional();
+    assert_eq!(optional(0), Some("b".to_string()));
+    assert_eq!(
+        cast::<RequiredExternalCard>(&children[1]).mutable_label(),
+        "b"
+    );
+    assert_eq!(optional(2), Some("1b".to_string()));
+    assert_eq!(optional(3), Some("b".to_string()));
+}
+
+#[test]
+fn a_fixed_param_keeps_its_first_value_in_rows_and_bindings() {
+    let host = elwindui::new!(Host());
+    let root = build(
+        template_view!(|p: Host| {
+            VerticalLayout {
+                for extent in p.extents {
+                    ExternalDerived {
+                        title: format!("{}{}", extent, p.label),
+                        note: format!("{}{}", extent, p.label),
+                    }
+                }
+                if let Some(m) = p.maybe {
+                    ExternalDerived { title: m, note: m }
+                } else {
+                    TextBlock { text: "none" }
+                }
+                if let Some(m) = p.maybe {
+                    elwindui_external_component_fixture::RequiredExternalCard {
+                        title: m,
+                        count: 1,
+                        optional: None,
+                        mutable_label: m,
+                    }
+                } else {
+                    TextBlock { text: "none" }
+                }
+            }
+        }),
+        &host,
+    );
+    host.set_label("b".to_string());
+    let children = children(&root);
+    let row = &cast::<ExternalDerived>(&children[0]).base;
+    assert_eq!(
+        (row.title(), row.note()),
+        ("1a".to_string(), "1b".to_string())
+    );
+    assert_eq!(cast::<ExternalDerived>(&children[2]).base.note(), "m");
+    assert_eq!(
+        cast::<RequiredExternalCard>(&children[3]).mutable_label(),
+        "m"
+    );
+}
+
+#[test]
+fn match_branches_follow_and_once_holds_in_branches_and_rows() {
+    let host = elwindui::new!(Host());
+    let root = build(
+        template_view!(|p: Host| {
+            VerticalLayout {
+                match p.shown {
+                    Visibility::Visible => { Part { width: p.extent, height: once!(p.extent) } }
+                    _ => { Part { width: p.extent, height: once!(p.extent) } }
+                }
+                for item in p.extents {
+                    Part { width: p.extent, height: once!(p.extent) }
+                }
+            }
+        }),
+        &host,
+    );
+    host.set_extent(20.0);
+    let sizes: Vec<_> = children(&root)
+        .iter()
+        .map(|part| (part.width(), part.height()))
+        .collect();
+    assert_eq!(sizes, [(Some(20.0), Some(10.0)); 3]);
+}
+
+#[test]
+fn a_two_way_binding_reaches_another_crates_property() {
+    let host = elwindui::new!(Host());
+    let root = build(
+        template_view!(|p: Host| {
+            elwindui_external_component_fixture::ExternalProbeTabs { selected_index <=> p.index }
+        }),
+        &host,
+    );
+    let tabs = cast::<ExternalProbeTabs>(&root);
+    assert_eq!(tabs.selected_index(), 3);
+    host.set_index(5);
+    assert_eq!(tabs.selected_index(), 5);
+    tabs.select_index(7);
+    assert_eq!(host.index(), 7);
+}
+
+#[test]
+fn inherited_computed_and_environment_sources_are_followed() {
+    let host = elwindui::new!(SourceHost());
+    let environment = elwindui::core::environment::application_environment();
+    let root = default_root(&*host);
+    host.base.set_base_extent(20.0);
+    host.set_half(3.0);
+    environment.set::<ScopedExtent>(5.0);
+    let children = children(&root);
+    assert_eq!(
+        (children[0].width(), children[0].height()),
+        (Some(20.0), Some(5.0))
+    );
+    assert_eq!(
+        (children[1].width(), children[1].height()),
+        (Some(6.0), Some(2.0)),
+        "a `let` element follows, and its once! holds"
+    );
+}
+
+#[test]
+fn an_ordinary_view_applies_once_values_only_once() {
+    let environment = elwindui::core::environment::application_environment();
+    environment.set::<PrimaryBrushEnvironment>(brush(7));
+    let view = OrdinaryView::new();
+    let state = || {
+        (
+            (view.width(), view.part().width(), view.part().own()),
+            view.part().background(),
+            cast::<ScopedPart>(&view.children().to_vec()[3]).scoped(),
+        )
+    };
+    let first = (
+        (Some(10.0), Some(10.0), "10".to_string()),
+        Some(solid(1)),
+        10.0,
+    );
+    assert_eq!(state(), first);
+    view.set_extent(20.0);
+    view.set_tint(brush(2));
+    view.set_label("b".to_string());
+    // A theme change re-synchronises the whole view.
+    environment.set::<PrimaryBrushEnvironment>(brush(8));
+    assert_eq!(state(), first);
+    assert_eq!(view.part().height(), Some(20.0));
+    assert_eq!(view.probe().optional(), Some("b".to_string()));
+    assert_eq!(
+        view.role().background(),
+        Some(solid(8)),
+        "a brush role is still resolved against the current theme"
+    );
+}
+
+#[test]
+fn a_controls_own_settings_apply_once_values_only_once() {
+    let environment = elwindui::core::environment::application_environment();
+    environment.set::<PrimaryBrushEnvironment>(brush(7));
+    let control = SettingsHost::new();
+    let foreground = || {
+        let owner = control.as_text_style_owner();
+        owner.expect("a Control owns a text style").foreground()
+    };
+    let state = || (control.width(), foreground());
+    assert_eq!(state(), (Some(10.0), Some(solid(1))));
+    control.set_extent(20.0);
+    control.set_tint(brush(2));
+    environment.set::<PrimaryBrushEnvironment>(brush(8));
+    assert_eq!(state(), (Some(10.0), Some(solid(1))));
 }

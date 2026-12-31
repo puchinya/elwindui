@@ -301,11 +301,15 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 動的 `for` のitem bindingでは、安定したitem identityと書込み可能fieldを検証する。生成したsubscriptionは各dynamic childが所有し、childの削除・置換と同時にdropされる。汎用runtime Binding objectへ意味論を移さず、静的に解決した型付き経路を生成する。
 
-テンプレート本体の再同期は、templated controlのpropertyが変わるたびに本体全体の属性を設定し直す。規則は次のとおりである(#458)。
+テンプレート本体の再同期は、本体が読むtemplated controlのpropertyが変わるたびに、本体の要素の属性を設定し直す。規則は次のとおりである(#458)。
 
-- templated controlのproperty(`alias.property`、既定テンプレートの裸の名前)を読む属性は、宣言元のclassによらず設定し直す。
-- 固定`#[param]`へ渡した値は、要素を構築したときのまま保つ。通常の`view!`では固定`#[param]`へのリアクティブな値はコンパイルエラーなので、この値は通常の依存とは別に判定する(`view_expr_reads_template_property`)。固定かどうかを知るのは宣言元のclassだけなので、props macroの`@set_unless_fixed`とconstructor ABIの`@resync_unless_fixed`が決める。
-- `once!`の属性は設定し直さない。
+- templated controlのproperty(`alias.property`、既定テンプレートの裸の名前)を読む属性は、宣言元のclassによらず設定し直す。attached property(`Grid::row`など)は、通常の`view!`と同じく構築時だけ設定する。
+- 設定し直しは本体全体に及ぶ。要素の内部で変わった値を残す属性は、`<=>`で束縛する。
+- テンプレート本体と`for`の行では、固定`#[param]`へ渡した値は要素を構築したときのまま保つ。行の外の通常の`view!`では、固定`#[param]`へのリアクティブな値はコンパイルエラーである。固定かどうかを知るのは宣言元のclassだけなので、props macroの`@set_unless_fixed`とconstructor ABIの`@resync_item_set`が決める。
+
+後から設定する値は、構築時と同じ規則で宣言型へ変換する(`Option<T>`のpropへの`T`、`String`のpropへの`&str`など)。
+
+`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。
 
 ### 3.5 コード生成
 

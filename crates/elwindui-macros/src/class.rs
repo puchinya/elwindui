@@ -1740,8 +1740,8 @@ fn build_props_macro(
     //   constructor already.
     // `@initial_brush_with_environment` is the same walk run once the derived Component is
     // mounted, with its mount environment: it applies only the semantic brushes.
-    // `@set_unless_fixed` (Issue #458) is the same walk for a templated control's property on a
-    // template re-sync: a constructor input keeps the value the element was built with.
+    // `@set_unless_fixed` (Issue #458) is the same walk for a value re-applied inside a
+    // template body or a `for` row: a constructor input keeps the value the element was built with.
     let constructor_inputs = &shape.constructor_inputs;
     let initial_props: Vec<(Ident, bool)> = shape
         .props

@@ -3513,25 +3513,26 @@ fn tabs_close_buttons_and_only_the_selected_page_are_exposed() {
     assert_eq!(
         outline,
         vec![
-            (AccessibilityRole::Tab, "Doc 0".to_string(), Some(true), 0),
+            (AccessibilityRole::TabList, String::new(), None, 0),
+            (AccessibilityRole::Tab, "Doc 0".to_string(), Some(true), 1),
             (
                 AccessibilityRole::Button,
                 "Close Doc 0".to_string(),
                 None,
-                1
+                2
             ),
-            (AccessibilityRole::Tab, "Doc 1".to_string(), Some(false), 0),
+            (AccessibilityRole::Tab, "Doc 1".to_string(), Some(false), 1),
             (
                 AccessibilityRole::Button,
                 "Close Doc 1".to_string(),
                 None,
-                1
+                2
             ),
-            (AccessibilityRole::StaticText, "page-0".to_string(), None, 0),
+            (AccessibilityRole::StaticText, "page-0".to_string(), None, 1),
         ],
         "tabs in order with their close buttons, then only the selected page"
     );
-    let tab = snapshot.roots[0].semantics.clone();
+    let tab = snapshot.roots[0].children[0].semantics.clone();
     assert_eq!(
         tab.actions,
         [
@@ -3545,8 +3546,8 @@ fn tabs_close_buttons_and_only_the_selected_page_are_exposed() {
     let snapshot = runtime.rebuild(&root);
     let mut outline = Vec::new();
     semantic_outline(&snapshot.roots, 0, &mut outline);
-    assert_eq!(outline[0].2, Some(false));
-    assert_eq!(outline[2].2, Some(true));
+    assert_eq!(outline[1].2, Some(false));
+    assert_eq!(outline[3].2, Some(true));
     assert_eq!(
         outline.last().map(|entry| entry.1.as_str()),
         Some("page-1"),
@@ -3591,8 +3592,8 @@ fn tab_and_close_button_activate_use_the_input_paths() {
 
     layout_root(&root, size);
     let snapshot = runtime.rebuild(&root);
-    let second = snapshot
-        .roots
+    let second = snapshot.roots[0]
+        .children
         .iter()
         .find(|node| node.semantics.label.as_deref() == Some("Doc 1"))
         .expect("Doc 1 tab");
@@ -3629,23 +3630,32 @@ fn tab_semantics_follow_header_edits_closability_and_order_after_mount() {
         (snapshot, outline)
     };
     let (before, _) = rebuild(&runtime);
-    let tab_id = before.roots[0].id;
-    let close_id = before.roots[0].children[0].id;
+    let tab_id = before.roots[0].children[0].id;
+    let close_id = before.roots[0].children[0].children[0].id;
 
     items[0].set_header("First".to_string());
     let (after, outline) = rebuild(&runtime);
-    assert_eq!(after.roots[0].id, tab_id, "the tab keeps its identity");
-    assert_eq!(after.roots[0].semantics.label.as_deref(), Some("First"));
     assert_eq!(
-        after.roots[0].children[0].id, close_id,
-        "the close button keeps its identity"
+        after.roots[0].children[0].id, tab_id,
+        "the tab keeps its identity"
     );
     assert_eq!(
         after.roots[0].children[0].semantics.label.as_deref(),
+        Some("First")
+    );
+    assert_eq!(
+        after.roots[0].children[0].children[0].id, close_id,
+        "the close button keeps its identity"
+    );
+    assert_eq!(
+        after.roots[0].children[0].children[0]
+            .semantics
+            .label
+            .as_deref(),
         Some("Close First"),
         "the close button follows the header"
     );
-    assert_eq!(outline[2].1, "Doc 1", "order is unchanged");
+    assert_eq!(outline[3].1, "Doc 1", "order is unchanged");
 
     items[1].set_header("Renamed".to_string());
     items[1].set_closable(false);
@@ -3657,18 +3667,19 @@ fn tab_semantics_follow_header_edits_closability_and_order_after_mount() {
     assert_eq!(
         outline,
         vec![
-            (AccessibilityRole::Tab, "First".to_string(), 0),
-            (AccessibilityRole::Button, "Close First".to_string(), 1),
-            (AccessibilityRole::Tab, "Renamed".to_string(), 0),
-            (AccessibilityRole::StaticText, "page-0".to_string(), 0),
+            (AccessibilityRole::TabList, String::new(), 0),
+            (AccessibilityRole::Tab, "First".to_string(), 1),
+            (AccessibilityRole::Button, "Close First".to_string(), 2),
+            (AccessibilityRole::Tab, "Renamed".to_string(), 1),
+            (AccessibilityRole::StaticText, "page-0".to_string(), 1),
         ]
     );
 
     view.set_children(vec![items[1].clone(), items[0].clone()]);
     view.set_selected_index(1);
     let (_, reordered) = rebuild(&runtime);
-    assert_eq!(reordered[0].1, "Renamed");
-    assert_eq!(reordered[1].1, "First");
+    assert_eq!(reordered[1].1, "Renamed");
+    assert_eq!(reordered[2].1, "First");
     assert_eq!(
         reordered.last().map(|entry| entry.1.as_str()),
         Some("page-0")

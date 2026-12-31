@@ -62,6 +62,12 @@ define_class!(
                 .and_then(|host| children_for_host(&host, Some(self.ivars().id)))
         }
 
+        /// The tabs of a tab group, apart from the other children it has.
+        #[unsafe(method_id(accessibilityTabs))]
+        fn accessibility_tabs(&self) -> Option<Retained<NSArray>> {
+            tab_elements(self, false).map(|tabs| NSArray::from_retained_slice(&tabs))
+        }
+
         #[unsafe(method(accessibilityFrame))]
         fn accessibility_frame(&self) -> NSRect {
             self.ivars()
@@ -135,6 +141,9 @@ define_class!(
                         // Like an AppKit tab button: 1 for the shown tab, 0 otherwise.
                         let selected = node.semantics.state.selected == Some(true);
                         Some(number_as_any(NSNumber::new_f64(if selected { 1.0 } else { 0.0 })))
+                    } else if node.semantics.role == AccessibilityRole::TabList {
+                        // Like an AppKit tab group: the shown tab.
+                        tab_elements(self, true).and_then(|tabs| tabs.into_iter().next())
                     } else {
                         node.semantics.value.clone().map(string_as_any)
                     }
@@ -263,6 +272,23 @@ fn current_node(element: &SyntheticAccessibilityElement) -> Option<Accessibility
     find_node(&snapshot, element.ivars().id).cloned()
 }
 
+/// The tabs of a tab list, or only the shown one; `None` for any other element.
+fn tab_elements(
+    list: &SyntheticAccessibilityElement,
+    selected_only: bool,
+) -> Option<Vec<Retained<AnyObject>>> {
+    let host = list.ivars().host.load()?;
+    let node = current_node(list)?;
+    (node.semantics.role == AccessibilityRole::TabList).then(|| {
+        node.children
+            .iter()
+            .filter(|child| child.semantics.role == AccessibilityRole::Tab)
+            .filter(|child| !selected_only || child.semantics.state.selected == Some(true))
+            .map(|child| element_as_any(host.accessibility_element_for(child.id)))
+            .collect()
+    })
+}
+
 fn subrole_name(role: AccessibilityRole) -> Option<&'static str> {
     (role == AccessibilityRole::Tab).then_some("AXTabButton")
 }
@@ -278,6 +304,7 @@ fn role_name(role: AccessibilityRole) -> &'static str {
         AccessibilityRole::Slider => "AXSlider",
         AccessibilityRole::ComboBox => "AXComboBox",
         AccessibilityRole::Group => "AXGroup",
+        AccessibilityRole::TabList => "AXTabGroup",
         // AppKit's own tab buttons are radio buttons with the AXTabButton subrole (Issue #359).
         AccessibilityRole::Tab => "AXRadioButton",
         AccessibilityRole::List => "AXList",
@@ -504,6 +531,7 @@ mod tests {
         assert_eq!(role_name(AccessibilityRole::Button), "AXButton");
         assert_eq!(role_name(AccessibilityRole::SecureTextInput), "AXTextField");
         assert_eq!(role_name(AccessibilityRole::Slider), "AXSlider");
+        assert_eq!(role_name(AccessibilityRole::TabList), "AXTabGroup");
         assert_eq!(role_name(AccessibilityRole::Tab), "AXRadioButton");
         assert_eq!(subrole_name(AccessibilityRole::Tab), Some("AXTabButton"));
         assert_eq!(subrole_name(AccessibilityRole::RadioButton), None);

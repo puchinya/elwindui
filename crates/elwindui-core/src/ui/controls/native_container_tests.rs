@@ -119,6 +119,9 @@ struct MockTabView {
     /// returning), so the removed tab's content is not yet retired when the nested call returns.
     queue_nested: Cell<bool>,
     rebuilding: Cell<bool>,
+    headers_moved: RefCell<Option<Box<dyn Fn()>>>,
+    /// Runs inside the next `set_selected_index`, like a focus handler of the page it hides.
+    reenter_select: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 mock_native_peer!(MockTabView);
 
@@ -149,11 +152,28 @@ impl TabViewPeer for MockTabView {
     }
     fn set_selected_index(&self, index: usize) {
         self.log.borrow_mut().push(format!("selected:{index}"));
+        let reenter = self.reenter_select.borrow_mut().take();
+        if let Some(reenter) = reenter {
+            reenter();
+        }
     }
     fn set_tab_header(&self, index: usize, header: &str) {
         self.log
             .borrow_mut()
             .push(format!("header:{index}:{header}"));
+    }
+    fn tab_header_bounds(&self) -> Vec<Option<crate::base::Rect>> {
+        // The third tab does not fit.
+        let area = |x| crate::base::Rect {
+            x,
+            y: 5.0,
+            width: 50.0,
+            height: 20.0,
+        };
+        vec![Some(area(10.0)), Some(area(60.0)), None]
+    }
+    fn set_on_tab_headers_moved(&self, callback: Option<Box<dyn Fn()>>) {
+        *self.headers_moved.borrow_mut() = callback;
     }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         store(&self.on_select, callback);
@@ -299,6 +319,8 @@ impl NativePeerFactory for MockFactory {
             reenter: RefCell::new(None),
             queue_nested: Cell::new(false),
             rebuilding: Cell::new(false),
+            headers_moved: RefCell::new(None),
+            reenter_select: RefCell::new(None),
         });
         self.tab_views.borrow_mut().push(peer.clone());
         peer
@@ -475,9 +497,10 @@ fn tab_view_owns_the_selection_policy_and_reports_each_change_once() {
     assert_eq!(factory.take_log(), ["items:a,b,c,d:true", "selected:0"]);
     let peer = factory.tab_views.borrow()[0].clone();
 
-    // A user selection the peer already shows: stored and reported once; its echo is dropped.
+    // A user selection: stored, shown and reported once; its echo is dropped.
     fire(&peer.on_select, 2);
     fire(&peer.on_select, 2);
+    assert_eq!(factory.take_log(), ["selected:2"]);
     assert_eq!(*seen.borrow(), [2]);
     assert_eq!(tab_view.selected_index(), 2);
 
@@ -513,6 +536,231 @@ fn tab_view_owns_the_selection_policy_and_reports_each_change_once() {
     e.set_header("E");
     e.set_header("E");
     assert_eq!(factory.take_log(), ["header:1:E"]);
+    clear_native_peer_factory();
+}
+
+/// Issue #449: showing a clicked or accessibility-selected tab runs focus handlers of the page it
+/// hides. A tab they select wins and nothing is reported for the superseded one; a tab they add
+/// leaves the selection standing, and it is reported once.
+#[test]
+fn a_selection_made_while_showing_the_selected_tab_wins() {
+    let factory = install_mock();
+    for through_accessibility in [false, true] {
+        for (chosen, expected, reports) in [
+            (Some(2), 2, vec![]),
+            (Some(0), 0, vec![]),
+            (None, 1, vec![1]),
+        ] {
+            let tab_view = TabView::new();
+            for header in ["a", "b", "c"] {
+                tab_view.add(tab(header));
+            }
+            let (seen, sink) = recorder();
+            tab_view.set_on_select(sink);
+            realize(tab_view.as_ref());
+            let peer = factory.tab_views.borrow().last().unwrap().clone();
+            factory.take_log();
+            let weak = Rc::downgrade(&tab_view);
+            *peer.reenter_select.borrow_mut() = Some(Box::new(move || {
+                let tab_view = weak.upgrade().unwrap();
+                assert_eq!(tab_view.selected_index(), 1, "stored before it is shown");
+                match chosen {
+                    Some(index) => tab_view.set_selected_index(index),
+                    None => tab_view.add(tab("d")),
+                }
+            }));
+            if through_accessibility {
+                let id = tab_view.__accessibility_owned_nodes()[1].id;
+                tab_view.__perform_owned_accessibility_action(
+                    id,
+                    crate::accessibility::AccessibilityAction::Select,
+                );
+            } else {
+                fire(&peer.on_select, 1);
+            }
+            assert_eq!(tab_view.selected_index(), expected);
+            assert_eq!(
+                factory.take_log().last().unwrap(),
+                &format!("selected:{expected}")
+            );
+            assert_eq!(*seen.borrow(), reports);
+        }
+    }
+    clear_native_peer_factory();
+}
+
+/// Issue #449: a native TabView is a TabList whose tabs carry their header, selection and place;
+/// the selected page's nested host follows them. Selecting a tab through accessibility takes the
+/// path of a click.
+#[test]
+fn tab_view_exposes_its_tabs_and_selects_them_like_a_click() {
+    use crate::accessibility::{
+        AccessibilityAction, AccessibilityChildBehavior, AccessibilityHostedAnchor,
+        AccessibilityRole, AccessibilityRuntime,
+    };
+    use crate::base::Rect;
+    use crate::layout::Visibility;
+    let factory = install_mock();
+    let tab_view = TabView::new();
+    for header in ["a", "b", "c"] {
+        tab_view.add(tab(header));
+    }
+    let (seen, sink) = recorder();
+    tab_view.set_on_select(sink);
+    realize(tab_view.as_ref());
+    let root = VerticalLayout::new();
+    root.children()
+        .add(tab_view.clone() as Rc<dyn UIElementExt>);
+    let root: Rc<dyn UIElementExt> = root;
+    let owner: Rc<dyn UIElementExt> = tab_view.clone();
+    let runtime = AccessibilityRuntime::new();
+    let tabs = |runtime: &AccessibilityRuntime| {
+        let snapshot = runtime.rebuild(&root);
+        assert_eq!(snapshot.roots[0].semantics.role, AccessibilityRole::TabList);
+        let tabs = snapshot.roots[0].children.clone();
+        assert!(
+            tabs.iter()
+                .all(|tab| tab.semantics.role == AccessibilityRole::Tab)
+        );
+        tabs
+    };
+    let state = |runtime: &AccessibilityRuntime| {
+        tabs(runtime)
+            .iter()
+            .map(|tab| {
+                (
+                    tab.semantics.label.clone().unwrap(),
+                    tab.semantics.state.selected == Some(true),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let row = |entries: &[(&str, bool)]| {
+        entries
+            .iter()
+            .map(|(label, selected)| (label.to_string(), *selected))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        state(&runtime),
+        row(&[("a", true), ("b", false), ("c", false)])
+    );
+    let before = tabs(&runtime);
+    assert_eq!(
+        before[1].bounds_in_root,
+        Rect {
+            x: 60.0,
+            y: 5.0,
+            width: 50.0,
+            height: 20.0
+        }
+    );
+    assert_eq!(before[2].bounds_in_root.width, 0.0, "not placed");
+
+    // The place of a tab goes through the TabView's own offset and presentation transform.
+    root.arrange(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 300.0,
+    });
+    tab_view.arrange(Rect {
+        x: 7.0,
+        y: 30.0,
+        width: 400.0,
+        height: 200.0,
+    });
+    tab_view.set_transform_origin(crate::ui::UnitPoint { x: 0.0, y: 0.0 });
+    tab_view.set_visual_transform(crate::ui::VisualTransform::new(
+        crate::base::Vector { x: 0.0, y: 0.0 },
+        2.0,
+        0.0,
+    ));
+    assert_eq!(
+        tabs(&runtime)[1].bounds_in_root,
+        Rect {
+            x: 7.0 + 2.0 * 60.0,
+            y: 30.0 + 2.0 * 5.0,
+            width: 100.0,
+            height: 40.0
+        }
+    );
+
+    // A peer that places its headers later asks for one refresh.
+    struct CountingHost(Cell<usize>);
+    impl crate::accessibility::AccessibilityHost for CountingHost {
+        fn request_accessibility_update(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let host = Rc::new(CountingHost(Cell::new(0)));
+    root.set_accessibility_host(Some(host.clone()));
+    let peer = tab_view.__tab_view_peer();
+    let mock = peer.as_any().downcast_ref::<MockTabView>().unwrap();
+    (mock.headers_moved.borrow().as_ref().expect("installed"))();
+    assert_eq!(host.0.get(), 1);
+    assert_eq!(
+        runtime.hosted_anchor(&owner),
+        Some(AccessibilityHostedAnchor {
+            parent: Some(owner.accessibility_id()),
+            index: 3
+        }),
+        "the page follows every tab"
+    );
+
+    // Selecting shows the tab, then reports it once; the selected tab is not reported again.
+    factory.take_log();
+    assert!(runtime.dispatch_action(before[1].id, AccessibilityAction::Select));
+    assert!(runtime.dispatch_action(before[1].id, AccessibilityAction::Activate));
+    assert!(!runtime.dispatch_action(before[1].id, AccessibilityAction::Focus));
+    assert_eq!(factory.take_log(), ["selected:1"]);
+    assert_eq!(*seen.borrow(), [1]);
+
+    // Identity survives a rename and a reorder.
+    let items = tab_view.to_vec();
+    items[0].set_header("A");
+    let first = ListExt::remove_at(&*tab_view, 0);
+    tab_view.add(first);
+    assert_eq!(
+        state(&runtime),
+        row(&[("b", true), ("c", false), ("A", false)])
+    );
+    assert_eq!(tabs(&runtime)[2].id, before[0].id);
+
+    // A disabled TabView disables its tabs.
+    let mut semantics = tab_view.intrinsic_accessibility_semantics().unwrap();
+    semantics.state.disabled = true;
+    tab_view.set_intrinsic_accessibility_semantics(semantics.clone());
+    assert!(tabs(&runtime)[1].semantics.state.disabled);
+    assert!(!runtime.dispatch_action(before[2].id, AccessibilityAction::Select));
+    semantics.state.disabled = false;
+    tab_view.set_intrinsic_accessibility_semantics(semantics);
+
+    // A handler that removes the tab while it is being selected; late actions are refused.
+    let weak = Rc::downgrade(&tab_view);
+    tab_view.set_on_select(Box::new(move |index| {
+        if let Some(tab_view) = weak.upgrade() {
+            ListExt::remove_at(&*tab_view, index);
+        }
+    }));
+    assert!(runtime.dispatch_action(before[2].id, AccessibilityAction::Select));
+    assert!(!runtime.dispatch_action(before[2].id, AccessibilityAction::Select));
+
+    // Hidden, collapsed and `Ignore` expose neither the tabs nor the page.
+    tab_view.set_accessibility_hidden(true);
+    assert!(runtime.rebuild(&root).roots.is_empty());
+    assert_eq!(runtime.hosted_anchor(&owner), None);
+    assert!(!runtime.dispatch_action(before[0].id, AccessibilityAction::Select));
+    tab_view.set_accessibility_hidden(false);
+    tab_view.set_accessibility_children(AccessibilityChildBehavior::Ignore);
+    assert!(tabs(&runtime).is_empty());
+    assert_eq!(runtime.hosted_anchor(&owner), None);
+    tab_view.set_accessibility_children(AccessibilityChildBehavior::Automatic);
+    tab_view.set_visibility(Visibility::Collapsed);
+    assert!(runtime.rebuild(&root).roots.is_empty());
+    assert_eq!(runtime.hosted_anchor(&owner), None);
+    assert!(!runtime.dispatch_action(before[0].id, AccessibilityAction::Select));
     clear_native_peer_factory();
 }
 

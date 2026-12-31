@@ -12,7 +12,7 @@
 use super::control::HandlePeer;
 use crate::host::TreeHost;
 use crate::inner::InnerTabView;
-use elwindui_core::base::Size;
+use elwindui_core::base::{Rect, Size};
 use elwindui_core::graphics::{Brush, CascadedTextStyle};
 use elwindui_core::ui::native::{NativePeer, TabViewPeer};
 use elwindui_core::ui::{TabViewItemExt, UIElementExt};
@@ -97,7 +97,8 @@ impl TabViewState {
             .position(|item| item_key(item) == key)
     }
 
-    /// A user selection of the native tab at display `position`: show it, then report it to Core.
+    /// A user selection of the native tab at display `position`: Core stores it, has this peer
+    /// show its page through `set_selected_index`, then notifies.
     /// Native selections raised by this peer's own changes never get here (they are vetoed).
     fn user_select(&self, position: usize) {
         if self.rebuilding.get() {
@@ -107,8 +108,6 @@ impl TabViewState {
         let Some(index) = key.and_then(|key| self.index_of(key)) else {
             return;
         };
-        self.selected_index.set(index);
-        self.sync_selection();
         invoke(&self.on_select, index);
     }
 
@@ -314,6 +313,22 @@ impl TabViewPeer for AppKitTabViewPeer {
             let native_item = self.state.tabs.borrow()[position].0.clone();
             self.state.inner.set_title(&native_item, header);
         }
+    }
+    fn tab_header_bounds(&self) -> Vec<Option<Rect>> {
+        let areas = self.state.inner.header_areas();
+        let count = self.state.items.borrow().len();
+        (0..count)
+            .map(|index| {
+                let position = self.state.displayed_position(index)?;
+                let area = areas.get(position).copied().flatten()?;
+                Some(Rect {
+                    x: area.origin.x as f32,
+                    y: area.origin.y as f32,
+                    width: area.size.width as f32,
+                    height: area.size.height as f32,
+                })
+            })
+            .collect()
     }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         *self.state.on_select.borrow_mut() = callback.map(Rc::from);

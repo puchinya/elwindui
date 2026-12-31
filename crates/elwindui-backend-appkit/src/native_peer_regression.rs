@@ -585,6 +585,254 @@ fn nested_hosted_trees_are_spliced_into_the_owner() {
     );
 }
 
+/// Issue #449: a native TabView is a tab group whose tabs carry their title, selection and place
+/// on screen, before the shown page. The places are where `NSTabView` itself finds the tabs, and
+/// follow title, list and size changes. Pressing a tab selects it like a click.
+fn tab_view_exposes_its_tabs() {
+    use crate::host::TreeHost;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSBackingStoreType, NSTabView, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize};
+
+    fn list(array: Option<Retained<NSArray<AnyObject>>>) -> Vec<Retained<AnyObject>> {
+        array.map(|items| items.to_vec()).unwrap_or_default()
+    }
+    fn text(value: Option<Retained<NSString>>) -> String {
+        value.map(|value| value.to_string()).unwrap_or_default()
+    }
+    fn tab_view_in(view: &NSView) -> Option<Retained<NSTabView>> {
+        view.subviews().iter().find_map(|child| {
+            child
+                .clone()
+                .downcast::<NSTabView>()
+                .ok()
+                .or_else(|| tab_view_in(&child))
+        })
+    }
+    let same = |a: &AnyObject, b: &AnyObject| std::ptr::eq(a, b);
+    let label = |object: &AnyObject| text(unsafe { msg_send![object, accessibilityLabel] });
+    let role = |object: &AnyObject| text(unsafe { msg_send![object, accessibilityRole] });
+    let frame = |object: &AnyObject| -> NSRect { unsafe { msg_send![object, accessibilityFrame] } };
+
+    let mtm = crate::ffi::mtm();
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(150.0, 150.0), NSSize::new(480.0, 300.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let host = TreeHost::new();
+    window.setContentView(Some(&host));
+    let tab = |header: &str| {
+        let item = TabViewItem::new();
+        item.set_header(header);
+        let page = TextBlock::new();
+        page.set_text(&format!("page {header}"));
+        item.set_content(page as Rc<dyn UIElementExt>);
+        item
+    };
+    let tab_view = TabView::new();
+    let reported = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&reported);
+    tab_view.set_on_select(Box::new(move |index| sink.borrow_mut().push(index)));
+    tab_view.set_children(vec![tab("One"), tab("Second tab"), tab("Three")]);
+    tab_view.set_height(200.0);
+    let above = TextBlock::new();
+    above.set_text("above");
+    let root = VerticalLayout::new();
+    root.children().add(above as Rc<dyn UIElementExt>);
+    root.children()
+        .add(tab_view.clone() as Rc<dyn UIElementExt>);
+    host.set_tree(root as Rc<dyn UIElementExt>);
+    let settle = || {
+        for _ in 0..3 {
+            host.setNeedsLayout(true);
+            host.layoutSubtreeIfNeeded();
+        }
+    };
+    settle();
+    let native_view = tab_view_in(&native::<_, NSView>(&tab_view)).expect("NSTabView");
+
+    let group = || {
+        list(unsafe { msg_send![&*host, accessibilityChildren] })
+            .into_iter()
+            .find(|child| role(child) == "AXTabGroup")
+            .expect("a tab group")
+    };
+    let tabs = || list(unsafe { msg_send![&*group(), accessibilityTabs] });
+    // `(titles, shown title, shown page)`; checks that every tab lies where NSTabView has it.
+    let state = |step: &str| {
+        let children = list(unsafe { msg_send![&*group(), accessibilityChildren] });
+        let tabs = tabs();
+        assert!(
+            children
+                .iter()
+                .zip(&tabs)
+                .all(|(child, tab)| same(child, tab)),
+            "{step}: tabs come first"
+        );
+        for tab in &tabs {
+            assert_eq!(role(tab), "AXRadioButton", "{step}");
+            let area = frame(tab);
+            assert!(
+                area.size.width > 20.0 && area.size.height > 10.0,
+                "{step}: {area:?}"
+            );
+            let center = NSPoint::new(
+                area.origin.x + area.size.width / 2.0,
+                area.origin.y + area.size.height / 2.0,
+            );
+            let point =
+                native_view.convertPoint_fromView(window.convertPointFromScreen(center), None);
+            let hit = native_view
+                .tabViewItemAtPoint(point)
+                .map(|item| item.label().to_string());
+            assert_eq!(hit, Some(label(tab)), "{step}: {area:?}");
+        }
+        let shown: Vec<String> = tabs
+            .iter()
+            .filter(|tab| {
+                let value: Option<Retained<NSNumber>> =
+                    unsafe { msg_send![&***tab, accessibilityValue] };
+                value.is_some_and(|value| value.as_f64() == 1.0)
+            })
+            .map(|tab| label(tab))
+            .collect();
+        let value: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*group(), accessibilityValue] };
+        assert_eq!(
+            value.map(|tab| label(&tab)),
+            shown.first().cloned(),
+            "{step}"
+        );
+        (
+            tabs.iter().map(|tab| label(tab)).collect::<Vec<_>>(),
+            shown,
+            children[tabs.len()..]
+                .iter()
+                .map(|page| label(page))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let expected = |titles: &[&str], shown: &str| {
+        (
+            titles.iter().map(|title| title.to_string()).collect(),
+            vec![shown.to_string()],
+            vec![format!("page {shown}")],
+        )
+    };
+    assert_eq!(
+        state("first"),
+        expected(&["One", "Second tab", "Three"], "One")
+    );
+
+    let second = tabs()[1].clone();
+    for _ in 0..2 {
+        let pressed: bool = unsafe { msg_send![&*second, accessibilityPerformPress] };
+        assert!(pressed);
+    }
+    assert_eq!(*reported.borrow(), [1], "reported once");
+    assert_eq!(
+        state("pressed"),
+        expected(&["One", "Second tab", "Three"], "Second tab")
+    );
+    assert_eq!(
+        native_view
+            .selectedTabViewItem()
+            .map(|item| item.label().to_string()),
+        Some("Second tab".to_string())
+    );
+
+    // Each change is visible at once, without another layout pass.
+    let before = frame(&tabs()[0]).size.width;
+    tab_view.children().to_vec()[0].set_header("A much longer title");
+    assert_eq!(
+        state("renamed"),
+        expected(
+            &["A much longer title", "Second tab", "Three"],
+            "Second tab"
+        )
+    );
+    assert!(frame(&tabs()[0]).size.width > before + 20.0);
+    let first = tab_view.children().remove_at(0);
+    assert_eq!(
+        state("removed"),
+        expected(&["Second tab", "Three"], "Second tab")
+    );
+    tab_view.children().add(first);
+    assert_eq!(
+        state("added"),
+        expected(
+            &["Second tab", "Three", "A much longer title"],
+            "Second tab"
+        )
+    );
+    assert!(same(&tabs()[0], &second), "a tab keeps its element");
+    window.setContentSize(NSSize::new(420.0, 260.0));
+    settle();
+    assert_eq!(
+        state("resized"),
+        expected(
+            &["Second tab", "Three", "A much longer title"],
+            "Second tab"
+        )
+    );
+
+    // Headers that do not fit are shortened by different amounts, which the hit test above does not
+    // know. macOS reports at least 24pt for a very narrow one, around its center.
+    let items = tab_view.children();
+    for title in [
+        "A title that is long enough to be cut off",
+        "B",
+        "Another long title",
+    ] {
+        items.add(tab(title) as Rc<dyn TabViewItemExt>);
+    }
+    let areas: Vec<NSRect> = tabs().iter().map(|tab| frame(tab)).collect();
+    let bounds = frame(&group());
+    let end = |area: &NSRect| area.origin.x + area.size.width;
+    assert!(areas[0].origin.x >= bounds.origin.x - 1.0 && end(&areas[5]) <= end(&bounds) + 1.0);
+    let center = |area: &NSRect| area.origin.x + area.size.width / 2.0;
+    assert!(
+        areas
+            .windows(2)
+            .all(|pair| center(&pair[0]) < center(&pair[1])),
+        "{areas:?}"
+    );
+    assert!(areas[3].size.width > 2.0 * areas[4].size.width, "{areas:?}");
+    for _ in 0..3 {
+        items.remove_at(3);
+    }
+
+    // Focus on the TabView is on its group; the native elements stay out of the tree.
+    let focused =
+        |object: &AnyObject| -> bool { unsafe { msg_send![object, isAccessibilityFocused] } };
+    assert!(!focused(&group()));
+    unsafe {
+        let _: () = msg_send![&*group(), setAccessibilityFocused: true];
+    }
+    assert!(focused(&group()));
+    let natives = list(unsafe { msg_send![&*host, accessibilityChildren] });
+    assert_eq!(
+        natives
+            .iter()
+            .filter(|child| role(child) == "AXTabGroup")
+            .count(),
+        1
+    );
+
+    tab_view.children().clear();
+    assert!(tabs().is_empty());
+    window.close();
+    eprintln!(
+        "native_peer_runtime: PASS tab_view_accessibility (group, tabs in place after rename/remove/add/resize, press selects once)"
+    );
+}
+
 /// Issue #329: an unmodified Return reaching a first-responder `TreeHost` (outer or nested) fires
 /// the window's `is_default` button exactly once; a modified Return or another key does not, and a
 /// window without a default button ignores Return.
@@ -1553,6 +1801,7 @@ pub(crate) fn run_all() {
     native_tab_view_follows_core_selection_only();
     native_islands_follow_culling_and_paint_reorder();
     nested_hosted_trees_are_spliced_into_the_owner();
+    tab_view_exposes_its_tabs();
     default_button_answers_return_from_tree_host();
     appearance_change_during_relayout_keeps_a_follow_up_pass();
     set_tree_after_an_appearance_request_measures_the_new_root();
@@ -1563,6 +1812,7 @@ pub(crate) fn run_all() {
     hiding_the_focused_page_moves_focus_to_the_tab_view();
     tab_onto_a_refusing_control_keeps_keys_in_its_host();
     focus_moved_by_a_lost_handler_wins_natively();
+    selection_made_by_a_lost_handler_wins();
     focus_taken_back_by_the_losing_field_stays_there();
     collapsing_a_scroll_view_releases_focus_in_it();
     press_on_blank_space_keeps_keys_with_nested_focus();
@@ -4129,6 +4379,92 @@ fn hiding_the_focused_page_moves_focus_to_the_tab_view() {
     );
 }
 
+/// A click hides the page that has focus, and its `on_lost_focus` selects another tab, or the old
+/// one again: that choice wins. A handler that adds or removes another tab keeps the clicked one.
+/// The shown tab, the shown page, Core and the accessibility tree agree, whether the tab is clicked
+/// or selected through accessibility.
+fn selection_made_by_a_lost_handler_wins() {
+    for by_click in [false, true] {
+        for (change, shown, index) in [
+            ("other", "Three", 2),
+            ("same", "One", 0),
+            ("remove", "Two", 0),
+            ("add", "Two", 1),
+        ] {
+            let n = NestedTabStops::new();
+            let third = TabViewItem::new();
+            third.set_header("Three");
+            third.set_content(VerticalLayout::new() as Rc<dyn UIElementExt>);
+            ListExt::add(&*n.tabs, third as Rc<dyn TabViewItemExt>);
+            n.settle();
+            let reported = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&reported);
+            n.tabs
+                .set_on_select(Box::new(move |index| sink.borrow_mut().push(index)));
+            assert!(n.text.focus());
+            let weak = Rc::downgrade(&n.tabs);
+            n.text.register_routed_handler::<()>(
+                "on_lost_focus",
+                Box::new(move |_, _| {
+                    let tabs = weak.upgrade().expect("the TabView is alive");
+                    match change {
+                        "other" => tabs.set_selected_index(2),
+                        "same" => tabs.set_selected_index(0),
+                        "add" => {
+                            let last = TabViewItem::new();
+                            last.set_header("Four");
+                            ListExt::add(&*tabs, last as Rc<dyn TabViewItemExt>);
+                        }
+                        _ => {
+                            ListExt::remove_at(&*tabs, 0);
+                        }
+                    }
+                }),
+            );
+            let peer = n.tabs.__tab_view_peer();
+            let peer = peer
+                .as_any()
+                .downcast_ref::<AppKitTabViewPeer>()
+                .expect("AppKit TabView peer");
+            if by_click {
+                peer.regression_user_select(1);
+            } else {
+                let id = n.tabs.__accessibility_owned_nodes()[1].id;
+                n.tabs.__perform_owned_accessibility_action(
+                    id,
+                    elwindui_core::accessibility::AccessibilityAction::Select,
+                );
+            }
+            n.settle();
+            let label = format!("click={by_click} change={change}");
+            let (rows, selected) = peer.regression_snapshot();
+            let pages: Vec<&str> = rows
+                .iter()
+                .filter(|row| row.2)
+                .map(|row| row.0.as_str())
+                .collect();
+            assert_eq!(pages, [shown], "{label}: page");
+            assert_eq!(selected, Some(index), "{label}: native");
+            assert_eq!(n.tabs.selected_index(), index, "{label}: Core");
+            let semantic: Vec<String> = n
+                .tabs
+                .__accessibility_owned_nodes()
+                .into_iter()
+                .filter(|tab| tab.semantics.state.selected == Some(true))
+                .filter_map(|tab| tab.semantics.label)
+                .collect();
+            assert_eq!(semantic, [shown], "{label}: accessibility");
+            // Only a selection that still stands is reported, once.
+            let expected: &[usize] = if change == "add" { &[1] } else { &[] };
+            assert_eq!(*reported.borrow(), expected, "{label}: reported");
+            n.window.close();
+        }
+    }
+    eprintln!(
+        "native_peer_runtime: PASS selection_made_by_a_lost_handler_wins (click and accessibility; other tab, old tab, tab removed or added)"
+    );
+}
+
 /// Issue #342: AppKit refuses a native control reached by Tab, as it does for most controls when
 /// keyboard navigation is off. The control's own host takes first responder, so the next Tab goes
 /// on from it instead of from where focus came.
@@ -4293,12 +4629,16 @@ fn press_on_blank_space_keeps_keys_with_nested_focus() {
             // Below the 300pt of content, clear of the window's resize edge.
             press(outer.bounds().size.height - 30.0);
             if from == "text" {
-                // AppKit reports a loss through the window on the next main-queue turn.
-                objc2_core_foundation::CFRunLoop::run_in_mode(
-                    unsafe { objc2_core_foundation::kCFRunLoopDefaultMode },
-                    0.05,
-                    false,
-                );
+                // AppKit reports a loss through the window on a later main-queue turn. How soon that
+                // turn comes depends on what else the queue holds.
+                let start = std::time::Instant::now();
+                while !n.focused().is_empty() && start.elapsed().as_secs() < 5 {
+                    objc2_core_foundation::CFRunLoop::run_in_mode(
+                        unsafe { objc2_core_foundation::kCFRunLoopDefaultMode },
+                        0.05,
+                        false,
+                    );
+                }
                 assert!(n.focused().is_empty(), "{label}: editing ended");
             } else if from == "hidden" {
                 assert!(n.focused().is_empty(), "{label}: released");

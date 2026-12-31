@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "native_abi": 4,
-  "source_commit": "d95c056b16f2cb624947e27e4519a9d157fb0a57",
-  "source_inputs_sha256": "e3a9e7dc7d6a2eab06c2a1999724f00a199f9645cd0e9922795658bb1be30c0a",
+  "native_abi": 5,
+  "source_commit": "443390dd5eb5fc09fbf2f1e03254d303bafc001c",
+  "source_inputs_sha256": "f5a0b15f4f9b62bc063fae020730fd0bd5092ed67bd0656465260580d71487a6",
   "windows_app_sdk": "1.8.260209005",
   "windows_app_sdk_winui": "1.8.260204000",
   "win2d": "1.4.0",
@@ -12,8 +12,8 @@
       "windows_sdk_version": "10.0.26100.0",
       "msvc_version": "14.52.37025",
       "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-      "lib_sha256": "f341117ad2dc365726a129e08d77b5bc36e37df624d02937aa6f6a6eae88bad2",
-      "winmd_sha256": "2e69268d1029cef7d000be2ec5a345b18d8a84c25155a8ddf9d18140591acf1f",
+      "lib_sha256": "7349ed6f2fd3a212720632a82dc2e1d40734c1e950882f8e7fea8ad7c9e7d98b",
+      "winmd_sha256": "792dac5ad7b17021bd5ca781474d029ce30b83a00bf6d45cd912eca2e9f62e29",
       "pri_sha256": "7d5b8ecd18a1464b7c031f6de53c343e42c55b15b2373d6e421f287543d3190b"
     },
     "aarch64-pc-windows-msvc": {
@@ -21,17 +21,17 @@
       "windows_sdk_version": "10.0.26100.0",
       "msvc_version": "14.52.37025",
       "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-      "lib_sha256": "f3cbbee8861d7762ebc5c9fad4f653191e95996c64de4449c0f7aa058d5facde",
-      "winmd_sha256": "7d2b7e175f816ae8017b7b4fed8fa1585a5d6330af0a56fc5c7c6ca646484367",
+      "lib_sha256": "6d16c554e5e53c2bbd8745c59f871bbfe0051793dc70358a701d14da1c1c3343",
+      "winmd_sha256": "a327d954cb5168720ba6f5572d5eb52092ad63939384a09e9bd5984389ed2bc2",
       "pri_sha256": "7d5b8ecd18a1464b7c031f6de53c343e42c55b15b2373d6e421f287543d3190b"
     }
   },
   "ci": {
     "repository": "puchinya/elwindui",
-    "workflow_ref": "puchinya/elwindui/.github/workflows/winui3-prebuilt.yml@refs/heads/feature/416-custom-list-view",
+    "workflow_ref": "puchinya/elwindui/.github/workflows/winui3-prebuilt.yml@refs/heads/feature/449-tab-list-semantics",
     "event": "workflow_dispatch",
-    "run_id": "52463013670",
+    "run_id": "52875276956",
     "run_attempt": "1",
-    "run_url": "https://github.com/puchinya/elwindui/actions/runs/52463013670"
+    "run_url": "https://github.com/puchinya/elwindui/actions/runs/52875276956"
   }
 }

@@ -488,6 +488,8 @@ fn role_code(role: AccessibilityRole) -> u32 {
         // 12 and 13 are the UIA List and ListItem control types (Issue #416).
         AccessibilityRole::List => 12,
         AccessibilityRole::ListItem => 13,
+        // 14 is the UIA Tab control type (Issue #449).
+        AccessibilityRole::TabList => 14,
     }
 }
 
@@ -1095,6 +1097,7 @@ mod tests {
             (AccessibilityRole::Tab, 11),
             (AccessibilityRole::List, 12),
             (AccessibilityRole::ListItem, 13),
+            (AccessibilityRole::TabList, 14),
         ];
         for (role, code) in expected {
             assert_eq!(role_code(role), code, "{role:?}");

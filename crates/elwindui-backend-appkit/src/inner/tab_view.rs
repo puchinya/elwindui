@@ -15,12 +15,13 @@
 use crate::ffi::{AnyView, AppKitHandle, mtm};
 use crate::host::TreeHost;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSTabView, NSTabViewBorderType, NSTabViewDelegate, NSTabViewItem, NSTabViewType, NSView,
+    NSSegmentedControl, NSTabView, NSTabViewBorderType, NSTabViewDelegate, NSTabViewItem,
+    NSTabViewType, NSView,
 };
-use objc2_foundation::{NSObjectProtocol, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -175,6 +176,93 @@ pub(crate) struct InnerTabView {
     gate: Rc<SelectionGate>,
     /// The only owner of the delegate: `NSTabView.delegate` does not retain it.
     _delegate: Retained<TabViewDelegate>,
+    /// The drawn header areas of a tab view of that size, once every header has one (Issue #449).
+    /// Dropped by every change of the tabs or their titles.
+    header_areas: RefCell<Option<(NSSize, Vec<Option<NSRect>>)>>,
+}
+
+/// Where the headers are drawn, in the tab view's own (flipped) coordinates. `NSTabView` draws them
+/// with an `NSSegmentedControl`, whose segments report their place. `None` when there is no such
+/// control, or it is not on a window.
+fn segment_areas(tab_view: &NSTabView) -> Option<Vec<Option<NSRect>>> {
+    let window = tab_view.window()?;
+    // The tab view places the control, and the control its segments, in their own layout, which may
+    // not have run for the latest change. The page hosts are not below the tab view.
+    tab_view.layoutSubtreeIfNeeded();
+    let control = tab_view
+        .subviews()
+        .iter()
+        .find_map(|view| view.downcast::<NSSegmentedControl>().ok())?;
+    let cell = control.cell()?;
+    let segments: Option<Retained<NSArray<AnyObject>>> =
+        unsafe { msg_send![&*cell, accessibilityChildren] };
+    let segments = segments?;
+    if segments.count() != tab_view.tabViewItems().count() {
+        return None;
+    }
+    let areas = segments.iter().map(|segment| {
+        let on_screen: NSRect = unsafe { msg_send![&*segment, accessibilityFrame] };
+        let area = tab_view.convertRect_fromView(window.convertRectFromScreen(on_screen), None);
+        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
+    });
+    Some(areas.collect())
+}
+
+/// The header areas by `NSTabView`'s public hit test, for a system where [`segment_areas`] finds
+/// nothing. The test is wrong for headers macOS 26 shortens to fit, so it is not the first choice.
+/// It is sampled, as there is no API for the areas. The headers sit together around the middle, so
+/// the search runs outwards from there and ends with the last tab. A header is wider than the
+/// step; its ends are found to half a point.
+fn find_header_areas(tab_view: &NSTabView) -> Vec<Option<NSRect>> {
+    const STEP: f64 = 8.0;
+    const PRECISION: f64 = 0.5;
+    let count = tab_view.numberOfTabViewItems().max(0) as usize;
+    let mut areas: Vec<Option<NSRect>> = vec![None; count];
+    let width = tab_view.bounds().size.width;
+    let row = tab_view.contentRect().origin.y;
+    let at = |x: f64, y: f64| {
+        let item = tab_view.tabViewItemAtPoint(NSPoint::new(x, y))?;
+        usize::try_from(tab_view.indexOfTabViewItem(&item)).ok()
+    };
+    // The last position where `hit` holds, going from `inside` by `step` at a time.
+    let edge = |mut inside: f64, mut step: f64, hit: &dyn Fn(f64) -> bool| {
+        while hit(inside + step) {
+            inside += step;
+        }
+        while step.abs() > PRECISION {
+            step /= 2.0;
+            if hit(inside + step) {
+                inside += step;
+            }
+        }
+        inside
+    };
+    let (middle, y) = (width / 2.0, row / 2.0);
+    let samples = (0..=(middle / STEP) as usize).flat_map(|n| {
+        let offset = n as f64 * STEP;
+        [middle + offset, middle - offset]
+    });
+    for x in samples {
+        if areas.iter().all(Option::is_some) {
+            break;
+        }
+        let covered = |area: &NSRect| x >= area.origin.x && x <= area.origin.x + area.size.width;
+        if areas.iter().flatten().any(covered) {
+            continue;
+        }
+        let Some(index) = at(x, y).filter(|index| areas.get(*index) == Some(&None)) else {
+            continue;
+        };
+        let across = |x: f64| at(x, y) == Some(index);
+        let (left, right) = (edge(x, -STEP, &across), edge(x, STEP, &across));
+        let down = |y: f64| at(x, y) == Some(index);
+        let (top, bottom) = (edge(y, -STEP, &down), edge(y, STEP, &down));
+        areas[index] = Some(NSRect::new(
+            NSPoint::new(left, top),
+            NSSize::new(right - left, bottom - top),
+        ));
+    }
+    areas
 }
 
 impl InnerTabView {
@@ -194,7 +282,32 @@ impl InnerTabView {
             root,
             gate,
             _delegate: delegate,
+            header_areas: RefCell::new(None),
         }
+    }
+
+    /// The header area of every tab in display order, in the control's coordinates; `None` for a
+    /// header that is not shown.
+    pub(crate) fn header_areas(&self) -> Vec<Option<NSRect>> {
+        let tab_view = self.tab_view();
+        let size = tab_view.bounds().size;
+        if let Some((found, areas)) = self.header_areas.borrow().as_ref() {
+            if *found == size {
+                return areas.clone();
+            }
+        }
+        if tab_view.window().is_none() {
+            return Vec::new();
+        }
+        // No borrow is held while AppKit runs its layout. Only a complete answer from the drawing
+        // control is kept; anything else may be a state it has not settled yet.
+        let Some(areas) = segment_areas(tab_view) else {
+            return find_header_areas(tab_view);
+        };
+        if areas.iter().all(Option::is_some) {
+            *self.header_areas.borrow_mut() = Some((size, areas.clone()));
+        }
+        areas
     }
 
     pub(crate) fn handle(&self) -> AnyView {
@@ -265,6 +378,7 @@ impl InnerTabView {
         let result = change();
         self.gate.suppress.set(self.gate.suppress.get() - 1);
         *self.gate.permitted.borrow_mut() = previous;
+        self.header_areas.take();
         result
     }
 
@@ -329,6 +443,7 @@ impl InnerTabView {
     pub(crate) fn set_title(&self, item: &NSTabViewItem, title: &str) {
         if item.label().to_string() != title {
             item.setLabel(&NSString::from_str(title));
+            self.header_areas.take();
         }
     }
 

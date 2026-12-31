@@ -48,6 +48,8 @@ pub enum AccessibilityRole {
     Slider,
     ComboBox,
     Group,
+    /// A list of tabs: its [`Self::Tab`]s, then the content of the shown page.
+    TabList,
     /// One tab of a tab list: `state.selected` tells whether it is the shown one and `Activate`
     /// selects it.
     Tab,
@@ -182,6 +184,18 @@ pub struct AccessibilitySnapshotNode {
     pub children: Vec<AccessibilitySnapshotNode>,
 }
 
+/// The semantics of an item that an element shows but that is no `UIElement` itself, such as a tab
+/// of a native `TabView`; see `UIElementExt::__accessibility_owned_nodes`.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccessibilityOwnedNode {
+    /// Kept by the item, so it survives reordering and renaming.
+    pub id: AccessibilityId,
+    pub semantics: AccessibilitySemantics,
+    /// In the owning element's local coordinates; `None` while unknown.
+    pub bounds: Option<Rect>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AccessibilitySnapshot {
     pub roots: Vec<AccessibilitySnapshotNode>,
@@ -310,7 +324,8 @@ impl AccessibilityRuntime {
         let order = self.order.borrow();
         let index = children
             .iter()
-            .filter(|child| order.get(&child.id).is_some_and(|&o| o < owner_order))
+            // A node without a position is an owned node, which precedes every element.
+            .filter(|child| order.get(&child.id).is_none_or(|&o| o < owner_order))
             .count();
         Some(AccessibilityHostedAnchor { parent, index })
     }
@@ -340,6 +355,15 @@ impl AccessibilityRuntime {
         // explicit semantic elements. Disabled nodes remain unsupported in both paths.
         if semantics.state.disabled {
             return false;
+        }
+        if owner.accessibility_id() != id {
+            // An owned node: it must still be provided, and offer this action.
+            let offered = owner.__accessibility_owned_nodes().iter().any(|node| {
+                node.id == id
+                    && !node.semantics.state.disabled
+                    && node.semantics.actions.contains(&action.kind())
+            });
+            return offered && owner.__perform_owned_accessibility_action(id, action);
         }
         if owner.perform_accessibility_action(action.clone()) {
             return true;
@@ -415,9 +439,33 @@ fn semantic_children(
         return semantic_children;
     };
 
-    let children = semantic_children;
     let id = node.accessibility_id();
     owners.insert(id, Rc::downgrade(node));
+    let mut children = Vec::new();
+    if effective_child_behavior != AccessibilityChildBehavior::Ignore {
+        for mut owned in node.__accessibility_owned_nodes() {
+            if !seen.insert(owned.id) {
+                continue;
+            }
+            owners.insert(owned.id, Rc::downgrade(node));
+            owned.semantics.state.disabled |= semantics.state.disabled;
+            children.push(AccessibilitySnapshotNode {
+                id: owned.id,
+                semantics: owned.semantics,
+                bounds_in_root: owned
+                    .bounds
+                    .map(|bounds| rect_in_root(node, Some(bounds)))
+                    .unwrap_or(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    }),
+                children: Vec::new(),
+            });
+        }
+    }
+    children.extend(semantic_children);
     vec![AccessibilitySnapshotNode {
         id,
         semantics,
@@ -470,6 +518,11 @@ fn collect_template_accessibility_children(
 }
 
 pub(crate) fn bounds_in_root(node: &Rc<dyn UIElementExt>) -> Rect {
+    rect_in_root(node, None)
+}
+
+/// The axis-aligned root bounds of `local` (in `node`'s coordinates; `None` = all of `node`).
+fn rect_in_root(node: &Rc<dyn UIElementExt>, local: Option<Rect>) -> Rect {
     let mut chain = Vec::new();
     let mut current = Some(Rc::clone(node));
     while let Some(item) = current {
@@ -491,19 +544,29 @@ pub(crate) fn bounds_in_root(node: &Rc<dyn UIElementExt>) -> Rect {
         transform = transform.concat(&layout.concat(&local));
     }
 
+    let area = local.unwrap_or(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: size.width,
+        height: size.height,
+    });
+    let (right, bottom) = (area.x + area.width, area.y + area.height);
     let corners = [
-        Point { x: 0.0, y: 0.0 },
         Point {
-            x: size.width,
-            y: 0.0,
+            x: area.x,
+            y: area.y,
         },
         Point {
-            x: 0.0,
-            y: size.height,
+            x: right,
+            y: area.y,
         },
         Point {
-            x: size.width,
-            y: size.height,
+            x: area.x,
+            y: bottom,
+        },
+        Point {
+            x: right,
+            y: bottom,
         },
     ];
     let first = transform.transform_point(corners[0]);

@@ -5,14 +5,19 @@ use crate::bindings;
 use crate::bindings::Microsoft::UI::Xaml::Controls::SelectionChangedEventHandler;
 use crate::bindings::Microsoft::UI::Xaml::Controls::{TabView as XamlTabView, TabViewItem};
 use crate::bindings::Microsoft::UI::Xaml::Input::KeyboardAcceleratorPlacementMode;
-use crate::bindings::Microsoft::UI::Xaml::SizeChangedEventHandler;
+use crate::bindings::Microsoft::UI::Xaml::Media::VisualTreeHelper;
+use crate::bindings::Microsoft::UI::Xaml::{
+    DependencyObject, FrameworkElement, SizeChangedEventHandler, UIElement,
+};
 use crate::ffi::{
     AnyView, UiCallbackRegistryOwner, invoke_ui_event_callback, invoke_ui_index_event_callback,
 };
 use crate::host::{TreeHost, TreeHostViewport};
+use elwindui_core::base::Rect;
+use std::cell::RefCell;
 use std::rc::Rc;
-use windows::Foundation::PropertyValue;
-use windows::core::{HSTRING, Interface};
+use windows::Foundation::{EventHandler, PropertyValue};
+use windows::core::{HSTRING, IInspectable, Interface};
 
 /// See docs/specs/ui_spec.md#tabs. This wraps the native `Microsoft.UI.Xaml.Controls.TabView`
 /// directly, as the AppKit backend wraps `NSTabView`. Each tab's `TabViewItem.Content` is a `TreeHost` holding
@@ -31,6 +36,8 @@ pub(crate) struct InnerTabView {
     /// collection and can therefore resize only its active host. Keeping that ownership above this
     /// raw-toolkit layer is what lets close remove the matching host deterministically.
     on_content_size_changed: CallbackSlot<(f64, f64)>,
+    /// Reports that XAML placed the tab headers elsewhere, which it does after Core's own layout.
+    on_headers_moved: CallbackSlot<()>,
     /// Owns every TLS callback id installed by this native TabView. Several callbacks capture the
     /// XAML control strongly; releasing the final `InnerTabView` now removes those entries instead
     /// of leaving the whole control reachable from the registry.
@@ -66,6 +73,7 @@ impl InnerTabView {
             xaml,
             on_select: new_callback_slot(),
             on_content_size_changed: new_callback_slot(),
+            on_headers_moved: new_callback_slot(),
             callback_owner: UiCallbackRegistryOwner::default(),
         };
 
@@ -81,6 +89,25 @@ impl InnerTabView {
                     invoke_ui_event_callback(callback_id);
                     Ok(())
                 }));
+        }
+
+        {
+            // `LayoutUpdated` follows every layout pass of the window, so only a real move is
+            // reported.
+            let on_headers_moved = this.on_headers_moved.clone();
+            let xaml = this.xaml.clone();
+            let last: RefCell<Vec<Option<Rect>>> = RefCell::new(Vec::new());
+            let callback_id = this.callback_owner.register_event(Rc::new(move || {
+                let areas = header_areas(&xaml);
+                if *last.borrow() != areas {
+                    *last.borrow_mut() = areas;
+                    invoke_slot(&on_headers_moved, ());
+                }
+            }));
+            let _ = this.xaml.LayoutUpdated(&EventHandler::new(move |_, _| {
+                invoke_ui_event_callback(callback_id);
+                Ok(())
+            }));
         }
 
         {
@@ -113,6 +140,15 @@ impl InnerTabView {
 
     pub(crate) fn set_on_select(&self, callback: Option<Rc<dyn Fn(usize)>>) {
         *self.on_select.borrow_mut() = callback;
+    }
+
+    pub(crate) fn set_on_headers_moved(&self, callback: Option<Rc<dyn Fn(())>>) {
+        *self.on_headers_moved.borrow_mut() = callback;
+    }
+
+    /// The header area of every tab in display order, in the control's coordinates.
+    pub(crate) fn header_areas(&self) -> Vec<Option<Rect>> {
+        header_areas(&self.xaml)
     }
 
     /// The native `SelectedIndex` (-1 when nothing is selected).
@@ -212,7 +248,7 @@ impl InnerTabView {
         let (width, height) = self.content_size();
         self.resize_content_host(&content_host, width, height);
         if let Ok(items) = self.xaml.TabItems() {
-            let item: windows::core::IInspectable = item.into();
+            let item: IInspectable = item.into();
             let _ = items.InsertAt(index as u32, &item);
         }
         content_host
@@ -271,6 +307,74 @@ impl InnerTabView {
     pub(crate) fn set_selected_index(&self, index: usize) {
         let _ = self.xaml.SetSelectedIndex(index as i32);
     }
+}
+
+/// The bounds of `element` in `root`'s coordinates; `None` for an empty one.
+fn area_in(element: &UIElement, root: &UIElement) -> Option<Rect> {
+    let sized = element.cast::<FrameworkElement>().ok()?;
+    let (width, height) = (sized.ActualWidth().ok()?, sized.ActualHeight().ok()?);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let area = element
+        .TransformToVisual(root)
+        .and_then(|transform| {
+            transform.TransformBounds(windows::Foundation::Rect {
+                X: 0.0,
+                Y: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+            })
+        })
+        .ok()?;
+    Some(Rect {
+        x: area.X,
+        y: area.Y,
+        width: area.Width,
+        height: area.Height,
+    })
+}
+
+/// A `TabViewItem` is its own container in the tab strip: its element is the header. The strip
+/// scrolls when the headers do not fit, so only the part inside its viewport counts; a header
+/// scrolled out of it has no area.
+fn header_areas(xaml: &XamlTabView) -> Vec<Option<Rect>> {
+    let (Ok(root), Ok(items)) = (xaml.cast::<UIElement>(), xaml.TabItems()) else {
+        return Vec::new();
+    };
+    // The headers share their ancestors, so the first placed one finds the viewport for all.
+    let mut viewport = None;
+    (0..items.Size().unwrap_or(0))
+        .map(|position| {
+            let header = items.GetAt(position).ok()?.cast::<UIElement>().ok()?;
+            let area = area_in(&header, &root)?;
+            let viewport = *viewport.get_or_insert_with(|| strip_viewport(&header, &root));
+            area.intersect(viewport?)
+        })
+        .collect()
+}
+
+/// The part of `root` in which `header` can be seen: inside every `ScrollContentPresenter` around
+/// it.
+fn strip_viewport(header: &UIElement, root: &UIElement) -> Option<Rect> {
+    let end = root.cast::<DependencyObject>().ok()?;
+    let mut viewport = area_in(root, root)?;
+    let mut node = header.cast::<DependencyObject>().ok()?;
+    while let Ok(parent) = VisualTreeHelper::GetParent(&node) {
+        if parent == end {
+            break;
+        }
+        let class = parent
+            .cast::<IInspectable>()
+            .and_then(|parent| parent.GetRuntimeClassName())
+            .unwrap_or_default();
+        if class == "Microsoft.UI.Xaml.Controls.ScrollContentPresenter" {
+            let presenter = parent.cast::<UIElement>().ok()?;
+            viewport = viewport.intersect(area_in(&presenter, root)?)?;
+        }
+        node = parent;
+    }
+    Some(viewport)
 }
 
 fn content_size(xaml: &XamlTabView) -> (f64, f64) {

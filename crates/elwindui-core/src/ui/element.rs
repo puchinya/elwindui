@@ -1176,6 +1176,23 @@ impl UIElement {
     ) -> Option<crate::accessibility::AccessibilitySemantics> {
         None
     }
+    /// The semantics of items this element shows that are no `UIElement`s themselves. They become
+    /// its first semantic children (docs/design/runtime/accessibility_design.md).
+    #[doc(hidden)]
+    #[overridable]
+    fn __accessibility_owned_nodes(&self) -> Vec<crate::accessibility::AccessibilityOwnedNode> {
+        Vec::new()
+    }
+    /// Performs an action one of [`Self::__accessibility_owned_nodes`] offers.
+    #[doc(hidden)]
+    #[overridable]
+    fn __perform_owned_accessibility_action(
+        &self,
+        _id: crate::accessibility::AccessibilityId,
+        _action: crate::accessibility::AccessibilityAction,
+    ) -> bool {
+        false
+    }
     /// Performs a Core-owned accessibility action. Backends must not invoke native controls as a
     /// fallback: an unhandled action is offered to the ordinary user callback exactly once.
     #[overridable]

@@ -6445,6 +6445,7 @@ fn generate_view(
         row_reads: Default::default(),
         own_fields,
         mutable_own_fields: HashSet::new(),
+        fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
@@ -7330,6 +7331,11 @@ fn generate_view(
     component_property_variants.extend(own_mutable_names.iter().cloned());
     component_property_variants.extend(own_computed_names.iter().cloned());
     component_property_variants.extend(own_environment_names.iter().cloned());
+    ctx.fixed_own_fields = own_stored_fields
+        .iter()
+        .filter(|f| f.kind == FieldKind::Param)
+        .map(|f| f.name.clone())
+        .collect();
     ctx.mutable_own_fields = mutable_required_names_set.clone();
     ctx.mutable_own_fields
         .extend(own_default_names.iter().map(|n| n.to_string()));
@@ -9933,7 +9939,7 @@ fn generate_view(
             });
             // A `once!` value is applied at mount only; a brush role still follows the theme.
             let mount_only = attribute.kind == AssignmentKind::Once
-                && view_expr_has_reactive_dependency(&attribute.value, &ctx);
+                && view_expr_changes_after_mount(&attribute.value, &ctx);
             let applies = if mount_only {
                 quote! { __elwindui_at_mount && #is_brush }
             } else {
@@ -11437,6 +11443,9 @@ struct ViewCtx {
     /// own field uses). Empty at `Construction` time's own use (`emit_expr`'s `EmitMode::
     /// Construction` reads the raw constructor-argument local instead, always bare regardless).
     mutable_own_fields: HashSet<String>,
+    /// The members of `mutable_own_fields` that are defaulted `#[param]`s: stored in a cell like a
+    /// Prop, because their value is set after construction, but never changed once mounted.
+    fixed_own_fields: HashSet<String>,
     /// Issue #166: fields a shape-composed Component with its own view inherits from an ancestor
     /// and references by bare name from a DSL value position (effective fields minus the
     /// Component's source-local declarations; ancestor `#[state]` is never present). Model A: the
@@ -11583,6 +11592,7 @@ impl ViewCtx {
         let name = row.name.as_str();
         ctx.own_fields.remove(name);
         ctx.mutable_own_fields.remove(name);
+        ctx.fixed_own_fields.remove(name);
         ctx.inherited_fields.remove(name);
         ctx.forwarded_inherited_fields.remove(name);
         ctx.bindable_owners.remove(name);
@@ -12071,6 +12081,7 @@ pub(crate) fn lower_template_body(
         row_reads: Default::default(),
         own_fields: HashMap::new(),
         mutable_own_fields: HashSet::new(),
+        fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
@@ -22746,6 +22757,23 @@ fn view_expr_reads_template_property(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
     }
 }
 
+/// Whether the value of `expr` can change once the view is mounted. A defaulted `#[param]` is
+/// reactive to `view_expr_has_reactive_dependency`, since the mount has to apply its value, but
+/// never changes afterwards.
+fn view_expr_changes_after_mount(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
+    if view_expr_reads_template_property(expr, ctx) {
+        return true;
+    }
+    if ctx.fixed_own_fields.is_empty() {
+        return view_expr_has_reactive_dependency(expr, ctx);
+    }
+    let mut ctx = ctx.clone();
+    for name in std::mem::take(&mut ctx.fixed_own_fields) {
+        ctx.mutable_own_fields.remove(&name);
+    }
+    view_expr_has_reactive_dependency(expr, &ctx)
+}
+
 fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
     if !view_expr_owner_paths(expr, ctx).is_empty()
         || !view_expr_bare_bindings(expr, ctx).is_empty()
@@ -23298,6 +23326,7 @@ fn emit_resync_with_receiver(
         let reactive = view_expr_has_reactive_dependency(expr, ctx);
         // Issue #458: a templated control's property is followed too.
         let follows = reactive || view_expr_reads_template_property(expr, ctx);
+        let changes = view_expr_changes_after_mount(expr, ctx);
         // Set through the class chain or the constructor ABI of a generated component, so a value
         // that never changes is not pushed again below.
         let component_property = info.is_some_and(|i| !type_info_declares(i, name))
@@ -23305,7 +23334,7 @@ fn emit_resync_with_receiver(
         match filter {
             ResyncFilter::All => {}
             ResyncFilter::Once if once => {}
-            ResyncFilter::Refresh if !follows && (once || component_property) => {
+            ResyncFilter::Refresh if (once && !changes) || (component_property && !follows) => {
                 // Only a plain value can be a brush; an event or an element has no such query.
                 if name.starts_with("on_")
                     || name == "content"
@@ -23371,8 +23400,12 @@ fn emit_resync_with_receiver(
         //
         // Issue #458: a template body and a `for` row may pass a changing value to a fixed Param,
         // which keeps the value its element was built with. Only the declaring class knows which
-        // property is one. A `once!` value never changes, so a fixed Param takes it anywhere.
-        let keeps_fixed = once || ctx.is_template_storage() || !ctx.rows.is_empty();
+        // property is one. A value that never changes may be passed to one anywhere; only a view
+        // root is constructed before the author's own defaulted Params have their values.
+        let keeps_fixed = once
+            || ctx.is_template_storage()
+            || !ctx.rows.is_empty()
+            || (!changes && !self_is_node);
         let unresolved_inherited =
             name != "content" && info.is_some_and(|i| !type_info_declares(i, name)) && follows;
         if undeclared && !unresolved_inherited {
@@ -25827,6 +25860,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         row_reads: Default::default(),
         own_fields: HashMap::new(),
         mutable_own_fields: HashSet::new(),
+        fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,

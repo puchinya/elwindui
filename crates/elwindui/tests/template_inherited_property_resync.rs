@@ -780,3 +780,59 @@ fn constant_brush_roles_follow_the_theme_on_every_element() {
     host.set_extent(20.0);
     assert_eq!(states(), [vec![Some(solid(8)); 6], vec![Some(solid(8)); 6]]);
 }
+
+/// The author's own defaulted `#[param]`s are as fixed as its required ones.
+#[component(inherits VerticalLayout)]
+struct OwnFixedParams {
+    #[param(default = String::from("default"))]
+    heading: String,
+    #[param(default = BrushStyle::Primary)]
+    role: BrushStyle,
+    body: view! {
+        elwindui_external_component_fixture::RequiredExternalCard {
+            title: heading,
+            count: 1,
+            optional: None,
+            mutable_label: heading,
+        }
+        ExternalDerived { title: heading, note: heading }
+        VerticalLayout { background: once!(role) }
+        Part { background: once!(role) }
+        Part { background: role }
+    },
+}
+
+#[component]
+impl OwnFixedParams {}
+
+#[test]
+fn an_own_defaulted_param_is_a_fixed_value() {
+    let environment = elwindui::core::environment::application_environment();
+    environment.set::<PrimaryBrushEnvironment>(brush(7));
+    let view = elwindui::new!(OwnFixedParams(heading: "given"));
+    let children = view.children().to_vec();
+    let card = cast::<RequiredExternalCard>(&children[0]);
+    assert_eq!(card.title(), "given");
+    assert_eq!(card.mutable_label(), "given");
+    let derived = &cast::<ExternalDerived>(&children[1]).base;
+    assert_eq!(
+        (derived.title(), derived.note()),
+        ("given".to_string(), "given".to_string())
+    );
+    let backgrounds = || {
+        [
+            cast::<VerticalLayout>(&children[2]).background(),
+            cast::<Part>(&children[3]).background(),
+            cast::<Part>(&children[4]).background(),
+        ]
+    };
+    assert_eq!(
+        backgrounds(),
+        [Some(solid(7)), Some(solid(7)), Some(solid(7))]
+    );
+    environment.set::<PrimaryBrushEnvironment>(brush(8));
+    assert_eq!(
+        backgrounds(),
+        [Some(solid(8)), Some(solid(8)), Some(solid(8))]
+    );
+}

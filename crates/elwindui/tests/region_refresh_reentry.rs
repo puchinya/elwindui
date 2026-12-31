@@ -322,3 +322,184 @@ fn a_view_that_never_settles_says_so() {
     let _view = Endless::new(model.clone(), model.clone());
     model.set_rows(vec![1]);
 }
+
+/// Gives its base a value of its own, and opens a region that changes that value.
+#[component(inherits crate::Show)]
+struct Middle {
+    #[bindable]
+    model: Rc<Model>,
+    #[param]
+    shared: Rc<Model>,
+    body: view! {
+        note: format!("middle-{}", model.label)
+        if model.on { Loader { model: shared, by: 1 } }
+    },
+}
+
+#[component]
+impl Middle {}
+
+#[component(inherits crate::Middle)]
+struct Leaf {
+    #[bindable]
+    own: Rc<Model>,
+    body: view! { note: format!("leaf-{}", own.label) },
+}
+
+#[component]
+impl Leaf {}
+
+#[component(inherits VerticalLayout)]
+struct Outer {
+    #[bindable]
+    own: Rc<Model>,
+    #[param]
+    model: Rc<Model>,
+    #[param]
+    shared: Rc<Model>,
+    body: view! {
+        Middle { note: format!("use-{}", own.label), model: model, shared: shared }
+    },
+}
+
+#[component]
+impl Outer {}
+
+#[test]
+fn an_outer_value_that_changes_with_the_inner_one_stays_in_effect() {
+    let model = Model::new();
+    let leaf = Leaf::new(model.clone(), model.clone(), model.clone());
+    model.set_label("plain".into());
+    assert_eq!(leaf.note(), "leaf-plain");
+    model.set_on(true);
+    assert_eq!(leaf.note(), "leaf-load1");
+
+    let model = Model::new();
+    let outer = Outer::new(model.clone(), model.clone(), model.clone());
+    let note = || {
+        let children = outer.children().to_vec();
+        let middle = children[0].as_any().downcast_ref::<Middle>();
+        middle.expect("a Middle").note()
+    };
+    model.set_label("plain".into());
+    assert_eq!(note(), "use-plain");
+    model.set_on(true);
+    assert_eq!(note(), "use-load1");
+}
+
+type Close = Rc<dyn Fn()>;
+
+thread_local! {
+    static CLOSE: RefCell<Option<Close>> = const { RefCell::new(None) };
+    static MOUNTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_mount(event: &'static str) {
+    MOUNTS.with_borrow_mut(|mounts| mounts.push(event));
+}
+
+/// Ends the view that holds it as soon as it is mounted.
+#[component(inherits VerticalLayout)]
+struct Closer {
+    body: view! {
+        on_mount {
+            note_mount("+closer");
+            let close = CLOSE.take();
+            if let Some(close) = close { close(); }
+        }
+        on_unmount { note_mount("-closer"); }
+    },
+}
+
+#[component]
+impl Closer {}
+
+#[component(inherits VerticalLayout)]
+struct Counted {
+    body: view! {
+        on_mount { note_mount("+counted"); }
+        on_unmount { note_mount("-counted"); }
+    },
+}
+
+#[component]
+impl Counted {}
+
+#[component(inherits VerticalLayout)]
+struct Closing {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! {
+        if model.on { Closer {} Counted {} }
+        if model.on { Counted {} }
+        if model.first { Counted {} }
+    },
+}
+
+#[component]
+impl Closing {}
+
+#[component(inherits Control)]
+struct ClosingTemplate {
+    #[bindable]
+    model: Rc<Model>,
+    template: template_view!(|control: Self| {
+        VerticalLayout {
+            if control.model.on { Closer {} Counted {} }
+            if control.model.on { Counted {} }
+            if control.model.first { Counted {} }
+        }
+    }),
+}
+
+#[component]
+impl ClosingTemplate {}
+
+#[component(inherits Control)]
+struct ClosingContent {
+    #[bindable]
+    model: Rc<Model>,
+    template: template_view!(|control: Self| {
+        VerticalLayout {
+            ContentControl {
+                if control.model.on { Closer {} } else { VerticalLayout {} }
+            }
+            if control.model.first { Counted {} }
+        }
+    }),
+}
+
+#[component]
+impl ClosingContent {}
+
+/// What a refresh mounts and unmounts when one of the elements it builds ends the view.
+fn closed_while_refreshed(model: &Rc<Model>, view: Rc<dyn UIElementExt>) -> Vec<&'static str> {
+    let changed = Rc::clone(model);
+    CLOSE.set(Some(Rc::new(move || {
+        changed.set_first(true);
+        elwindui::core::ui::unmount_subtree(&view);
+    })));
+    model.set_on(true);
+    let mut mounts = MOUNTS.take();
+    mounts.sort_unstable();
+    mounts
+}
+
+#[test]
+fn a_view_that_ends_while_it_is_refreshed_leaves_nothing_mounted() {
+    // The region being built is finished, and unmounted; nothing after it is built.
+    let expected = ["+closer", "+counted", "-closer", "-counted"];
+    let model = Model::new();
+    let view = Closing::new(model.clone());
+    assert_eq!(closed_while_refreshed(&model, view), expected);
+
+    let model = Model::new();
+    let view = ClosingTemplate::new(model.clone());
+    view.apply_template();
+    assert_eq!(closed_while_refreshed(&model, view), expected);
+
+    let model = Model::new();
+    let view = ClosingContent::new(model.clone());
+    view.apply_template();
+    assert_eq!(closed_while_refreshed(&model, view), ["+closer", "-closer"]);
+}

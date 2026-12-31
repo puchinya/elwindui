@@ -7730,6 +7730,7 @@ fn generate_view(
     }
     let mut wiring_stmts = TokenStream::new();
     let mut resync_stmts = TokenStream::new();
+    let mut resync_root_stmts = TokenStream::new();
     let mut mount_once_stmts = TokenStream::new();
     // `#[id("...")]` bindings (§13) — a monomorphized `pub fn <id>(&self) -> Rc<ConcreteType>`
     // per binding, not a runtime string-keyed lookup (every `#[id(...)]` name is fixed at compile
@@ -8191,11 +8192,39 @@ fn generate_view(
                     quote! { this.#rebind(true); }
                 });
             let property = &f.name;
-            let apply = quote! {
-                this.#recompute();
-                #rebind
+            let node = ctx
+                .owner_graph
+                .node(&environment_node_name(&f.name))
+                .filter(|node| node.kind == OwnerNodeKind::Environment);
+            let node_resyncs = |method: fn(&str) -> syn::Ident| -> TokenStream {
+                node.into_iter()
+                    .flat_map(|node| {
+                        let method = method(&node.name);
+                        node.properties
+                            .iter()
+                            .map(move |property| quote! { this.#method(#property); })
+                    })
+                    .collect()
+            };
+            let resync_root = node_resyncs(root_resync_ident);
+            let resync_elements = node_resyncs(|name| format_ident!("__resync_{}", name));
+            let notify = quote! {
                 #notify_dependents
                 this.on_property_changed(#component_property_enum::#name);
+            };
+            let rebind_only = node.map(|node| {
+                let rebind = format_ident!("__rebind_{}", node.name);
+                quote! { this.#rebind(false); }
+            });
+            // `root` is false when the root got the value while a region was refreshed.
+            let apply = quote! {
+                if root {
+                    this.#recompute();
+                    #rebind
+                    #notify
+                } else {
+                    #resync_elements
+                }
                 #target_ext::__refresh_dynamic_regions(&*this);
             };
             build_observe_stmts.extend(quote! {
@@ -8215,7 +8244,13 @@ fn generate_view(
                         .expect("subscribe: component is not yet mounted")
                         .subscribe::<#key_type>(move || {
                             if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                                if !this.__elwindui_region_refresh.defer("#environment", #property) {
+                                if this.__elwindui_region_refresh.defer("#environment", #property) {
+                                    this.#recompute();
+                                    #rebind_only
+                                    #resync_root
+                                    #notify
+                                } else {
+                                    let root = true;
                                     #apply
                                 }
                             }
@@ -8270,33 +8305,42 @@ fn generate_view(
         });
         build_change_arms.extend(quote! { "#theme" => { #reapply } });
     };
-    let semantic_brush_subscribe_for = |queries: &[TokenStream], reapply: TokenStream| {
-        quote! {
-        if false #(|| #queries)* {
-            {
-                let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
-                let listener: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
-                    if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                        if !this.__elwindui_region_refresh.defer("#theme", "") {
-                            #reapply
+    let semantic_brush_subscribe_for =
+        |queries: &[TokenStream], reapply: TokenStream, reapply_root: Option<TokenStream>| {
+            quote! {
+            if false #(|| #queries)* {
+                {
+                    let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
+                    let listener: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                        if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                            if this.__elwindui_region_refresh.defer("#theme", "") {
+                                #reapply_root
+                            } else {
+                                #[allow(unused_variables)]
+                                let root = true;
+                                #reapply
+                            }
                         }
-                    }
-                });
-                let subscriptions = elwindui::core::theme::subscribe_semantic_brushes(
-                    this.__mount_environment
-                        .get()
-                        .expect("semantic brush subscribe: component is not yet mounted"),
-                    listener,
-                );
-                this.__property_changed_subscriptions
-                    .borrow_mut()
-                    .extend(subscriptions);
+                    });
+                    let subscriptions = elwindui::core::theme::subscribe_semantic_brushes(
+                        this.__mount_environment
+                            .get()
+                            .expect("semantic brush subscribe: component is not yet mounted"),
+                        listener,
+                    );
+                    this.__property_changed_subscriptions
+                        .borrow_mut()
+                        .extend(subscriptions);
+                }
             }
-        }
-        }
-    };
+            }
+        };
     let reapply_brushes = quote! {
-        this.resync();
+        if root {
+            this.resync();
+        } else {
+            this.__elwindui_resync_elements();
+        }
         this.__elwindui_refresh_scoped_brushes();
         #target_ext::__refresh_dynamic_regions(&*this);
     };
@@ -8306,13 +8350,19 @@ fn generate_view(
     } else {
         observe_theme(&semantic_brush_queries, &reapply_brushes);
     }
-    let semantic_brush_subscribe_stmts =
-        semantic_brush_subscribe_for(&semantic_brush_queries, reapply_brushes);
+    let semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
+        &semantic_brush_queries,
+        reapply_brushes,
+        Some(quote! { this.__elwindui_resync_root(); }),
+    );
     // Issue #362: a template component refreshes only its brush-dependent `body:` settings on a
     // theme change; replaying its other settings would override a use-site value whose source
     // did not change.
-    let template_semantic_brush_subscribe_stmts =
-        semantic_brush_subscribe_for(&template_semantic_brush_queries, reapply_template_brushes);
+    let template_semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
+        &template_semantic_brush_queries,
+        reapply_template_brushes,
+        None,
+    );
     // Real `#[environment(name)]` resolution (CI-5 of #80,
     // docs/design/runtime/component_lifecycle_design.md §4d) — spliced into `__build_view()`, before
     // `#child_construct_stmts`, so this component's own environment-dependent field values (and
@@ -8420,7 +8470,7 @@ fn generate_view(
     {
         base_initial_stmts = quote! { self.__elwindui_apply_environment_settings(&environment); };
     }
-    let mut row_release_stmts = TokenStream::new();
+    let mut region_slots: Vec<syn::Ident> = Vec::new();
     // The values handed to the base may read an `#[environment(..)]` field, so those are resolved
     // first in that case.
     let (environment_before_base_mount, own_environment_resolve_stmts) =
@@ -8472,9 +8522,7 @@ fn generate_view(
         struct_fields.extend(quote! {
             #slot: #slot_type,
         });
-        row_release_stmts.extend(quote! {
-            elwindui::core::ui::DynamicRegionSlot::release_subscriptions(&self.#slot);
-        });
+        region_slots.push(slot.clone());
         field_inits.extend(quote! {
             #slot: <#slot_type as ::std::default::Default>::default(),
         });
@@ -8486,13 +8534,14 @@ fn generate_view(
     // never part of `plan` itself and so isn't touched by anything else in this function).
     for (field, ty) in receiver_unit_storage(&plan, &ctx, from, table) {
         if field.to_string().starts_with("__dynamic_slot_") {
-            row_release_stmts.extend(quote! {
-                elwindui::core::ui::DynamicRegionSlot::release_subscriptions(&self.#field);
-            });
+            region_slots.push(field.clone());
         }
         struct_fields.extend(quote! { #field: #ty, });
         field_inits.extend(quote! { #field: <#ty as ::std::default::Default>::default(), });
     }
+    let row_release_stmts = quote! {
+        #( elwindui::core::ui::DynamicRegionSlot::release_subscriptions(&self.#region_slots); )*
+    };
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
         let value_type = lazy_cache_value_type(leaf, table.resolve(from, &leaf.type_path));
         struct_fields.extend(quote! {
@@ -8738,7 +8787,11 @@ fn generate_view(
                 from,
                 table,
                 ResyncFilter::Repeat,
-                &mut resync_stmts,
+                if self_is_node {
+                    &mut resync_root_stmts
+                } else {
+                    &mut resync_stmts
+                },
                 self_is_node,
             );
         }
@@ -8934,6 +8987,7 @@ fn generate_view(
         .iter()
         .map(|owner_ident| {
             let method = format_ident!("__resync_{}", owner_ident);
+            let root_method = root_resync_ident(&owner_ident.to_string());
             let owner_name = owner_ident.to_string();
             let owner = if ctx.weak_bindable_owners.contains(&owner_name) {
                 let upgrade_panic_message =
@@ -8950,6 +9004,7 @@ fn generate_view(
                     #owner
                     let subscription = elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*owner, move |property: &'static str| {
                         if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                            this.#root_method(property);
                             if !this.__elwindui_region_refresh.defer(#owner_name, property) { this.#method(property); }
                         }
                     });
@@ -8978,6 +9033,7 @@ fn generate_view(
             let implicit_field = format_ident!("{}", implicit_field_name);
             let owner_name = owner_ident.to_string();
             let method = format_ident!("__resync_{}", owner_ident);
+            let root_method = root_resync_ident(&owner_ident.to_string());
             let upgrade_panic_message = format!(
                 "source lexical owner `{implicit_field_name}` was dropped before its template instance"
             );
@@ -8988,6 +9044,7 @@ fn generate_view(
                     let owner = __source_owner.#owner_ident();
                     let subscription = elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*owner, move |property: &'static str| {
                         if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                            this.#root_method(property);
                             if !this.__elwindui_region_refresh.defer(#owner_name, property) { this.#method(property); }
                         }
                     });
@@ -9035,7 +9092,13 @@ fn generate_view(
                 })
             });
         });
-        build_change_arms.extend(quote! { #name => self.#resync(property), });
+        let root_resync = root_resync_ident(name);
+        build_change_arms.extend(quote! {
+            #name => {
+                if root { self.#root_resync(property); }
+                self.#resync(property);
+            }
+        });
     }
     if !is_inherited_view_composition {
         // Not observed while the view is built, but a change may have to wait for a region.
@@ -9177,8 +9240,9 @@ fn generate_view(
             } else {
                 TokenStream::new()
             };
+            let live = ctx.view_is_live();
             Some(quote! {
-                {
+                if #live {
                     use #parent_ext_path as _;
                     #layout_children_use
                     #body
@@ -9206,10 +9270,18 @@ fn generate_view(
     let dynamic_region_refresh_method = if view.is_template {
         TokenStream::new()
     } else {
+        let unmount_late_children = (!region_slots.is_empty()).then(|| {
+            quote! {
+                if !self.__elwindui_is_live() {
+                    #( elwindui::core::ui::DynamicRegionSlot::unmount_children(&self.#region_slots); )*
+                }
+            }
+        });
         let bindings_ready = (!binding_rebinds.is_empty())
             .then(|| quote! { self.__elwindui_region_refresh.bindings_ready(); });
         quote! {
             #binding_rebinds #bindings_ready #dynamic_region_refresh_method #receiver_unit_refreshes
+            #unmount_late_children
         }
     };
     let dynamic_region_refresh_method = if dynamic_region_refresh_method.is_empty() {
@@ -9218,8 +9290,9 @@ fn generate_view(
         quote! {
             fn __refresh_dynamic_regions(&self) {
                 self.__elwindui_region_refresh.run(
+                    || self.__elwindui_is_live(),
                     |_| { #dynamic_region_refresh_method },
-                    |changes| self.__elwindui_apply_changes(changes),
+                    |changes| self.__elwindui_apply_changes(changes, false),
                 );
             }
         }
@@ -10296,6 +10369,8 @@ fn generate_view(
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
             let property_name = property.to_string();
+            let root_method = root_resync_ident(&property_name);
+            let mut root_statements = TokenStream::new();
             let mut statements = TokenStream::new();
             for node in &resync_nodes {
                 let self_is_node = (is_shape_composition || is_host_composition)
@@ -10306,7 +10381,11 @@ fn generate_view(
                     from,
                     table,
                     ResyncFilter::Property("", &property_name),
-                    &mut statements,
+                    if self_is_node {
+                        &mut root_statements
+                    } else {
+                        &mut statements
+                    },
                     self_is_node,
                 );
             }
@@ -10326,6 +10405,12 @@ fn generate_view(
                 fn #method(&self) {
                     #statements
                     #invalidate_component_resync
+                }
+
+                #[doc(hidden)]
+                #[allow(dead_code)]
+                fn #root_method(&self) {
+                    #root_statements
                 }
             }
         })
@@ -10356,8 +10441,10 @@ fn generate_view(
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
             let name = property.to_string();
+            let root_method = root_resync_ident(&name);
             quote! {
                 #component_property_enum::#property => {
+                    this.#root_method();
                     if !this.__elwindui_region_refresh.defer("#own", #name) {
                         this.__elwindui_build_changes.applied("#own", #name);
                         this.#method();
@@ -10420,7 +10507,9 @@ fn generate_view(
     };
     let mut inherited_resync_methods = TokenStream::new();
     let mut inherited_dispatch_arms = TokenStream::new();
+    let mut inherited_root_arms = TokenStream::new();
     for property_name in &inherited_dependency_names {
+        let mut root_statements = TokenStream::new();
         let mut statements = TokenStream::new();
         for node in &resync_nodes {
             let self_is_node = (is_shape_composition || is_host_composition)
@@ -10431,7 +10520,11 @@ fn generate_view(
                 from,
                 table,
                 ResyncFilter::Property("", property_name),
-                &mut statements,
+                if self_is_node {
+                    &mut root_statements
+                } else {
+                    &mut statements
+                },
                 self_is_node,
             );
         }
@@ -10468,10 +10561,21 @@ fn generate_view(
                 }
                 None => false,
             });
+        let property_literal = syn::LitStr::new(property_name, proc_macro2::Span::call_site());
+        if !root_statements.is_empty() {
+            let method = root_resync_ident(&format!("inherited_{property_name}"));
+            inherited_resync_methods.extend(quote! {
+                #[doc(hidden)]
+                fn #method(&self) {
+                    #root_statements
+                    #invalidate_component_resync
+                }
+            });
+            inherited_root_arms.extend(quote! { #property_literal => this.#method(), });
+        }
         if statements.is_empty() && !drives_dynamic_region {
             continue;
         }
-        let property_literal = syn::LitStr::new(property_name, proc_macro2::Span::call_site());
         let refresh = drives_dynamic_region
             .then(|| quote! { <#target as #target_ext>::__refresh_dynamic_regions(&*this); });
         if statements.is_empty() {
@@ -10508,6 +10612,18 @@ fn generate_view(
             }
         }
     });
+    let inherited_root = (!inherited_root_arms.is_empty())
+        .then(|| quote! { match property { #inherited_root_arms _ => {} } });
+    let embedded_own_root_arms: TokenStream = template_dependent_variants
+        .iter()
+        .map(|property| {
+            let name = property.to_string();
+            let method = root_resync_ident(&name);
+            quote! { #name => this.#method(), }
+        })
+        .collect();
+    let embedded_own_root = (!embedded_own_root_arms.is_empty())
+        .then(|| quote! { match property { #embedded_own_root_arms _ => {} } });
     let embedded_own_arms: TokenStream = template_dependent_variants
         .iter()
         .map(|property| {
@@ -10524,6 +10640,7 @@ fn generate_view(
         })
         .collect();
     let inherited_base_subscription = if inherited_dispatch_arms.is_empty()
+        && inherited_root.is_none()
         && embedded_forward.is_none()
     {
         TokenStream::new()
@@ -10537,6 +10654,7 @@ fn generate_view(
                 if let Some(subscription) = (&observation).observe_item(move |property| {
                     if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
                         #embedded_forward
+                        #inherited_root
                         if this.__elwindui_region_refresh.defer("#base", property) {
                             return;
                         }
@@ -10578,10 +10696,14 @@ fn generate_view(
                 }))
             });
         });
-        build_change_arms
-            .extend(quote! { "#own" => match property { #embedded_own_arms _ => {} }, });
+        build_change_arms.extend(quote! {
+            "#own" => {
+                if root { #embedded_own_root }
+                match property { #embedded_own_arms _ => {} }
+            }
+        });
     }
-    if !inherited_dispatch_arms.is_empty() {
+    if !inherited_dispatch_arms.is_empty() || inherited_root.is_some() {
         build_observe_stmts.extend(quote! {
             self.__elwindui_build_changes.observe("#base", |changes| {
                 #[allow(unused_imports)]
@@ -10590,8 +10712,12 @@ fn generate_view(
                     .observe_item(move |property| changes.record(property))
             });
         });
-        build_change_arms
-            .extend(quote! { "#base" => match property { #inherited_dispatch_arms _ => {} }, });
+        build_change_arms.extend(quote! {
+            "#base" => {
+                if root { #inherited_root }
+                match property { #inherited_dispatch_arms _ => {} }
+            }
+        });
     }
     if !environment_change_arms.is_empty() {
         build_change_arms.extend(
@@ -10604,15 +10730,29 @@ fn generate_view(
     let build_changes_method = quote! {
         #[doc(hidden)]
         fn __elwindui_apply_build_changes(&self) {
-            self.__elwindui_apply_changes(self.__elwindui_build_changes.finish());
+            self.__elwindui_apply_changes(self.__elwindui_build_changes.finish(), true);
         }
 
         #[doc(hidden)]
-        fn __elwindui_apply_changes(&self, changes: Vec<(&'static str, &'static str)>) {
+        fn __elwindui_is_live(&self) -> bool {
+            !matches!(
+                self.__lifecycle_state.get(),
+                elwindui::core::ui::ComponentLifecycleState::Unmounting
+                    | elwindui::core::ui::ComponentLifecycleState::Unmounted
+            )
+        }
+
+        /// `root` is false for changes the root already got while a region was refreshed.
+        #[doc(hidden)]
+        #[allow(unused_variables)]
+        fn __elwindui_apply_changes(&self, changes: Vec<(&'static str, &'static str)>, root: bool) {
             #[allow(unused_variables)]
             let this = self;
             #[allow(unused_variables)]
             for (source, property) in changes {
+                if !self.__elwindui_is_live() {
+                    return;
+                }
                 #[allow(clippy::match_single_binding)]
                 match source {
                     #build_change_arms
@@ -10869,6 +11009,8 @@ fn generate_view(
     let embedded_property_changed = quote! {
         let this = self;
         #embedded_forward
+        #embedded_own_root
+        #inherited_root
         if this.__elwindui_region_refresh.defer("#own", property) {
             this.__elwindui_region_refresh.defer("#base", property);
             return;
@@ -11334,8 +11476,20 @@ fn generate_view(
         let build_changes_method = mark_inherent(build_changes_method);
         let resync_method = mark_inherent(quote! {
             fn resync(&self) {
-                #resync_stmts
+                self.__elwindui_resync_elements();
+                self.__elwindui_resync_root();
                 #invalidate_component_resync
+            }
+
+            #[doc(hidden)]
+            fn __elwindui_resync_elements(&self) {
+                #resync_stmts
+            }
+
+            /// The values this view gives its own element, which no region holds.
+            #[doc(hidden)]
+            fn __elwindui_resync_root(&self) {
+                #resync_root_stmts
             }
         });
         let root_embed_method = mark_inherent(root_embed_method);
@@ -11688,8 +11842,20 @@ fn generate_view(
                 }
 
                 fn resync(&self) {
-                    #resync_stmts
+                    self.__elwindui_resync_elements();
+                    self.__elwindui_resync_root();
                     #invalidate_component_resync
+                }
+
+                #[doc(hidden)]
+                fn __elwindui_resync_elements(&self) {
+                    #resync_stmts
+                }
+
+                /// The values this view gives its own element, which no region holds.
+                #[doc(hidden)]
+                fn __elwindui_resync_root(&self) {
+                    #resync_root_stmts
                 }
 
                 #build_changes_method
@@ -12337,6 +12503,16 @@ impl ViewCtx {
     /// in its own `{Target}Ext` trait, and a derived Component also implements each ancestor's
     /// `*Ext` trait through `#[class]` forwarding — so unqualified method-call syntax on a derived
     /// receiver is ambiguous (E0034). Always name this Component's own trait explicitly.
+    /// Whether the view, or the template instance, has not been unmounted.
+    fn view_is_live(&self) -> TokenStream {
+        if self.is_template_storage() {
+            let closed = template_closed_ident();
+            quote! { !#closed.get() }
+        } else {
+            quote! { self.__elwindui_is_live() }
+        }
+    }
+
     fn refresh_call(&self, receiver: TokenStream) -> TokenStream {
         let target = &self.target;
         let target_ext = format_ident!("{}Ext", target);
@@ -12708,7 +12884,11 @@ pub(crate) fn lower_template_body(
     // lazy branch.  Keep the let-binding construction in a separate prelude until the complete
     // plan is known, then emit caches, lets, and the ordinary post-order construction in that
     // source order.
+    let mut region_slots: Vec<syn::Ident> = Vec::new();
     for (field, ty) in receiver_unit_storage(&plan, &ctx, from, table) {
+        if field.to_string().starts_with("__dynamic_slot_") {
+            region_slots.push(field.clone());
+        }
         statements.extend(quote! {
             let #field: #ty = <#ty as ::std::default::Default>::default();
         });
@@ -12764,6 +12944,7 @@ pub(crate) fn lower_template_body(
                 props_macro.clone(),
             );
             let slot = dynamic_slot_ident(&node.binding);
+            region_slots.push(slot.clone());
             statements.extend(quote! {
                 let #slot: #props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) =
                     <#props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) as ::std::default::Default>::default();
@@ -12786,6 +12967,7 @@ pub(crate) fn lower_template_body(
         } else {
             quote! { #props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) }
         };
+        region_slots.push(slot.clone());
         statements.extend(quote! {
             let #slot: #slot_type = <#slot_type as ::std::default::Default>::default();
         });
@@ -12870,7 +13052,15 @@ pub(crate) fn lower_template_body(
         )
     };
     statements.extend(first_pass);
-    statements = quote! { #row_observers_decl #build_observers #kept_for_build #statements };
+    let closed = template_closed_ident();
+    statements = quote! {
+        #[allow(unused_variables)]
+        let #closed: std::rc::Rc<std::cell::Cell<bool>> = ::std::default::Default::default();
+        #row_observers_decl
+        #build_observers
+        #kept_for_build
+        #statements
+    };
     // Issue #462: the theme reaches the instance's elements on its own, not only with the next
     // refresh. The scopes the instance built are locals here.
     let scopes: Vec<syn::Ident> = plan
@@ -12926,6 +13116,7 @@ pub(crate) fn lower_template_body(
     let owner_rebind = owner_observers.map(|_| quote! { (__elwindui_owner_rebind)(); });
     let notify_rows =
         has_row_reads.then(|| quote! { #row_observers.repeat_notified(__elwindui_repeated); });
+    let closed = template_closed_ident();
     let refresh = quote! {
         #owner_rebind
         #resync
@@ -12933,6 +13124,9 @@ pub(crate) fn lower_template_body(
         #dynamic_regions
         #root_refresh
         #receiver_unit_refreshes
+        if #closed.get() {
+            #( elwindui::core::ui::DynamicRegionSlot::unmount_children(&#region_slots); )*
+        }
     };
 
     let (kept, refresh) = with_own_captures(refresh, captures, "refresh");
@@ -13103,8 +13297,9 @@ fn emit_template_dynamic_regions(
             } else {
                 TokenStream::new()
             };
+            let live = ctx.view_is_live();
             Some(quote! {
-                {
+                if #live {
                     use #parent_ext_path as _;
                     #layout_children_use
                     #body
@@ -15188,8 +15383,10 @@ fn capture_scope(
         }
     }
     let observers = template_row_observers_ident();
+    let closed = template_closed_ident();
     for name in locals
         .iter()
+        .chain(ctx.is_template_storage().then_some(&closed))
         .chain(ctx.template_environment().iter())
         .chain(ctx.template_refresh_cell().iter())
         .chain(ctx.is_template_storage().then_some(&observers))
@@ -15317,6 +15514,11 @@ fn collect_owner_reads(
     for subject in binding_subjects(expr, ctx) {
         collect_owner_reads(subject, &ctx.subject_ctx(), out, parents);
     }
+}
+
+/// The `Rc<Cell<bool>>` a template instance sets when it is unmounted.
+pub(crate) fn template_closed_ident() -> syn::Ident {
+    format_ident!("__elwindui_template_closed")
 }
 
 /// The name of a template instance's `RowObservers`, which a component keeps in a field instead.
@@ -17795,8 +17997,25 @@ fn emit_scalar_branch_value(
     let value = lazy_leaf_or_field_value(lazy, binding, ctx, from, table);
     let value = dynamic_child_binding(value, ty, item_ext, from, table);
     let receiver = ctx.node_receiver(owner_binding, owner_is_self, None);
+    // The view's own unmount did not see an element that was being built.
+    let unmount_late = lazy
+        .is_some_and(|lazy| lazy.iter().any(|leaf| &leaf.binding == binding))
+        .then(|| {
+            let cache = lazy_cache_expr(binding, ctx);
+            let live = ctx.view_is_live();
+            quote! {
+                if !(#live) {
+                    let __elwindui_late = #cache.borrow().clone();
+                    if let Some(__elwindui_late) = __elwindui_late {
+                        let __elwindui_late: std::rc::Rc<dyn elwindui::core::ui::UIElementExt> =
+                            __elwindui_late;
+                        elwindui::core::ui::unmount_region_subtree(&__elwindui_late);
+                    }
+                }
+            }
+        });
     if let Some(setter) = setter {
-        quote! { #receiver.#setter(#value); }
+        quote! { #receiver.#setter(#value); #unmount_late }
     } else {
         let props_macro = if ctx.is_template_storage() {
             template_dynamic_props_macro_path(
@@ -17808,12 +18027,14 @@ fn emit_scalar_branch_value(
         };
         let content = quote! {
             #props_macro!(@children_erased #receiver, [#value]);
+            #unmount_late
         };
         if template_presentation {
             quote! {
                 {
                     use elwindui::core::ui::ControlExt as _;
                     #receiver.__set_template_root(#value);
+                    #unmount_late
                 }
             }
         } else {
@@ -23712,6 +23933,13 @@ fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
     }
 }
 
+/// The method that sets what the view's own element (its root, or a composed base) reads through
+/// `name`. No region holds that element, so a change reaches it even while the regions are
+/// refreshed, and in the order in which the values of the outer levels arrive.
+fn root_resync_ident(name: &str) -> syn::Ident {
+    format_ident!("__elwindui_resync_root_{}", name)
+}
+
 /// Builds one `fn __resync_<owner>(&self, property: &'static str)` per `bind_owners` entry — a
 /// `match` arm per distinct `<owner>.<property>` path this component's view body actually
 /// references (`collect_view_expr_owner_properties`), string-keyed rather than the per-viewmodel
@@ -23813,9 +24041,12 @@ fn property_resync_methods_for(
                 );
             }
             let method = format_ident!("__resync_{}", owner_ident);
+            let root_method = root_resync_ident(&owner_ident.to_string());
+            let mut root_branches = TokenStream::new();
             let branches: TokenStream = properties
                 .iter()
                 .map(|property_name| {
+                    let mut root_statements = TokenStream::new();
                     let mut statements = TokenStream::new();
                     for node in plan {
                         let self_is_node =
@@ -23826,7 +24057,11 @@ fn property_resync_methods_for(
                             from,
                             table,
                             ResyncFilter::Property(&owner_name, property_name),
-                            &mut statements,
+                            if self_is_node {
+                                &mut root_statements
+                            } else {
+                                &mut statements
+                            },
                             self_is_node,
                         );
                     }
@@ -23858,6 +24093,19 @@ fn property_resync_methods_for(
                             quote! { self.#rebind(false); }
                         });
                     let statements = quote! { #(#rebinds)* #statements };
+                    // An arm binding is bound again with its region.
+                    let nested_rebinds = ctx
+                        .owner_graph
+                        .children_through(&owner_name, property_name)
+                        .into_iter()
+                        .filter(|child| !ctx.owner_graph.is_binding(child))
+                        .map(|child| {
+                            let rebind = format_ident!("__rebind_{}", child);
+                            quote! { self.#rebind(false); }
+                        });
+                    root_branches.extend(quote! {
+                        #property_name => { #(#nested_rebinds)* #root_statements }
+                    });
                     let invalidate = if invalidate_component {
                         if root_is_self {
                             Some(quote! { elwindui::core::ui::UIElementExt::invalidate(self); })
@@ -23884,6 +24132,15 @@ fn property_resync_methods_for(
                 fn #method(&self, property: &'static str) {
                     match property {
                         #branches
+                        _ => {}
+                    }
+                }
+
+                #[doc(hidden)]
+                #[allow(dead_code)]
+                fn #root_method(&self, property: &'static str) {
+                    match property {
+                        #root_branches
                         _ => {}
                     }
                 }
@@ -26809,6 +27066,7 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream
     let mut out = TokenStream::new();
     for node in &graph.nodes {
         let resync = format_ident!("__resync_{}", node.name);
+        let root_resync = root_resync_ident(&node.name);
         let name = &node.name;
         match &node.kind {
             // `for` items are observed per item (`for_item_nested_observer`), templated parent
@@ -26824,6 +27082,7 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream
                         let owner = #owner;
                         let subscription = elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*owner, move |property: &'static str| {
                             if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                                this.#root_resync(property);
                                 if !this.__elwindui_region_refresh.defer(#name, property) { this.#resync(property); }
                             }
                         });
@@ -26843,11 +27102,12 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream
                         let dispatch: std::rc::Rc<dyn Fn(elwindui::core::reactive::OwnerSlotToken, &'static str)> =
                             std::rc::Rc::new(move |token, property| {
                                 if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                                    if this.#slot.is_current(token)
-                                        && !this.__elwindui_region_refresh.defer(#name, property)
-                                    {
-                                        #notify_rows
-                                        this.#resync(property);
+                                    if this.#slot.is_current(token) {
+                                        this.#root_resync(property);
+                                        if !this.__elwindui_region_refresh.defer(#name, property) {
+                                            #notify_rows
+                                            this.#resync(property);
+                                        }
                                     }
                                 }
                             });
@@ -26938,11 +27198,26 @@ fn owner_graph_rebind_methods(
         let dispatch = format_ident!("__owner_dispatch_{}", node.name);
         let rebind = format_ident!("__rebind_{}", node.name);
         let resync = format_ident!("__resync_{}", node.name);
+        let root_resync = root_resync_ident(&node.name);
         let owner = owner_node_option_value(graph, &node.name, ctx, &self_mode);
-        let children = node
+        let (bindings, children): (Vec<_>, Vec<_>) = node
             .children
             .iter()
+            .partition(|(_, child)| graph.is_binding(child));
+        let children = children
+            .into_iter()
             .map(|(_, child)| format_ident!("__rebind_{}", child));
+        // A region refresh binds every arm binding again, and holds the branches they drop.
+        let binding_rebinds = (!bindings.is_empty()).then(|| {
+            let bindings = bindings
+                .into_iter()
+                .map(|(_, child)| format_ident!("__rebind_{}", child));
+            quote! {
+                if !self.__elwindui_region_refresh.is_running() {
+                    #( self.#bindings(resync); )*
+                }
+            }
+        });
         let properties = node.properties.iter();
         out.extend(quote! {
             #[doc(hidden)]
@@ -26959,8 +27234,9 @@ fn owner_graph_rebind_methods(
                 });
                 if changed {
                     #( self.#children(resync); )*
+                    #binding_rebinds
                     if resync {
-                        #( self.#resync(#properties); )*
+                        #( self.#root_resync(#properties); self.#resync(#properties); )*
                     }
                 }
             }

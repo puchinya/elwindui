@@ -629,7 +629,7 @@ pub struct RegionRefresh {
 
 impl RegionRefresh {
     /// More passes than any view needs that settles at all.
-    pub const MAX_PASSES: usize = 100;
+    pub const MAX_PASSES: usize = 1000;
 
     /// Keeps a change that arrives during the refresh. `false`: nothing is running, so the caller
     /// applies it.
@@ -645,8 +645,13 @@ impl RegionRefresh {
     }
 
     /// `refresh` learns whether this pass repeats an earlier one. `apply` applies the deferred
-    /// changes; it may refresh the regions again.
-    pub fn run(&self, refresh: impl Fn(bool), apply: impl Fn(Vec<(&'static str, &'static str)>)) {
+    /// changes; it may refresh the regions again. A view that is no longer `live` gets neither.
+    pub fn run(
+        &self,
+        live: impl Fn() -> bool,
+        refresh: impl Fn(bool),
+        apply: impl Fn(Vec<(&'static str, &'static str)>),
+    ) {
         struct Reset<'a>(&'a std::cell::Cell<bool>);
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
@@ -661,6 +666,9 @@ impl RegionRefresh {
         let repeated = std::cell::Cell::new(false);
         self.settle(|| {
             self.again.set(false);
+            if !live() {
+                return false;
+            }
             refresh(repeated.replace(true));
             self.again.get()
         });
@@ -671,12 +679,17 @@ impl RegionRefresh {
         let _applying = Reset(&self.applying);
         self.settle(|| {
             let deferred = self.deferred.take();
-            let any = !deferred.is_empty();
+            let any = !deferred.is_empty() && live();
             if any {
                 apply(deferred);
             }
             any
         });
+    }
+
+    /// The regions are being refreshed.
+    pub fn is_running(&self) -> bool {
+        self.running.get()
     }
 
     /// The arm bindings are current and the regions come next, so what the bindings' own re-sync
@@ -821,12 +834,13 @@ mod tests {
         assert!(!refresh.defer("#own", "a"));
         let log = RefCell::new(Vec::new());
         refresh.run(
+            || true,
             |repeated| {
                 log.borrow_mut().push(format!("refresh {repeated}"));
                 if !repeated {
                     assert!(refresh.defer("#own", "a"));
                     assert!(refresh.defer("#own", "a"));
-                    refresh.run(|_| unreachable!(), |_| unreachable!());
+                    refresh.run(|| true, |_| unreachable!(), |_| unreachable!());
                 }
             },
             |changes| log.borrow_mut().push(format!("apply {changes:?}")),
@@ -846,11 +860,11 @@ mod tests {
     fn a_region_refresh_works_again_after_a_panic() {
         let refresh = RegionRefresh::default();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            refresh.run(|_| panic!("a view fails to build"), |_| {});
+            refresh.run(|| true, |_| panic!("a view fails to build"), |_| {});
         }));
         assert!(panicked.is_err());
         let runs = std::cell::Cell::new(0);
-        refresh.run(|_| runs.set(runs.get() + 1), |_| {});
+        refresh.run(|| true, |_| runs.set(runs.get() + 1), |_| {});
         assert_eq!(runs.get(), 1);
     }
 

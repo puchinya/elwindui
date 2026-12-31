@@ -60,7 +60,7 @@ Unmounted
 - `new()`/`on_constructed()` は、自動的に直ちに `mount(environment)` を呼ぶ。このため、通常の `Type::new(..)` はmount済みのcomponentを返す。特定の `EnvironmentContext` に対してmountしなければならない呼び出し側は、別の `__new_unmounted` コンストラクタを使い、自ら `mount` を呼ぶ（§4f）。したがって、`#[class]` の自動の `on_constructed()` の呼び出しを、classによって条件付きにすることはない。
 - 通常の（`#[class]` でない）`has_view == true` の形では、CI-2がすでに、同等の `construct`/`__build_view` の分割を、完全に `elwindui-codegen` の中で導入している。CI-3は、そこに同じ方法で `mount()` を加え、`new()` から `__build_view()` を直接呼ぶ代わりにそれを呼ぶ。この形は `#[class]` を通ったことがないため、引き続き `#[class]` は関与しない。
 
-合成した基底は、派生の `mount()` がmountする。派生のrootが基底へ渡す値のうち、派生自身のフィールドやmount時のEnvironmentで決まるものは、`mount()` が基底をmountする直前に設定する（#462）。基底の `view!`、`on_mount`、購読は、渡された値から始まる。さらに外側が与えた名前は飛ばす。`mount()` の開始から購読までの間の変更は記録しておき、各階層が購読した直後に適用する（`docs/design/tools/codegen_design.md` の `BuildChanges`）。unmountは、componentの購読と共に、`for` の行の購読も解放する。
+合成した基底は、派生の `mount()` がmountする。派生のrootが基底へ渡す値のうち、派生自身のフィールドやmount時のEnvironmentで決まるものは、`mount()` が基底をmountする直前に設定する（#462）。基底の `view!`、`on_mount`、購読は、渡された値から始まる。さらに外側が与えた名前は飛ばす。`mount()` の開始から購読までの間の変更は記録しておき、各階層が購読した直後に適用する（`docs/design/tools/codegen_design.md` の `BuildChanges`）。mount後に動的な領域が作る子の `on_mount` も、viewの更新の途中で動く。その中で起きた変更は、更新が終わってから画面の要素へ届くので、`on_mount` の中で処理を止めて待つ（modalのループなど）と、その間はviewが更新されない。unmountは、componentの購読と共に、`for` の行の購読も解放する。
 
 ### 4a. CI-3の具体的な仕組み（#80の未解決の問い #1「buildの冪等性の強制」の解決）
 

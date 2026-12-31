@@ -665,11 +665,23 @@ impl<T: ?Sized> Default for DynamicChildSlot<T> {
 #[doc(hidden)]
 pub trait DynamicRegionSlot {
     fn release_subscriptions(&self) {}
+
+    /// Unmounts what the region holds. For a view that ended while the region was built: its own
+    /// unmount did not see those elements.
+    fn unmount_children(&self) {}
 }
 
 impl DynamicRegionSlot for () {}
 
-impl<T: ?Sized> DynamicRegionSlot for DynamicChildSlot<T> {
+impl<T: ?Sized + 'static> DynamicRegionSlot for DynamicChildSlot<T> {
+    fn unmount_children(&self) {
+        self.release_subscriptions();
+        let items = self.items.borrow().clone();
+        for item in items {
+            item.children().for_each(teardown_dynamic_child);
+        }
+    }
+
     fn release_subscriptions(&self) {
         let items = self.items.borrow().clone();
         for item in items {

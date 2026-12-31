@@ -1721,10 +1721,11 @@ pub(crate) fn emit_compiled_template_factory(
             // not own it.
             let __elwindui_template_refresh_cell_weak =
                 std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
+            let __elwindui_template_ended = std::rc::Rc::clone(&__elwindui_template_closed);
             let __elwindui_region_refresh =
                 elwindui::core::reactive::RegionRefresh::default();
             let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
-                std::rc::Rc::new(move || __elwindui_region_refresh.run(|__elwindui_repeated: bool| {
+                std::rc::Rc::new(move || __elwindui_region_refresh.run(|| !__elwindui_template_closed.get(), |__elwindui_repeated: bool| {
                     let Some(__elwindui_template_refresh_cell) =
                         __elwindui_template_refresh_cell_weak.upgrade()
                     else {
@@ -1748,6 +1749,7 @@ pub(crate) fn emit_compiled_template_factory(
             __subscriptions
                 .borrow_mut()
                 .push(elwindui::core::reactive::Subscription::new(move || {
+                    __elwindui_template_ended.set(true);
                     drop(__elwindui_template_refresh_cell_for_callback);
                 }));
     };
@@ -2000,10 +2002,11 @@ fn emit_view_factory(
                 // not own it.
                 let __elwindui_template_refresh_cell_weak =
                     std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
+                let __elwindui_template_ended = std::rc::Rc::clone(&__elwindui_template_closed);
                 let __elwindui_region_refresh =
                     elwindui::core::reactive::RegionRefresh::default();
                 let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
-                    std::rc::Rc::new(move || __elwindui_region_refresh.run(|__elwindui_repeated: bool| {
+                    std::rc::Rc::new(move || __elwindui_region_refresh.run(|| !__elwindui_template_closed.get(), |__elwindui_repeated: bool| {
                         let Some(__elwindui_template_refresh_cell) =
                             __elwindui_template_refresh_cell_weak.upgrade()
                         else {
@@ -2027,6 +2030,7 @@ fn emit_view_factory(
                 __subscriptions
                     .borrow_mut()
                     .push(elwindui::core::reactive::Subscription::new(move || {
+                        __elwindui_template_ended.set(true);
                         drop(__elwindui_template_refresh_cell_for_callback);
                     }));
     };

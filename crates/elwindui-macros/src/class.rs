@@ -1740,6 +1740,8 @@ fn build_props_macro(
     //   constructor already.
     // `@initial_brush_with_environment` is the same walk run once the derived Component is
     // mounted, with its mount environment: it applies only the semantic brushes.
+    // `@set_unless_fixed` (Issue #458) is the same walk for a templated control's property on a
+    // template re-sync: a constructor input keeps the value the element was built with.
     let constructor_inputs = &shape.constructor_inputs;
     let initial_props: Vec<(Ident, bool)> = shape
         .props
@@ -1776,11 +1778,13 @@ fn build_props_macro(
                 (@initial_with_environment_from $recv:expr, #name, $($rest:tt)*) => {{ #construct_set }};
                 (@initial_brush_with_environment_from $recv:expr, #name, $($rest:tt)*) => {{ #mount_set }};
                 (@set_chain_with_environment_from $recv:expr, #name, $($rest:tt)*) => {{ #chain_set }};
+                (@set_unless_fixed_from $recv:expr, #name, $($rest:tt)*) => {{ #chain_set }};
             }
         })
         .chain(shape.fixed.iter().map(|name| {
             let ignored = quote! {
                 (@initial_brush_with_environment_from $recv:expr, #name, $($rest:tt)*) => {};
+                (@set_unless_fixed_from $recv:expr, #name, $($rest:tt)*) => {};
             };
             let required_ignored = quote! {
                 (@set_chain_with_environment_from $recv:expr, #name, $($rest:tt)*) => {};
@@ -1831,6 +1835,9 @@ fn build_props_macro(
                 (@set_chain_with_environment_from $recv:expr, $name:ident, $($rest:tt)*) => {
                     #parent_macro!(@set_chain_with_environment_from &$recv.base, $name, $($rest)*)
                 };
+                (@set_unless_fixed_from $recv:expr, $name:ident, $($rest:tt)*) => {
+                    #parent_macro!(@set_unless_fixed_from &$recv.base, $name, $($rest)*)
+                };
             }
         }
         // The construct-time walk reports an undeclared name; the mount-time one only looks for
@@ -1843,6 +1850,11 @@ fn build_props_macro(
             };
             (@initial_brush_with_environment_from $recv:expr, $name:ident, $($rest:tt)*) => {};
             (@set_chain_with_environment_from $recv:expr, $name:ident, $($rest:tt)*) => {
+                compile_error!(concat!(
+                    "`", stringify!($name), "` is not a property this class or an ancestor declares"
+                ));
+            };
+            (@set_unless_fixed_from $recv:expr, $name:ident, $($rest:tt)*) => {
                 compile_error!(concat!(
                     "`", stringify!($name), "` is not a property this class or an ancestor declares"
                 ));
@@ -2910,6 +2922,9 @@ fn build_props_macro(
             };
             (@set_chain_with_environment $recv:expr, $name:ident, $($rest:tt)*) => {
                 $crate::#macro_ident!(@set_chain_with_environment_from $recv, $name, $($rest)*);
+            };
+            (@set_unless_fixed $recv:expr, $name:ident, $($rest:tt)*) => {
+                $crate::#macro_ident!(@set_unless_fixed_from $recv, $name, $($rest)*);
             };
             #(#initial_arms)*
             #initial_fallback

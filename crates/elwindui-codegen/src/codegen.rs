@@ -1773,6 +1773,7 @@ fn build_constructor_macro(
             };
             (@resync_set $recv:expr, #name, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, #name, $value:expr, $environment:expr) => {};
+            (@resync_unless_fixed $recv:expr, #name, $value:expr, $environment:expr) => {};
         });
     }
     let mut resync_prop_arms = TokenStream::new();
@@ -1808,6 +1809,9 @@ fn build_constructor_macro(
             (@resync_item_set $recv:expr, #name, $value:expr, $environment:expr) => {
                 #set
             };
+            (@resync_unless_fixed $recv:expr, #name, $value:expr, $environment:expr) => {
+                #set
+            };
         });
     }
     let resync_fallback = match (&chain_props, &props_macro) {
@@ -1822,6 +1826,9 @@ fn build_constructor_macro(
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, $name:ident, $value:expr, $environment:expr) => {
                 #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+            };
+            (@resync_unless_fixed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                #delegate!(@set_unless_fixed &$recv, $name, $value, $environment);
             };
         },
         (None, Some(props_macro)) => quote! {
@@ -1838,6 +1845,9 @@ fn build_constructor_macro(
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, $name:ident, $value:expr, $environment:expr) => {
                 #props_macro!(@set_with_environment $recv, $name, $value, $environment);
+            };
+            (@resync_unless_fixed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                #props_macro!(@set_unless_fixed &$recv, $name, $value, $environment);
             };
         },
         (None, None) => quote! {
@@ -1863,6 +1873,12 @@ fn build_constructor_macro(
                     stringify!($name),
                     " is not an externally writable property of ",
                     #type_name
+                ));
+            };
+            (@resync_unless_fixed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                compile_error!(concat!(
+                    "field `", stringify!($name), "` is not an externally writable property of `",
+                    #type_name, "`"
                 ));
             };
         },
@@ -18724,6 +18740,10 @@ fn emit_environment_scope_resync(
     for attribute in &node.attributes {
         // Writable resolver — see `emit_environment_scope_construction`'s matching call for why
         // (this is the same `EnvironmentScope` write path, just re-run on resync).
+        // Issue #458: as for an element's attribute, a template never re-applies `once!`.
+        if ctx.is_template_storage() && attribute.kind == AssignmentKind::Once {
+            continue;
+        }
         let (key_name, optional) = environment_scope_key_name(&attribute.name);
         let Some((key_type_name, _value_type)) =
             crate::component_frontend::lookup_writable_environment_key(key_name)
@@ -22551,6 +22571,82 @@ fn owner_path_marker_root(node: &syn::ExprMacro) -> Option<syn::ExprPath> {
     Some(syn::parse_quote! { #ident })
 }
 
+/// Issue #458: whether `expr`, inside a template body, reads a property of the templated control
+/// (`alias.property`, or a bare field name in a component's default template). The template
+/// instance observes every such property, so the value has to follow it.
+///
+/// Kept apart from `view_expr_has_reactive_dependency`: that one makes a fixed `#[param]`
+/// destination a compile error, while a template may pass a control property to a fixed `#[param]`,
+/// which keeps the value the element was built with.
+fn view_expr_reads_template_property(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
+    struct Collector<'a> {
+        ctx: &'a ViewCtx,
+        found: bool,
+    }
+    impl Collector<'_> {
+        fn is_alias(&self, name: &str) -> bool {
+            self.ctx.is_template_parent_alias(name) && !self.ctx.is_item(name)
+        }
+        fn is_bare_property(&self, name: &str) -> bool {
+            self.ctx.template_bare_parent_fields.contains(name) && !self.ctx.is_item(name)
+        }
+    }
+    impl<'ast> Visit<'ast> for Collector<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            let mut segments = node.path.segments.iter().map(|s| s.ident.to_string());
+            if let Some(root) = segments.next() {
+                self.found |= match segments.next() {
+                    Some(_) => self.is_alias(&root),
+                    None => self.is_bare_property(&root),
+                };
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+
+        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+            if let syn::Expr::Path(base) = node.base.as_ref() {
+                self.found |= base
+                    .path
+                    .get_ident()
+                    .is_some_and(|root| self.is_alias(&root.to_string()));
+            }
+            syn::visit::visit_expr_field(self, node);
+        }
+
+        fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+            // A lowered `root.property` access always names at least one property of its root.
+            if let Some(path) = OwnerPath::from_marker(node) {
+                self.found |= path
+                    .root_name()
+                    .is_some_and(|root| self.is_alias(&root) || self.is_bare_property(&root));
+                return;
+            }
+            for argument in supported_macro_expr_arguments(node).iter().flatten() {
+                self.visit_expr(argument);
+            }
+        }
+    }
+    if !ctx.is_template_storage() {
+        return false;
+    }
+    let mut collector = Collector { ctx, found: false };
+    match expr {
+        ViewExpr::Path(path) => match path.as_slice() {
+            [field] => collector.is_bare_property(field),
+            [root, ..] => collector.is_alias(root) || collector.is_bare_property(root),
+            [] => false,
+        },
+        ViewExpr::TFluent(_, args) => args
+            .iter()
+            .any(|(_, value)| view_expr_reads_template_property(value, ctx)),
+        ViewExpr::Expr(expr) => {
+            collector.visit_expr(expr);
+            collector.found
+        }
+        ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_) => false,
+    }
+}
+
 fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
     if !view_expr_owner_paths(expr, ctx).is_empty()
         || !view_expr_bare_bindings(expr, ctx).is_empty()
@@ -23100,6 +23196,11 @@ fn emit_resync_with_receiver(
         {
             continue;
         }
+        // Issue #458: a template re-applies its whole body on a change; a `once!` value keeps what
+        // its element was built with.
+        if ctx.is_template_storage() && attribute.kind == AssignmentKind::Once {
+            continue;
+        }
         // Issue #362: a property a generated component inherits from an ancestor this expansion
         // cannot resolve (`tab_stop`/`width` from `UIElement`) is absent from its `TypeInfo`. Its
         // initial value goes through the component's own props macro
@@ -23108,9 +23209,13 @@ fn emit_resync_with_receiver(
         let undeclared = info.is_some_and(|i| !i.field_types.contains_key(name));
         // A value with no reactive dependency never changes after its initial set, so it is
         // not re-pushed (a fixed inherited Param has no runtime setter at all).
+        let reactive = view_expr_has_reactive_dependency(expr, ctx);
+        // Issue #458: a templated control's property may also be passed to a fixed Param, which
+        // keeps its first value. Only the declaring class knows which one `name` is.
+        let template_value = !reactive && view_expr_reads_template_property(expr, ctx);
         let unresolved_inherited = name != "content"
             && info.is_some_and(|i| !type_info_declares(i, name))
-            && view_expr_has_reactive_dependency(expr, ctx);
+            && (reactive || template_value);
         if undeclared && !unresolved_inherited {
             continue;
         }
@@ -23137,8 +23242,14 @@ fn emit_resync_with_receiver(
             let name_ident = format_ident!("{name}");
             let value = emit_expr(expr, ctx, &self_mode);
             let environment = semantic_brush_resync_environment(node, ctx);
-            out.extend(quote! {
-                #props_macro!(@set_with_environment #receiver, #name_ident, #value, #environment);
+            out.extend(if template_value {
+                quote! {
+                    #props_macro!(@set_unless_fixed &#receiver, #name_ident, #value, #environment);
+                }
+            } else {
+                quote! {
+                    #props_macro!(@set_with_environment #receiver, #name_ident, #value, #environment);
+                }
             });
             continue;
         }
@@ -23159,14 +23270,20 @@ fn emit_resync_with_receiver(
             let name_ident = format_ident!("{name}");
             let value = emit_expr(expr, ctx, &self_mode);
             let environment = semantic_brush_resync_environment(node, ctx);
-            let reactive = view_expr_has_reactive_dependency(expr, ctx);
-            let resync_call = quote! {
-                #ctor_macro!(
-                    @resync_named #receiver, #name_ident, #value, #environment,
-                    reactive = #reactive
-                );
-            };
-            out.extend(resync_call);
+            out.extend(if template_value {
+                quote! {
+                    #ctor_macro!(
+                        @resync_unless_fixed #receiver, #name_ident, #value, #environment
+                    );
+                }
+            } else {
+                quote! {
+                    #ctor_macro!(
+                        @resync_named #receiver, #name_ident, #value, #environment,
+                        reactive = #reactive
+                    );
+                }
+            });
             continue;
         }
         // A `view`-having (`has_view`) target's required Param has no runtime setter, so resyncing it

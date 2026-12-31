@@ -124,6 +124,9 @@ semantic brushもその場で`environment`で解決して設定する。手書�
 自分では列挙しない名前(祖先やCore interfaceのproperty)をこの経路へ渡す。呼び出し側でtraitを
 importしなくても設定できる。
 
+`@set_unless_fixed $recv, name, value, environment`(#458)は同じ連鎖をたどるが、コンストラクタ入力(`#[fixed]`)には何もしない。
+テンプレートの再同期で、templated controlのpropertyを設定し直すときに使う。
+
 ### `#[component]`のclass-backed形（PR #312 contract v3）
 
 `elwindui_macros::component`は、手書きストレージを持つcomponent(structの段に`#[class]`の形の属性を持つ

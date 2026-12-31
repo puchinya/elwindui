@@ -301,6 +301,12 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 動的 `for` のitem bindingでは、安定したitem identityと書込み可能fieldを検証する。生成したsubscriptionは各dynamic childが所有し、childの削除・置換と同時にdropされる。汎用runtime Binding objectへ意味論を移さず、静的に解決した型付き経路を生成する。
 
+テンプレート本体の再同期は、templated controlのpropertyが変わるたびに本体全体の属性を設定し直す。規則は次のとおりである(#458)。
+
+- templated controlのproperty(`alias.property`、既定テンプレートの裸の名前)を読む属性は、宣言元のclassによらず設定し直す。
+- 固定`#[param]`へ渡した値は、要素を構築したときのまま保つ。通常の`view!`では固定`#[param]`へのリアクティブな値はコンパイルエラーなので、この値は通常の依存とは別に判定する(`view_expr_reads_template_property`)。固定かどうかを知るのは宣言元のclassだけなので、props macroの`@set_unless_fixed`とconstructor ABIの`@resync_unless_fixed`が決める。
+- `once!`の属性は設定し直さない。
+
 ### 3.5 コード生成
 
 generatorは検証済みASTから次を組み立てる。

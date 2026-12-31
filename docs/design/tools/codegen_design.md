@@ -325,9 +325,16 @@ view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[pr
 初期値の優先順位は、内側の値の適用を止めて守る。内側の値は、外側の値より後に適用されることがあるためである。
 
 - 外側(派生のrootと使用箇所)は、値を設定する前に、設定する名前を`EmbeddedViewSync::__elwindui_claim_initial_values`で伝える。各階層は受け取った名前を`__elwindui_claimed_values`に加え、自分の基底へ中継する。constructor ABIは、枠組みのpathを書かずに済むよう、`@new`の中で固有method`__elwindui_claim_use_site_values`を呼ぶ。
-- 各階層は、mountまでの適用とテーマの変更では、伝えられた名前を飛ばす。フィールドの変更による再同期(`ResyncFilter::Property`)では、下の`InitialPass`の間だけ飛ばす。
-- mountの最後とテンプレートの構築直後の再同期は、`InitialPass`の間に、変化しうる値をgenerated componentへもう一度設定する。viewを作っている間は値の変化を購読していないためである(子の`on_mount`が共有するviewmodelを書き換える場合など)。この間に値から導く設定は、まだ初期値として扱い、外側の値に譲る。その間にmountするcomponentは`InitialPass`を中断するので、そのhookの書き込みは通常の変更になる。埋め込まれた基底は、派生がviewを作る前に自分のviewを作り終えているので、自分の購読を始める直前(`__elwindui_mount_embedded`)に同じ再同期を行う。
-- テーマの変更で走る再同期は、generated componentにはbrushだけを設定する。同じ値をもう一度設定すると、その値を読む設定が適用し直されてしまう。`#[id]`の要素を読む値は、どちらでも設定する。両方の再同期が`ResyncFilter::Repeat`を使う。
+- 各階層は、基底が組み込みでもgeneratedでも、mountまでの適用とテーマの変更では、伝えられた名前を飛ばす。フィールドの変更による再同期(`ResyncFilter::Property`)は適用し、自分の値が外側の値を置き換えたことを記録する(`ClaimedValues::replace`)。置き換えた後のテーマの変更では、その名前のbrushだけを設定する。
+
+viewを作っている間は、要素がそろっていないので、本来の購読をまだ始められない。その間に子の`on_mount`などが共有するviewmodelやstoreを書き換えると、先に作った要素に変更が届かない。`BuildChanges`がこの間の変更を記録する。
+
+- `mount`は、基底をmountする前に、viewが読む値の元(自分のフィールド、基底、`#[bindable]`、store、入れ子のowner、`#[environment(..)]`、brushの役割)を観測し、変わったものの名前だけを記録する。
+- 各階層は、自分の購読を終えた直後に、記録した変更を通常の変更と同じmethodで適用する(`__elwindui_apply_build_changes`)。自分の`on_update`は、その後に購読する。基底の`on_mount`は派生の購読より先に動くので、その変更も派生に届く。
+- 変わっていない値は設定し直さないので、子の`on_update`は余分に動かない。変わったかどうかはcomponentごとに記録するので、構築中のhookから変更された、mount済みの別のcomponentは、通常どおり動く。
+- テンプレートは、構築の最初に`__elwindui_build_changed`を用意し(`template_build_observers`)、変わっていれば、最初の再同期の代わりに通常の再同期を行う。
+
+mountの最後とテーマの変更で走る再同期は、generated componentにはbrushだけを設定する(`ResyncFilter::Repeat`)。同じ値をもう一度設定すると、その値を読む設定が適用し直されてしまう。`#[id]`の要素を読む値は設定する。
 
 作者自身の`Option<T>`型のフィールドは、`@typed`を付けてclassの連鎖へ渡す。宣言元が既定値付きの`Option<T>`の`#[param]`かどうかは、`@if_option_param`で問い合わせる。
 

@@ -510,35 +510,84 @@ impl<T: ?Sized + 'static> std::ops::Deref for EmbeddedHandle<T> {
     }
 }
 
-thread_local! {
-    static INITIAL_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Issue #462: while this guard lives, values are given to components again because they may have
-/// changed while the view was built. What a component derives from them is still its initial value,
-/// so it yields to the values given further out (`__elwindui_claim_initial_values`).
+/// Issue #462: the names further-out levels or a use site gave a composed base their initial
+/// values (`EmbeddedViewSync::__elwindui_claim_initial_values`). This level's own initial values
+/// for them yield. A later change of a field such a value reads replaces the outer value.
 #[doc(hidden)]
-#[must_use]
-pub struct InitialPass(bool);
+#[derive(Default)]
+pub struct ClaimedValues(std::cell::RefCell<Vec<(&'static str, bool)>>);
 
-impl InitialPass {
-    pub fn enter() -> Self {
-        Self(INITIAL_PASS.replace(true))
+impl ClaimedValues {
+    pub fn claim(&self, names: &[&'static str]) {
+        let mut claimed = self.0.borrow_mut();
+        for name in names {
+            if !claimed.iter().any(|(claimed, _)| claimed == name) {
+                claimed.push((name, false));
+            }
+        }
     }
 
-    /// A component mounted meanwhile runs its own hooks, whose writes are ordinary changes.
-    pub fn suspend() -> Self {
-        Self(INITIAL_PASS.replace(false))
+    /// Whether the outer value for `name` is the one in effect.
+    pub fn yields(&self, name: &str) -> bool {
+        self.0.borrow().contains(&(name, false))
     }
 
-    pub fn is_active() -> bool {
-        INITIAL_PASS.get()
+    /// Whether this level replaced an outer value for `name`.
+    pub fn is_replaced(&self, name: &str) -> bool {
+        self.0.borrow().contains(&(name, true))
+    }
+
+    pub fn replace(&self, name: &str) {
+        for claimed in self.0.borrow_mut().iter_mut() {
+            claimed.1 |= claimed.0 == name;
+        }
     }
 }
 
-impl Drop for InitialPass {
-    fn drop(&mut self) {
-        INITIAL_PASS.set(self.0);
+/// Issue #462: the changes of a view's sources between the start of its mount and its own
+/// subscriptions, which need the whole view. A child may change a shared source while it is
+/// mounted. The view applies exactly these once it has subscribed.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BuildChanges {
+    changes: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, &'static str)>>>,
+    subscriptions: std::cell::RefCell<Vec<Subscription>>,
+}
+
+#[doc(hidden)]
+pub struct BuildChangeRecorder {
+    changes: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, &'static str)>>>,
+    source: &'static str,
+}
+
+impl BuildChangeRecorder {
+    pub fn record(&self, property: &'static str) {
+        let change = (self.source, property);
+        let mut changes = self.changes.borrow_mut();
+        if !changes.contains(&change) {
+            changes.push(change);
+        }
+    }
+}
+
+impl BuildChanges {
+    pub fn observe<S: IntoIterator<Item = Subscription>>(
+        &self,
+        source: &'static str,
+        subscribe: impl FnOnce(BuildChangeRecorder) -> S,
+    ) {
+        let subscriptions = subscribe(BuildChangeRecorder {
+            changes: std::rc::Rc::clone(&self.changes),
+            source,
+        });
+        self.subscriptions.borrow_mut().extend(subscriptions);
+    }
+
+    /// Ends the observation and returns the `(source, property)` pairs that changed.
+    pub fn finish(&self) -> Vec<(&'static str, &'static str)> {
+        let subscriptions = self.subscriptions.take();
+        drop(subscriptions);
+        self.changes.take()
     }
 }
 

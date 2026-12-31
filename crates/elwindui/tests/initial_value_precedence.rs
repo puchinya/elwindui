@@ -698,7 +698,11 @@ fn a_value_changed_while_the_view_is_built_arrives() {
     );
     let external = children[1].as_any().downcast_ref::<ExternalSummaryCard>();
     assert_eq!(template_text(external.unwrap()), "loaded");
-    assert_eq!(template_text(card(2)), "use", "still an initial value");
+    assert_eq!(
+        template_text(card(2)),
+        "dh-loaded",
+        "a later change of the field"
+    );
     assert_eq!(template_text(card(3)), "dh-loaded");
     model.set_label("later".to_string());
     assert_eq!(template_text(card(2)), "dh-later");
@@ -724,5 +728,240 @@ fn a_value_changed_while_the_view_is_built_arrives() {
         "loaded/1"
     );
     let card = children[1].as_any().downcast_ref::<Card>().unwrap();
-    assert_eq!(template_text(card), "use");
+    assert_eq!(template_text(card), "dh-loaded");
+}
+
+/// Its base is a builtin.
+#[component(inherits VerticalLayout)]
+struct Panel {
+    #[prop(default = 3.0)]
+    extent: f32,
+    body: view! {
+        background: BrushStyle::Primary
+        width: extent
+        height: 3.0
+        VerticalLayout {}
+    },
+}
+
+#[component]
+impl Panel {}
+
+#[component(inherits crate::Panel)]
+struct LeafPanel {
+    #[prop(default = 8.0)]
+    own: f32,
+    body: view! {
+        background: "#0a0a0a"
+        width: own
+        height: 8.0
+        VerticalLayout {}
+    },
+}
+
+#[component]
+impl LeafPanel {}
+
+#[component(inherits VerticalLayout)]
+struct Panels {
+    #[prop(default = 8.0)]
+    own: f32,
+    body: view! {
+        Panel { background: "#0a0a0a" width: own height: 8.0 }
+        LeafPanel {}
+        LeafPanel { background: "#141414" height: 9.0 }
+    },
+}
+
+#[component]
+impl Panels {}
+
+#[test]
+fn the_outermost_value_wins_over_a_class_with_a_builtin_base() {
+    let environment = EnvironmentContext::root();
+    let primary = |level| BrushStyle::Value(Brush::Solid(Color::rgb(level, level, level)));
+    environment.set::<PrimaryBrushEnvironment>(primary(1));
+    let view = Panels::__new_unmounted();
+    PanelsExt::mount(&*view, environment.clone());
+    let state = |element: &dyn UIElementExt, background: Option<Brush>| {
+        let level = match background {
+            Some(Brush::Solid(color)) => color.r,
+            _ => 0,
+        };
+        (level, element.width(), element.height())
+    };
+    let children = view.children().to_vec();
+    let panel = children[0].as_any().downcast_ref::<Panel>().unwrap();
+    let states = || {
+        let leaf = |index: usize| {
+            children[index]
+                .as_any()
+                .downcast_ref::<LeafPanel>()
+                .unwrap()
+        };
+        [
+            state(panel, panel.background()),
+            state(leaf(1), leaf(1).background()),
+            state(leaf(2), leaf(2).background()),
+        ]
+    };
+    let expected = [
+        (10, Some(8.0), Some(8.0)),
+        (10, Some(8.0), Some(8.0)),
+        (20, Some(8.0), Some(9.0)),
+    ];
+    assert_eq!(states(), expected);
+    environment.set::<PrimaryBrushEnvironment>(primary(2));
+    assert_eq!(states(), expected);
+
+    panel.set_extent(5.0);
+    assert_eq!(states()[0].1, Some(5.0), "a later change");
+    environment.set::<PrimaryBrushEnvironment>(primary(3));
+    assert_eq!(states()[0].1, Some(5.0));
+    view.set_own(7.0);
+    assert_eq!(states()[0].1, Some(7.0));
+    environment.set::<PrimaryBrushEnvironment>(primary(4));
+    assert_eq!(states()[0].1, Some(7.0), "the theme brings nothing back");
+}
+
+thread_local! {
+    static UPDATES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MOUNTED: std::cell::RefCell<Option<Rc<Page>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reports its updates and passes them to a page that is already mounted.
+#[component(inherits VerticalLayout)]
+struct Reporter {
+    #[prop(default = String::new())]
+    note: String,
+    body: view! {
+        on_update(note): { report(format!("{note}")); }
+    },
+}
+
+fn report(note: String) {
+    UPDATES.with_borrow_mut(|updates| updates.push(note.clone()));
+    if let Some(page) = MOUNTED.with_borrow(Clone::clone) {
+        let children = page.children().to_vec();
+        let card = children[2].as_any().downcast_ref::<Card>().unwrap();
+        card.set_detail(note);
+    }
+}
+
+#[component]
+impl Reporter {}
+
+#[component(inherits VerticalLayout)]
+struct ReportingBase {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! { Reporter { note: model.label } },
+}
+
+#[component]
+impl ReportingBase {}
+
+#[component(inherits crate::ReportingBase)]
+struct Reporting {
+    #[bindable]
+    own: Rc<Model>,
+    #[param]
+    shared: Rc<Model>,
+    #[param]
+    loads: bool,
+    body: view! {
+        Reporter { note: own.label }
+        if loads { Loader { model: shared } }
+    },
+}
+
+#[component]
+impl Reporting {}
+
+#[test]
+fn only_a_changed_value_updates_a_component_during_the_mount() {
+    let new = |loads| {
+        let model = Model::new();
+        Reporting::new(Rc::clone(&model), Rc::clone(&model), model, loads)
+    };
+    let _quiet = new(false);
+    assert_eq!(UPDATES.take(), Vec::<String>::new());
+    let _loaded = new(true);
+    assert_eq!(UPDATES.take(), ["loaded", "loaded"]);
+
+    let model = Model::new();
+    let page = Page::new(Rc::clone(&model), Rc::clone(&model));
+    MOUNTED.set(Some(Rc::clone(&page)));
+    model.set_label("before".to_string());
+    let _loaded = new(true);
+    MOUNTED.set(None);
+    let children = page.children().to_vec();
+    let card = children[2].as_any().downcast_ref::<Card>().unwrap();
+    assert_eq!(template_text(card), "dh-loaded", "an ordinary change there");
+}
+
+/// Its own field, given by the use site, changes in its `on_mount`.
+#[component(inherits crate::Base)]
+struct SelfLoading {
+    #[prop(default = String::from("detail"))]
+    detail: String,
+    body: view! {
+        on_mount { self.set_detail("own".to_string()); }
+        note: format!("mid-{detail}")
+    },
+}
+
+#[component]
+impl SelfLoading {}
+
+/// The base loads the model in its own `on_mount`.
+#[component(inherits VerticalLayout)]
+struct LoadingBase {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! { on_mount { self.model().set_label("loaded".to_string()); } },
+}
+
+#[component]
+impl LoadingBase {}
+
+#[component(inherits crate::LoadingBase)]
+struct OverLoading {
+    #[bindable]
+    own: Rc<Model>,
+    body: view! {
+        TextBlock { text: own.label }
+        Base { note: own.label }
+        SelfLoading { detail: own.label }
+        SelfLoading { note: "use" detail: "x" }
+    },
+}
+
+#[component]
+impl OverLoading {}
+
+#[test]
+fn a_change_made_by_an_on_mount_reaches_everything_that_reads_it() {
+    let model = Model::new();
+    let view = OverLoading::new(Rc::clone(&model), model);
+    let children = view.children().to_vec();
+    assert_eq!(text(&*children[0]), "loaded");
+    assert_eq!(
+        base_text(children[1].as_any().downcast_ref::<Base>().unwrap()),
+        "loaded/1"
+    );
+    let own = |index: usize| {
+        children[index]
+            .as_any()
+            .downcast_ref::<SelfLoading>()
+            .unwrap()
+    };
+    assert_eq!(
+        (own(2).detail(), base_text(own(2))),
+        ("loaded".into(), "mid-loaded/1".into())
+    );
+    assert_eq!(
+        (own(3).detail(), base_text(own(3))),
+        ("own".into(), "mid-own/1".into())
+    );
 }

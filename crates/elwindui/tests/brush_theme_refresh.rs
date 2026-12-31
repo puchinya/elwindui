@@ -685,3 +685,48 @@ fn a_literal_color_arrives_and_stays() {
     environment.set::<PrimaryBrushEnvironment>(gray(2));
     assert_eq!(colors(), (vec![10], 20, vec![30]));
 }
+
+#[component(inherits VerticalLayout)]
+struct Tinted {
+    #[prop(default = gray(7))]
+    tint: BrushStyle,
+    body: view! { background: tint VerticalLayout {} },
+}
+
+#[component]
+impl Tinted {}
+
+#[component(inherits VerticalLayout)]
+struct Outer {
+    body: view! {
+        Tinted { background: "#0a0a0a" }
+        Tinted { background: BrushStyle::Primary }
+        Tinted {}
+    },
+}
+
+#[component]
+impl Outer {}
+
+/// An inner change replaces the outer brush until the theme changes.
+#[test]
+fn a_theme_change_sets_the_outer_brush_again() {
+    let environment = environment(1);
+    let view = Outer::__new_unmounted();
+    OuterExt::mount(&*view, environment.clone());
+    let children = view.children().to_vec();
+    let tinted = |index: usize| children[index].as_any().downcast_ref::<Tinted>().unwrap();
+    let levels = || {
+        [0, 1, 2].map(|index| match tinted(index).background() {
+            Some(Brush::Solid(color)) => color.r,
+            _ => 0,
+        })
+    };
+    assert_eq!(levels(), [10, 1, 7]);
+    for index in 0..3 {
+        tinted(index).set_tint(gray(50));
+    }
+    assert_eq!(levels(), [50, 50, 50]);
+    environment.set::<PrimaryBrushEnvironment>(gray(2));
+    assert_eq!(levels(), [10, 2, 50]);
+}

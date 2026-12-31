@@ -80,7 +80,7 @@ Observableからviewへの強参照はない。購読は、weakな結線のhandl
 parserは、`if let Some(name) = subject { A } else { B }` を `match subject { Some(name) => { A }, _ => { B } }` へ脱糖する。このため、1つの仕組みで両方を扱う。
 
 - バインディング（`codegen::BindingInfo`: subject + 単一フィールドのtuple pattern）は、種類が `Binding` の所有者のrootであり、ノードは `__bind_<name>` である。バインディングは名前で指すため、viewごとに一意である。
-- 読み取りのたびにsubjectを再びmatchする（`match subject { Some(name) => name, _ => return default }`）。このため、closureとTwoWayの書き込みは、常に現在の値に作用する。`return` は `guard_binding_reads` が閉じ込める。各resyncの属性を `BindingGuardSink` に集め、バインディングを読む場合は即時に呼び出すclosureで包む。これにより、バインドされていないarmは、それらの文だけを飛ばす。
+- 読み取りのたびにsubjectを再びmatchする（`match subject { Some(name) => name, _ => return default }`）。このため、closureとTwoWayの書き込みは、常に現在の値に作用する。`return` は `guard_binding_reads` が閉じ込める。各resyncの属性を `BindingGuardSink` に集め、バインディングを読む場合は即時に呼び出すclosureで包む。これにより、バインドされていないarmは、それらの文だけを飛ばす。動的領域のrefreshも、条件やsubjectがバインディングを読むなら同じclosureで包む（#464）。templateのrefreshは複数の領域を1つの関数で更新するので、包まないと、値を返せない型の `return` になる。
 - 早期の構築は、バインディングを読む属性を省く（`binding_free_node`）。バインディングの最初の再バインド（購読時の `__rebind___bind_<name>(true)`）が、それらを設定する。
 - バインディングのslotは、`__refresh_dynamic_regions` の先頭で再バインドする（subjectの変更は、必ずその領域をrefreshする）。`BindingValue` のautorefは、`Rc` のpayloadをidentityでバインドして観察する。通常のpayloadにidentityはない。パスの実行中に要求された再バインド（自身のresyncが領域をrefreshした場合）は、`OwnerSlot::begin_rebind` が記録し、パスを繰り返す。繰り返しのパスでは、通常のpayloadが変わったとみなすのは、所有者との間の遷移のときだけである。このため、パスは終了し、それでも実際のsubjectの変更は適用される。
 - identityは構造的である。variantが同じである間、armは維持する。planningの前に、`isolate_binding_receivers` は、バインディングを固定の `#[bindable]`/`#[param]` 入力として受け取るすべてのelementを、armの中の深さにかかわらず、同じsubjectとpatternを持つ、armが1つの領域に置き換える。このため、受け手は、それ自身の遅延実体化するleafになる。identityが変わると、バインディングの再バインドがそのleafのcacheを捨て、領域のrefreshがそれを作り直す（古いものはunmountする）。外側のlayoutと兄弟は、identityを保つ。

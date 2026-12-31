@@ -168,6 +168,13 @@ Option fieldも宣言されたOption型のまま扱う。builtinは従来の`Typ
 使い、externalはroot ABI macroを介して同じnamed shapeを伝送する。runtime metadataや文字列field lookupを
 追加してcross-crate shapeを再構成しない。
 
+継承元を持つlocal componentは、基底の入力の名前と型が展開側から見えないことがあるので、`view!`からの構築と同じく
+constructor ABI macroで構築する（`new_local_expression`の`derived`、#464）。自分が宣言した入力は、型が分かる展開側で
+変換し、`@typed`で渡すか、hidden initial setterで設定する。継承した入力は`@new`と`@initial_named`/
+`@initial_named_typed`へ渡し、宣言した祖先のshape macroが設定する。`@new`は使用箇所の名前も受け取るので、途中のclassの
+初期値に優先する。`Window`のように`UIElement`でないhostに合成したcomponentは、class連鎖のproperty shapeを持たないので、
+従来の経路で構築し、mountしない。
+
 この境界はmacro processが外部crateの型metadataをregistryへ再構成するものではなく、pathと公開shape macroを
 rustcへ渡すものである。したがって、外部componentのunqualified imported shorthandを自動的に定義crateへ
 解決する機能は含まれない。
@@ -544,6 +551,12 @@ accessorを呼ぶ。
   `inherited_field_read`、継承した`#[bindable]`の購読は埋め込まれた基底自身)。各生成componentは自分の
   `#[param]`を`#[fixed(name)]`として`#[class]`へ宣言し、shape macroの`@inherited_get`が宣言元のgetterへ
   解決できるようにする。
+- **継承した`#[bindable]`**(#464): 派生の`view`が読む祖先の`#[bindable]`は、派生が格納しない所有者のroot
+  (`ViewCtx::inherited_bindables`)として、自分の`#[bindable]`と同じ`__resync_<name>`・購読・構築中の変更の記録を
+  生成する。値は基底のshape macroの`@inherited_get`で読む。祖先の名前は、同一クレートの連鎖では
+  `TypeInfo::chain_bindables`、別クレートなどで生成を延期した基底では`@required_params`の応答から得る。途中のclassが
+  設定した入力は派生のコンストラクタ引数にも実効フィールドにもならないので、実効フィールドからは求めない。
+  `view`が読まない名前は購読しない(`owner_properties_read`)。
 - **別クレートの基底の必須入力**: 派生のproc-macro展開時には別クレートの基底の必須入力が見えないため、
   2段階で生成する。
   - 1段目(`generate_component_impl_real`)は、基底が別クレートのclass(`is_external_base`。修飾pathで
@@ -553,6 +566,7 @@ accessorを呼ぶ。
     コンストラクタ順で宣言する。builtinは宣言しないので空)を並べて`elwindui::__component_with_base_params!`を
     呼び戻す。基底が生成componentかbuiltinかはここで判定しない(`inherits elwindui::core::ui::VerticalLayout`
     のような修飾pathのbuiltinも、必須入力なしとして同じ経路を通る)。
+    応答は、祖先が宣言した`#[bindable]`の名前の一覧も運ぶ(#464、下の「継承した`#[bindable]`」)。
   - 2段目(`generate_component_with_base_params`)は受け取った名前を`ExternalBaseParamsScope`に置いて通常の
     生成を行う。`synthesize_external_base_fields`はそれらを実効フィールドの先頭へ
     基底の型エイリアス`<基底のpath>::__elwindui_required__<N>_<Base>_<name>`型で加える

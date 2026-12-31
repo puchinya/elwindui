@@ -111,8 +111,11 @@ traitをscopeに入れずに解決でき、inherent methodも同じなので、�
 - 親を持たない終端まで宣言元がなければ`compile_error!`にする。
 
 `@required_params $cb, { .. }`(Issue #166)は、`#[constructor_inputs(a, b, ..)]`で宣言されたコンストラクタ
-引数名を`$cb! { { .. } [a, b, ..] }`として返す。宣言のないclass(builtin)は空のリストを返すので、別クレートの
-派生componentはどの基底にも同じ形で問い合わせられる。
+引数名を`$cb! { { .. } [a, b, ..] [x ..] }`として返す。宣言のないclass(builtin)は空のリストを返すので、別クレートの
+派生componentはどの基底にも同じ形で問い合わせられる。2つ目のリストは、そのclassとすべての祖先が
+宣言した`#[bindable]`の名前である(#464)。生成componentは`#[bindable_inputs(x, ..)]`で連鎖全体の名前を宣言し、
+自分で答える。宣言のないclass(手書きのもの)だけが、`@bindables_from`で親へ問い合わせを渡す。生成componentの間で
+渡さないのは、応答から生成したコードのエラーが、途中のcomponentの位置で報告されるようになるためである。
 
 `@initial_brush_with_environment`は同じ連鎖を、派生componentがmountされた後(`__build_view`)にmount時の
 環境で実行する。semantic brushのpropertyだけを設定し、それ以外の名前は何もしない(未宣言名の報告は構築時の

@@ -146,6 +146,12 @@ let card = elwindui::new!(some_alias::widgets::Card(
 required fieldの欠落、未知field、getter-only/computed/stateなど書き込み不可field、重複fieldは静的エラー
 となる。位置引数、`=`形式、children/dynamic/binding構文は`new!`では許可しない。
 
+`new!`には、componentが継承した入力も名前で渡せる(Issue #464)。渡せるのは、基底から自動転送される必須の
+`#[param]`/`#[bindable]`(「基底の必須入力の自動転送」参照)と、祖先が宣言した既定値付き`#[param]`・`#[prop]`
+(builtinの`background`などを含む)である。同一クレートでも別クレートでも、何段の継承でも同じである。
+途中のclassが設定した任意の入力に渡した値は、使用箇所の値として優先される。ウィンドウのように`UIElement`でない
+builtin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
+
 外部生成componentが`#[content]`に具体的な`Vec<Rc<T>>`を公開する場合、`for`/`if`/`match`のdynamic contentを
 書ける。1回の更新による変更は、完了後に通常のproperty notificationを一度だけ発行する。ただし、このcontent
 fieldを継承するだけのderived componentでは、dynamic contentを使えずコンパイルエラーになる
@@ -206,6 +212,8 @@ impl VolumeControl {}
 - デフォルト値・算出式は`#[prop(default = expr)]`/`#[computed(expr = expr)]`/`#[attached(default = expr)]`のように対応する属性の名前付き引数として渡す。ViewModelの`#[observable(default = expr)]`/`#[computed(expr = expr)]`も同じ表記を使う
 - `#[param]`も`#[param(default = expr)]`でデフォルト値を持てる。ただし静的評価式だけを許可し、リアクティブなフィールド参照は拒否する(§4参照)
 - 同じcomponentの`#[prop]`/`#[computed]`フィールドは`view`から裸の識別子で参照でき、依存値の変更時に該当する算出値とviewだけが再同期される。依存fieldは通常の式として直接参照するか、`format!("{volume}%")`のような`format!`/`format_args!`のインラインキャプチャ(Rustの`{field}`記法)として参照する——どちらも依存として追跡される。`volume.to_string() + "%"`のようにfield参照が通常の式として現れる形も引き続き使える。それ以外の(`format!`/`format_args!`ではない)任意のmacro token内だけに隠れた参照は、依然として依存として扱われない
+- フィールドの値は、何か所に、どの順序で渡してもよい(Issue #464)。渡すときは値を複製する(`Clone`)ので、`Card { vm: vm }`の後で`vm.label`を読むことも、もう一度`vm`を渡すこともできる。
+- `Option<String>`型の入力には、文字列も、自分の`Option<String>`型のフィールドも渡せる(Issue #464)。文字列は`Some(..)`になり、`Option<String>`はそのまま渡る。
 - `if`/`match`の条件式は裸のfield参照だけを受け付ける。`if orientation == Orientation::Horizontal`のような比較式は書けないため、enum分岐は`match`を使う
 
 **呼び出し側:**
@@ -299,7 +307,8 @@ impl ContentWrapper {}
 - 派生の`view`のroot要素がその属性を設定していなければ、自動的に派生のコンストラクタ引数になる(rootへ`title: title`と書いたのと同じ同名転送)。引数の順序は、基底のコンストラクタの順序の引数が先、派生自身の引数が後である。多段継承でも同じで、`Base -> Middle -> Derived`では`Base`の必須入力、`Middle`の必須入力、`Derived`の必須入力の順になる。
 - 派生の`view`のroot要素がその属性に値を設定していれば(例:`title: "fixed"`)、その値で基底を構築し、派生のコンストラクタ引数にはしない。
 - `title: title`のように明示的に同名転送しても、引数は1つだけである(自動転送と同じ)。
-- 転送した入力は基底だけが保持する。派生componentはそのgetter・`{Derived}Property`のvariant・格納領域を生成せず、派生の`view`から裸の名前で読むと基底の値になる(次段落の継承フィールドアクセス)。転送した`#[bindable]`の購読は基底自身が行う。
+- 転送した入力は基底だけが保持する。派生componentはそのgetter・`{Derived}Property`のvariant・格納領域を生成せず、派生の`view`から裸の名前で読むと基底の値になる(次段落の継承フィールドアクセス)。転送した`#[bindable]`の変更は、基底の`view`には基底の購読で、それを読む派生の`view`には派生自身の購読で届く(次段落)。
+- 必須入力の型が`Option<T>`のときも、値をそのまま転送する。
 - 基底が別クレートの生成componentでも同じである。派生側でトレイトのimportや型の記述は不要で、引数の型は基底側で宣言した型になる。その派生componentを同じクレート内でさらに継承したり、別のcomponentの`view`から構築したりしてもよい。
 - 派生の`view`のroot要素が基底の通常`#[prop]`や既定値付き`#[param]`に値を設定した場合(例:`flag: true`)、その値は基底を構築した直後に初期値として設定される。基底が同一クレートでも別クレートでも同じであり、その`#[prop]`/`#[param]`を宣言したのが中間の祖先より上の祖先(`Base -> Middle -> Derived`の`Base`で、`Middle`の`view`がそのフィールドを参照しない場合)でも同じである。値に派生自身のコンストラクタ引数を使っても(`payload: source`)、派生はその引数を保持したままである(値は複製して設定する)。同じroot要素に書いたbuiltinの属性(基底が合成する`VerticalLayout`の`spacing`、`UIElement`の`margin`など)も、何段上の基底であっても同じく構築直後に設定される。既定値付き`#[param]`への値はコンストラクタ引数と同じく宣言型に変換される(`Option<String>`へ`"x"`なら`Some("x".to_string())`)。semantic brushの値(`background: BrushStyle::Primary`など)は、派生componentがmountされた環境(`EnvironmentScope`を含む)で解決される。
 - 必須入力の型がcomponentより非公開でも、そのcomponentはコンパイルでき、同一クレート内の派生へは自動転送できる。別クレートの派生は、派生側から名前を参照できない型の入力を継承できない。
@@ -323,6 +332,7 @@ impl ContentWrapper {}
 
 - 読み取り(`TextBlock { text: heading }`、`format!("{heading}")`)は、そのフィールドを**宣言した祖先**のgetterで行われる。書き込み(`heading = value`、`count += 1`のような複合代入を含む)は宣言した祖先のsetterで行われ、値の格納先・型付き通知(`{Declarer}Property`)は宣言した祖先の1か所だけにある。派生componentはそのフィールドのgetter/setter・`{Derived}Property`のvariant・コンストラクタ引数・格納領域を生成しない(前段落のroot同名転送だけは従来どおりコンストラクタ引数になる)(継承フィールドのアクセサは常に宣言元の1経路で、`E0034`の曖昧さは生じない)。多段継承(`Base -> Middle -> Derived`)でも同じである。
 - 祖先のフィールドが変更されると(派生側からの代入でも、祖先・外部からのsetter呼び出しでも)、派生`view`のそのフィールドに依存する箇所が再同期される。
+- 祖先の`#[bindable]`は、派生の`view`から自分の`#[bindable]`と同じように読める(Issue #464)。`vm.label`のようなowner path(§9)を、属性値、`format!`、`if`/`match`/`for`、TwoWayに書け、変更に追従する。`#[bindable]`を宣言した祖先が何段上でも、別クレートでも、途中のclassがその入力を設定していても同じである。派生componentの購読は、派生componentのunmountで終わる。派生が同じ名前のフィールドを宣言したとき、または`for`のitemが同じ名前のときは、そちらを読む。
 - 祖先の`#[state]`は§4のとおり宣言したcomponent専用であり、継承されない。派生側から裸の名前で参照しても祖先のフィールドとしては解決されず、通常のRustの未解決名としてコンパイルエラーになる。
 - 存在しない名前・書き込めないフィールドへの代入は、派生側の使用箇所でのコンパイルエラーになる。祖先のどれも宣言していない裸の名前は、ローカル変数・定数・関数など通常のRustの名前として扱われる。
 - DSL作者がUFCS・トレイトのimport・名前の変更などの回避策を書く必要はない。宣言元が別クレートでも、派生側で`use ..Ext as _`等の生成トレイトのimportは不要である。
@@ -781,6 +791,9 @@ headerの`alias`がtemplate parentの名前、`Target`がexact target typeであ
 推論しない。componentのdefaultだけは`Target`に`Self`を指定でき、standalone/reusable function form
 ではconcrete targetを指定する。
 
+単独の`template_view!`は、外側のRustの変数を裸の名前で参照できる(例: `Listing { items: items }`)。templateは何度でも
+構築されるので、構築のたびに変数の値を複製する(Issue #464)。`Clone`でない値はコンパイルエラーになる。
+
 ```rust
 #[elwindui::component(inherits ContentControl)]
 struct RoundedPanel {
@@ -1186,7 +1199,7 @@ impl VolumeSlider {}
 
 | 取得元(root) | 書き方の例 | 参照先の同一性 |
 |---|---|---|
-| `#[bindable]` field | `vm.count` | 構築時に固定 |
+| `#[bindable]` field(継承したものを含む) | `vm.count` | 構築時に固定 |
 | store singleton | `CounterStore::instance().count`(§3) | プロセス全体で固定 |
 | `#[environment]` field | `counter.count`(§4) | effective Environmentの変化で交換されうる |
 | `if let`/`match`の束縛(§5) | `doc.title` | 束縛の張り替えで交換されうる |

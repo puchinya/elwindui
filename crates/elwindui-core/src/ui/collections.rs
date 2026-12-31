@@ -594,7 +594,7 @@ pub struct DynamicChild<T: ?Sized> {
     /// Additional siblings produced by the same logical `for` item. `child` remains separate to
     /// preserve the single-child API used by existing generated code.
     pub siblings: Vec<Rc<T>>,
-    pub subscriptions: Vec<crate::reactive::Subscription>,
+    pub subscriptions: RefCell<Vec<crate::reactive::Subscription>>,
     pub transition: Option<crate::ui::Transition>,
 }
 
@@ -603,7 +603,7 @@ impl<T: ?Sized> DynamicChild<T> {
         Self {
             child,
             siblings: Vec::new(),
-            subscriptions: Vec::new(),
+            subscriptions: RefCell::new(Vec::new()),
             transition: None,
         }
     }
@@ -615,7 +615,7 @@ impl<T: ?Sized> DynamicChild<T> {
         Self {
             child,
             siblings: Vec::new(),
-            subscriptions,
+            subscriptions: RefCell::new(subscriptions),
             transition: None,
         }
     }
@@ -631,7 +631,7 @@ impl<T: ?Sized> DynamicChild<T> {
         Self {
             child,
             siblings: children.collect(),
-            subscriptions,
+            subscriptions: RefCell::new(subscriptions),
             transition: None,
         }
     }
@@ -656,6 +656,25 @@ impl<T: ?Sized> Default for DynamicChildSlot<T> {
             keys: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
             revision: Cell::new(None),
+        }
+    }
+}
+
+/// Ends what the rows of a dynamic region observe once the component that owns the region is
+/// unmounted (Issue #462). `()` stands for the slot of a scalar content.
+#[doc(hidden)]
+pub trait DynamicRegionSlot {
+    fn release_subscriptions(&self) {}
+}
+
+impl DynamicRegionSlot for () {}
+
+impl<T: ?Sized> DynamicRegionSlot for DynamicChildSlot<T> {
+    fn release_subscriptions(&self) {
+        let items = self.items.borrow().clone();
+        for item in items {
+            let subscriptions = std::mem::take(&mut *item.subscriptions.borrow_mut());
+            drop(subscriptions);
         }
     }
 }

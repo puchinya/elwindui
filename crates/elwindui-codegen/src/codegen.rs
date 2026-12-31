@@ -1524,11 +1524,7 @@ fn build_constructor_macro(
                 },
             }
         };
-        let typed = if is_param {
-            quote! { $value }
-        } else {
-            generated_typed_prop_value(&field.ty, quote! { $value })
-        };
+        let typed = generated_typed_prop_value(&field.ty, quote! { $value });
         let set_typed = if field.hidden_setter {
             quote! { $recv.#setter_name(#typed); }
         } else {
@@ -1743,7 +1739,13 @@ fn build_constructor_macro(
         // on that class's own value, through its own trait — no trait import is needed here.
         Some(props_macro) => quote! {
             (@initial_named_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
-                #props_macro!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #props_macro!(@if_option_param $name, {
+                    #props_macro!(
+                        @set_chain_with_environment &$recv, $name, @typed $value, $environment
+                    );
+                }, {
+                    #props_macro!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                });
             };
             (@initial_named $recv:expr, $name:ident, $($rest:tt)*) => {
                 #props_macro!(@set_chain_with_environment &$recv, $name, $($rest)*);
@@ -2009,6 +2011,30 @@ fn build_constructor_macro(
         },
     };
 
+    let new_value = quote! {
+        <$target>::#new_method(
+            #(#ctor_args),*
+        )
+    };
+    // Issue #462: a use site's values win over the initial values the component's own levels set.
+    let (new_value, claim_arm) = if inheritable_base && delegate_props.is_none() {
+        (
+            quote! {
+                let __elwindui_new = #new_value;
+                $crate::#macro_ident!(@claim __elwindui_new, [$($props)*]);
+                __elwindui_new
+            },
+            quote! {
+                (@claim $recv:expr, []) => {};
+                (@claim $recv:expr, [$(($name:ident => $($value:tt)*)),+ $(,)?]) => {
+                    $recv.__elwindui_claim_use_site_values(&[$(stringify!($name)),+]);
+                };
+            },
+        )
+    } else {
+        (new_value, TokenStream::new())
+    };
+
     quote! {
         #[doc(hidden)]
         #[doc = #return_doc]
@@ -2017,10 +2043,9 @@ fn build_constructor_macro(
             macro_rules! #macro_ident {
             (@new $target:path, props = [$($props:tt)*]) => {{
                 $crate::#macro_ident!(@validate_new props = [$($props)*]);
-                <$target>::#new_method(
-                    #(#ctor_args),*
-                )
+                #new_value
             }};
+            #claim_arm
 
             // The application environment, through the type's own hidden associated function
             // (`application_environment_fn`), whose paths resolve in the defining crate: a
@@ -6453,7 +6478,10 @@ fn generate_view(
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
+        root_yielding_to_claims: None,
+        element_ids: Vec::new(),
         root_constructor_inputs: HashSet::new(),
+        template_captures: Vec::new(),
         // Issue #166 (A1): host composition (`inherits Window`) too — while shown, the application
         // window registry is the owner's strong lifetime authority (Issue #254), so stored callbacks
         // must not keep it alive after close.
@@ -7907,6 +7935,21 @@ fn generate_view(
         };
         let update_dependents =
             own_dependents.update_stmts(&name.to_string(), &component_property_enum);
+        // Before the mount nothing observes the property yet: a derived class's or a caller's
+        // value reaches the settings that read it here.
+        let apply_settings = (is_composed
+            && view.is_template
+            && own_default_fields.iter().any(|own| own.name == field.name))
+        .then(|| {
+            let method = format_ident!("__elwindui_apply_settings_of_{}", field.name);
+            quote! {
+                if self.__lifecycle_state.get()
+                    == elwindui::core::ui::ComponentLifecycleState::Created
+                {
+                    self.#method();
+                }
+            }
+        });
         let post_mutation = generated_content_commit_field
             .as_ref()
             .zip(generated_content_commit_method.as_ref())
@@ -7915,6 +7958,7 @@ fn generate_view(
             .unwrap_or_else(|| {
                 quote! {
                     #update_dependents
+                    #apply_settings
                     self.on_property_changed(#component_property_enum::#name);
                 }
             });
@@ -8285,6 +8329,10 @@ fn generate_view(
                 .resolve(from, base)
                 .map_or(component.base_path.is_some(), |info| !info.is_builtin)
         });
+    ctx.element_ids = plan.iter().filter_map(|node| node.id.clone()).collect();
+    ctx.root_yielding_to_claims = (is_shape_composition
+        && (base_is_generated_component || view.is_template))
+        .then(|| plan[root_index].binding.clone());
     if is_shape_composition && base_is_generated_component {
         ctx.composition_base_prefix_root = Some(plan[root_index].binding.clone());
     }
@@ -8304,26 +8352,43 @@ fn generate_view(
             .collect();
         (ctx.root_constructor_inputs, root_input_errors) =
             fixed_root_input_errors(root, &ctx, from, table, component, &unsettled);
-        let descendant_ids: Vec<String> = plan.iter().filter_map(|node| node.id.clone()).collect();
-        let sets =
-            root_values_before_base_mount(root, &ctx, from, table, component, &descendant_ids);
+        let sets = root_values_before_base_mount(root, &ctx, from, table, component);
         ctx.root_values_before_base_mount = sets.iter().map(|set| set.name.clone()).collect();
         if view.is_template {
             // A use-site value wins over a setting, so a template component applies its settings
             // when their sources get a value (`__elwindui_apply_settings_of_*`), not here.
             template_base_sets = sets;
         } else if !sets.is_empty() {
-            let values = sets.iter().map(|set| &set.value);
-            let brushes = sets.iter().map(|set| &set.brush);
+            let applied = sets.iter().map(|RootValueSet { name, value, brush }| {
+                unless_claimed(name, quote! { #value #brush })
+            });
             base_initial_stmts = quote! {
                 {
                     #[allow(unused_imports)]
                     use elwindui::core::ui::UIElementExt as _;
-                    #(#values #brushes)*
+                    #(#applied)*
                 }
             };
         }
     }
+    // A template component's setting over an `#[environment(..)]` field first has a value here
+    // (`__elwindui_apply_environment_settings`). Applying it is no later change of the field, so a
+    // value given further out stays.
+    let reads_own_environment = |attribute: &ViewAttribute| {
+        own_environment_names
+            .iter()
+            .any(|name| view_expr_reads_own_field(&attribute.value, &name.to_string(), &ctx))
+    };
+    if view.is_template
+        && is_composed
+        && plan[root_index]
+            .attributes
+            .iter()
+            .any(reads_own_environment)
+    {
+        base_initial_stmts = quote! { self.__elwindui_apply_environment_settings(&environment); };
+    }
+    let mut row_release_stmts = TokenStream::new();
     // The values handed to the base may read an `#[environment(..)]` field, so those are resolved
     // first in that case.
     let (environment_before_base_mount, own_environment_resolve_stmts) =
@@ -8375,6 +8440,9 @@ fn generate_view(
         struct_fields.extend(quote! {
             #slot: #slot_type,
         });
+        row_release_stmts.extend(quote! {
+            elwindui::core::ui::DynamicRegionSlot::release_subscriptions(&self.#slot);
+        });
         field_inits.extend(quote! {
             #slot: <#slot_type as ::std::default::Default>::default(),
         });
@@ -8385,6 +8453,11 @@ fn generate_view(
     // (not gated by `is_list`/`is_inherited_view_composition` above, since a lazy leaf's own field is
     // never part of `plan` itself and so isn't touched by anything else in this function).
     for (field, ty) in receiver_unit_storage(&plan, &ctx, from, table) {
+        if field.to_string().starts_with("__dynamic_slot_") {
+            row_release_stmts.extend(quote! {
+                elwindui::core::ui::DynamicRegionSlot::release_subscriptions(&self.#field);
+            });
+        }
         struct_fields.extend(quote! { #field: #ty, });
         field_inits.extend(quote! { #field: <#ty as ::std::default::Default>::default(), });
     }
@@ -8445,6 +8518,10 @@ fn generate_view(
                             .cloned()
                             .collect::<Vec<_>>(),
                     );
+                    if base_is_generated_component {
+                        construct_stmts
+                            .extend(emit_initial_value_claims(node, &quote! { &#binding }));
+                    }
                     construct_stmts.extend(root_construct_sets);
                     root_mount_initial_stmts.extend(root_mount_sets);
                 }
@@ -8628,7 +8705,7 @@ fn generate_view(
                 &ctx,
                 from,
                 table,
-                ResyncFilter::Refresh,
+                ResyncFilter::Repeat,
                 &mut resync_stmts,
                 self_is_node,
             );
@@ -9247,6 +9324,7 @@ fn generate_view(
                 drop(__elwindui_released_property_changed_handlers);
                 let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
                 drop(__elwindui_released_property_changed_subscriptions);
+                #row_release_stmts
                 #owner_graph_unmount_stmts
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
             }
@@ -9388,6 +9466,7 @@ fn generate_view(
                 drop(__elwindui_released_property_changed_handlers);
                 let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
                 drop(__elwindui_released_property_changed_subscriptions);
+                #row_release_stmts
                 #owner_graph_unmount_stmts
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
             }
@@ -9449,6 +9528,7 @@ fn generate_view(
                 drop(__elwindui_released_property_changed_handlers);
             let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
                 drop(__elwindui_released_property_changed_subscriptions);
+            #row_release_stmts
             #owner_graph_unmount_stmts
             self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
         }
@@ -10015,6 +10095,7 @@ fn generate_view(
         .iter()
         .map(|name| (name.to_string(), TokenStream::new()))
         .collect();
+    let mut template_environment_settings = TokenStream::new();
     if view.is_template {
         let root = &plan[root_index];
         for attribute in &root.attributes {
@@ -10030,27 +10111,34 @@ fn generate_view(
                 &mut statements,
                 is_shape_composition || is_host_composition,
             );
-            if statements.is_empty() {
-                continue;
-            }
-            let is_brush = semantic_brush_query_for(root, &attribute.name, &ctx, from, table);
             let base_set = template_base_sets
                 .iter()
                 .find(|set| set.name == attribute.name);
+            if statements.is_empty() && base_set.is_none() {
+                continue;
+            }
+            let is_brush = semantic_brush_query_for(root, &attribute.name, &ctx, from, table);
             let initial = match base_set {
-                Some(RootValueSet { value, .. }) => quote! {
-                    {
+                Some(RootValueSet { name, value, .. }) => unless_claimed(
+                    name,
+                    quote! {
                         #[allow(unused_variables)]
                         let environment = elwindui::core::environment::application_environment();
                         #value
-                    }
-                },
+                    },
+                ),
                 None => quote! { if !(#is_brush) { #statements } },
             };
             for (source, applied) in &mut template_settings_of {
                 if view_expr_reads_own_field(&attribute.value, source, &ctx) {
                     applied.extend(initial.clone());
                 }
+            }
+            if own_environment_names
+                .iter()
+                .any(|name| view_expr_reads_own_field(&attribute.value, &name.to_string(), &ctx))
+            {
+                template_environment_settings.extend(initial.clone());
             }
             template_control_initial_statements.extend(initial);
             // A `once!` value is applied at mount only; a brush role still follows the theme.
@@ -10085,6 +10173,17 @@ fn generate_view(
     let template_control_initial_method = view.is_template.then(|| {
         quote! {
             #template_settings_methods
+
+            /// The settings that read an `#[environment(..)]` field, which has its value only at
+            /// mount.
+            #[doc(hidden)]
+            #[allow(dead_code, unused_variables)]
+            fn __elwindui_apply_environment_settings(
+                &self,
+                environment: &elwindui::core::environment::EnvironmentContext,
+            ) {
+                #template_environment_settings
+            }
 
             #[doc(hidden)]
             fn __elwindui_apply_control_settings(&self) {
@@ -10619,6 +10718,22 @@ fn generate_view(
             _ => {}
         }
     };
+    // Only a level that sets something of its base after construction has to know what is claimed.
+    let keeps_claims = ctx.root_yielding_to_claims.is_some();
+    let claimed_values_decl = keeps_claims.then(|| {
+        quote! { __elwindui_claimed_values: std::cell::RefCell<Vec<&'static str>>, }
+    });
+    let claimed_values_init = keeps_claims
+        .then(|| quote! { __elwindui_claimed_values: std::cell::RefCell::new(Vec::new()), });
+    let claim_own = keeps_claims.then(|| {
+        quote! { self.__elwindui_claimed_values.borrow_mut().extend_from_slice(names); }
+    });
+    let claim_forward = base_is_generated_component.then(|| {
+        quote! {
+            #embedded_dispatch_use
+            (&elwindui::core::reactive::EmbeddedNotify(&self.base)).claim_initial_values(names);
+        }
+    });
     let embedded_view_sync_impl = quote! {
         impl elwindui::core::reactive::EmbeddedViewSync for #target {
             fn __elwindui_embedded_property_changed(&self, property: &'static str) {
@@ -10638,6 +10753,12 @@ fn generate_view(
 
             fn __elwindui_root_content_span(&self) -> usize {
                 #embedded_base_span + #embedded_own_span
+            }
+
+            #[allow(unused_variables)]
+            fn __elwindui_claim_initial_values(&self, names: &[&'static str]) {
+                #claim_own
+                #claim_forward
             }
         }
     };
@@ -10899,7 +11020,7 @@ fn generate_view(
             std::rc::Rc<std::cell::Cell<bool>>,
             std::rc::Rc<dyn Fn(#component_property_enum)>,
         )>::new()));
-        let __elwindui_constructed = Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None) };
+        let __elwindui_constructed = Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None), #claimed_values_init };
         #template_control_initial
         __elwindui_constructed
     };
@@ -10976,20 +11097,8 @@ fn generate_view(
         // receives the ordinary sequence after an unconditional return. This preserves the
         // existing template runtime behavior while avoiding an `unreachable_code` diagnostic.
         let build_view_stmts = if view.is_template {
-            // Issue #362: the Control applies the settings that read a mount-resolved
-            // `#[environment(..)]` field itself, through that field's own property resync (the
-            // same path a later Environment change takes), not a blanket resync that would replay
-            // unrelated settings over their use-site values.
-            let environment_dependent_resyncs = template_dependent_variants
-                .iter()
-                .filter(|property| own_environment_names.contains(property))
-                .map(|property| {
-                    let method = format_ident!("__resync_{}", property);
-                    quote! { self.#method(); }
-                });
             quote! {
                 #own_environment_resolve_stmts
-                #(#environment_dependent_resyncs)*
                 self.__elwindui_apply_control_brushes(true);
                 #custom_template_branch
             }
@@ -11121,6 +11230,14 @@ fn generate_view(
                     }
                 }
 
+                /// For the constructor ABI, which names no framework path.
+                #[doc(hidden)]
+                pub fn __elwindui_claim_use_site_values(&self, names: &[&'static str]) {
+                    elwindui::core::reactive::EmbeddedViewSync::__elwindui_claim_initial_values(
+                        self, names,
+                    );
+                }
+
                 #[doc(hidden)]
                 pub fn __elwindui_is_created(&self) -> bool {
                     self.__lifecycle_state.get()
@@ -11169,6 +11286,7 @@ fn generate_view(
                 // Issue #166: set by the embedding level when this Component is embedded as a
                 // generated Component's `base` (see `__elwindui_self_handle`).
                 __elwindui_embedded_self: std::cell::RefCell<Option<elwindui::core::reactive::WeakEmbeddedHandle<Self>>>,
+                #claimed_values_decl
             }
 
             #generated_construct_helper
@@ -11611,9 +11729,17 @@ struct ViewCtx {
     /// (`root_values_before_base_mount`), so the base builds its own view from it. The mount's
     /// own resync leaves out the ones that never change afterwards.
     root_values_before_base_mount: HashSet<String>,
+    /// Issue #462: the composed root each of whose values applies only while no more-derived class
+    /// and no use site gives the same name (`__elwindui_claimed_values`).
+    root_yielding_to_claims: Option<syn::Ident>,
+    /// The `#[id]`s of the view's elements, which exist only once all of them are built.
+    element_ids: Vec<String>,
     /// Issue #462: the composed root's attributes a later re-sync never touches: the base's
     /// constructor arguments, and the values `fixed_root_input_errors` rejected.
     root_constructor_inputs: HashSet<String>,
+    /// Issue #462: the values of the surrounding function a standalone template reads. The template
+    /// may be built many times, so a stored callback keeps clones of its own.
+    template_captures: Vec<syn::Ident>,
     /// Issue #166 (PR #311 A/P1-1): this Component is itself the tree node (shape / inherited-view
     /// composition), so whoever holds its tree holds it. Stored view callbacks (event handlers,
     /// two-way bindings, `for` item handlers) then capture only a weak owner and upgrade it when
@@ -11711,6 +11837,11 @@ struct ViewCtx {
 }
 
 impl ViewCtx {
+    /// Whether the emitted `value` reads one of the view's elements by its `#[id]`.
+    fn reads_element(&self, value: &TokenStream) -> bool {
+        self.element_ids.iter().any(|id| contains_ident(value, id))
+    }
+
     /// The next binding-name number of this view (see `binding_serial`).
     fn next_binding_index(&self) -> usize {
         let index = self.binding_serial.get();
@@ -12182,6 +12313,28 @@ pub(crate) struct LoweredTemplateBody {
 /// behavior is limited to `ViewCtx`'s storage/receiver adapter and the returned refresh closure;
 /// there is intentionally no recursive template compiler here.
 #[allow(clippy::too_many_arguments)]
+/// Gives `tokens` clones of the captured values they read: the template's construction may move the
+/// originals into its elements. Returns the statements that make the clones, to run first.
+fn with_own_captures(
+    tokens: TokenStream,
+    captures: &[syn::Ident],
+    purpose: &str,
+) -> (TokenStream, TokenStream) {
+    let mut kept = TokenStream::new();
+    let mut rebinds = TokenStream::new();
+    for name in captures {
+        if contains_ident(&tokens, &name.to_string()) {
+            let own = format_ident!("__elwindui_{purpose}_{name}");
+            kept.extend(quote! { let #own = #name.clone(); });
+            rebinds.extend(quote! { let #name = #own.clone(); });
+        }
+    }
+    if kept.is_empty() {
+        return (kept, tokens);
+    }
+    (kept, quote! { { #rebinds #tokens } })
+}
+
 pub(crate) fn lower_template_body(
     body: &ViewBody,
     lets: &[crate::ast::LetBinding],
@@ -12194,6 +12347,7 @@ pub(crate) fn lower_template_body(
     parent_alias: String,
     bare_parent_fields: HashSet<String>,
     template_parent_type: ResolvedTypeRef,
+    captures: &[syn::Ident],
 ) -> Result<LoweredTemplateBody, String> {
     // Issue #362 R1: a ControlTemplate holds only the visual tree. Top-level settings would
     // otherwise need a target, and the Control's own settings belong to the component's `body: view! { .. }`
@@ -12233,7 +12387,10 @@ pub(crate) fn lower_template_body(
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
+        root_yielding_to_claims: None,
+        element_ids: Vec::new(),
         root_constructor_inputs: HashSet::new(),
+        template_captures: captures.to_vec(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),
@@ -12466,31 +12623,26 @@ pub(crate) fn lower_template_body(
 
     let mut wiring = TokenStream::new();
     let mut resync = TokenStream::new();
+    let mut first_resync = TokenStream::new();
     for node in &plan {
         if node.dynamic.is_some() {
             continue;
         }
         emit_wiring(node, &ctx, from, table, &mut wiring, false);
-        emit_resync(
-            node,
-            &ctx,
-            from,
-            table,
-            ResyncFilter::Refresh,
-            &mut resync,
-            false,
-        );
+        for (filter, resync) in [
+            (ResyncFilter::Refresh, &mut resync),
+            (ResyncFilter::Repeat, &mut first_resync),
+        ] {
+            emit_resync(node, &ctx, from, table, filter, resync, false);
+        }
     }
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
-        emit_lazy_branch_resync(
-            &cache_field,
-            leaf,
-            &ctx,
-            from,
-            table,
-            ResyncFilter::Refresh,
-            &mut resync,
-        );
+        for (filter, resync) in [
+            (ResyncFilter::Refresh, &mut resync),
+            (ResyncFilter::Repeat, &mut first_resync),
+        ] {
+            emit_lazy_branch_resync(&cache_field, leaf, &ctx, from, table, filter, resync);
+        }
     }
     emit_content_presenter_wiring(&plan, &ctx, &mut wiring);
 
@@ -12503,7 +12655,7 @@ pub(crate) fn lower_template_body(
     );
     statements.extend(owner_observers.clone().unwrap_or_default());
     statements.extend(wiring.clone());
-    statements.extend(resync.clone());
+    statements.extend(first_resync);
     statements.extend(dynamic_regions.clone());
     let receiver_unit_refreshes = emit_receiver_unit_refreshes(&plan, &ctx, from, table);
     statements.extend(receiver_unit_refreshes.clone());
@@ -12523,6 +12675,8 @@ pub(crate) fn lower_template_body(
         table,
         &quote! { __subscriptions.borrow_mut() },
     );
+    let (kept, brush_observers) = with_own_captures(brush_observers, captures, "brush");
+    statements = quote! { #kept #statements };
     statements.extend(brush_observers.clone());
 
     let (root_binding, root_type) = root;
@@ -12565,6 +12719,9 @@ pub(crate) fn lower_template_body(
         #root_refresh
         #receiver_unit_refreshes
     };
+
+    let (kept, refresh) = with_own_captures(refresh, captures, "refresh");
+    statements = quote! { #kept #statements };
 
     let mut writable_properties = BTreeSet::new();
     collect_template_writable_property_keys(
@@ -19818,14 +19975,26 @@ fn build_component_optional_setters(
     info: &TypeInfo,
 ) -> Vec<TokenStream> {
     let binding = &node.binding;
+    // Only the class that declares a field has its hidden setter; an ancestor's goes through the
+    // class chain below.
+    let target_name = dsl_type_ident(&node.type_path).to_string();
+    let inherited = |name: &str| {
+        info.declaring_types
+            .get(name)
+            .is_some_and(|owner| owner != &target_name)
+    };
     let initial_fields = info.effective_fields.iter().filter(|f| {
         !crate::attr_frontend::is_event_schema_field(f)
+            && !inherited(&f.name)
             && ((f.kind == FieldKind::Prop)
                 || (f.kind == FieldKind::Param
                     && matches!(f.initializer, Some(Initializer::Expr(_)))))
     });
 
     let mut setters = Vec::new();
+    if info.has_view && info.composed_shape.is_some() {
+        setters.push(emit_initial_value_claims(node, &quote! { &*#binding }));
+    }
     for field in initial_fields {
         let name = field.name.as_str();
         let ty = field.ty.as_str();
@@ -19888,8 +20057,11 @@ fn build_component_optional_setters(
                     // type, e.g. `String` — not `&str` the way a hand-written builtin's setter does
                     // (`build_component_setters`) — matching `build_component_args`'s own
                     // `has_view`-conditional `.to_string()` convention.
-                    if inner_ty == "String" {
+                    if inner_ty == "String" && !is_own_option_field(other, ctx) {
                         quote! { (#value).to_string() }
+                    } else if is_own_option_field(other, ctx) {
+                        // The field also stays on `self` and may be passed again.
+                        quote! { (#value).clone() }
                     } else {
                         value
                     }
@@ -19899,6 +20071,7 @@ fn build_component_optional_setters(
         };
         let value = if is_option
             && !matches!(find_attr(node, name), Some(ViewExpr::Path(path)) if path.len() == 1 && path[0] == "None")
+            && !find_attr(node, name).is_some_and(|expr| is_own_option_field(expr, ctx))
         {
             quote! { Some(#value) }
         } else {
@@ -19917,6 +20090,7 @@ fn build_component_optional_setters(
         .effective_fields
         .iter()
         .map(|field| field.name.as_str())
+        .filter(|name| !inherited(name))
         .chain(info.param_fields.iter().map(|(name, _)| name.as_str()))
         .collect();
     let unresolved: Vec<ExternalAttributeValue> = external_attribute_values(node, ctx, from, table)
@@ -19934,10 +20108,19 @@ fn build_component_optional_setters(
         setters.extend(unresolved.iter().map(|attribute| {
             let name = &attribute.name;
             let value = &attribute.value;
+            let own_option = !attribute.synthesized
+                && find_attr(node, &name.to_string())
+                    .is_some_and(|expr| is_own_option_field(expr, ctx));
             let set = |value: TokenStream| {
-                quote! {
-                    #props_macro!(@set_chain_with_environment &#binding, #name, #value, #environment);
-                }
+                emit_chain_set(
+                    &props_macro,
+                    quote! { @set_chain_with_environment },
+                    quote! { &#binding },
+                    name,
+                    &value,
+                    environment.clone(),
+                    own_option,
+                )
             };
             if attribute.synthesized {
                 let set = set(quote! { __v });
@@ -20121,7 +20304,16 @@ fn shape_root_initial_sets(
             let binding = &node.binding;
             let name = &attribute.name;
             let value = &attribute.value;
-            quote! { #props_macro!(@initial_with_environment &#binding, #name, #value, &#environment); }
+            emit_chain_set(
+                &props_macro,
+                quote! { @initial_with_environment },
+                quote! { &#binding },
+                name,
+                value,
+                quote! { &#environment },
+                find_attr(node, &name.to_string())
+                    .is_some_and(|expr| is_own_option_field(expr, ctx)),
+            )
         })
         .collect();
     // A semantic brush resolves against the environment the derived Component is mounted with,
@@ -20136,8 +20328,13 @@ fn shape_root_initial_sets(
         .map(|attribute| {
             let name = format_ident!("{}", attribute.name);
             let value = emit_expr(&attribute.value, ctx, &self_mode);
-            quote! {
+            let set = quote! {
                 #props_macro!(@initial_brush_with_environment &self.base, #name, #value, #mount_environment);
+            };
+            if ctx.root_yielding_to_claims.is_some() {
+                unless_claimed(&attribute.name, set)
+            } else {
+                set
             }
         })
         .collect();
@@ -20166,6 +20363,70 @@ fn shape_root_initial_sets(
         }
     };
     (construct, mount)
+}
+
+/// Whether `expr` is one of this Component's own fields declared `Option<..>`, which an `Option`
+/// input takes as it is.
+fn is_own_option_field(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
+    matches!(expr, ViewExpr::Path(path) if matches!(path.as_slice(), [name]
+        if ctx.own_fields.get(name).is_some_and(|ty| strip_option(ty).1)))
+}
+
+/// `#props_macro!(#rule receiver, name, value, environment)`; an own `Option` field reaches a
+/// defaulted `Option` `#[param]` unwrapped (`@if_option_param`).
+fn emit_chain_set(
+    props_macro: &TokenStream,
+    rule: TokenStream,
+    receiver: TokenStream,
+    name: &syn::Ident,
+    value: &TokenStream,
+    environment: TokenStream,
+    own_option: bool,
+) -> TokenStream {
+    let plain = quote! { #props_macro!(#rule #receiver, #name, #value, #environment); };
+    if !own_option {
+        return plain;
+    }
+    quote! {
+        #props_macro!(@if_option_param #name, {
+            #props_macro!(#rule #receiver, #name, @typed #value, #environment);
+        }, { #plain });
+    }
+}
+
+/// The names `node`'s author gives an initial value, as `&'static str` literals.
+fn authored_value_names(node: &PlannedNode) -> Vec<&str> {
+    node.attributes
+        .iter()
+        .map(|attribute| attribute.name.as_str())
+        .filter(|name| !name.starts_with("on_") && *name != "content")
+        .collect()
+}
+
+/// Issue #462: announces the values `node`'s author is about to set to the levels of the generated
+/// component `receiver` (`EmbeddedViewSync::__elwindui_claim_initial_values`), whose own initial
+/// values for the same names must not win. Nothing for a builtin.
+fn emit_initial_value_claims(node: &PlannedNode, receiver: &TokenStream) -> TokenStream {
+    let names = authored_value_names(node);
+    if names.is_empty() {
+        return TokenStream::new();
+    }
+    quote! {
+        {
+            #[allow(unused_imports)]
+            use elwindui::core::reactive::{EmbeddedNotifyForward as _, EmbeddedNotifyIgnore as _};
+            (&elwindui::core::reactive::EmbeddedNotify(#receiver))
+                .claim_initial_values(&[#(#names),*]);
+        }
+    }
+}
+
+/// Runs `tokens`, which give the base an initial value for `name`, unless someone further out does
+/// (`emit_initial_value_claims`).
+fn unless_claimed(name: &str, tokens: TokenStream) -> TokenStream {
+    quote! {
+        if !self.__elwindui_claimed_values.borrow().contains(&#name) { #tokens }
+    }
 }
 
 /// Whether `expr` reads this Component's own field `source`, directly or through a `#[computed]`
@@ -20235,16 +20496,23 @@ fn fixed_root_input_errors(
                  has its value; declare `{field}` as a required `#[param]` (without a default), or \
                  give `{name}` a default in `{base}`"
             ),
-            _ if attribute.kind != AssignmentKind::Once
-                && view_expr_changes_after_mount(&attribute.value, ctx) =>
+            _ if attribute.kind == AssignmentKind::Once
+                || !view_expr_changes_after_mount(&attribute.value, ctx) =>
             {
+                continue;
+            }
+            // A `#[param]` or a `#[bindable]`: another crate's base does not say which.
+            _ if is_required => format!(
+                "`{name}` is a constructor input of `{base}` and cannot follow a value that \
+                 changes; write `once!(..)` to pass only its first value"
+            ),
+            _ => {
                 format!(
                     "`{name}` is a fixed `#[param]` of `{base}` and cannot follow a value that \
                      changes; write `once!(..)` to pass only its first value, or declare `{name}` \
                      as a `#[prop]` in `{base}`"
                 )
             }
-            _ => continue,
         };
         settled.insert(name.clone());
         errors.extend(quote! { compile_error!(#message); });
@@ -20272,7 +20540,6 @@ fn root_values_before_base_mount(
     from: &Module,
     table: &SymbolTable,
     component: &ComponentDef,
-    descendant_ids: &[String],
 ) -> Vec<RootValueSet> {
     let props_macro = dsl_props_macro_path(
         &root.type_path,
@@ -20295,17 +20562,21 @@ fn root_values_before_base_mount(
             continue;
         }
         let value = emit_expr(&attribute.value, ctx, &self_mode);
-        if descendant_ids.iter().any(|id| contains_ident(&value, id)) {
+        if ctx.reads_element(&value) {
             continue;
         }
         let name_ident = format_ident!("{name}");
         sets.push(RootValueSet {
             name: name.clone(),
-            value: quote! {
-                #props_macro!(
-                    @initial_with_environment &self.base, #name_ident, #value, &environment
-                );
-            },
+            value: emit_chain_set(
+                &props_macro,
+                quote! { @initial_with_environment },
+                quote! { &self.base },
+                &name_ident,
+                &value,
+                quote! { &environment },
+                is_own_option_field(&attribute.value, ctx),
+            ),
             brush: quote! {
                 #props_macro!(
                     @initial_brush_with_environment &self.base, #name_ident, #value, &environment
@@ -23546,6 +23817,10 @@ enum ResyncFilter<'a> {
     /// Every attribute a later re-sync applies again: all but `once!`. A brush role written as
     /// `once!(BrushStyle::Primary)` is still resolved against the current theme.
     Refresh,
+    /// Issue #462: `Refresh` for elements that were just built, or whose values did not change. A
+    /// generated component already has its values, and getting them again would make it apply what
+    /// reads them again, over the values its use site gave it; only its brushes are resolved.
+    Repeat,
     Property(&'a str, &'a str),
     /// Issue #462: only the semantic brushes, resolved again against the current theme; every
     /// other value is left alone (`semantic_brush_attributes`).
@@ -23602,6 +23877,11 @@ fn emit_semantic_brush_observers(
         weak: Vec<syn::Ident>,
     }
     let mut observers: Vec<Observer> = Vec::new();
+    let locals: Vec<syn::Ident> = locals
+        .iter()
+        .chain(&ctx.template_captures)
+        .cloned()
+        .collect();
     let elements = plan
         .iter()
         .filter(|node| node.stored)
@@ -23693,7 +23973,7 @@ fn emit_semantic_brush_observers(
                 weak,
                 ..
             } = observer;
-            let update = emit_row_update(&refreshes, ctx, locals, &weak);
+            let update = emit_row_update(&refreshes, ctx, &locals, &weak);
             quote! {
                 if false #(|| #queries)* {
                     let update = #update;
@@ -23768,6 +24048,59 @@ fn emit_resync(
 // under an `if let Some(..)` guard — this function itself has no opinion on cache presence, it just
 // emits setter calls against whatever receiver expression it's given.
 fn emit_resync_with_receiver(
+    node: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    filter: ResyncFilter<'_>,
+    out: &mut TokenStream,
+    self_is_node: bool,
+    receiver_override: Option<TokenStream>,
+) {
+    let yields = self_is_node
+        && receiver_override.is_none()
+        && !matches!(filter, ResyncFilter::Property(_, _))
+        && ctx.root_yielding_to_claims.as_ref() == Some(&node.binding);
+    if !yields {
+        emit_attributes_resync(
+            node,
+            ctx,
+            from,
+            table,
+            filter,
+            out,
+            self_is_node,
+            receiver_override,
+        );
+        return;
+    }
+    // An outer value replaces the one written here until a field this one reads changes.
+    let emit = |attributes: Vec<ViewAttribute>| {
+        let mut part = node.clone();
+        part.attributes = attributes;
+        let mut statements = TokenStream::new();
+        emit_attributes_resync(
+            &part,
+            ctx,
+            from,
+            table,
+            filter,
+            &mut statements,
+            self_is_node,
+            None,
+        );
+        statements
+    };
+    let imports = emit(Vec::new()).to_string();
+    for attribute in &node.attributes {
+        let statements = emit(vec![attribute.clone()]);
+        if statements.to_string() != imports {
+            out.extend(unless_claimed(&attribute.name, statements));
+        }
+    }
+}
+
+fn emit_attributes_resync(
     node: &PlannedNode,
     ctx: &ViewCtx,
     from: &Module,
@@ -23862,6 +24195,15 @@ fn emit_resync_with_receiver(
         // that never changes is not pushed again below.
         let component_property = info.is_some_and(|i| !type_info_declares(i, name))
             || element_ctor_macro_path(&node.type_path, info).is_some();
+        let is_plain_value = !matches!(
+            expr,
+            ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+        );
+        let has_its_value = !self_is_node
+            && is_plain_value
+            && info.is_none_or(|i| i.has_view)
+            && (component_property || info.is_some_and(|i| i.has_view))
+            && !ctx.reads_element(&emit_expr(expr, ctx, &self_mode));
         let brushes_only = match filter {
             ResyncFilter::Brushes => {
                 if !semantic_brush_attributes(node, ctx)
@@ -23871,7 +24213,15 @@ fn emit_resync_with_receiver(
                 }
                 true
             }
-            ResyncFilter::Refresh => (once && !changes) || (component_property && !follows),
+            // Each source applies its own later changes; repeating the value here would replace one
+            // that a more-derived class or a use site gave the base.
+            // Keeps what it first got, a brush included.
+            ResyncFilter::Refresh | ResyncFilter::Repeat if once && changes => false,
+            ResyncFilter::Refresh | ResyncFilter::Repeat if before_base_mount => true,
+            ResyncFilter::Repeat if has_its_value => true,
+            ResyncFilter::Refresh | ResyncFilter::Repeat => {
+                once || (component_property && !follows)
+            }
             _ => false,
         };
         match filter {
@@ -23927,7 +24277,7 @@ fn emit_resync_with_receiver(
                 out.extend(quote! { if #is_brush { #statements } });
                 continue;
             }
-            ResyncFilter::Refresh if !once => {}
+            ResyncFilter::Refresh | ResyncFilter::Repeat if !once => {}
             ResyncFilter::Property(_, _)
                 if !once && (reactive || attribute.kind != AssignmentKind::Normal) => {}
             _ => continue,
@@ -23966,6 +24316,7 @@ fn emit_resync_with_receiver(
             ResyncFilter::All
             | ResyncFilter::Once
             | ResyncFilter::Refresh
+            | ResyncFilter::Repeat
             | ResyncFilter::Brushes => {}
             ResyncFilter::Property(owner, property)
                 if !view_expr_depends_on(expr, ctx, owner, property) =>
@@ -26411,7 +26762,10 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
+        root_yielding_to_claims: None,
+        element_ids: Vec::new(),
         root_constructor_inputs: HashSet::new(),
+        template_captures: Vec::new(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),

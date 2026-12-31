@@ -866,6 +866,11 @@ fn embedded_base_support(item: &mut syn::ItemImpl) -> TokenStream2 {
                 #forward_use
                 (&#core::reactive::EmbeddedNotify(&self.base)).embedded_span()
             }
+
+            fn __elwindui_claim_initial_values(&self, names: &[&'static str]) {
+                #forward_use
+                (&#core::reactive::EmbeddedNotify(&self.base)).claim_initial_values(names);
+            }
         }
     }
 }

@@ -31,7 +31,7 @@ body: view! { settings only } + template: template_view!(..)
 これらの設定は、合成のすべての階層で、通常のrootの仕組みで供給元を監視する。
 
 - `#[bindable]` とstoreのowner pathは、`body:` の設定だけから構築したowner graphを通じて、購読、再束縛、解放する。
-- `#[environment(..)]` フィールドは、mount時に解決して購読する。その後Controlは、親の助けなしに、そのフィールド自身のプロパティの再同期を通じて、それを読む設定を適用する。このため、それを読む設定は、通常の合成rootと同じく、mountされた（scopeを持つこともある）値を取り、unmountまで以降の変化に従う。
+- `#[environment(..)]` フィールドは、mount時に解決して購読する。Controlは、解決した直後、基底をmountする前に、それを読む設定を適用する（`once!` も含む。#462）。以降の変化は、そのフィールド自身のプロパティの再同期で適用する。このため、それを読む設定は、通常の合成rootと同じく、mountされた（scopeを持つこともある）値を取り、unmountまで以降の変化に従う。
 - semantic brushの設定は、構築時の適用から除く。`__elwindui_apply_control_brushes` が、mount時と、themeが変わるたびに、mountのEnvironmentに対して解決する。themeの変化は、これらのbrushの設定だけを更新する。他の設定を再適用することはないので、利用箇所の値は、自身の供給元が変わるまで優先される。
 - 設定がsemantic brushかどうかは、プロパティが、展開が解決できない祖先から継承されている場合、宣言したclassのprops macroに問い合わせる。setterと同じ経路である。
 

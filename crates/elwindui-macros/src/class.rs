@@ -1486,6 +1486,12 @@ fn build_dyn_default_methods(
     out
 }
 
+/// Whether `ty` is written `Option<..>`.
+fn is_option_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path) if path.qself.is_none()
+        && path.path.segments.last().is_some_and(|segment| segment.ident == "Option"))
+}
+
 /// Issue #166 (A2): converts a derived root's initial value for a defaulted constructor input
 /// (`#[fixed(name: Type, default)]`) the way the constructor ABI converts a constructor value
 /// (`elwindui-codegen`'s `generated_constructor_value`): `String`/`Vec` targets accept a literal
@@ -1821,7 +1827,20 @@ fn build_props_macro(
                     .find(|(fixed, _)| fixed == name)
                     .map(|(_, ty)| ty);
                 let converted = fixed_initial_value(ty, quote! { $value });
+                // `@typed`: a field of the author's, whose value may be the `Option` itself.
+                let option_arms = ty.is_some_and(is_option_type).then(|| {
+                    quote! {
+                        (@if_option_param_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
+                        (@initial_with_environment_from $recv:expr, #name, @typed $value:expr, $environment:expr) => {{
+                            $recv.#setter(::core::convert::Into::into($value));
+                        }};
+                        (@set_chain_with_environment_from $recv:expr, #name, @typed $value:expr, $environment:expr) => {{
+                            $recv.#setter(::core::convert::Into::into($value));
+                        }};
+                    }
+                });
                 quote! {
+                    #option_arms
                     (@initial_with_environment_from $recv:expr, #name, None, $environment:expr) => {{
                         $recv.#setter(None);
                     }};
@@ -1882,6 +1901,9 @@ fn build_props_macro(
                 (@check_initial_name_from $origin:ident, $name:ident) => {
                     #parent_macro!(@check_initial_name_from $origin, $name);
                 };
+                (@if_option_param_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                    #parent_macro!(@if_option_param_from $name, { $($yes)* }, { $($no)* })
+                };
             }
         }
         // The construct-time walk reports an undeclared name; the mount-time one only looks for
@@ -1898,6 +1920,7 @@ fn build_props_macro(
                     "`", stringify!($name), "` is not a property this class or an ancestor declares"
                 ));
             };
+            (@if_option_param_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
             (@check_initial_name_from $origin:ident, $name:ident) => {
                 compile_error!(concat!(
                     "`",
@@ -2983,6 +3006,10 @@ fn build_props_macro(
             };
             (@update_chain_with_environment $recv:expr, $name:ident, $($rest:tt)*) => {
                 $crate::#macro_ident!(@update_chain_with_environment_from $recv, $name, $($rest)*);
+            };
+            // Whether `name` is a defaulted `#[param]` declared `Option<..>`: `{ yes }, { no }`.
+            (@if_option_param $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                $crate::#macro_ident!(@if_option_param_from $name, { $($yes)* }, { $($no)* });
             };
             (@check_initial_name $name:ident) => {
                 $crate::#macro_ident!(@check_initial_name_from #bare_ident, $name);

@@ -307,3 +307,38 @@ fn a_setting_follows_the_initial_value_of_the_field_it_reads() {
     // A use-site value still replaces a setting whose source it leaves alone.
     assert_eq!(sizes, [(Some(10.0), Some(6.0)), (Some(9.0), Some(1.0))]);
 }
+
+#[elwindui::viewmodel]
+mod pages {
+    use super::Labels;
+    use std::rc::Rc;
+
+    pub struct Page {
+        #[observable(default = Labels::new())]
+        labels: Rc<Labels>,
+    }
+}
+
+/// A base's required input takes the first value of one that may change.
+#[component(inherits crate::Bound)]
+struct OnceBound {
+    #[bindable]
+    page: Rc<Page>,
+    body: view! { title: "fixed" vm: once!(page.labels) },
+    template: template_view!(|bound: Self| {
+        TextBlock {
+            text: format!("{}", bound.title),
+        }
+    }),
+}
+
+#[component]
+impl OnceBound {}
+
+#[test]
+fn a_bindable_input_takes_a_first_value() {
+    let page = Page::new();
+    let bound = OnceBound::new(Rc::clone(&page));
+    assert_eq!(template_text(&*bound), "fixed");
+    assert!(Rc::ptr_eq(&bound.base.vm(), &page.labels()));
+}

@@ -131,6 +131,8 @@ importしなくても設定できる。
 `@update_chain_with_environment $recv, name, value, environment`(#462)も同じ連鎖をたどり、値が変わったときに設定し直す。
 コンストラクタ入力(`#[fixed]`)には`compile_error!`を出し、`once!(..)`と書くよう案内する。
 
+`@if_option_param name, { A }, { B }`(#462)は、`name`が連鎖のどこかで既定値付きの`#[param]`として`Option<..>`型で宣言されていれば`A`に、そうでなければ`B`に展開する。`A`の中では、`@initial_with_environment`と`@set_chain_with_environment`の値に`@typed`を付けられる。その値は`Some(..)`で包まず、`Into`で宣言型へ変換する。
+
 `@check_initial_name name`(#462)は、連鎖のどこかのclassが`name`を宣言しているかだけを調べる。constructor ABIの
 `@validate_new`が、自分で列挙しない名前に使う。必須のコンストラクタ入力と未宣言の名前は`compile_error!`になる。
 

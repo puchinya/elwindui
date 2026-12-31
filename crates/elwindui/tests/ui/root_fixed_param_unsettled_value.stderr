@@ -54,3 +54,11 @@ error: `shell` is a constructor input of `TemplateBase`, which is constructed be
     | ^^^^^^^^^^^^^^^^^^^^^^
     |
     = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `title` is a constructor input of `LocalBase` and cannot follow a value that changes; write `once!(..)` to pass only its first value
+   --> tests/ui/root_fixed_param_unsettled_value.rs:149:1
+    |
+149 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

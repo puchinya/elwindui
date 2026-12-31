@@ -394,3 +394,35 @@ mod external_counter_store {
         count: i32,
     }
 }
+
+/// Issue #462: a template component whose settings read its own defaulted fields.
+#[component(inherits Control)]
+pub struct ExternalSummaryBase {
+    #[prop(default = String::from("base"))]
+    summary: String,
+    template: template_view!(|control: Self| {
+        TextBlock {
+            text: format!("{}", control.summary),
+        }
+    }),
+}
+
+#[component]
+impl ExternalSummaryBase {}
+
+#[component(inherits crate::ExternalSummaryBase)]
+pub struct ExternalSummaryCard {
+    #[param(default = String::from("heading"))]
+    heading: String,
+    #[param(default = 1.0)]
+    tall: f32,
+    body: view! { summary: heading height: tall },
+    template: template_view!(|control: Self| {
+        TextBlock {
+            text: format!("{}", control.summary),
+        }
+    }),
+}
+
+#[component]
+impl ExternalSummaryCard {}

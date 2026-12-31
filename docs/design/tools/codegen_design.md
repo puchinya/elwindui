@@ -311,7 +311,7 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 `once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。
 
-固定`#[param]`へは、変化しない値(作者自身の`#[param]`を含む)と`once!`の値を、行の外の通常の`view!`でも渡せる。型の変換はconstructor ABIの規則に従う。別クレートの`Option<T>`の`#[param]`は、`T`型のリテラルと式(`Some(..)`は不可)、`None`、作者自身の`Option<T>`型のフィールドを受け取り、`Option<T>`型の定数や`T`型のフィールドは受け取らない。
+固定`#[param]`へは、変化しない値(作者自身の`#[param]`を含む)と`once!`の値を、行の外の通常の`view!`でも渡せる。型の変換はconstructor ABIの規則に従う。別クレートの`Option<T>`の`#[param]`は、`T`型のリテラルと式(`Some(..)`は不可)、`None`、作者自身の`Option<T>`型または`T`型のフィールドを受け取り、`Option<T>`型の定数は受け取らない。
 
 view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[prop]`の値が決まる前に構築する。そのため、rootが基底へ渡す値は3つに分かれる(#462)。
 
@@ -320,7 +320,15 @@ view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[pr
 - 作者自身のフィールドを読む値は、合成componentの`mount`が、environmentフィールドを解決した後、基底をmountする前に設定する(`root_values_before_base_mount`)。`mount`では作者自身のフィールドの値がすでに決まっている。設定済みの`once!`の値を、後の`ResyncFilter::Once`は繰り返さない。`#[id]`で子要素を読む値は、子要素がまだないので、これまでどおりmountの再同期で設定する。
 - 値を設定する経路は`@initial_with_environment`と`@initial_brush_with_environment`である。変化する値を固定の`#[param]`へ渡すと、再同期の経路`@update_chain_with_environment`がコンパイルエラーにする。
 
-テンプレートを持つcomponentの`body:`の設定は、`construct`の最後に適用する。設定が既定値付きのフィールドを読む場合は、使用箇所の値を受け取る`__set_initial_*`が`__elwindui_apply_settings_of_<field>`を呼び、そのフィールドを読む設定だけを適用し直す。
+テンプレートを持つcomponentの`body:`の設定は、`construct`の最後に適用する。設定が既定値付きのフィールドを読む場合は、使用箇所の値を受け取る`__set_initial_*`と、mount前の`set_*`が`__elwindui_apply_settings_of_<field>`を呼び、そのフィールドを読む設定だけを適用し直す。`#[environment(..)]`のフィールドを読む設定は、`mount`がそのフィールドを解決した後、基底をmountする前に適用する(`__elwindui_apply_environment_settings`)。
+
+初期値の優先順位は、内側の値の適用を止めて守る。内側の値は、外側の値より後に適用されることがあるためである。
+
+- 外側(派生のrootと使用箇所)は、値を設定する前に、設定する名前を`EmbeddedViewSync::__elwindui_claim_initial_values`で伝える。各階層は受け取った名前を`__elwindui_claimed_values`に加え、自分の基底へ中継する。constructor ABIは、枠組みのpathを書かずに済むよう、`@new`の中で固有method`__elwindui_claim_use_site_values`を呼ぶ。
+- 各階層は、mountまでの適用とテーマの変更では、伝えられた名前を飛ばす。フィールドの変更による再同期(`ResyncFilter::Property`)では飛ばさない。
+- 構築済みのgenerated componentへ同じ値をもう一度設定すると、その値を読む設定が適用し直されてしまう。mount時とテーマの変更時の再同期、テンプレートの構築直後の再同期は`ResyncFilter::Repeat`を使い、generated componentにはbrushだけを設定する。`#[id]`の要素を読む値は構築時にはないので、設定する。
+
+作者自身の`Option<T>`型のフィールドは、`@typed`を付けてclassの連鎖へ渡す。宣言元が既定値付きの`Option<T>`の`#[param]`かどうかは、`@if_option_param`で問い合わせる。
 
 `None`や定数のように大文字で始まる名前は値であり、継承したpropertyの名前として扱わない。
 
@@ -330,6 +338,10 @@ view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[pr
 - `if`/`match`の分岐の要素は、同じ購読が`__elwindui_refresh_scoped_brushes`で更新する。このmethodは`ResyncFilter::Brushes`を使い、semantic brushのpropertyだけを設定する。`EnvironmentScope`の値を書いた後にも呼び、scopeの中の要素を更新する。
 - `for`の行とテンプレートのinstanceは、`emit_semantic_brush_observers`が自分の購読を作る。購読は要素が属する環境ごとに1組で、行の`__dynamic_item_subscriptions`、またはinstanceの`__subscriptions`が所有する。更新のclosureは要素と分岐のcacheを弱参照で持つので、要素を延命しない。
 - 分岐の中の`EnvironmentScope`は分岐と共に作り直すので、購読は分岐の外側の環境に対して行う。
+
+`for`の行の購読は、行が取り除かれたときのほか、componentがunmountしたときにも解放する(`DynamicRegionSlot::release_subscriptions`)。
+
+単独の`template_view!`が外側の関数の値を読むとき、更新のclosureは複製を持つ。要素の構築が元の値を消費することがあるので、複製は構築より前に作る(`with_own_captures`)。
 
 購読を作るのは、semantic brushのpropertyを持つ要素があるときだけである。どのpropertyがsemantic brushかは宣言元のclassに問い合わせる(`semantic_brush_query_for`)。リテラルと、変化する値を読む`once!`は対象にしない(`semantic_brush_attributes`)。
 

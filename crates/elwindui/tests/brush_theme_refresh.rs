@@ -539,3 +539,111 @@ fn a_role_from_a_view_model_follows_the_theme() {
     environment.set::<PrimaryBrushEnvironment>(gray(9));
     assert_eq!(levels(), [3; 3]);
 }
+
+/// A standalone template may read values of the function that builds it, as often as it is built.
+#[test]
+fn a_standalone_template_keeps_clones_of_what_it_captures() {
+    let environment = environment(7);
+    let label = String::from("captured");
+    let tint = BrushStyle::Primary;
+    let text: ControlTemplate<Templated> = {
+        let label = label.clone();
+        elwindui::template_view!(|control: Templated| {
+            TextBlock {
+                text: label,
+                foreground: BrushStyle::Primary,
+            }
+        })
+    };
+    let brushes: ControlTemplate<Templated> = elwindui::template_view!(|control: Templated| {
+        VerticalLayout {
+            VerticalLayout { background: tint.clone() }
+            VerticalLayout { background: tint.clone() }
+            if control.on { VerticalLayout { background: tint.clone() } } else { VerticalLayout {} }
+            for item in control.items {
+                VerticalLayout { background: tint.clone() }
+            }
+            Part { background: tint.clone() }
+        }
+    });
+    let control = Templated::new();
+    let build = |template: &ControlTemplate<Templated>| {
+        template.__build(ControlTemplateContext {
+            control: control.clone(),
+            environment: environment.clone(),
+        })
+    };
+    for _ in 0..2 {
+        let root = build(&text);
+        let block = root
+            .as_any()
+            .downcast_ref::<elwindui::ui::TextBlock>()
+            .expect("the root is a TextBlock");
+        assert_eq!(block.text.borrow().to_string(), label);
+    }
+    let root = build(&brushes);
+    let children = || {
+        let children = layout(&root).children().to_vec();
+        let (part, layouts) = children.split_last().expect("five children");
+        (levels(layouts), level(part))
+    };
+    assert_eq!(children(), (vec![7; 4], 7));
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(children(), (vec![8; 4], 8));
+    control.set_items(vec![1, 2]);
+    environment.set::<PrimaryBrushEnvironment>(gray(9));
+    assert_eq!(children(), (vec![9; 5], 9));
+}
+
+/// Rows inside a branch and inside another row.
+#[component(inherits VerticalLayout)]
+struct NestedRows {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    body: view! {
+        if on {
+            VerticalLayout {
+                for item in items { VerticalLayout { background: BrushStyle::Primary } }
+            }
+        } else { VerticalLayout {} }
+        for outer in items {
+            VerticalLayout {
+                for item in items { VerticalLayout { background: BrushStyle::Primary } }
+            }
+        }
+    },
+}
+
+#[component]
+impl NestedRows {}
+
+#[test]
+fn nested_rows_stop_following_after_unmount() {
+    let environment = environment(7);
+    let view = NestedRows::__new_unmounted();
+    NestedRowsExt::mount(&*view, environment.clone());
+    let nested: Vec<_> = view
+        .children()
+        .to_vec()
+        .iter()
+        .flat_map(|child| layout(child).children().to_vec())
+        .collect();
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(&nested), [8; 2]);
+    view.unmount();
+    environment.set::<PrimaryBrushEnvironment>(gray(9));
+    assert_eq!(levels(&nested), [8; 2]);
+}
+
+#[test]
+fn an_unmounted_view_stops_following() {
+    let environment = environment(7);
+    let view = View::__new_unmounted();
+    ViewExt::mount(&*view, environment.clone());
+    let children = view.children().to_vec();
+    view.unmount();
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(&children), [7; 8]);
+}

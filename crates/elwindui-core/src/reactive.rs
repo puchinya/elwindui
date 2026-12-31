@@ -376,6 +376,11 @@ pub trait EmbeddedViewSync {
     /// shared root content collection. A further-derived level's root-direct dynamic regions
     /// start after this prefix.
     fn __elwindui_root_content_span(&self) -> usize;
+
+    /// Issue #462: tells this level and every level below it that a more-derived view root or a
+    /// use site gives `names` their initial values, so none of these levels applies its own
+    /// initial value to them. Called before those values are set.
+    fn __elwindui_claim_initial_values(&self, names: &[&'static str]);
 }
 
 /// A callback owner captured by generated view wiring. Event handlers, two-way bindings and
@@ -522,6 +527,7 @@ pub trait EmbeddedNotifyForward<T: ?Sized + 'static> {
     fn wire_embedded(&self, this: EmbeddedHandle<T>);
     fn mount_embedded(&self, this: EmbeddedHandle<T>);
     fn embedded_span(&self) -> usize;
+    fn claim_initial_values(&self, names: &[&'static str]);
 }
 
 impl<T: EmbeddedViewSync + 'static> EmbeddedNotifyForward<T> for EmbeddedNotify<'_, T> {
@@ -544,6 +550,9 @@ impl<T: EmbeddedViewSync + 'static> EmbeddedNotifyForward<T> for EmbeddedNotify<
     fn embedded_span(&self) -> usize {
         self.0.__elwindui_root_content_span()
     }
+    fn claim_initial_values(&self, names: &[&'static str]) {
+        self.0.__elwindui_claim_initial_values(names);
+    }
 }
 
 #[doc(hidden)]
@@ -560,6 +569,7 @@ pub trait EmbeddedNotifyIgnore<T: ?Sized + 'static> {
     fn embedded_span(&self) -> usize {
         0
     }
+    fn claim_initial_values(&self, _names: &[&'static str]) {}
 }
 
 impl<T: ?Sized + 'static> EmbeddedNotifyIgnore<T> for &EmbeddedNotify<'_, T> {}

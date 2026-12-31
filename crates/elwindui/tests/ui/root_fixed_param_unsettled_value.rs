@@ -127,4 +127,26 @@ struct TemplateUnsettled {
 #[elwindui::component]
 impl TemplateUnsettled {}
 
+#[elwindui::viewmodel]
+mod labels {
+    pub struct Labels {
+        #[observable(default = String::from("label"))]
+        text: String,
+    }
+}
+
+/// A constructor input cannot follow a view model either.
+#[elwindui::component(inherits crate::LocalBase)]
+struct Following {
+    #[bindable]
+    vm: std::rc::Rc<Labels>,
+    body: view! {
+        title: vm.text
+        TextBlock { text: "content" }
+    },
+}
+
+#[elwindui::component]
+impl Following {}
+
 fn main() {}

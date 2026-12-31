@@ -483,9 +483,9 @@ impl CustomTabViewItem {
         )
     }
 
-    /// Fits the selected outline to a header `width` wide, overhangs included.
+    /// Fits the outline, drawn only while selected, to a header `width` wide, overhangs included.
     pub(crate) fn fit_outline(&self, width: f32) {
-        if self.outline_width() != width {
+        if self.is_selected() && self.outline_width() != width {
             self.set_outline_width(width);
         }
     }
@@ -610,8 +610,9 @@ impl CustomTabViewItem {
     }
 
     pub(crate) fn refresh_theme(&self) {
-        // The tab edge images bake the current Background/stroke brushes; replay the palette so
-        // a runtime theme change rebuilds them even when the light/dark classification is equal.
+        // The template's shapes hold the brushes its semantic styles resolved to; replay the
+        // palette so a runtime theme change resolves them again even when the light/dark
+        // classification is equal.
         let dark = super::support::native_tab_dark(self.palette_foreground());
         self.set_palette_dark(!dark);
         self.set_palette_dark(dark);

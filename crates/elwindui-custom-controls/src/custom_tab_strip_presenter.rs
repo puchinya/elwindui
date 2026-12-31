@@ -611,6 +611,7 @@ impl CustomTabStripPresenter {
             );
             item.set_title_collapsed(self.title_collapsed(index));
         }
+        self.fit_outline_to_last_layout(items, selected);
         self.set_last_presented_selected_index(Some(selected));
         self.set_last_presented_tab_strip_position(Some(position));
         self.set_last_presented_compact_tabs(Some(compact));
@@ -635,6 +636,7 @@ impl CustomTabStripPresenter {
                 item.set_title_collapsed(self.title_collapsed(index));
             }
         }
+        self.fit_outline_to_last_layout(items, selected);
         self.set_last_presented_selected_index(Some(selected));
         self.set_last_presented_compact_tabs(Some(self.tab_width_mode()));
         // WinUI TabView brings the newly selected tab fully into view.
@@ -643,6 +645,17 @@ impl CustomTabStripPresenter {
         }
         // The baseline rule opens at the new selection.
         self.invalidate_arrange();
+    }
+
+    /// Fits a newly selected header's outline to the width it already has. A selection that changes
+    /// no header's size keeps the viewport's Measure, which fits the outline otherwise.
+    fn fit_outline_to_last_layout(&self, items: &[Rc<CustomTabViewItem>], selected: usize) {
+        let widths = self.header_widths(items, self.scroll().last_tabs_width.get());
+        if let (Some(item), Some(width)) = (items.get(selected), widths.get(selected))
+            && *width > 0.0
+        {
+            item.fit_outline(width + 2.0 * item.header_overhang());
+        }
     }
 
     /// Invalidates the strip and the viewport that measures the headers. The viewport reads the
@@ -767,8 +780,9 @@ impl CustomTabStripPresenter {
 
     /// Lays the page background across the boundary between the selected header and the page.
     /// Without it both fills end on that boundary, and between two pixels their antialiased edges
-    /// let the backdrop through as a thin line. `span` is the outline's part in view. The joint
-    /// leaves out the feet: their line is translucent and would look lighter over it.
+    /// let the backdrop through as a thin line. `span` is the visible part between the outline's
+    /// feet: their line is translucent and would look lighter over the joint. The page is drawn
+    /// over the joint.
     fn arrange_page_joint(&self, span: Option<(f32, f32)>, height: f32) {
         let Some(joint) = self.page_joint() else {
             return;
@@ -780,9 +794,9 @@ impl CustomTabStripPresenter {
             0.0
         };
         joint.arrange(Rect {
-            x: left + FOOT_WIDTH,
+            x: left,
             y: boundary - 1.0,
-            width: (right - left - 2.0 * FOOT_WIDTH).max(0.0),
+            width: (right - left).max(0.0),
             height: 2.0,
         });
     }
@@ -869,6 +883,12 @@ impl CustomTabStripPresenter {
         self.scroll().offset.get()
     }
 
+    /// The style laid across the boundary between the selected header and the page.
+    #[cfg(test)]
+    pub(crate) fn joint_fill_for_test(&self) -> BrushStyle {
+        self.page_joint().expect("a laid out strip").line()
+    }
+
     /// Whether the generic strip currently overflows and shows its scroll buttons.
     #[cfg(test)]
     pub(crate) fn is_overflowing(&self) -> bool {
@@ -919,7 +939,8 @@ impl CustomTabStripPresenter {
         let widths = self.header_widths(&items, self.scroll().last_tabs_width.get());
         for (item, width) in items.iter().zip(&widths) {
             if *width > 0.0 {
-                item.fit_outline(width + 2.0 * item.header_overhang());
+                let outline = width + 2.0 * item.header_overhang();
+                super::core::ui::update_during_layout(|| item.fit_outline(outline));
                 // Settles the outline here; it has no size, so the header's stays.
                 item.measure(header_size(item));
             }
@@ -1133,7 +1154,9 @@ impl CustomTabStripPresenter {
                 let overhang = items[selected].header_overhang();
                 let start = viewport_x - offset + widths[..selected].iter().sum::<f32>();
                 (start - overhang, start + width + overhang)
-            });
+            })
+            // Without an outline to meet, the rule stays closed.
+            .filter(|(open, close)| super::support::selected_tab_has_contour(close - open));
         // Only the part of the header the viewport shows opens the rule.
         let span = if overflowing {
             let (first, last) = (
@@ -1147,7 +1170,14 @@ impl CustomTabStripPresenter {
             header
         };
         self.arrange_baseline_rules(span, final_size);
-        self.arrange_page_joint(span, final_size.height);
+        // The joint leaves out the outline's own feet, then what the viewport hides.
+        let joint = header.zip(span).map(|((open, close), (first, last))| {
+            (
+                (open + FOOT_WIDTH).max(first),
+                (close - FOOT_WIDTH).min(last),
+            )
+        });
+        self.arrange_page_joint(joint, final_size.height);
         let tabs_end = if overflowing {
             viewport_x + viewport_width + SCROLL_BUTTON_WIDTH
         } else {
@@ -1756,6 +1786,105 @@ mod tests {
         let short = items[0].arranged_width().unwrap();
         assert!(short < long, "{short} {long}");
         assert_eq!(drawn_outline(&items[0])[0].0, short);
+    }
+
+    /// The outline is refitted inside Measure, so asking the host for a layout there would run a
+    /// second pass for every step of a live resize.
+    #[test]
+    fn refitting_the_outline_asks_for_no_second_layout_pass() {
+        use crate::core::ui::{InvalidationKind, RelayoutHost};
+        struct CountingHost(Rc<std::cell::Cell<usize>>);
+        impl RelayoutHost for CountingHost {
+            fn request_relayout(&self, _group: u64, _kind: InvalidationKind) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let requests = Rc::new(std::cell::Cell::new(0));
+        let (presenter, items) = generic_strip(4, 900.0);
+        select(&presenter, 1, 900.0);
+        presenter
+            .as_ui_element()
+            .set_invalidate_host(Some(Rc::new(CountingHost(Rc::clone(&requests)))));
+        for width in [700.0, 698.0, 640.0, 900.0] {
+            presenter.measure(strip(width));
+            arrange_strip(&presenter, width);
+            assert_eq!(
+                Some(drawn_outline(&items[1])[0].0),
+                items[1].arranged_width()
+            );
+        }
+        assert_eq!(requests.get(), 0);
+        items[1].set_header("Renamed".to_owned());
+        assert_ne!(requests.get(), 0, "changes outside layout still ask");
+        presenter.as_ui_element().set_invalidate_host(None);
+    }
+
+    /// A connected strip whose equal headers are `width` wide.
+    fn connected_strip(
+        count: usize,
+        width: f32,
+    ) -> (Rc<CustomTabStripPresenter>, Vec<Rc<CustomTabViewItem>>) {
+        use crate::core::graphics::Color;
+        use crate::core::theme::{BackgroundBrushEnvironment, SeparatorBrushEnvironment};
+        // Connected chrome draws in the theme's own brushes.
+        let environment = crate::core::environment::application_environment();
+        environment.set::<BackgroundBrushEnvironment>(BrushStyle::Value(Color::WHITE.into()));
+        environment.set::<SeparatorBrushEnvironment>(BrushStyle::Value(Color::BLACK.into()));
+        let (presenter, items) = generic_strip(count, width);
+        presenter.apply_connected_chrome(true);
+        for item in &items {
+            item.apply_connected_chrome(true);
+        }
+        select(&presenter, 1, width);
+        (presenter, items)
+    }
+
+    /// Selecting a narrow connected header changes no size, so the viewport keeps its Measure.
+    #[test]
+    fn a_newly_selected_connected_header_draws_its_outline_at_its_own_width() {
+        for width in [600.0, 144.0] {
+            let (presenter, items) = connected_strip(3, width);
+            for selected in [2, 0, 1] {
+                select(&presenter, selected, width);
+                assert_eq!(
+                    drawn_outline(&items[selected]).first().map(|line| line.0),
+                    items[selected].arranged_width(),
+                    "{selected} in {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_squeezed_connected_header_never_leaves_a_hole_in_the_baseline() {
+        // 12 px each: narrower than two full corners, but still outlined.
+        let (presenter, items) = connected_strip(12, 144.0);
+        let width = items[1].arranged_width().unwrap();
+        assert!(width < 16.0, "{width}");
+        assert_eq!(drawn_outline(&items[1])[0].0, width);
+        let start = strip_x(&presenter, &items[1]);
+        assert_eq!(baseline(&presenter), [(0.0, start), (start + width, 144.0)]);
+        // No room for an outline: the rule stays closed.
+        let (presenter, items) = connected_strip(24, 144.0);
+        assert!(items[1].arranged_width().unwrap() < 9.0);
+        assert_eq!(drawn_outline(&items[1]), []);
+        assert_eq!(baseline(&presenter), [(0.0, 144.0)]);
+        assert_eq!(presenter.page_joint().unwrap().arranged_width(), Some(0.0));
+    }
+
+    #[test]
+    fn the_page_joint_reaches_a_scrolled_headers_cut_edge() {
+        // The viewport shows 28..272. The first header, 28..136 with its feet, moves 50 px left.
+        let (presenter, _) = generic_strip(6, 300.0);
+        let joint = |presenter: &CustomTabStripPresenter| {
+            let joint = presenter.page_joint().unwrap();
+            let start = joint.arranged_offset().unwrap().x;
+            (start, start + joint.arranged_width().unwrap())
+        };
+        assert_eq!(joint(&presenter), (33.0, 131.0), "between the feet");
+        presenter.scroll_by(SCROLL_STEP);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(joint(&presenter), (28.0, 81.0), "up to the cut edge");
     }
 
     #[test]

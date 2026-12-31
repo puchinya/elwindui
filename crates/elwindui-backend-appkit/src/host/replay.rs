@@ -13,10 +13,10 @@
 
 use crate::ffi::AnyView;
 use crate::render::{
-    GradientMaskShape, add_shape_layer, add_sublayer_scaled, apply_fill, apply_stroke,
-    build_image_container_layer, clip_bounds, clip_mask_layer, ellipse_cgpath, geometry_bounds,
-    path_to_cgpath, resolve_cgimage, rounded_rect_cgpath, set_mask_scaled, transform_point,
-    try_add_gradient_fill_layer, try_add_image_fill_layer,
+    GradientMaskShape, add_gradient_shape_layer, add_shape_layer, add_sublayer_scaled, apply_fill,
+    apply_stroke, build_image_container_layer, ca_fill_rule, clip_bounds, clip_mask_layer,
+    ellipse_cgpath, geometry_bounds, path_to_cgpath, resolve_cgimage, rounded_rect_cgpath,
+    set_mask_scaled, transform_point, try_add_gradient_fill_layer, try_add_image_fill_layer,
 };
 use elwindui_core::graphics::{
     Brush, Color, CommandKind, ImageId, RenderCommand, RenderGroup, VectorImageId,
@@ -29,7 +29,6 @@ use objc2_core_graphics::{CGImage, CGMutablePath};
 use objc2_foundation::NSRect;
 use objc2_quartz_core::{
     CALayer, CAShapeLayer, CATextLayer, kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight,
-    kCAFillRuleEvenOdd, kCAFillRuleNonZero,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -1203,19 +1202,28 @@ pub(crate) fn replay_paint_command(
             );
         }
         RenderCommand::FillPath { path, brush, rule } => {
-            let cg_path = path_to_cgpath(&world, path);
-            crate::render::stats::bump(|s| s.layers_created += 1);
-            let shape_layer = CAShapeLayer::new();
-            shape_layer.setName(Some(&crate::render::paint_layer_name()));
-            shape_layer.setPath(Some(&cg_path));
-            shape_layer.setFillRule(match rule {
-                elwindui_core::graphics::FillRule::NonZero => unsafe { kCAFillRuleNonZero },
-                elwindui_core::graphics::FillRule::EvenOdd => unsafe { kCAFillRuleEvenOdd },
-            });
-            apply_fill(&shape_layer, Some(brush), path.bounds());
-            shape_layer.setOpacity(opacity);
-            let shape_layer: Retained<CALayer> = Retained::into_super(shape_layer);
-            add_sublayer_scaled(layer, &shape_layer);
+            let bounds = path.bounds();
+            if matches!(brush, Brush::LinearGradient(_) | Brush::RadialGradient(_)) {
+                add_gradient_shape_layer(layer, path, &world, bounds, brush, 1.0, *rule, opacity);
+            } else if !try_add_image_fill_layer(
+                layer,
+                brush,
+                bounds,
+                GradientMaskShape::Path(path, *rule),
+                &world,
+                opacity,
+                image_cache,
+            ) {
+                crate::render::stats::bump(|s| s.layers_created += 1);
+                let shape_layer = CAShapeLayer::new();
+                shape_layer.setName(Some(&crate::render::paint_layer_name()));
+                shape_layer.setPath(Some(&path_to_cgpath(&world, path)));
+                shape_layer.setFillRule(ca_fill_rule(*rule));
+                apply_fill(&shape_layer, Some(brush), bounds);
+                shape_layer.setOpacity(opacity);
+                let shape_layer: Retained<CALayer> = Retained::into_super(shape_layer);
+                add_sublayer_scaled(layer, &shape_layer);
+            }
         }
         RenderCommand::StrokePath {
             path,

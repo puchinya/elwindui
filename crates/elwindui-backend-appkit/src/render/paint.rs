@@ -111,9 +111,13 @@ fn stroke_outline(
 /// `FillRect`/`FillRoundedRect`/`FillEllipse` distinction, since a gradient fill needs a *local*
 /// (mask-space, not canvas-absolute) path rebuilt for the mask layer (see
 /// `try_add_gradient_fill_layer`'s own doc comment).
-pub(crate) enum GradientMaskShape {
+pub(crate) enum GradientMaskShape<'a> {
     RoundedRect(elwindui_core::base::CornerRadius),
     Ellipse,
+    Path(
+        &'a elwindui_core::graphics::Path,
+        elwindui_core::graphics::FillRule,
+    ),
 }
 
 /// Realizes a `LinearGradient`/`RadialGradient` fill as a real `CAGradientLayer` (rather than
@@ -140,7 +144,7 @@ pub(crate) fn try_add_gradient_fill_layer(
     layer: &Retained<CALayer>,
     brush: &elwindui_core::graphics::Brush,
     bounds: elwindui_core::base::Rect,
-    mask_shape: GradientMaskShape,
+    mask_shape: GradientMaskShape<'_>,
     world: &elwindui_core::base::AffineTransform,
     opacity: f32,
 ) -> bool {
@@ -238,6 +242,11 @@ pub(crate) fn try_add_gradient_fill_layer(
             rounded_rect_cgpath(&identity, local_bounds, radii)
         }
         GradientMaskShape::Ellipse => ellipse_cgpath(&identity, local_bounds),
+        GradientMaskShape::Path(path, rule) => {
+            mask_layer.setFillRule(ca_fill_rule(rule));
+            let to_local = elwindui_core::base::AffineTransform::translation(-bounds.x, -bounds.y);
+            path_to_cgpath(&to_local, path)
+        }
     };
     mask_layer.setPath(Some(&mask_path));
     mask_layer.setFillColor(Some(&color_to_cgcolor(
@@ -274,7 +283,7 @@ pub(crate) fn try_add_image_fill_layer(
     layer: &Retained<CALayer>,
     brush: &elwindui_core::graphics::Brush,
     bounds: elwindui_core::base::Rect,
-    mask_shape: GradientMaskShape,
+    mask_shape: GradientMaskShape<'_>,
     world: &elwindui_core::base::AffineTransform,
     opacity: f32,
     image_cache: &mut HashMap<elwindui_core::graphics::ImageId, CFRetained<CGImage>>,
@@ -468,6 +477,11 @@ pub(crate) fn try_add_image_fill_layer(
             rounded_rect_cgpath(&identity, local_bounds, radii)
         }
         GradientMaskShape::Ellipse => ellipse_cgpath(&identity, local_bounds),
+        GradientMaskShape::Path(path, rule) => {
+            mask_layer.setFillRule(ca_fill_rule(rule));
+            let to_local = elwindui_core::base::AffineTransform::translation(-bounds.x, -bounds.y);
+            path_to_cgpath(&to_local, path)
+        }
     };
     mask_layer.setPath(Some(&mask_path));
     mask_layer.setFillColor(Some(&color_to_cgcolor(
@@ -579,11 +593,10 @@ pub(crate) fn apply_fill(
             }
         }
         Some(elwindui_core::graphics::Brush::Image(_)) => {
-            // `FillRect`/`FillRoundedRect`/`FillEllipse` never reach this arm for an `Image`
-            // brush — their call sites try `try_add_image_fill_layer` first and only fall back
-            // to `add_shape_layer` (hence here) when that returns `false` (a non-translation
-            // `world`). `FillPath`/`StrokePath` have no such upstream attempt, so an `Image`
-            // brush there still degrades to no fill at all, same as the gradient case above.
+            // Reached only when `try_add_image_fill_layer` declined (a non-translation `world` or
+            // an unreadable image). `fillColor` defaults to opaque black, so no fill must be
+            // explicit.
+            shape_layer.setFillColor(None);
         }
     }
     let _ = bounds;

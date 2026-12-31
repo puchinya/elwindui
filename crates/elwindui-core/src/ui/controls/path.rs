@@ -55,7 +55,11 @@ impl Path {
                 height: (bounds.y + bounds.height + thickness * 0.5).max(0.0),
             };
         }
-        stretched(bounds, self.stretch.get(), thickness, available).size
+        let inner = Size {
+            width: (available.width - thickness).max(0.0),
+            height: (available.height - thickness).max(0.0),
+        };
+        stretched(bounds, self.stretch.get(), thickness, inner).size
     }
     #[overrides]
     fn hit_test_content(&self) -> bool {
@@ -76,7 +80,20 @@ impl Path {
         let mut clipped = false;
         if self.stretch.get() != Stretch::None {
             let bounds = path.contour_bounds();
-            let fit = stretched(bounds, self.stretch.get(), thickness, size);
+            // Where the stroke takes a whole axis, WinUI's `GetStretchTransform` scales the contour
+            // to the stroke's thickness instead of collapsing it.
+            let inner = |extent: f32| {
+                if extent > thickness {
+                    extent - thickness
+                } else {
+                    thickness
+                }
+            };
+            let target = Size {
+                width: inner(size.width),
+                height: inner(size.height),
+            };
+            let fit = stretched(bounds, self.stretch.get(), thickness, target);
             // Space left over is shared; a contour larger than the element starts at its origin.
             let left = (size.width - fit.size.width).max(0.0) * 0.5 + thickness * 0.5;
             let top = (size.height - fit.size.height).max(0.0) * 0.5 + thickness * 0.5;
@@ -143,30 +160,28 @@ struct StretchedContour {
     size: Size,
 }
 
-/// Scales a contour with `bounds` so that it and its stroke fit `available`.
+/// Scales a contour with `bounds` to `inner`, the space left inside the stroke (WinUI
+/// `CShape::ApplyContentStretch`).
 ///
-/// An unbounded axis gives no scale of its own: `Fill` keeps it at 1, the uniform modes follow the
-/// other axis. A contour that is flat on an axis keeps that axis at 1, and the uniform modes then
-/// scale the other axis alone.
-fn stretched(bounds: Rect, stretch: Stretch, thickness: f32, available: Size) -> StretchedContour {
-    let axis = |available: f32, extent: f32| {
-        (available.is_finite() && extent > 0.0).then(|| (available - thickness).max(0.0) / extent)
+/// A contour that is flat on an axis keeps that axis at 1, and the uniform modes count that 1 like
+/// any other scale. An unbounded axis has no scale: `Fill` keeps it at 1 and the uniform modes
+/// follow the other axis.
+fn stretched(bounds: Rect, stretch: Stretch, thickness: f32, inner: Size) -> StretchedContour {
+    let axis = |inner: f32, extent: f32| {
+        inner
+            .is_finite()
+            .then(|| if extent > 0.0 { inner / extent } else { 1.0 })
     };
     let (x, y) = (
-        axis(available.width, bounds.width),
-        axis(available.height, bounds.height),
+        axis(inner.width, bounds.width),
+        axis(inner.height, bounds.height),
     );
-    let flat = bounds.width <= 0.0 || bounds.height <= 0.0;
     let (scale_x, scale_y) = match (stretch, x, y) {
         (Stretch::None, ..) => (1.0, 1.0),
         (Stretch::Uniform, Some(x), Some(y)) => (x.min(y), x.min(y)),
         (Stretch::UniformToFill, Some(x), Some(y)) => (x.max(y), x.max(y)),
         (Stretch::Uniform | Stretch::UniformToFill, Some(one), None)
-        | (Stretch::Uniform | Stretch::UniformToFill, None, Some(one))
-            if !flat =>
-        {
-            (one, one)
-        }
+        | (Stretch::Uniform | Stretch::UniformToFill, None, Some(one)) => (one, one),
         _ => (x.unwrap_or(1.0), y.unwrap_or(1.0)),
     };
     StretchedContour {
@@ -307,14 +322,41 @@ mod tests {
         assert!(matches!(commands.last(), Some(RenderCommand::PopClip)));
     }
 
+    /// A flat axis has the scale 1, which the uniform modes compare like any other.
     #[test]
-    fn a_flat_contour_keeps_its_flat_axis() {
+    fn a_flat_contour_keeps_its_flat_axis_at_one() {
         let mut builder = PathBuilder::new();
         builder.add_line(Point { x: 0.0, y: 0.0 }, Point { x: 10.0, y: 0.0 });
         let line = Path::new();
         line.set_data(Some(builder.build().unwrap()));
-        line.set_stretch(Stretch::Uniform);
-        assert_eq!(natural(&line, 50.0, 50.0), (50.0, 0.0));
+        for (stretch, width, expected) in [
+            (Stretch::Fill, 50.0, 50.0),
+            (Stretch::Uniform, 50.0, 10.0),
+            (Stretch::Uniform, 5.0, 5.0),
+            (Stretch::UniformToFill, 50.0, 50.0),
+            (Stretch::UniformToFill, 5.0, 10.0),
+        ] {
+            line.set_stretch(stretch);
+            assert_eq!(natural(&line, width, 50.0), (expected, 0.0), "{stretch:?}");
+        }
+    }
+
+    /// The scales of WinUI's `ShapeLayoutCoverageIntegrationTests` for a stroke as thick as the
+    /// element: the 20 x 10 contour is still drawn.
+    #[test]
+    fn a_stroke_as_thick_as_the_element_does_not_collapse_the_contour() {
+        for (stretch, width, height, scale) in [
+            (Stretch::Fill, 10.0, 10.0, (1.0, 2.0)),
+            (Stretch::Uniform, 10.0, 10.0, (1.0, 1.0)),
+            (Stretch::Uniform, 100.0, 10.0, (2.0, 2.0)),
+        ] {
+            let bounds = drawn(&path(stretch, 20.0), width, height).0;
+            assert_eq!(
+                (bounds.width, bounds.height),
+                (20.0 * scale.0, 10.0 * scale.1),
+                "{stretch:?} in {width} x {height}"
+            );
+        }
     }
 
     #[test]

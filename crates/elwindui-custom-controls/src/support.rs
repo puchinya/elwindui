@@ -130,6 +130,14 @@ pub(crate) fn selected_tab_stroke(
     }
 }
 
+/// The outline's side line, measured from the header's edge to the line's centre.
+const SIDE: f32 = 4.5;
+
+/// Whether a selected header `width` wide has room for its outline's two sides.
+pub(crate) fn selected_tab_has_contour(width: f32) -> bool {
+    width.is_finite() && width >= SIDE * 2.0
+}
+
 /// The selected header's contour across `width` of the strip: foot, side, rounded top and back
 /// down, mirrored for a bottom strip. The line's feet end in the middle of the baseline rule's
 /// pixel row. The fill reaches the strip's edge, meeting the content, and stays under the line
@@ -142,13 +150,12 @@ pub(crate) fn selected_tab_contour(
 ) -> Option<super::core::graphics::Path> {
     use super::core::{base::Point, graphics::PathBuilder};
     let height = super::custom_tab_strip_presenter::TAB_STRIP_HEIGHT;
-    // The side line's centre, the foot's height and the top corner's extents.
-    const SIDE: f32 = 4.5;
-    let corner = if connected { 4.0 } else { 8.0 };
-    let shoulder = SIDE + corner - 0.5;
-    if !width.is_finite() || width < shoulder * 2.0 {
+    if !selected_tab_has_contour(width) {
         return None;
     }
+    // A header squeezed below two full corners keeps its outline with smaller ones.
+    let corner = f32::min(if connected { 4.0 } else { 8.0 }, width * 0.5 - SIDE + 0.5);
+    let shoulder = SIDE + corner - 0.5;
     let foot = if filled { height } else { height - 0.5 };
     let map = |x: f32, y: f32| Point {
         x,
@@ -270,6 +277,9 @@ mod tests {
             }
         }
         assert!(selected_tab_contour(8.0, false, false, true).is_none());
+        // Many connected tabs in a narrow group: smaller corners, still one outline.
+        let narrow = selected_tab_contour(11.0, false, true, false).unwrap();
+        assert_eq!((narrow.bounds().x, narrow.bounds().width), (0.0, 11.0));
     }
 
     #[test]

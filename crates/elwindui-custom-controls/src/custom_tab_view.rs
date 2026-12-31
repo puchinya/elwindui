@@ -388,6 +388,9 @@ pub struct CustomTabView {
     transparent_brush: elwindui::core::theme::BrushStyle,
     #[computed(expr = if connected_chrome_internal { transparent_brush.clone() } else { super::support::native_tab_background(true, palette_dark) })]
     content_background: elwindui::core::theme::BrushStyle,
+    // The selected header's fill, also laid under the page's edge to close the boundary.
+    #[computed(expr = if connected_chrome_internal { elwindui::core::theme::BrushStyle::Background } else { super::support::native_tab_background(true, palette_dark) })]
+    header_fill: elwindui::core::theme::BrushStyle,
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
@@ -415,7 +418,7 @@ pub struct CustomTabView {
                 show_add_button: show_add_button
                 add_button_label: add_button_label
                 baseline_fill: frame_stroke
-                page_fill: content_background
+                page_fill: header_fill
                 leading_rule_width: leading_rule_width
                 Grid::column: 1
             }
@@ -870,7 +873,7 @@ impl CustomTabView {
             presenter.refresh_presentation();
         }
         if let Some(root) = self.__template_root()
-            && let Some(frame) = root.visual_children().get(3)
+            && let Some(frame) = root.visual_children().get(OPEN_OUTLINE)
         {
             frame.invalidate_render();
         }
@@ -1818,6 +1821,106 @@ mod tests {
         assert_ne!(after.2, light.2, "close glyph follows the appearance");
         assert_ne!(after.3, light.3, "add glyph follows the appearance");
         set_platform_appearance_provider(None);
+    }
+
+    /// Every solid shape brush drawn below `element`.
+    fn drawn_brushes(element: &Rc<dyn UIElementExt>) -> Vec<crate::core::graphics::Brush> {
+        use crate::core::graphics::{RenderCommand, RenderGroup, RenderTree};
+        fn walk(group: &RenderGroup, out: &mut Vec<crate::core::graphics::Brush>) {
+            for command in &group.commands {
+                match command {
+                    RenderCommand::FillPath { brush, .. }
+                    | RenderCommand::StrokePath { brush, .. }
+                    | RenderCommand::FillRect { brush, .. } => out.push(brush.clone()),
+                    _ => {}
+                }
+            }
+            group.children.iter().for_each(|child| walk(child, out));
+        }
+        let mut out = Vec::new();
+        walk(&RenderTree::new::<()>(element).root, &mut out);
+        out
+    }
+
+    /// Docking calls `refresh_theme` when only the accent changes. The active frame resolves its
+    /// line while painting, so its own group has to be re-recorded.
+    #[test]
+    fn refresh_theme_repaints_the_active_frame_and_outline_in_the_new_accent() {
+        use crate::core::graphics::{Brush, Color};
+        use crate::core::theme::{BrushStyle, PrimaryBrushEnvironment};
+        use crate::core::ui::{InvalidationKind, RelayoutHost};
+        type Requests = Rc<RefCell<Vec<(u64, InvalidationKind)>>>;
+        struct RecordingHost(Requests);
+        impl RelayoutHost for RecordingHost {
+            fn request_relayout(&self, group: u64, kind: InvalidationKind) {
+                self.0.borrow_mut().push((group, kind));
+            }
+        }
+        let accent = |color: Color| {
+            crate::core::environment::application_environment()
+                .set::<PrimaryBrushEnvironment>(BrushStyle::Value(color.into()));
+        };
+        let (blue, red) = (Color::rgb(0, 0, 255), Color::rgb(255, 0, 0));
+        accent(blue);
+        let first = CustomTabViewItem::new_item();
+        let view = CustomTabView::new_view();
+        view.set_children(vec![first.clone(), CustomTabViewItem::new_item()]);
+        view.set_connected_chrome(true);
+        view.set_active_chrome(true);
+        first.set_active_document_marker_visible(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        let size = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        layout_root(&root, size);
+        assert!(drawn_brushes(&root).contains(&Brush::Solid(blue)));
+
+        let requests = Requests::default();
+        view.as_ui_element()
+            .set_invalidate_host(Some(Rc::new(RecordingHost(Rc::clone(&requests)))));
+        accent(red);
+        view.refresh_theme();
+        view.as_ui_element().set_invalidate_host(None);
+        let frame = view.__template_root().unwrap().visual_children()[OPEN_OUTLINE].clone();
+        assert!(
+            requests
+                .borrow()
+                .contains(&(frame.render_group_id(), InvalidationKind::Render)),
+            "the frame is re-recorded"
+        );
+        layout_root(&root, size);
+        let brushes = drawn_brushes(&root);
+        assert!(brushes.contains(&Brush::Solid(red)));
+        assert!(!brushes.contains(&Brush::Solid(blue)), "{brushes:?}");
+        crate::core::environment::application_environment().clear::<PrimaryBrushEnvironment>();
+    }
+
+    /// The page joint lies under the page, in the selected header's own fill.
+    #[test]
+    fn a_connected_view_closes_the_boundary_under_the_page() {
+        let view = CustomTabView::new_view();
+        view.set_children(vec![CustomTabViewItem::new_item()]);
+        view.set_connected_chrome(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        layout_root(
+            &root,
+            Size {
+                width: 300.0,
+                height: 200.0,
+            },
+        );
+        assert_eq!(
+            view.header_fill(),
+            view.children_values()[0].chrome_background()
+        );
+        assert_eq!(
+            view.header_fill(),
+            elwindui::core::theme::BrushStyle::Background
+        );
+        let strip: Option<Rc<CustomTabStripPresenter>> =
+            view.strip_presenter().and_then(|strip| strip.upgrade());
+        assert_eq!(strip.unwrap().joint_fill_for_test(), view.header_fill());
     }
 
     #[test]

@@ -1168,6 +1168,153 @@ fn stroke_width_and_dashes_follow_the_transform() {
     }
 }
 
+/// `command` replayed under `world` on a 64×64 canvas, as the host replays it.
+fn replayed(
+    command: elwindui_core::graphics::RenderCommand,
+    world: elwindui_core::base::AffineTransform,
+) -> Bitmap {
+    let bitmap = Bitmap::new(64, 64);
+    let root = CALayer::new();
+    root.setBounds(objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(0.0, 0.0),
+        objc2_core_foundation::CGSize::new(64.0, 64.0),
+    ));
+    crate::host::replay::replay_paint_command(
+        &root,
+        &command,
+        elwindui_core::base::Point { x: 0.0, y: 0.0 },
+        world,
+        1.0,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        None,
+    );
+    render_layer(&root, &bitmap);
+    bitmap
+}
+
+/// A closed square, 16..48 on both axes, as an arbitrary contour.
+fn square_path() -> elwindui_core::graphics::Path {
+    let mut builder = elwindui_core::graphics::PathBuilder::new();
+    builder.add_rect(elwindui_core::base::Rect {
+        x: 16.0,
+        y: 16.0,
+        width: 32.0,
+        height: 32.0,
+    });
+    builder.build().expect("a square is never empty")
+}
+
+#[test]
+fn a_replayed_path_stroke_follows_the_transform() {
+    use elwindui_core::graphics::{Brush, Color, PathBuilder, RenderCommand, StrokeStyle};
+    let mut builder = PathBuilder::new();
+    builder.move_to(elwindui_core::base::Point { x: 8.0, y: 0.0 });
+    builder.line_to(elwindui_core::base::Point { x: 8.0, y: 64.0 });
+    let bitmap = replayed(
+        RenderCommand::StrokePath {
+            path: builder.build().expect("a line is never empty"),
+            brush: Brush::Solid(Color::black()),
+            stroke: StrokeStyle {
+                width: 1.0,
+                ..StrokeStyle::default()
+            },
+        },
+        elwindui_core::base::AffineTransform::scale(2.0, 2.0),
+    );
+    for (x, alpha) in [(14, 0), (15, 255), (16, 255), (17, 0)] {
+        approx(bitmap.pixel(x, 32), (0, 0, 0, alpha), 4);
+    }
+}
+
+/// Under an uneven scale the stroke becomes a filled outline beside the fill; the pair still
+/// fades as one, so the stroke's inner half does not show the fill through it.
+#[test]
+fn an_unevenly_scaled_fill_and_stroke_fade_together() {
+    use elwindui_core::graphics::{Brush, Color, StrokeStyle};
+    let bitmap = Bitmap::new(64, 64);
+    let root = CALayer::new();
+    root.setBounds(objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(0.0, 0.0),
+        objc2_core_foundation::CGSize::new(64.0, 64.0),
+    ));
+    let world = elwindui_core::base::AffineTransform::scale(2.0, 1.0);
+    let mut builder = elwindui_core::graphics::PathBuilder::new();
+    let bounds = elwindui_core::base::Rect {
+        x: 8.0,
+        y: 16.0,
+        width: 16.0,
+        height: 32.0,
+    };
+    builder.add_rect(bounds);
+    let path = path_to_cgpath(&world, &builder.build().expect("a rect is never empty"));
+    let stroke = StrokeStyle {
+        width: 4.0,
+        ..StrokeStyle::default()
+    };
+    add_shape_layer(
+        &root,
+        &path,
+        &world,
+        Some(&Brush::Solid(Color::rgb(255, 0, 0))),
+        Some((&Brush::Solid(Color::rgb(0, 0, 255)), &stroke)),
+        0.5,
+        bounds,
+    );
+    render_layer(&root, &bitmap);
+    // The left side is centred on x = 16 and 8 px wide; 18 lies over the fill.
+    for x in [14, 18] {
+        let (red, _, _, alpha) = bitmap.pixel(x, 32);
+        assert!(red < 6 && alpha.abs_diff(128) < 6, "{x}: {red} {alpha}");
+    }
+    assert!(bitmap.pixel(32, 32).3.abs_diff(128) < 6);
+}
+
+/// An arbitrary contour takes the same brushes as a rectangle or an ellipse.
+#[test]
+fn a_replayed_path_fill_paints_gradients_and_images() {
+    use elwindui_core::base::{AffineTransform, Point};
+    use elwindui_core::graphics::*;
+    let fill = |brush: Brush| RenderCommand::FillPath {
+        path: square_path(),
+        brush,
+        rule: FillRule::EvenOdd,
+    };
+    let gradient = Brush::LinearGradient(
+        LinearGradientBrush::new(
+            Point { x: 0.0, y: 0.5 },
+            Point { x: 1.0, y: 0.5 },
+            vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Color::rgb(255, 0, 0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Color::rgb(0, 0, 255),
+                },
+            ],
+        )
+        .expect("valid stops"),
+    );
+    let bitmap = replayed(fill(gradient), AffineTransform::IDENTITY);
+    let (left, right) = (bitmap.pixel(18, 32), bitmap.pixel(45, 32));
+    assert!(left.0 > 200 && left.2 < 60, "{left:?}");
+    assert!(right.2 > 200 && right.0 < 60, "{right:?}");
+    approx(bitmap.pixel(8, 32), (0, 0, 0, 0), 4);
+
+    let image = BitmapImage::from_rgba8(1, 1, 4, vec![0, 0, 255, 255], AlphaMode::Opaque)
+        .expect("valid RGBA8 buffer");
+    let image = Brush::Image(ImageBrush::new(image));
+    let bitmap = replayed(fill(image.clone()), AffineTransform::IDENTITY);
+    approx(bitmap.pixel(32, 32), (0, 0, 255, 255), 50);
+    approx(bitmap.pixel(8, 32), (0, 0, 0, 0), 4);
+
+    // Image brushes are drawn under a translation only; elsewhere nothing, never black.
+    let bitmap = replayed(fill(image), AffineTransform::scale(0.5, 0.5));
+    approx(bitmap.pixel(16, 48), (0, 0, 0, 0), 4);
+}
+
 /// The vector-image path of the same rule: the retained nodes are rasterized at the display scale.
 #[test]
 fn vector_image_strokes_keep_their_width_at_two_times_scale() {
@@ -1208,36 +1355,42 @@ fn vector_image_strokes_keep_their_width_at_two_times_scale() {
     })
     .finish()
     .expect("valid image");
-    let bitmap = Bitmap::new(64, 64);
-    let root = CALayer::new();
-    root.setBounds(objc2_core_foundation::CGRect::new(
-        objc2_core_foundation::CGPoint::new(0.0, 0.0),
-        objc2_core_foundation::CGSize::new(64.0, 64.0),
-    ));
-    crate::render::draw_vector_image(
-        &root,
-        &image,
-        Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 64.0,
-            height: 64.0,
+    for rasterize in [
+        VectorRasterizeMode::Fixed {
+            pixel_width: 64,
+            pixel_height: 64,
         },
-        None,
-        &VectorImageDrawOptions {
-            rasterize: VectorRasterizeMode::Fixed {
-                pixel_width: 64,
-                pixel_height: 64,
+        VectorRasterizeMode::Auto,
+        VectorRasterizeMode::Vector,
+    ] {
+        let bitmap = Bitmap::new(64, 64);
+        let root = CALayer::new();
+        root.setBounds(objc2_core_foundation::CGRect::new(
+            objc2_core_foundation::CGPoint::new(0.0, 0.0),
+            objc2_core_foundation::CGSize::new(64.0, 64.0),
+        ));
+        crate::render::draw_vector_image(
+            &root,
+            &image,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 64.0,
             },
-            ..Default::default()
-        },
-        &AffineTransform::IDENTITY,
-        1.0,
-        &mut std::collections::HashMap::new(),
-        &mut std::collections::HashMap::new(),
-    );
-    render_layer(&root, &bitmap);
-    for (x, alpha) in [(7, 0), (8, 255), (9, 255), (10, 0)] {
-        approx(bitmap.pixel(x, 32), (0, 0, 0, alpha), 4);
+            None,
+            &VectorImageDrawOptions {
+                rasterize,
+                ..Default::default()
+            },
+            &AffineTransform::IDENTITY,
+            1.0,
+            &mut std::collections::HashMap::new(),
+            &mut std::collections::HashMap::new(),
+        );
+        render_layer(&root, &bitmap);
+        for (x, alpha) in [(7, 0), (8, 255), (9, 255), (10, 0)] {
+            approx(bitmap.pixel(x, 32), (0, 0, 0, alpha), 4);
+        }
     }
 }

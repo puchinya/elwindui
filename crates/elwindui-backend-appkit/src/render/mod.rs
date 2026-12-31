@@ -24,7 +24,7 @@ mod vector;
 pub(crate) use batch::try_batch_fills;
 pub(crate) use fastpath::{try_fast_path, try_update_fast_path};
 pub(crate) use geometry::{
-    clip_bounds, clip_mask_layer, color_to_cgcolor, geometry_bounds, transform_point,
+    ca_fill_rule, clip_bounds, clip_mask_layer, color_to_cgcolor, geometry_bounds, transform_point,
 };
 pub(crate) use image::{
     build_image_container_layer, cgimage_bytes, fitted_image_rect, resolve_cgimage,
@@ -43,6 +43,6 @@ pub(crate) use text::{
     AppKitTextBackend, attributed_string, ns_font, resolved_label_color, secure_text_font,
 };
 pub(crate) use vector::{
-    draw_vector_image, pixels_to_cgimage, rasterize_calayer_to_pixels,
+    add_gradient_shape_layer, draw_vector_image, pixels_to_cgimage, rasterize_calayer_to_pixels,
     rasterize_vector_image_to_cgimage,
 };

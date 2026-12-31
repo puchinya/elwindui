@@ -1,0 +1,74 @@
+error: missing required constructor field `name` for `Card`
+  --> tests/ui/new_inherited_inputs.rs:28:1
+   |
+28 | #[component]
+   | ^^^^^^^^^^^^
+...
+32 |     let _ = elwindui::new!(Card(note: "x"));
+   |             ------------------------------- in this macro invocation
+
+error: `Card` (or any of its ancestors) has no such property: nothing
+  --> tests/ui/new_inherited_inputs.rs:18:1
+   |
+18 | #[component]
+   | ^^^^^^^^^^^^
+...
+36 |     let _ = elwindui::new!(Card(name: "x", nothing: 1));
+   |             ------------------------------------------- in this macro invocation
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the macro `elwindui::new` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `nothing` is not a property this class or an ancestor declares
+  --> tests/ui/new_inherited_inputs.rs:18:1
+   |
+18 | #[component]
+   | ^^^^^^^^^^^^
+...
+36 |     let _ = elwindui::new!(Card(name: "x", nothing: 1));
+   |             ------------------------------------------- in this macro invocation
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the macro `elwindui::new` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: duplicate constructor field 'name' in new!
+  --> tests/ui/new_inherited_inputs.rs:40:44
+   |
+40 |     let _ = elwindui::new!(Card(name: "x", name: "y"));
+   |                                            ^^^^
+
+error: macro expansion ignores `;` and any tokens following
+  --> tests/ui/new_inherited_inputs.rs:44:13
+   |
+44 |     let _ = elwindui::new!(Card(name: "x", own_count: 1));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ caused by the macro expansion here
+   |
+   = note: the usage of `elwindui::new!` is likely invalid in expression context
+
+error: new!: field 'own_count' is not writable by new! on 'Card'
+  --> tests/ui/new_inherited_inputs.rs:44:13
+   |
+44 |     let _ = elwindui::new!(Card(name: "x", own_count: 1));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `elwindui::new` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `Card` (or any of its ancestors) has no such property: count
+  --> tests/ui/new_inherited_inputs.rs:18:1
+   |
+18 | #[component]
+   | ^^^^^^^^^^^^
+...
+48 |     let _ = elwindui::new!(Card(name: "x", count: 1));
+   |             ----------------------------------------- in this macro invocation
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the macro `elwindui::new` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `count` is not a property this class or an ancestor declares
+  --> tests/ui/new_inherited_inputs.rs:18:1
+   |
+18 | #[component]
+   | ^^^^^^^^^^^^
+...
+48 |     let _ = elwindui::new!(Card(name: "x", count: 1));
+   |             ----------------------------------------- in this macro invocation
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the macro `elwindui::new` (in Nightly builds, run with -Z macro-backtrace for more info)

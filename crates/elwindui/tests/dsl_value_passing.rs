@@ -304,3 +304,212 @@ fn a_region_of_a_template_reads_the_binding_of_the_arm_around_it() {
     model.set_selected(None);
     assert_eq!(shown(&*view), ["none", "init"]);
 }
+
+/// One input of every kind, for `new!` of what inherits it.
+#[component(inherits VerticalLayout)]
+struct EveryInput {
+    #[bindable]
+    model: Rc<Model>,
+    #[param]
+    mark: Option<i32>,
+    #[param]
+    name: Option<String>,
+    #[param(default = 1)]
+    size: i32,
+    #[param(default = None)]
+    limit: Option<i32>,
+    #[prop(default = "-".to_string())]
+    note: String,
+    #[prop(default = None)]
+    tail: Option<String>,
+    body: view! {
+        TextBlock {
+            text: format!("{}/{mark:?}/{name:?}/{size}/{limit:?}/{note}/{tail:?}", model.label)
+        }
+    },
+}
+
+#[component]
+impl EveryInput {}
+
+#[component(inherits crate::EveryInput)]
+struct EveryInputCard {
+    #[param]
+    title: String,
+    #[prop(default = "sub".to_string())]
+    subtitle: String,
+    body: view! { note: format!("{title}-{subtitle}") },
+}
+
+#[component]
+impl EveryInputCard {}
+
+#[component(inherits crate::EveryInputCard)]
+struct EveryInputLeaf {
+    body: view! { subtitle: "leaf" },
+}
+
+#[component]
+impl EveryInputLeaf {}
+
+#[test]
+fn new_names_the_inputs_a_component_inherits() {
+    let fill = Brush::Solid(elwindui::core::graphics::Color::rgb(1, 2, 3));
+    let expected = fill.clone();
+    let view = elwindui::new!(EveryInputCard(
+        model: Model::new(), mark: 3, name: "n", title: "t", background: fill
+    ));
+    assert_eq!(
+        shown(&*view),
+        ["init/Some(3)/Some(\"n\")/1/None/t-sub/None"]
+    );
+    assert_eq!(view.background(), Some(expected));
+
+    // The value given here wins over the one the card sets itself.
+    let (mark, tail) = (Some(5), Some("tail".to_string()));
+    let view = elwindui::new!(crate::EveryInputLeaf(
+        tail: tail, note: "note", limit: mark, size: 2, title: "t",
+        name: None, mark: mark, model: Model::new()
+    ));
+    assert_eq!(
+        shown(&*view),
+        ["init/Some(5)/None/2/Some(5)/note/Some(\"tail\")"]
+    );
+
+    let view = elwindui::new!(EveryInputLeaf(
+        model: Model::new(), mark: None, name: Some("n".to_string()), title: "t", limit: Some(9)
+    ));
+    assert_eq!(
+        shown(&*view),
+        ["init/None/Some(\"n\")/1/Some(9)/t-leaf/None"]
+    );
+}
+
+#[test]
+fn new_evaluates_each_value_once_and_sets_it_before_the_mount() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let given = |name: &'static str| {
+        calls.borrow_mut().push(name);
+        name.to_string()
+    };
+    let view = elwindui::new!(EveryInputCard(
+        model: Model::new(), mark: 1, name: Some(given("name")), title: given("title"),
+        note: given("note"), subtitle: given("subtitle")
+    ));
+    calls.borrow_mut().sort_unstable();
+    assert_eq!(*calls.borrow(), ["name", "note", "subtitle", "title"]);
+    assert_eq!(
+        shown(&*view),
+        ["init/Some(1)/Some(\"name\")/1/None/note/None"]
+    );
+}
+
+/// A base input of type `Option` is forwarded, set from an own field and set from a literal.
+#[component(inherits VerticalLayout)]
+struct OptionalInputs {
+    #[param]
+    text: Option<String>,
+    #[param]
+    number: Option<i32>,
+    body: view! { TextBlock { text: format!("{text:?}/{number:?}") } },
+}
+
+#[component]
+impl OptionalInputs {}
+
+#[component(inherits crate::OptionalInputs)]
+struct OptionalInputsForwarded {
+    body: view! {},
+}
+
+#[component]
+impl OptionalInputsForwarded {}
+
+#[component(inherits crate::OptionalInputs)]
+struct OptionalInputsSet {
+    #[param]
+    own_text: Option<String>,
+    #[param]
+    own_number: Option<i32>,
+    body: view! {
+        text: own_text number: own_number
+        OptionalInputs { text: own_text, number: own_number }
+        OptionalInputs { text: "literal", number: 1 }
+    },
+}
+
+#[component]
+impl OptionalInputsSet {}
+
+#[test]
+fn an_optional_constructor_input_reaches_the_base_as_it_is() {
+    assert_eq!(
+        shown(&*OptionalInputsForwarded::new(None, Some(1))),
+        ["None/Some(1)"]
+    );
+    let view = OptionalInputsSet::new(Some("t".into()), None);
+    let literal = "Some(\"literal\")/Some(1)";
+    assert_eq!(
+        shown(&*view),
+        ["Some(\"t\")/None", "Some(\"t\")/None", literal]
+    );
+}
+
+/// An optional text of a base takes plain text from the root and from a use site.
+#[component(inherits crate::OptionalInputs)]
+struct OptionalTextBase {
+    #[prop(default = None)]
+    tail: Option<String>,
+    #[param(default = None)]
+    fixed: Option<String>,
+    body: view! {
+        text: "text" number: None
+        TextBlock { text: format!("{tail:?}/{fixed:?}") }
+    },
+}
+
+#[component]
+impl OptionalTextBase {}
+
+#[component(inherits crate::OptionalTextBase)]
+struct OptionalTextRoot {
+    body: view! { tail: "root" fixed: "fixed" },
+}
+
+#[component]
+impl OptionalTextRoot {}
+
+#[component(inherits VerticalLayout)]
+struct OptionalTextUses {
+    #[prop(default = None)]
+    mine: Option<String>,
+    body: view! {
+        OptionalTextRoot {}
+        OptionalTextRoot { tail: "use" }
+        OptionalTextRoot { tail: mine }
+        OptionalTextRoot { tail: None }
+    },
+}
+
+#[component]
+impl OptionalTextUses {}
+
+#[test]
+fn an_inherited_optional_text_takes_text_and_optional_text() {
+    let view = OptionalTextUses::new();
+    let tails = |view: &OptionalTextUses| -> Vec<String> {
+        let texts = shown(view).into_iter().skip(1).step_by(2);
+        texts
+            .map(|text| text.replace("/Some(\"fixed\")", ""))
+            .collect()
+    };
+    assert_eq!(
+        tails(&view),
+        ["Some(\"root\")", "Some(\"use\")", "None", "None"]
+    );
+    view.set_mine(Some("mine".into()));
+    assert_eq!(
+        tails(&view),
+        ["Some(\"root\")", "Some(\"use\")", "Some(\"mine\")", "None"]
+    );
+}

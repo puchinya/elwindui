@@ -718,33 +718,17 @@ fn new_local_expression(
         .map(|(name, _, _)| name.as_str())
         .collect();
 
-    // A direct shape-composition component forwards inherited fields into its composed base rather
-    // than exposing them as parameters of its own generated `new`.  This is the same slicing that
-    // `generate_view` applies to `ctor_param_names`; all other generated component forms expose the
-    // effective required field order from `TypeInfo::param_fields` unchanged.
-    let inherited_shape_fields: HashSet<&str> = if view.is_some() && info.composed_shape.is_some() {
-        info.effective_fields
-            .iter()
-            .filter(|field| !own_field_names.contains(field.name.as_str()))
-            .map(|field| field.name.as_str())
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    let inherited_composed_fields: HashSet<&str> = if info.composed_shape.is_some() {
-        info.effective_fields
-            .iter()
-            .filter(|field| !own_field_names.contains(field.name.as_str()))
-            .map(|field| field.name.as_str())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    // Issue #464: an inherited input is the base's to name and to convert, in this crate or
+    // another, so a Component with a base is built through its constructor macro, as `view!` does.
+    // Only the inputs it declares itself are handled here, where their types are known.
+    // A Component composed on a native host (`inherits Window`) has no such base.
+    let derived = source_component.base.is_some() && info.host_composition_base.is_none();
+    let handled_here = |name: &str| !derived || own_field_names.contains(name);
     let required_fields: Vec<(String, String)> = info
         .param_fields
         .iter()
         .filter(|(name, _)| {
-            !inherited_shape_fields.contains(name.as_str())
+            handled_here(name)
                 && (!own_field_names.contains(name.as_str())
                     || own_required.contains(name.as_str()))
         })
@@ -754,40 +738,36 @@ fn new_local_expression(
         .defaulted_param_fields
         .iter()
         .filter(|(name, _)| {
-            !inherited_composed_fields.contains(name.as_str())
+            handled_here(name)
                 && (!own_field_names.contains(name.as_str())
                     || own_defaulted.contains(name.as_str()))
         })
         .cloned()
         .collect();
-    let writable_props: Vec<(String, String, bool)> = info
+    let writable_props: Vec<(String, String)> = info
         .effective_fields
         .iter()
         .filter(|field| {
             field.kind == FieldKind::Prop
                 && !crate::attr_frontend::is_event_schema_field(field)
-                && (!own_field_names.contains(field.name.as_str())
-                    || own_writable.contains(field.name.as_str()))
+                && own_writable.contains(field.name.as_str())
         })
-        .map(|field| {
-            // Only a Prop declared by this generated component has a hidden Created-state
-            // setter on the target itself. Inherited Props are forwarded through the generated
-            // class hierarchy and must use their declaring owner's public setter.
-            let hidden_setter = own_field_names.contains(field.name.as_str())
-                && !inherited_shape_fields.contains(field.name.as_str());
-            (field.name.clone(), field.ty.clone(), hidden_setter)
-        })
+        .map(|field| (field.name.clone(), field.ty.clone()))
         .collect();
     let accepted_names: HashSet<&str> = required_fields
         .iter()
         .map(|(name, _)| name.as_str())
         .chain(defaulted_fields.iter().map(|(name, _)| name.as_str()))
-        .chain(writable_props.iter().map(|(name, _, _)| name.as_str()))
+        .chain(writable_props.iter().map(|(name, _)| name.as_str()))
         .collect();
     let non_writable_names: HashSet<&str> = info
         .effective_fields
         .iter()
-        .filter(|field| !accepted_names.contains(field.name.as_str()))
+        .filter(|field| {
+            !accepted_names.contains(field.name.as_str())
+                && (handled_here(&field.name)
+                    || !matches!(field.kind, FieldKind::Param | FieldKind::Prop))
+        })
         .map(|field| field.name.as_str())
         .collect();
     let supplied: HashMap<String, &syn::Expr> = args
@@ -795,16 +775,21 @@ fn new_local_expression(
         .map(|(name, value)| (name.to_string(), value))
         .collect();
 
-    for (name, _) in args {
-        let name = name.to_string();
-        if accepted_names.contains(name.as_str()) {
+    let mut inherited_args = Vec::new();
+    for (name, value) in args {
+        let name_text = name.to_string();
+        if accepted_names.contains(name_text.as_str()) {
             continue;
         }
-        if non_writable_names.contains(name.as_str()) {
+        if non_writable_names.contains(name_text.as_str()) {
             return Err(format!(
                 "field '{name}' is not writable by new! on '{}'",
                 source_component.name
             ));
+        }
+        if derived {
+            inherited_args.push((name, value));
+            continue;
         }
         return Err(format!(
             "unknown constructor field '{name}' on '{}'",
@@ -828,26 +813,69 @@ fn new_local_expression(
     } else {
         quote! { #target }
     };
-    let required_values = required_fields.iter().map(|(name, ty)| {
-        let expr = supplied
-            .get(name)
-            .expect("required constructor value was checked above");
-        let ty: syn::Type = syn::parse_str(ty).expect("constructor field type must parse");
-        new_constructor_value(&ty, expr)
-    });
-    let construct = match if info.has_view {
-        crate::component_frontend::ComponentConstructorReturn::RcSelf
+    let required_values: Vec<TokenStream> = required_fields
+        .iter()
+        .map(|(name, ty)| {
+            let expr = supplied
+                .get(name)
+                .expect("required constructor value was checked above");
+            let ty: syn::Type = syn::parse_str(ty).expect("constructor field type must parse");
+            new_constructor_value(&ty, expr)
+        })
+        .collect();
+    let ctor_macro = external_ctor_macro_path(&source_component.name);
+    // An inherited input whose type is declared in this crate, converted as an own one is.
+    let inherited_value = |name: &syn::Ident, expr: &syn::Expr| -> Option<TokenStream> {
+        let field = info
+            .effective_fields
+            .iter()
+            .find(|field| name == &field.name)?;
+        let ty: syn::Type = syn::parse_str(&field.ty).ok()?;
+        if matches!(ty, syn::Type::Macro(_)) || required_param_alias_base(&ty).is_some() {
+            return None;
+        }
+        Some(match field.kind {
+            FieldKind::Param => new_constructor_value(&ty, expr),
+            _ => generated_prop_initial_value(&ty, quote! { #expr }),
+        })
+    };
+    let construct = if derived {
+        // `@new` takes the required inputs out of the list and checks every name in it.
+        let props = args.iter().map(|(name, expr)| {
+            let own = required_fields.iter().position(|(field, _)| name == field);
+            let value = own.map(|index| required_values[index].clone());
+            match value.or_else(|| inherited_value(name, expr)) {
+                Some(value) => quote! { (#name => @typed #value) },
+                None => quote! { (#name => #expr) },
+            }
+        });
+        quote! { #ctor_macro!(@new #concrete, props = [#(#props),*]) }
+    } else if info.has_view {
+        quote! { #concrete::__new_unmounted(#(#required_values),*) }
     } else {
-        crate::component_frontend::ComponentConstructorReturn::SelfValue
-    } {
-        crate::component_frontend::ComponentConstructorReturn::SelfValue => {
-            quote! { #concrete::new(#(#required_values),*) }
-        }
-        crate::component_frontend::ComponentConstructorReturn::RcSelf => {
-            quote! { #concrete::__new_unmounted(#(#required_values),*) }
-        }
+        quote! { #concrete::new(#(#required_values),*) }
     };
     let value = format_ident!("__elwindui_new_value");
+    let inherited_sets: Vec<TokenStream> = inherited_args
+        .iter()
+        .map(|(name, expr)| {
+            // A converted value, or one the author typed as an `Option`, is taken as it is.
+            let converted = inherited_value(name, expr);
+            let typed = converted.is_some() || new_expr_is_typed_option_value(expr);
+            let rule = if typed && !new_expr_is_none(expr) {
+                quote! { @initial_named_typed }
+            } else {
+                quote! { @initial_named }
+            };
+            let expr = converted.unwrap_or_else(|| quote! { #expr });
+            quote! {
+                #ctor_macro!(
+                    #rule #value, #name, #expr,
+                    &elwindui::core::environment::application_environment()
+                );
+            }
+        })
+        .collect();
     let defaulted_sets = defaulted_fields.iter().filter_map(|(name, ty)| {
         let expr = supplied.get(name)?;
         let ty: syn::Type = syn::parse_str(ty).expect("constructor field type must parse");
@@ -855,22 +883,13 @@ fn new_local_expression(
         let value_tokens = new_constructor_value(&ty, expr);
         Some(quote! { #value.#setter(#value_tokens); })
     });
-    let needs_ext_import = writable_props
-        .iter()
-        .any(|(name, _, hidden_setter)| supplied.contains_key(name) && !hidden_setter);
-    let prop_sets = writable_props
-        .iter()
-        .filter_map(|(name, ty, hidden_setter)| {
-            let expr = supplied.get(name)?;
-            let ty: syn::Type = syn::parse_str(ty).expect("property field type must parse");
-            let setter = if *hidden_setter {
-                format_ident!("__set_initial_prop_{name}")
-            } else {
-                format_ident!("set_{name}")
-            };
-            let value_tokens = generated_prop_initial_value(&ty, quote! { #expr });
-            Some(quote! { #value.#setter(#value_tokens); })
-        });
+    let prop_sets = writable_props.iter().filter_map(|(name, ty)| {
+        let expr = supplied.get(name)?;
+        let ty: syn::Type = syn::parse_str(ty).expect("property field type must parse");
+        let setter = format_ident!("__set_initial_prop_{name}");
+        let value_tokens = generated_prop_initial_value(&ty, quote! { #expr });
+        Some(quote! { #value.#setter(#value_tokens); })
+    });
     // Host-composition components (`inherits Window`) are mounted by their first `show()` call,
     // not by `new!`.  Keep the constructor's pre-mount property-setting path, but leave the
     // lifecycle transition to the generated Window override so `new!` preserves Created state.
@@ -882,21 +901,37 @@ fn new_local_expression(
         );
         }
     });
-    let ext_path = dsl_ext_path(&target.to_token_stream().to_string(), Some(info));
-    let ext_import = if needs_ext_import {
-        quote! {
-            #[allow(unused_imports)]
-            use #ext_path as _;
-        }
-    } else {
-        TokenStream::new()
-    };
-    Ok(quote! {{
-        #ext_import
+    let build = quote! {
         let #value = #construct;
+        #(#inherited_sets)*
         #(#defaulted_sets)*
         #(#prop_sets)*
         #mount
+        #value
+    };
+    if !derived {
+        return Ok(quote! {{ #build }});
+    }
+    // rust-analyzer sees a generated Component's shadow, which has no constructor macro: it gets the
+    // values and the type of the result.
+    let result = if info.has_view {
+        quote! { std::rc::Rc<#concrete> }
+    } else {
+        quote! { #concrete }
+    };
+    let values = args.iter().map(|(_, expr)| expr);
+    Ok(quote! {{
+        #[allow(unexpected_cfgs)]
+        let #value = {
+            #[cfg(not(rust_analyzer))]
+            let #value = { #build };
+            #[cfg(rust_analyzer)]
+            let #value = {
+                #(let _ = &(#values);)*
+                (|| -> #result { ::core::unimplemented!() })()
+            };
+            #value
+        };
         #value
     }})
 }
@@ -943,8 +978,8 @@ fn new_expression_through_ctor(
     quote! {{
         let #value = #ctor_macro!(@new #target, props = [#(#props_for_new),*]);
         let #environment = #ctor_macro!(@environment #target);
-        #ctor_macro!(@new_initial_params #value, props = [#(#props_for_params),*], environment = #environment);
-        #ctor_macro!(@new_initial_props #value, props = [#(#props_for_props),*], environment = #environment);
+        #ctor_macro!(@new_initial_params #value, props = [#(#props_for_params),*], environment = &#environment);
+        #ctor_macro!(@new_initial_props #value, props = [#(#props_for_props),*], environment = &#environment);
         #ctor_macro!(@mount #value, #environment);
         #value
     }}
@@ -20136,10 +20171,12 @@ fn build_component_args(
                     // taking an already-owned `String` expression (a fresh, harmless copy), so this
                     // applies uniformly regardless of which shape the DSL expression itself has.
                     if inner_ty == "String" {
-                        if info.has_view {
-                            quote! { (#value).to_string() }
-                        } else {
+                        if !info.has_view {
                             quote! { &(#value) }
+                        } else if is_option {
+                            value
+                        } else {
+                            quote! { (#value).to_string() }
                         }
                     } else if is_ui_element_type(inner_ty) {
                         // A bare-forwarded own field (`content: canvas`, `ViewExpr::Path`) whose
@@ -20197,11 +20234,15 @@ fn build_component_args(
         if ty.contains('!') {
             args.push(quote! { (#value).into() });
         } else {
-            args.push(if is_option {
-                quote! { Some(#value) }
-            } else {
-                value
-            });
+            args.push(
+                if !is_option || attr.is_some_and(|expr| is_own_option_field(expr, ctx)) {
+                    value
+                } else if inner_ty == "String" && info.has_view {
+                    optional_text_value(value)
+                } else {
+                    quote! { Some(#value) }
+                },
+            );
         }
     }
     args

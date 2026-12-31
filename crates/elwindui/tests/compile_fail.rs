@@ -103,3 +103,9 @@ fn a_view_root_rejects_an_unsettled_value_for_a_fixed_param() {
     cases.compile_fail("tests/ui/ancestor_fixed_param_changing_value.rs");
     cases.compile_fail("tests/ui/root_fixed_param_unsettled_value.rs");
 }
+
+#[test]
+fn new_names_the_wrong_input_of_a_derived_component() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/new_inherited_inputs.rs");
+}

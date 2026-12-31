@@ -3608,10 +3608,14 @@ fn wrap_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
 /// emitted for a generated component carries that one convention difference across the crate
 /// boundary. Its type is already the actual setter parameter selected by `ComponentPublicShape`,
 /// so it must not inherit the builtin-oriented `wrap_prop_value` conversions for `Vec`, `Option`,
-/// brushes, or trait-object content.
+/// brushes, or trait-object content. An `Option<String>` takes plain text too (Issue #464).
 fn wrap_owned_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
     if is_string_type(ty) {
         return quote! { (#value).to_string() };
+    }
+    if option_inner(ty).is_some_and(is_string_type) {
+        let framework = exported_framework_path();
+        return quote! { #framework::ui::optional_text(&(#value)) };
     }
     value
 }

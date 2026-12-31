@@ -146,6 +146,7 @@ pub(crate) fn render_path_node(
         add_shape_layer(
             layer,
             &cg_path,
+            &world,
             solid_fill_brush(node.fill.as_ref()).as_ref(),
             solid_stroke(node.stroke.as_ref())
                 .as_ref()
@@ -168,15 +169,7 @@ pub(crate) fn render_path_node(
         );
     }
     if let Some(stroke) = &node.stroke {
-        render_stroke(
-            layer,
-            &node.path,
-            &world,
-            local_bounds,
-            stroke,
-            opacity,
-            image_cache,
-        );
+        render_stroke(layer, &node.path, &world, stroke, opacity, image_cache);
     }
 }
 
@@ -227,6 +220,7 @@ pub(crate) fn render_fill(
             add_shape_layer(
                 layer,
                 &cg_path,
+                world,
                 Some(&Brush::Solid(with_opacity(*color, fill.opacity))),
                 None,
                 opacity,
@@ -269,7 +263,6 @@ pub(crate) fn render_stroke(
     layer: &Retained<CALayer>,
     path: &Path,
     world: &AffineTransform,
-    local_bounds: Rect,
     stroke: &VectorStroke,
     opacity: f32,
     image_cache: &mut HashMap<elwindui_core::graphics::ImageId, CFRetained<CGImage>>,
@@ -291,7 +284,7 @@ pub(crate) fn render_stroke(
     shape_layer.setName(Some(&paint_layer_name()));
     shape_layer.setPath(Some(&cg_path));
     shape_layer.setFillColor(None);
-    apply_stroke(&shape_layer, &brush, &stroke.style, local_bounds);
+    apply_stroke(&shape_layer, &cg_path, world, &brush, &stroke.style);
     shape_layer.setOpacity(opacity * stroke.opacity);
     let shape_layer: Retained<CALayer> = Retained::into_super(shape_layer);
     add_sublayer_scaled(layer, &shape_layer);

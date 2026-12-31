@@ -1068,7 +1068,7 @@ pub(crate) fn replay_paint_command(
                 image_cache,
             ) {
                 let path = rounded_rect_path(rect, elwindui_core::base::CornerRadius::default());
-                add_shape_layer(layer, &path, Some(brush), None, opacity, *rect);
+                add_shape_layer(layer, &path, &world, Some(brush), None, opacity, *rect);
             }
         }
         RenderCommand::StrokeRect {
@@ -1077,7 +1077,15 @@ pub(crate) fn replay_paint_command(
             stroke,
         } => {
             let path = rounded_rect_path(rect, elwindui_core::base::CornerRadius::default());
-            add_shape_layer(layer, &path, None, Some((brush, stroke)), opacity, *rect);
+            add_shape_layer(
+                layer,
+                &path,
+                &world,
+                None,
+                Some((brush, stroke)),
+                opacity,
+                *rect,
+            );
         }
         RenderCommand::FillRoundedRect { rect, radii, brush } => {
             if !try_add_gradient_fill_layer(
@@ -1097,7 +1105,7 @@ pub(crate) fn replay_paint_command(
                 image_cache,
             ) {
                 let path = rounded_rect_path(rect, *radii);
-                add_shape_layer(layer, &path, Some(brush), None, opacity, *rect);
+                add_shape_layer(layer, &path, &world, Some(brush), None, opacity, *rect);
             }
         }
         RenderCommand::StrokeRoundedRect {
@@ -1107,7 +1115,15 @@ pub(crate) fn replay_paint_command(
             stroke,
         } => {
             let path = rounded_rect_path(rect, *radii);
-            add_shape_layer(layer, &path, None, Some((brush, stroke)), opacity, *rect);
+            add_shape_layer(
+                layer,
+                &path,
+                &world,
+                None,
+                Some((brush, stroke)),
+                opacity,
+                *rect,
+            );
         }
         RenderCommand::FillEllipse { rect, brush } => {
             if !try_add_gradient_fill_layer(
@@ -1127,7 +1143,7 @@ pub(crate) fn replay_paint_command(
                 image_cache,
             ) {
                 let path = ellipse_cgpath(&world, *rect);
-                add_shape_layer(layer, &path, Some(brush), None, opacity, *rect);
+                add_shape_layer(layer, &path, &world, Some(brush), None, opacity, *rect);
             }
         }
         RenderCommand::StrokeEllipse {
@@ -1136,7 +1152,15 @@ pub(crate) fn replay_paint_command(
             stroke,
         } => {
             let path = ellipse_cgpath(&world, *rect);
-            add_shape_layer(layer, &path, None, Some((brush, stroke)), opacity, *rect);
+            add_shape_layer(
+                layer,
+                &path,
+                &world,
+                None,
+                Some((brush, stroke)),
+                opacity,
+                *rect,
+            );
         }
         RenderCommand::DrawLine {
             from,
@@ -1168,7 +1192,15 @@ pub(crate) fn replay_paint_command(
                 width: (to.x - from.x).abs(),
                 height: (to.y - from.y).abs(),
             };
-            add_shape_layer(layer, &path, None, Some((brush, stroke)), opacity, bounds);
+            add_shape_layer(
+                layer,
+                &path,
+                &world,
+                None,
+                Some((brush, stroke)),
+                opacity,
+                bounds,
+            );
         }
         RenderCommand::FillPath { path, brush, rule } => {
             let cg_path = path_to_cgpath(&world, path);
@@ -1198,7 +1230,7 @@ pub(crate) fn replay_paint_command(
             // `CAShapeLayer.fillColor` defaults to opaque black — must be explicitly nilled for a
             // stroke-only shape, same reasoning as `add_shape_layer`'s own doc comment.
             shape_layer.setFillColor(None);
-            apply_stroke(&shape_layer, brush, stroke, path.bounds());
+            apply_stroke(&shape_layer, &cg_path, &world, brush, stroke);
             shape_layer.setOpacity(opacity);
             let shape_layer: Retained<CALayer> = Retained::into_super(shape_layer);
             add_sublayer_scaled(layer, &shape_layer);

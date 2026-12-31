@@ -539,7 +539,7 @@ fn same_crate_control_target(name: &str) -> Option<bool> {
             "Control" | "ContentControl" => return Some(true),
             "UIElement" | "Layout" | "Shape" | "NativeControl" | "Window" | "TrayIcon"
             | "VerticalLayout" | "HorizontalLayout" | "Grid" | "TextBlock" | "Rectangle"
-            | "Ellipse" => {
+            | "Ellipse" | "Path" => {
                 return Some(false);
             }
             _ => {}

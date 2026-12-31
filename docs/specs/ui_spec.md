@@ -700,6 +700,29 @@ Grid {
 
 楕円・円を描画する図形要素。`Shape` を継承し `fill`, `stroke`, `stroke_width` を共有する。
 
+<a id="path"></a>
+
+### `elwindui::ui::Path`
+
+任意の輪郭を描画する図形要素。`Shape` を継承し `fill`, `stroke`, `stroke_width` を共有する。WinUI 3の `Path` に対応する。sealedであり、継承できない。
+
+#### プロパティ
+
+| 名前 | 型 | Binding | 説明 |
+|---|---|---|---|
+| `data` | `Option<graphics::Path>` | OneWay | 描画する輪郭（[`graphics_spec.md`](graphics_spec.md) の `PathBuilder` で構築する）。`None` のときは何も描かず、自然サイズは0である |
+| `fill_rule` | `Option<FillRule>` | OneWay | 塗りの内外判定。既定値 `EvenOdd` |
+| `stretch` | `Option<Stretch>` | OneWay | 輪郭を配置サイズへ合わせる方法（`None`, `Fill`, `Uniform`, `UniformToFill`）。既定値 `None` |
+
+#### 意味
+
+- `stretch` が `None` のとき、輪郭を自身の座標のまま描く。自然サイズは、要素の原点から輪郭の右端・下端までに、線の太さの半分を加えた大きさである。
+- それ以外のとき、輪郭の境界の左上を原点へ移し、線を含めた全体が配置サイズに合うように拡大縮小する。`Fill` は縦横を別々に、`Uniform` は収まる同じ倍率で、`UniformToFill` は覆う同じ倍率で合わせる。余った領域では中央に置き、はみ出す場合は左上から描いて要素の範囲でクリップする。
+- 線の太さは `stretch` で変わらない。
+- 計測時に上限のない軸は倍率を決めない。`Fill` ではその軸の倍率を1とし、`Uniform` と `UniformToFill` ではもう一方の軸の倍率に従う。
+- `stroke` が未設定のとき、`stroke_width` はサイズに影響しない。
+- `fill` と `stroke` のどちらかと `data` が設定されているとき、要素の矩形全体がhit test対象になる。
+
 ---
 
 ## 8. 入力

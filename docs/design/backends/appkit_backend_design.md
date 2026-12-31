@@ -49,6 +49,8 @@ AppKitの `TabView` は、上tabの埋め込み枠を持つ標準の `NSTabView`
 
 描画groupは、clip、transform、opacityの状態の対応を保って、Core Graphics・layerへ再生する。layerと画像の資源は対応する描画ノードが所有し、reconcileがノードを取り除くか非活性化すると破棄する。継承した `clip_to_bounds` のclipの外にあるgroupは非表示にし、clipの端をまたぐgroupは、その端に矩形のlayer maskを付ける。重ならないclipを組み合わせると空のclipになる。presentation transformの下で端をまたぐgroupは、外接矩形による除外だけを行う。clipをlayoutの空間で保持するためである。
 
+`CAShapeLayer` の線はlayerの座標で描かれるため、輪郭に掛けた変換が線には掛からない。再生は、線幅・破線の間隔・破線の開始位置に同じ変換の倍率を掛ける。縦横の倍率が異なる変換では、変換前の座標で求めた線の輪郭を変換して塗る（Issue #456）。controlの側で線幅を補正しない。
+
 メモリの計測報告はIssueの証跡であり、永続的なarchitectureではない。永続的なcacheの所有の決定はここに置き、現在の計測結果はbackendのstatusに置く。
 
 ## animationの投影

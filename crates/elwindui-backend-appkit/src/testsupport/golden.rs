@@ -63,6 +63,7 @@ fn solid_filled_rect_paints_the_expected_color_and_nothing_outside_it() {
     add_shape_layer(
         &root,
         &path,
+        &world,
         Some(&elwindui_core::graphics::Brush::Solid(
             elwindui_core::graphics::Color::rgb(255, 0, 0),
         )),
@@ -94,6 +95,7 @@ fn filled_ellipse_is_transparent_at_its_corners() {
     add_shape_layer(
         &root,
         &path,
+        &world,
         Some(&elwindui_core::graphics::Brush::Solid(
             elwindui_core::graphics::Color::rgb(0, 128, 255),
         )),
@@ -131,6 +133,7 @@ fn stroked_rect_paints_only_near_its_border() {
     add_shape_layer(
         &root,
         &path,
+        &world,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -165,6 +168,7 @@ fn opacity_accumulator_scales_down_alpha() {
     add_shape_layer(
         &root,
         &path,
+        &world,
         Some(&elwindui_core::graphics::Brush::Solid(
             elwindui_core::graphics::Color::rgb(0, 255, 0),
         )),
@@ -314,6 +318,7 @@ fn rounded_rect_applies_each_corner_radius_independently() {
     add_shape_layer(
         &root,
         &path,
+        &world,
         Some(&elwindui_core::graphics::Brush::Solid(
             elwindui_core::graphics::Color::rgb(0, 200, 0),
         )),
@@ -357,6 +362,7 @@ fn line_cap_butt_does_not_extend_past_the_segment_endpoint() {
     add_shape_layer(
         &root,
         &path,
+        &elwindui_core::base::AffineTransform::IDENTITY,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -403,6 +409,7 @@ fn line_cap_round_extends_past_the_segment_endpoint() {
     add_shape_layer(
         &root,
         &path,
+        &elwindui_core::base::AffineTransform::IDENTITY,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -446,6 +453,7 @@ fn stroke_acute_v(join: elwindui_core::graphics::LineJoin, miter_limit: f32) -> 
     add_shape_layer(
         &root,
         &path,
+        &elwindui_core::base::AffineTransform::IDENTITY,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -519,6 +527,7 @@ fn dash_pattern_alternates_on_and_off_segments_along_the_line() {
     add_shape_layer(
         &root,
         &path,
+        &elwindui_core::base::AffineTransform::IDENTITY,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -562,6 +571,7 @@ fn dash_offset_shifts_the_on_off_phase_along_the_line() {
     add_shape_layer(
         &root,
         &path,
+        &elwindui_core::base::AffineTransform::IDENTITY,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -679,6 +689,7 @@ fn quadratic_bezier_bows_away_from_the_straight_chord_between_its_endpoints() {
     add_shape_layer(
         &root,
         &cg_path,
+        &world,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -722,6 +733,7 @@ fn cubic_bezier_bows_away_from_the_straight_chord_between_its_endpoints() {
     add_shape_layer(
         &root,
         &cg_path,
+        &world,
         None,
         Some((
             &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
@@ -1014,6 +1026,7 @@ fn nested_push_transform_composes_both_transforms_in_order() {
     add_shape_layer(
         &root,
         &path,
+        &world,
         Some(&elwindui_core::graphics::Brush::Solid(
             elwindui_core::graphics::Color::rgb(0, 200, 0),
         )),
@@ -1048,6 +1061,7 @@ fn nested_push_opacity_multiplies_both_levels() {
     add_shape_layer(
         &root,
         &path,
+        &world,
         Some(&elwindui_core::graphics::Brush::Solid(
             elwindui_core::graphics::Color::rgb(0, 255, 0),
         )),
@@ -1082,3 +1096,148 @@ fn nested_push_opacity_multiplies_both_levels() {
 // environment. `render/text.rs`'s `ns_font`/`measure_text` unit tests (weight/italic/stretch/
 // fallback/growth/wrap/kerning) are the real-machine verification for this feature instead; see
 // `docs/design/runtime/text_design.md` for the full record of what was tried and why.
+
+/// A vertical line at x = 8, `width` units wide, stroked under `world` on a 64×64 canvas.
+fn stroked_vertical_line(
+    world: elwindui_core::base::AffineTransform,
+    stroke: elwindui_core::graphics::StrokeStyle,
+) -> Bitmap {
+    let bitmap = Bitmap::new(64, 64);
+    let root = CALayer::new();
+    root.setBounds(objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(0.0, 0.0),
+        objc2_core_foundation::CGSize::new(64.0, 64.0),
+    ));
+    let mut builder = elwindui_core::graphics::PathBuilder::new();
+    builder.move_to(elwindui_core::base::Point { x: 8.0, y: 0.0 });
+    builder.line_to(elwindui_core::base::Point { x: 8.0, y: 64.0 });
+    let path = builder.build().expect("a line is never empty");
+    let cg_path = path_to_cgpath(&world, &path);
+    add_shape_layer(
+        &root,
+        &cg_path,
+        &world,
+        None,
+        Some((
+            &elwindui_core::graphics::Brush::Solid(elwindui_core::graphics::Color::black()),
+            &stroke,
+        )),
+        1.0,
+        path.bounds(),
+    );
+    render_layer(&root, &bitmap);
+    bitmap
+}
+
+/// Issue #456: a stroke scales with its path, as in the WinUI 3 backend. A 1-unit line drawn at
+/// 2x covers two whole pixels; it used to stay 1 px wide and paint both at half strength.
+#[test]
+fn stroke_width_and_dashes_follow_the_transform() {
+    use elwindui_core::base::AffineTransform;
+    use elwindui_core::graphics::StrokeStyle;
+    let line = |width: f32| StrokeStyle {
+        width,
+        ..StrokeStyle::default()
+    };
+    let ink = (0, 0, 0, 255);
+    let empty = (0, 0, 0, 0);
+
+    let uniform = stroked_vertical_line(AffineTransform::scale(2.0, 2.0), line(1.0));
+    for (x, expected) in [(14, empty), (15, ink), (16, ink), (17, empty)] {
+        approx(uniform.pixel(x, 32), expected, 4);
+    }
+
+    // x scales by 3 and y by 1: a vertical line grows to 3 × 2 px and stays centred on x = 24.
+    let uneven = stroked_vertical_line(AffineTransform::scale(3.0, 1.0), line(2.0));
+    for (x, expected) in [(20, empty), (21, ink), (26, ink), (27, empty)] {
+        approx(uneven.pixel(x, 32), expected, 4);
+    }
+
+    // 4 on / 4 off becomes 8 on / 8 off.
+    let dashed = stroked_vertical_line(
+        AffineTransform::scale(2.0, 2.0),
+        StrokeStyle {
+            dash_pattern: vec![4.0, 4.0].into(),
+            ..line(2.0)
+        },
+    );
+    let on = |y: usize| dashed.pixel(16, y).3 > 128;
+    for y in 0..64 {
+        assert_eq!(on(y), on((y + 16) % 64), "period 16 at {y}");
+        assert_ne!(on(y), on((y + 8) % 64), "8 on, 8 off at {y}");
+    }
+}
+
+/// The vector-image path of the same rule: the retained nodes are rasterized at the display scale.
+#[test]
+fn vector_image_strokes_keep_their_width_at_two_times_scale() {
+    use elwindui_core::base::{AffineTransform, Point, Rect, Size};
+    use elwindui_core::graphics::*;
+    let mut builder = PathBuilder::new();
+    builder.move_to(Point { x: 4.5, y: 0.0 });
+    builder.line_to(Point { x: 4.5, y: 32.0 });
+    let node = VectorNode::Path(VectorPathNode {
+        path: builder.build().expect("a line is never empty"),
+        transform: AffineTransform::IDENTITY,
+        fill: None,
+        stroke: Some(VectorStroke {
+            paint: VectorPaint::Brush(Brush::Solid(Color::black())),
+            opacity: 1.0,
+            style: StrokeStyle::default(),
+        }),
+        paint_order: VectorPaintOrder::default(),
+        rendering: VectorShapeRendering::GeometricPrecision,
+        visibility: true,
+    });
+    let image = VectorImageBuilder::new(
+        Size {
+            width: 32.0,
+            height: 32.0,
+        },
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 32.0,
+            height: 32.0,
+        },
+    )
+    .expect("valid size")
+    .root(VectorGroup {
+        children: std::sync::Arc::from([node]),
+        ..VectorGroup::default()
+    })
+    .finish()
+    .expect("valid image");
+    let bitmap = Bitmap::new(64, 64);
+    let root = CALayer::new();
+    root.setBounds(objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(0.0, 0.0),
+        objc2_core_foundation::CGSize::new(64.0, 64.0),
+    ));
+    crate::render::draw_vector_image(
+        &root,
+        &image,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+        },
+        None,
+        &VectorImageDrawOptions {
+            rasterize: VectorRasterizeMode::Fixed {
+                pixel_width: 64,
+                pixel_height: 64,
+            },
+            ..Default::default()
+        },
+        &AffineTransform::IDENTITY,
+        1.0,
+        &mut std::collections::HashMap::new(),
+        &mut std::collections::HashMap::new(),
+    );
+    render_layer(&root, &bitmap);
+    for (x, alpha) in [(7, 0), (8, 255), (9, 255), (10, 0)] {
+        approx(bitmap.pixel(x, 32), (0, 0, 0, alpha), 4);
+    }
+}

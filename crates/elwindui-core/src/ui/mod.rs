@@ -2,7 +2,7 @@
 //! nodes *are* the tree (no separate wrapper/enum type) — a backend's own `NativeControlImpl`
 //! (`Button`/`TextArea`/`TabView`, the `NativeControl`-implementing family — see that trait's own
 //! doc comment), `TextBlock` (self-drawn primitive text),
-//! `Shape` (`Rectangle`/`Ellipse`), `VerticalLayout`/`HorizontalLayout` (each embedding
+//! `Shape` (`Rectangle`/`Ellipse`/`Path`), `VerticalLayout`/`HorizontalLayout` (each embedding
 //! shared `Layout` fields as their own `base`, but doing their own orientation-specific layout
 //! math directly rather than delegating it to that base), and `Control` (a composable
 //! multi-part component) are all peer implementations of the same `UIElement` trait.

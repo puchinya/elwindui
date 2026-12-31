@@ -93,6 +93,7 @@ pub(crate) fn try_batch_fills(
         super::add_shape_layer(
             layer,
             &combined,
+            world,
             Some(&Brush::Solid(color)),
             None,
             opacity,

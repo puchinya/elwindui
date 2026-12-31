@@ -39,6 +39,7 @@ mod native_container_tests;
 #[cfg(test)]
 mod native_input_tests;
 mod password_box;
+mod path;
 mod radio_button;
 mod rectangle;
 mod scroll_view;
@@ -76,6 +77,7 @@ pub use menu_bar_item::*;
 pub use menu_item::*;
 pub use native_control::*;
 pub use password_box::*;
+pub use path::*;
 pub use radio_button::*;
 pub use rectangle::*;
 pub use scroll_view::*;

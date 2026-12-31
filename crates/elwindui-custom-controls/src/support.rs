@@ -130,122 +130,59 @@ pub(crate) fn selected_tab_stroke(
     }
 }
 
-/// Fixed-width edge pieces keep the corner radii constant as the middle tab track stretches.
-pub(crate) fn selected_tab_edge(
-    right: bool,
+/// The selected header's contour across `width` of the strip: foot, side, rounded top and back
+/// down, mirrored for a bottom strip. The line's feet end in the middle of the baseline rule's
+/// pixel row. The fill reaches the strip's edge, meeting the content, and stays under the line
+/// along the feet.
+pub(crate) fn selected_tab_contour(
+    width: f32,
     bottom: bool,
     connected: bool,
-    dark: bool,
-    stroke: super::core::theme::BrushStyle,
-) -> Option<super::core::graphics::ImageSource> {
-    native_tab_edge(
-        right,
-        bottom,
-        connected,
-        if connected {
-            super::core::theme::BrushStyle::Background
-        } else {
-            native_tab_background(true, dark)
-        },
-        stroke,
-    )
-}
-
-pub(crate) fn native_tab_edge(
-    right: bool,
-    bottom: bool,
-    connected: bool,
-    fill: super::core::theme::BrushStyle,
-    stroke: super::core::theme::BrushStyle,
-) -> Option<super::core::graphics::ImageSource> {
-    use super::core::{
-        base::{Point, Rect, Size},
-        environment::application_environment,
-        graphics::*,
-        theme::ResolvedValue,
-    };
-    let width = if connected { 8.0 } else { 12.0 };
-    // Connected edges span the whole 32 px item so their feet end on the strip baseline.
-    let height = 32.0;
-    let radius = if connected { 4.0 } else { 8.0 };
+    filled: bool,
+) -> Option<super::core::graphics::Path> {
+    use super::core::{base::Point, graphics::PathBuilder};
+    let height = super::custom_tab_strip_presenter::TAB_STRIP_HEIGHT;
+    // The side line's centre, the foot's height and the top corner's extents.
+    const SIDE: f32 = 4.5;
+    let corner = if connected { 4.0 } else { 8.0 };
+    let shoulder = SIDE + corner - 0.5;
+    if !width.is_finite() || width < shoulder * 2.0 {
+        return None;
+    }
+    let foot = if filled { height } else { height - 0.5 };
     let map = |x: f32, y: f32| Point {
-        x: if right { width - x } else { x },
+        x,
         y: if bottom { height - y } else { y },
     };
-    let make_edge = || {
-        let mut path = PathBuilder::new();
-        path.move_to(map(width, 0.5))
-            .cubic_to(
-                map(4.5 + radius * 0.45, 0.5),
-                map(4.5, radius * 0.45),
-                map(4.5, radius),
-            )
-            .line_to(map(4.5, height - 4.5))
-            .cubic_to(
-                map(4.5, height - 2.3),
-                map(2.7, height - 0.5),
-                map(0.0, height - 0.5),
-            );
-        path
-    };
-    let outline = make_edge().build().ok()?;
-    let mut edge = make_edge();
-    edge.line_to(map(width, height - 0.5)).close();
-    let filled = edge.build().ok()?;
-    let resolve =
-        |style: super::core::theme::BrushStyle| match style.resolve(&application_environment()) {
-            ResolvedValue::Value(brush) => brush,
-            ResolvedValue::PlatformDefault => Color::TRANSPARENT.into(),
-        };
-    let nodes = [
-        VectorNode::Path(VectorPathNode {
-            path: filled,
-            fill: Some(VectorFill {
-                paint: VectorPaint::Brush(resolve(fill)),
-                opacity: 1.0,
-                rule: FillRule::NonZero,
-            }),
-            stroke: None,
-            transform: super::core::base::AffineTransform::IDENTITY,
-            paint_order: VectorPaintOrder::default(),
-            rendering: VectorShapeRendering::GeometricPrecision,
-            visibility: true,
-        }),
-        VectorNode::Path(VectorPathNode {
-            path: outline,
-            fill: None,
-            stroke: Some(VectorStroke {
-                paint: VectorPaint::Brush(resolve(stroke)),
-                opacity: 1.0,
-                style: StrokeStyle {
-                    width: 1.0,
-                    ..StrokeStyle::default()
-                },
-            }),
-            transform: super::core::base::AffineTransform::IDENTITY,
-            paint_order: VectorPaintOrder::default(),
-            rendering: VectorShapeRendering::GeometricPrecision,
-            visibility: true,
-        }),
-    ];
-    Some(ImageSource::Vector(
-        VectorImageBuilder::new(
-            Size { width, height },
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
+    let mut path = PathBuilder::new();
+    path.move_to(map(0.0, foot))
+        .cubic_to(
+            map(2.7, foot),
+            map(SIDE, height - 2.3),
+            map(SIDE, height - SIDE),
         )
-        .ok()?
-        .root(VectorGroup {
-            children: std::sync::Arc::from(nodes),
-            ..VectorGroup::default()
-        })
-        .finish()
-        .ok()?,
-    ))
+        .line_to(map(SIDE, corner))
+        .cubic_to(
+            map(SIDE, corner * 0.45),
+            map(SIDE + corner * 0.45, 0.5),
+            map(shoulder, 0.5),
+        )
+        .line_to(map(width - shoulder, 0.5))
+        .cubic_to(
+            map(width - SIDE - corner * 0.45, 0.5),
+            map(width - SIDE, corner * 0.45),
+            map(width - SIDE, corner),
+        )
+        .line_to(map(width - SIDE, height - SIDE))
+        .cubic_to(
+            map(width - SIDE, height - 2.3),
+            map(width - 2.7, foot),
+            map(width, foot),
+        );
+    if filled {
+        path.close();
+    }
+    path.build().ok()
 }
 
 /// Whether chrome painted against `style` follows the effective platform appearance: the style
@@ -309,35 +246,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selected_native_tab_edges_have_opaque_theme_fill_in_every_orientation() {
-        use super::super::core::graphics::{Brush, Color, ImageSource, VectorNode, VectorPaint};
-        for dark in [false, true] {
-            for right in [false, true] {
-                for bottom in [false, true] {
-                    let Some(ImageSource::Vector(image)) =
-                        selected_tab_edge(right, bottom, false, dark, native_tab_stroke(dark))
-                    else {
-                        panic!("selected tab edge must contain vector chrome");
-                    };
-                    let VectorNode::Path(edge) = &image.root().children[0] else {
-                        panic!("selected edge must start with the filled silhouette");
-                    };
-                    let fill = edge.fill.as_ref().expect("selected silhouette fill");
-                    assert_eq!(fill.opacity, 1.0);
-                    let VectorPaint::Brush(Brush::Solid(color)) = &fill.paint else {
-                        panic!("selected edge fill must be a solid brush");
-                    };
-                    assert_eq!(
-                        *color,
-                        if dark {
-                            Color::rgb(40, 40, 40)
-                        } else {
-                            Color::rgb(249, 249, 249)
-                        }
-                    );
+    fn selected_tab_contour_is_one_symmetric_figure_that_meets_the_content() {
+        use super::super::core::graphics::PathCommand;
+        for connected in [false, true] {
+            for bottom in [false, true] {
+                let fill = selected_tab_contour(120.0, bottom, connected, true).unwrap();
+                let line = selected_tab_contour(120.0, bottom, connected, false).unwrap();
+                for path in [&fill, &line] {
+                    let figures = path
+                        .commands()
+                        .iter()
+                        .filter(|command| matches!(command, PathCommand::MoveTo(_)));
+                    assert_eq!(figures.count(), 1, "pieces would show a seam between them");
+                    assert_eq!((path.bounds().x, path.bounds().width), (0.0, 120.0));
+                }
+                // The fill reaches the content's edge; the line ends on the baseline's centre.
+                let (fill, line) = (fill.bounds(), line.bounds());
+                if bottom {
+                    assert_eq!((fill.y, line.y), (0.0, 0.5));
+                } else {
+                    assert_eq!((fill.y + fill.height, line.y + line.height), (32.0, 31.5));
                 }
             }
         }
+        assert!(selected_tab_contour(8.0, false, false, true).is_none());
     }
 
     #[test]
@@ -360,26 +292,6 @@ mod tests {
         assert_ne!(
             native_tab_action(true, true, true),
             native_tab_action(false, true, true)
-        );
-        assert!(
-            native_tab_edge(
-                false,
-                false,
-                false,
-                native_tab_background(true, false),
-                native_tab_stroke(false)
-            )
-            .is_some()
-        );
-        assert!(
-            native_tab_edge(
-                true,
-                true,
-                true,
-                native_tab_background(true, true),
-                native_tab_stroke(true)
-            )
-            .is_some()
         );
     }
 

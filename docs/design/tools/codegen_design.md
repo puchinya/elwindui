@@ -301,6 +301,24 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 動的 `for` のitem bindingでは、安定したitem identityと書込み可能fieldを検証する。生成したsubscriptionは各dynamic childが所有し、childの削除・置換と同時にdropされる。汎用runtime Binding objectへ意味論を移さず、静的に解決した型付き経路を生成する。
 
+テンプレート本体の再同期は、本体が読むtemplated controlのpropertyが変わるたびに、本体の要素の属性を設定し直す。規則は次のとおりである(#458)。
+
+- templated controlのproperty(`alias.property`、既定テンプレートの裸の名前)を読む属性は、宣言元のclassによらず設定し直す。attached property(`Grid::row`など)は、通常の`view!`と同じく構築時だけ設定する。
+- 設定し直しは本体全体に及ぶ。要素の内部で変わった値を残す属性は、`<=>`で束縛する。
+- テンプレート本体と`for`の行では、固定`#[param]`へ渡した値は要素を構築したときのまま保つ。行の外の通常の`view!`では、固定`#[param]`へのリアクティブな値はコンパイルエラーである。固定かどうかを知るのは宣言元のclassだけなので、props macroの`@set_unless_fixed`とconstructor ABIの`@resync_item_set`が決める。
+
+後から設定する値は、構築時と同じ規則で宣言型へ変換する(`Option<T>`のpropへの`T`、`String`のpropへの`&str`など)。
+
+`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。テンプレートのinstanceはテーマの変更を購読しない。
+
+固定`#[param]`へは、変化しない値(作者自身の`#[param]`を含む)と`once!`の値を、行の外の通常の`view!`でも渡せる。型の変換はconstructor ABIの規則に従う。別クレートの`Option<T>`の`#[param]`は、`T`型のリテラルと式(`Some(..)`は不可)、`None`、作者自身の`Option<T>`型のフィールドを受け取り、`Option<T>`型の定数や`T`型のフィールドは受け取らない。
+
+view rootの要素は、作者自身の既定値付き`#[param]`と`#[prop]`の値が決まる前に構築するので、`once!`の有無にかかわらず、これらを基底の固定`#[param]`へ渡せない。別クレートの基底ではコンパイルエラーになる。同じクレートの基底ではエラーにならず、既定値が渡る(未対応の制限)。
+
+`None`や定数のように大文字で始まる名前は値であり、継承したpropertyの名前として扱わない。
+
+通常の`view!`の`if`/`match`の分岐と`for`の行では、変化しないbrushの役割はテーマの変更に追従しない。テンプレートでは、`for`の行を除いて次の再同期で解決し直す。
+
 ### 3.5 コード生成
 
 generatorは検証済みASTから次を組み立てる。

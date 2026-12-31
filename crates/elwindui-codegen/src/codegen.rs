@@ -1179,6 +1179,19 @@ fn generated_declared_prop_value(ty: &syn::Type, value: TokenStream) -> TokenStr
     }
 }
 
+/// Converts a value that already has a declared type (an own field of the authoring component) for
+/// a Prop: an `Option<T>` Prop takes both `T` and `Option<T>`, `String` included, since the type is
+/// concrete. A trait-object target keeps its unsizing coercion.
+fn generated_typed_prop_value(ty: &syn::Type, value: TokenStream) -> TokenStream {
+    let converts = constructor_option_inner(ty)
+        .is_some_and(|inner| !contains_ident(&quote! { #inner }, "dyn"));
+    if converts {
+        quote! { ::core::convert::From::from(#value) }
+    } else {
+        value
+    }
+}
+
 /// Converts a `new!` initial value for an ordinary Prop.  Unlike a constructor Param, a Prop's
 /// declared type is the setter type itself: in particular `Option<T>` remains an `Option<T>` and a
 /// caller-provided `None`/`Some(..)` is never wrapped in another `Some`.  String/Vec literals keep
@@ -1511,12 +1524,17 @@ fn build_constructor_macro(
                 },
             }
         };
+        let typed = if is_param {
+            quote! { $value }
+        } else {
+            generated_typed_prop_value(&field.ty, quote! { $value })
+        };
         let set_typed = if field.hidden_setter {
-            quote! { $recv.#setter_name($value); }
+            quote! { $recv.#setter_name(#typed); }
         } else {
             match &props_macro {
                 Some(props_macro) => quote! {
-                    #props_macro!(@set_with_environment $recv, #name, $value, $environment);
+                    #props_macro!(@set_with_environment $recv, #name, #typed, $environment);
                 },
                 None => quote! {
                     compile_error!(concat!(
@@ -1773,18 +1791,25 @@ fn build_constructor_macro(
             };
             (@resync_set $recv:expr, #name, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, #name, $value:expr, $environment:expr) => {};
+            (@resync_item_typed $recv:expr, #name, $value:expr, $environment:expr) => {};
+            (@resync_named_typed $recv:expr, #name, $value:expr, $environment:expr) => {
+                compile_error!(#message);
+            };
+            (@refresh_brush $recv:expr, #name, $value:expr, $environment:expr) => {};
         });
     }
     let mut resync_prop_arms = TokenStream::new();
     for field in &shape.props {
         let name = format_ident!("{}", field.name);
         let setter = format_ident!("set_{}", field.name);
-        let set = if field.hidden_setter {
-            quote! { $recv.#setter($value); }
-        } else {
+        // Issue #458: a later value is converted exactly as the initial one.
+        let set_converted = |value: TokenStream| {
+            if field.hidden_setter {
+                return quote! { $recv.#setter(#value); };
+            }
             match &props_macro {
                 Some(props_macro) => quote! {
-                    #props_macro!(@set_with_environment $recv, #name, $value, $environment);
+                    #props_macro!(@set_with_environment $recv, #name, #value, $environment);
                 },
                 None => quote! {
                     compile_error!(concat!(
@@ -1796,7 +1821,26 @@ fn build_constructor_macro(
                 },
             }
         };
+        let set = set_converted(generated_declared_prop_value(&field.ty, quote! { $value }));
+        let set_typed = set_converted(generated_typed_prop_value(&field.ty, quote! { $value }));
+        let set_none = set_converted(quote! { None });
+        // Expands to nothing unless the declaring class says the Prop is a semantic brush.
+        let refresh_brush = props_macro.as_ref().map(|props_macro| {
+            let value = generated_declared_prop_value(&field.ty, quote! { $value });
+            quote! {
+                #props_macro!(@initial_brush_with_environment &$recv, #name, #value, $environment);
+            }
+        });
         resync_prop_arms.extend(quote! {
+            (@refresh_brush $recv:expr, #name, $value:expr, $environment:expr) => {
+                #refresh_brush
+            };
+            (@resync_named $recv:expr, #name, None, $environment:expr, reactive = true) => {
+                #set_none
+            };
+            (@resync_item_set $recv:expr, #name, None, $environment:expr) => {
+                #set_none
+            };
             (@resync_named $recv:expr, #name, $value:expr, $environment:expr, reactive = true) => {
                 #set
             };
@@ -1807,6 +1851,12 @@ fn build_constructor_macro(
             (@resync_set $recv:expr, #name, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, #name, $value:expr, $environment:expr) => {
                 #set
+            };
+            (@resync_item_typed $recv:expr, #name, $value:expr, $environment:expr) => {
+                #set_typed
+            };
+            (@resync_named_typed $recv:expr, #name, $value:expr, $environment:expr) => {
+                #set_typed
             };
         });
     }
@@ -1821,10 +1871,22 @@ fn build_constructor_macro(
             };
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                #delegate!(@set_unless_fixed &$recv, $name, $value, $environment);
+            };
+            (@resync_item_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                #delegate!(@set_unless_fixed &$recv, $name, $value, $environment);
+            };
+            (@resync_named_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
                 #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+            };
+            (@refresh_brush $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                #delegate!(@initial_brush_with_environment &$recv, $name, $value, $environment);
             };
         },
         (None, Some(props_macro)) => quote! {
+            (@refresh_brush $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                #props_macro!(@initial_brush_with_environment &$recv, $name, $value, $environment);
+            };
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
                 compile_error!(concat!(
                     "field `", stringify!($name), "` is not an externally writable property of `",
@@ -1837,10 +1899,20 @@ fn build_constructor_macro(
             };
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, $name:ident, $value:expr, $environment:expr) => {
-                #props_macro!(@set_with_environment $recv, $name, $value, $environment);
+                #props_macro!(@set_unless_fixed &$recv, $name, $value, $environment);
+            };
+            (@resync_item_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                #props_macro!(@set_unless_fixed &$recv, $name, $value, $environment);
+            };
+            (@resync_named_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                compile_error!(concat!(
+                    "field `", stringify!($name), "` is not an externally writable property of `",
+                    #type_name, "`"
+                ));
             };
         },
         (None, None) => quote! {
+            (@refresh_brush $recv:expr, $name:ident, $value:expr, $environment:expr) => {};
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
                 compile_error!(concat!(
                     "field `", stringify!($name), "` is not an externally writable property of `",
@@ -1863,6 +1935,18 @@ fn build_constructor_macro(
                     stringify!($name),
                     " is not an externally writable property of ",
                     #type_name
+                ));
+            };
+            (@resync_item_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                compile_error!(concat!(
+                    "field `", stringify!($name), "` is not an externally writable property of `",
+                    #type_name, "`"
+                ));
+            };
+            (@resync_named_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
+                compile_error!(concat!(
+                    "field `", stringify!($name), "` is not an externally writable property of `",
+                    #type_name, "`"
                 ));
             };
         },
@@ -2925,6 +3009,8 @@ fn synthesize_external_base_fields(
     let mut bare_names: Vec<String> = collect_bare_attribute_value_names(view)
         .into_iter()
         .filter(|name| !own_names.contains(name.as_str()) && !bound_names.contains(name.as_str()))
+        // `None` or a constant names a value, never a property of the base.
+        .filter(|name| !name.starts_with(|c: char| c.is_ascii_uppercase()))
         .collect();
     // Deterministic output order — `collect_bare_attribute_value_names` returns a `HashSet`, whose
     // iteration order must not leak into generated constructor-parameter order.
@@ -6359,6 +6445,7 @@ fn generate_view(
         row_reads: Default::default(),
         own_fields,
         mutable_own_fields: HashSet::new(),
+        fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
@@ -7244,6 +7331,11 @@ fn generate_view(
     component_property_variants.extend(own_mutable_names.iter().cloned());
     component_property_variants.extend(own_computed_names.iter().cloned());
     component_property_variants.extend(own_environment_names.iter().cloned());
+    ctx.fixed_own_fields = own_stored_fields
+        .iter()
+        .filter(|f| f.kind == FieldKind::Param)
+        .map(|f| f.name.clone())
+        .collect();
     ctx.mutable_own_fields = mutable_required_names_set.clone();
     ctx.mutable_own_fields
         .extend(own_default_names.iter().map(|n| n.to_string()));
@@ -7606,6 +7698,7 @@ fn generate_view(
     }
     let mut wiring_stmts = TokenStream::new();
     let mut resync_stmts = TokenStream::new();
+    let mut mount_once_stmts = TokenStream::new();
     // `#[id("...")]` bindings (§13) — a monomorphized `pub fn <id>(&self) -> Rc<ConcreteType>`
     // per binding, not a runtime string-keyed lookup (every `#[id(...)]` name is fixed at compile
     // time, so a plain accessor is strictly sufficient — see docs/specs/dsl_spec.md §12 and
@@ -8130,7 +8223,7 @@ fn generate_view(
     // did not change.
     let template_semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
         &template_semantic_brush_queries,
-        quote! { this.__elwindui_apply_control_brushes(); },
+        quote! { this.__elwindui_apply_control_brushes(false); },
     );
     // Real `#[environment(name)]` resolution (CI-5 of #80,
     // docs/design/runtime/component_lifecycle_design.md §4d) — spliced into `__build_view()`, before
@@ -8460,12 +8553,27 @@ fn generate_view(
             if view.is_template && node.binding != plan[root_index].binding {
                 continue;
             }
+            if node
+                .attributes
+                .iter()
+                .any(|attribute| attribute.kind == AssignmentKind::Once)
+            {
+                emit_resync(
+                    node,
+                    &ctx,
+                    from,
+                    table,
+                    ResyncFilter::Once,
+                    &mut mount_once_stmts,
+                    self_is_node,
+                );
+            }
             emit_resync(
                 node,
                 &ctx,
                 from,
                 table,
-                ResyncFilter::All,
+                ResyncFilter::Refresh,
                 &mut resync_stmts,
                 self_is_node,
             );
@@ -9829,8 +9937,16 @@ fn generate_view(
             template_control_initial_statements.extend(quote! {
                 if !(#is_brush) { #statements }
             });
+            // A `once!` value is applied at mount only; a brush role still follows the theme.
+            let mount_only = attribute.kind == AssignmentKind::Once
+                && view_expr_changes_after_mount(&attribute.value, &ctx);
+            let applies = if mount_only {
+                quote! { __elwindui_at_mount && #is_brush }
+            } else {
+                is_brush
+            };
             template_control_brush_statements.extend(quote! {
-                if #is_brush { #statements }
+                if #applies { #statements }
             });
         }
     }
@@ -9845,7 +9961,7 @@ fn generate_view(
             /// the static ones through the class chain, the reactive ones through resync. Run at
             /// mount and on every theme change.
             #[doc(hidden)]
-            fn __elwindui_apply_control_brushes(&self) {
+            fn __elwindui_apply_control_brushes(&self, __elwindui_at_mount: bool) {
                 #root_mount_initial_stmts
                 #template_control_brush_statements
             }
@@ -10739,7 +10855,7 @@ fn generate_view(
             quote! {
                 #own_environment_resolve_stmts
                 #(#environment_dependent_resyncs)*
-                self.__elwindui_apply_control_brushes();
+                self.__elwindui_apply_control_brushes(true);
                 #custom_template_branch
             }
         } else {
@@ -10771,6 +10887,7 @@ fn generate_view(
                 // before construction (as `main.rs` does, calling `new_tab_execute()` first)
                 // appears immediately rather than waiting for the first unrelated user
                 // interaction.
+                #mount_once_stmts
                 self.resync();
                 if let Some(this) = __most_derived {
                     #component_self_subscription
@@ -11129,6 +11246,7 @@ fn generate_view(
                         );
                     }
                     #wiring_stmts
+                    #mount_once_stmts
                     self.resync();
                     #missed_row_changes
                     <Self as #target_ext>::__refresh_dynamic_regions(self);
@@ -11325,6 +11443,9 @@ struct ViewCtx {
     /// own field uses). Empty at `Construction` time's own use (`emit_expr`'s `EmitMode::
     /// Construction` reads the raw constructor-argument local instead, always bare regardless).
     mutable_own_fields: HashSet<String>,
+    /// The members of `mutable_own_fields` that are defaulted `#[param]`s: stored in a cell like a
+    /// Prop, because their value is set after construction, but never changed once mounted.
+    fixed_own_fields: HashSet<String>,
     /// Issue #166: fields a shape-composed Component with its own view inherits from an ancestor
     /// and references by bare name from a DSL value position (effective fields minus the
     /// Component's source-local declarations; ancestor `#[state]` is never present). Model A: the
@@ -11471,6 +11592,7 @@ impl ViewCtx {
         let name = row.name.as_str();
         ctx.own_fields.remove(name);
         ctx.mutable_own_fields.remove(name);
+        ctx.fixed_own_fields.remove(name);
         ctx.inherited_fields.remove(name);
         ctx.forwarded_inherited_fields.remove(name);
         ctx.bindable_owners.remove(name);
@@ -11959,6 +12081,7 @@ pub(crate) fn lower_template_body(
         row_reads: Default::default(),
         own_fields: HashMap::new(),
         mutable_own_fields: HashSet::new(),
+        fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
@@ -12205,7 +12328,7 @@ pub(crate) fn lower_template_body(
             &ctx,
             from,
             table,
-            ResyncFilter::All,
+            ResyncFilter::Refresh,
             &mut resync,
             false,
         );
@@ -12217,7 +12340,7 @@ pub(crate) fn lower_template_body(
             &ctx,
             from,
             table,
-            ResyncFilter::All,
+            ResyncFilter::Refresh,
             &mut resync,
         );
     }
@@ -14919,9 +15042,12 @@ fn emit_row_outside_observers(
                 let name = format_ident!("{}", attribute.name);
                 let value = emit_expr(expr, ctx, &EmitMode::WithSelf(ctx.semantic_receiver()));
                 let environment = semantic_brush_resync_environment(node, ctx);
-                set.extend(guard_binding_reads(quote! {
-                    #ctor_macro!(@resync_item_set #widget, #name, #value, #environment);
-                }));
+                let set_value = if bare_own_field_type(expr, ctx).is_some() {
+                    quote! { #ctor_macro!(@resync_item_typed #widget, #name, #value, #environment); }
+                } else {
+                    quote! { #ctor_macro!(@resync_item_set #widget, #name, #value, #environment); }
+                };
+                set.extend(guard_binding_reads(set_value));
             } else {
                 let receiver = if is_scope {
                     quote! { #binding }
@@ -14933,7 +15059,7 @@ fn emit_row_outside_observers(
                     ctx,
                     from,
                     table,
-                    ResyncFilter::All,
+                    ResyncFilter::Refresh,
                     &mut set,
                     false,
                     Some(receiver),
@@ -15578,7 +15704,7 @@ fn emit_inherited_for_item_subscriptions(
         let value = emit_expr(&attribute.value, ctx, &EmitMode::Construction);
         let set = quote! {
             #props_macro!(
-                @set_with_environment __elwindui_item_widget, #name_ident, #value,
+                @set_unless_fixed &__elwindui_item_widget, #name_ident, #value,
                 &__elwindui_item_environment
             );
         };
@@ -18724,6 +18850,10 @@ fn emit_environment_scope_resync(
     for attribute in &node.attributes {
         // Writable resolver — see `emit_environment_scope_construction`'s matching call for why
         // (this is the same `EnvironmentScope` write path, just re-run on resync).
+        // Construction wrote a `once!` value; a re-sync never writes it again.
+        if attribute.kind == AssignmentKind::Once {
+            continue;
+        }
         let (key_name, optional) = environment_scope_key_name(&attribute.name);
         let Some((key_type_name, _value_type)) =
             crate::component_frontend::lookup_writable_environment_key(key_name)
@@ -22551,6 +22681,99 @@ fn owner_path_marker_root(node: &syn::ExprMacro) -> Option<syn::ExprPath> {
     Some(syn::parse_quote! { #ident })
 }
 
+/// Issue #458: whether `expr`, inside a template body, reads a property of the templated control
+/// (`alias.property`, or a bare field name in a component's default template). The template
+/// instance observes every such property, so the value has to follow it.
+///
+/// Kept apart from `view_expr_has_reactive_dependency`: that one makes a fixed `#[param]`
+/// destination a compile error, while a template may pass a control property to a fixed `#[param]`,
+/// which keeps the value the element was built with.
+fn view_expr_reads_template_property(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
+    struct Collector<'a> {
+        ctx: &'a ViewCtx,
+        found: bool,
+    }
+    impl Collector<'_> {
+        fn is_alias(&self, name: &str) -> bool {
+            self.ctx.is_template_parent_alias(name) && !self.ctx.is_item(name)
+        }
+        fn is_bare_property(&self, name: &str) -> bool {
+            self.ctx.template_bare_parent_fields.contains(name) && !self.ctx.is_item(name)
+        }
+    }
+    impl<'ast> Visit<'ast> for Collector<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            let mut segments = node.path.segments.iter().map(|s| s.ident.to_string());
+            if let Some(root) = segments.next() {
+                self.found |= match segments.next() {
+                    Some(_) => self.is_alias(&root),
+                    None => self.is_bare_property(&root),
+                };
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+
+        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+            if let syn::Expr::Path(base) = node.base.as_ref() {
+                self.found |= base
+                    .path
+                    .get_ident()
+                    .is_some_and(|root| self.is_alias(&root.to_string()));
+            }
+            syn::visit::visit_expr_field(self, node);
+        }
+
+        fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+            // A lowered `root.property` access always names at least one property of its root.
+            if let Some(path) = OwnerPath::from_marker(node) {
+                self.found |= path
+                    .root_name()
+                    .is_some_and(|root| self.is_alias(&root) || self.is_bare_property(&root));
+                return;
+            }
+            for argument in supported_macro_expr_arguments(node).iter().flatten() {
+                self.visit_expr(argument);
+            }
+        }
+    }
+    if !ctx.is_template_storage() {
+        return false;
+    }
+    let mut collector = Collector { ctx, found: false };
+    match expr {
+        ViewExpr::Path(path) => match path.as_slice() {
+            [field] => collector.is_bare_property(field),
+            [root, ..] => collector.is_alias(root) || collector.is_bare_property(root),
+            [] => false,
+        },
+        ViewExpr::TFluent(_, args) => args
+            .iter()
+            .any(|(_, value)| view_expr_reads_template_property(value, ctx)),
+        ViewExpr::Expr(expr) => {
+            collector.visit_expr(expr);
+            collector.found
+        }
+        ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_) => false,
+    }
+}
+
+/// Whether the value of `expr` can change once the view is mounted. A defaulted `#[param]` is
+/// reactive to `view_expr_has_reactive_dependency`, since the mount has to apply its value, but
+/// never changes afterwards.
+fn view_expr_changes_after_mount(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
+    if view_expr_reads_template_property(expr, ctx) {
+        return true;
+    }
+    if ctx.fixed_own_fields.is_empty() {
+        return view_expr_has_reactive_dependency(expr, ctx);
+    }
+    let mut ctx = ctx.clone();
+    for name in std::mem::take(&mut ctx.fixed_own_fields) {
+        ctx.mutable_own_fields.remove(&name);
+    }
+    view_expr_has_reactive_dependency(expr, &ctx)
+}
+
 fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
     if !view_expr_owner_paths(expr, ctx).is_empty()
         || !view_expr_bare_bindings(expr, ctx).is_empty()
@@ -22952,7 +23175,13 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
 
 #[derive(Clone, Copy)]
 enum ResyncFilter<'a> {
+    /// Every attribute.
     All,
+    /// The `once!` attributes: the single time they are applied, at mount.
+    Once,
+    /// Every attribute a later re-sync applies again: all but `once!`. A brush role written as
+    /// `once!(BrushStyle::Primary)` is still resolved against the current theme.
+    Refresh,
     Property(&'a str, &'a str),
 }
 
@@ -23093,12 +23322,72 @@ fn emit_resync_with_receiver(
         let out: &mut TokenStream = &mut binding_guard;
         let name = &attribute.name;
         let expr = &attribute.value;
-        if !matches!(filter, ResyncFilter::All)
-            && (attribute.kind == AssignmentKind::Once
-                || (attribute.kind == AssignmentKind::Normal
-                    && !view_expr_has_reactive_dependency(expr, ctx)))
-        {
-            continue;
+        let once = attribute.kind == AssignmentKind::Once;
+        let reactive = view_expr_has_reactive_dependency(expr, ctx);
+        // Issue #458: a templated control's property is followed too.
+        let follows = reactive || view_expr_reads_template_property(expr, ctx);
+        let changes = view_expr_changes_after_mount(expr, ctx);
+        // Set through the class chain or the constructor ABI of a generated component, so a value
+        // that never changes is not pushed again below.
+        let component_property = info.is_some_and(|i| !type_info_declares(i, name))
+            || element_ctor_macro_path(&node.type_path, info).is_some();
+        match filter {
+            ResyncFilter::All => {}
+            ResyncFilter::Once if once => {}
+            ResyncFilter::Refresh if (once && !changes) || (component_property && !follows) => {
+                // Only a plain value can be a brush; an event or an element has no such query.
+                if name.starts_with("on_")
+                    || name == "content"
+                    || matches!(
+                        expr,
+                        ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+                    )
+                {
+                    continue;
+                }
+                let name_ident = format_ident!("{name}");
+                let value = emit_expr(expr, ctx, &self_mode);
+                let environment = semantic_brush_resync_environment(node, ctx);
+                // A generated component's class chain knows which of its properties are brushes,
+                // and sets only those.
+                if info.is_some_and(|i| !type_info_declares(i, name)) {
+                    let props_macro = dsl_props_macro_path(&node.type_path, info);
+                    out.extend(quote! {
+                        #props_macro!(
+                            @initial_brush_with_environment &#receiver, #name_ident, #value,
+                            #environment
+                        );
+                    });
+                    continue;
+                }
+                if let Some(ctor_macro) = element_ctor_macro_path(&node.type_path, info) {
+                    out.extend(quote! {
+                        #ctor_macro!(@refresh_brush #receiver, #name_ident, #value, #environment);
+                    });
+                    continue;
+                }
+                let mut role = node.clone();
+                role.attributes = vec![attribute.clone()];
+                role.attributes[0].kind = AssignmentKind::Normal;
+                let mut statements = TokenStream::new();
+                emit_resync_with_receiver(
+                    &role,
+                    ctx,
+                    from,
+                    table,
+                    ResyncFilter::All,
+                    &mut statements,
+                    self_is_node,
+                    Some(receiver.clone()),
+                );
+                let is_brush = semantic_brush_query_for(node, name, ctx, from, table);
+                out.extend(quote! { if #is_brush { #statements } });
+                continue;
+            }
+            ResyncFilter::Refresh if !once => {}
+            ResyncFilter::Property(_, _)
+                if !once && (reactive || attribute.kind != AssignmentKind::Normal) => {}
+            _ => continue,
         }
         // Issue #362: a property a generated component inherits from an ancestor this expansion
         // cannot resolve (`tab_stop`/`width` from `UIElement`) is absent from its `TypeInfo`. Its
@@ -23108,9 +23397,16 @@ fn emit_resync_with_receiver(
         let undeclared = info.is_some_and(|i| !i.field_types.contains_key(name));
         // A value with no reactive dependency never changes after its initial set, so it is
         // not re-pushed (a fixed inherited Param has no runtime setter at all).
-        let unresolved_inherited = name != "content"
-            && info.is_some_and(|i| !type_info_declares(i, name))
-            && view_expr_has_reactive_dependency(expr, ctx);
+        //
+        // Issue #458: a template body and a `for` row may pass a changing value to a fixed Param,
+        // which keeps the value its element was built with. Only the declaring class knows which
+        // property is one. A value that never changes may be passed to one anywhere; only a view
+        // root is constructed before the author's own defaulted Params and Props have their values.
+        let keeps_fixed = ctx.is_template_storage()
+            || !ctx.rows.is_empty()
+            || ((once || !changes) && !self_is_node);
+        let unresolved_inherited =
+            name != "content" && info.is_some_and(|i| !type_info_declares(i, name)) && follows;
         if undeclared && !unresolved_inherited {
             continue;
         }
@@ -23124,7 +23420,7 @@ fn emit_resync_with_receiver(
             continue;
         }
         match filter {
-            ResyncFilter::All => {}
+            ResyncFilter::All | ResyncFilter::Once | ResyncFilter::Refresh => {}
             ResyncFilter::Property(owner, property)
                 if !view_expr_depends_on(expr, ctx, owner, property) =>
             {
@@ -23137,8 +23433,14 @@ fn emit_resync_with_receiver(
             let name_ident = format_ident!("{name}");
             let value = emit_expr(expr, ctx, &self_mode);
             let environment = semantic_brush_resync_environment(node, ctx);
-            out.extend(quote! {
-                #props_macro!(@set_with_environment #receiver, #name_ident, #value, #environment);
+            out.extend(if keeps_fixed {
+                quote! {
+                    #props_macro!(@set_unless_fixed &#receiver, #name_ident, #value, #environment);
+                }
+            } else {
+                quote! {
+                    #props_macro!(@set_with_environment #receiver, #name_ident, #value, #environment);
+                }
             });
             continue;
         }
@@ -23159,14 +23461,28 @@ fn emit_resync_with_receiver(
             let name_ident = format_ident!("{name}");
             let value = emit_expr(expr, ctx, &self_mode);
             let environment = semantic_brush_resync_environment(node, ctx);
-            let reactive = view_expr_has_reactive_dependency(expr, ctx);
-            let resync_call = quote! {
-                #ctor_macro!(
-                    @resync_named #receiver, #name_ident, #value, #environment,
-                    reactive = #reactive
-                );
-            };
-            out.extend(resync_call);
+            // An own field already has its declared type, as at construction
+            // (`external_attribute_values`).
+            let typed = bare_own_field_type(expr, ctx).is_some();
+            out.extend(match (follows, keeps_fixed, typed) {
+                (false, _, _) => TokenStream::new(),
+                (true, true, false) => quote! {
+                    #ctor_macro!(@resync_item_set #receiver, #name_ident, #value, #environment);
+                },
+                (true, true, true) => quote! {
+                    #ctor_macro!(@resync_item_typed #receiver, #name_ident, #value, #environment);
+                },
+                (true, false, false) => quote! {
+                    #ctor_macro!(
+                        @resync_named #receiver, #name_ident, #value, #environment, reactive = true
+                    );
+                },
+                (true, false, true) => quote! {
+                    #ctor_macro!(
+                        @resync_named_typed #receiver, #name_ident, #value, #environment
+                    );
+                },
+            });
             continue;
         }
         // A `view`-having (`has_view`) target's required Param has no runtime setter, so resyncing it
@@ -23514,7 +23830,8 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
                 // ancestor's getter, or the untouched bare name (a real rustc "cannot find value"
                 // diagnostic) when no ancestor declares it. Ancestor `#[state]` is never declared
                 // to that chain, so it can never be read through it.
-                if ctx.inherited_props_macro.is_some() {
+                // Never a value name (`None`, a constant), which no property is spelled like.
+                if is_inherited_reactive_name(ctx, only) {
                     return inherited_field_read(ctx, mode, only);
                 }
             }
@@ -25542,6 +25859,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         row_reads: Default::default(),
         own_fields: HashMap::new(),
         mutable_own_fields: HashSet::new(),
+        fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,

@@ -48,7 +48,7 @@ nativeの `TabView` のページとnativeの `ScrollView` のcontentは、自身
 
 **非活性化:** 非活性化されるhost、またはその中にさらに入れ子になったhost（ページ内の `ScrollView` など）がfocusを持つ場合、Coreのfocusはownerへ移る（ownerがfocusを受け取れなければ解除する）。first responderまたはXAMLのfocusも、非表示になるhostに残さず、ownerまたはownerを含むhostへ移す。残すと、次のキーがどのhostにも届かないためである。退役で所有側も外れる場合は、解除だけを行う。部分木のunmountと退場によるfocusの解除も、その部分木の要素が所有する入れ子のhostまで対象にする。
 
-**AppKit:** nativeのcontrolがfirst responderになることを拒否した場合（キーボードナビゲーションがOFFのときの `NSSlider` や `NSTabView`）は、対象のhostをfirst responderにする。移動元のhostに残すと、次のキーが移動元へ届くためである。Coreのfocusは対象のままである。クリックは、クリックされたhostをfirst responderにする。その結果Coreのfocusが別のhostの要素に残った場合（focusを受け取らない場所のクリック）は、first responderをその要素のhostへ戻す。同じhostの中のクリックと同じく、focusを保ったままキーを届けるためである。自身がfirst responderになるnativeのcontrolには戻さない。クリックで編集が終わり、喪失が後のターンで届くためである（[#454](https://github.com/puchinya/elwindui/issues/454)）。
+**AppKit:** nativeのcontrolがfirst responderになることを拒否した場合（キーボードナビゲーションがOFFのときの `NSSlider` や `NSTabView`）は、対象のhostをfirst responderにする。移動元のhostに残すと、次のキーが移動元へ届くためである。Coreのfocusは対象のままである。クリックは、クリックされたhostをfirst responderにする。その結果Coreのfocusが別のhostの要素に残った場合（focusを受け取らない場所のクリック）は、first responderをその要素のhostへ戻す。同じhostの中のクリックと同じく、focusを保ったままキーを届けるためである。自身がfirst responderになるnativeのcontrolには戻さない。クリックで編集が終わり、喪失が後のターンで届くためである。非表示になった要素にfocusが残っている場合は、戻さずに解除する（[#454](https://github.com/puchinya/elwindui/issues/454)）。
 
 **WinUI 3:** `KeyDown`、`GettingFocus`、`GotFocus`、`LostFocus` は、入れ子のhostの中から外側のhostの要素へbubbleする。
 

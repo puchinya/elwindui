@@ -4254,7 +4254,7 @@ fn collapsing_a_scroll_view_releases_focus_in_it() {
 fn press_on_blank_space_keeps_keys_with_nested_focus() {
     use objc2_app_kit::NSEventModifierFlags as Flags;
 
-    for from in ["pad", "top", "text"] {
+    for from in ["pad", "top", "text", "hidden"] {
         for button in [
             objc2_app_kit::NSEventType::LeftMouseDown,
             objc2_app_kit::NSEventType::RightMouseDown,
@@ -4262,7 +4262,9 @@ fn press_on_blank_space_keeps_keys_with_nested_focus() {
             let n = NestedTabStops::new();
             let label = format!("from={from} button={}", button.0);
             let stops = n.stops();
-            let (_, stop) = stops.iter().find(|(name, _)| *name == from).unwrap();
+            // "hidden": `top`, in a ScrollView collapsed before the press.
+            let start = if from == "hidden" { "top" } else { from };
+            let (_, stop) = stops.iter().find(|(name, _)| *name == start).unwrap();
             let keys = Rc::new(Cell::new(0));
             let count = Rc::clone(&keys);
             register_routed_handler::<elwindui_core::input::KeyEventArgs>(
@@ -4273,6 +4275,11 @@ fn press_on_blank_space_keeps_keys_with_nested_focus() {
             assert!(stop.focus());
             let tabs: Retained<objc2_app_kit::NSView> = native(&n.tabs);
             let outer = enclosing_host(&tabs);
+            if from == "hidden" {
+                n.scroll
+                    .set_visibility(elwindui_core::layout::Visibility::Collapsed);
+                n.settle();
+            }
             let press = |y: f64| {
                 let point =
                     outer.convertPoint_toView(objc2_foundation::NSPoint::new(100.0, y), None);
@@ -4293,6 +4300,14 @@ fn press_on_blank_space_keeps_keys_with_nested_focus() {
                     false,
                 );
                 assert!(n.focused().is_empty(), "{label}: editing ended");
+            } else if from == "hidden" {
+                assert!(n.focused().is_empty(), "{label}: released");
+                assert!(
+                    !n.first_responder_is_in(&enclosing_host(&native::<_, objc2_app_kit::NSView>(
+                        &n.bottom
+                    ))),
+                    "{label}: keys do not go to the hidden host"
+                );
             } else {
                 n.assert_focus(from, &label);
                 n.send(7, "x", Flags::empty());

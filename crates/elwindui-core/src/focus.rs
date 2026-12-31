@@ -151,8 +151,10 @@ fn window_focus(elem: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
 
 /// Lets the host holding the window's Core focus take platform focus back after a pointer press in
 /// the host presenting the tree rooted at `root` took it without moving Core focus (a press on
-/// nothing focusable). Does nothing when focus is in the pressed host itself, or nowhere.
+/// nothing focusable). Does nothing when focus is in the pressed host itself, or nowhere. Focus on
+/// an element hidden since is released first, so keys never go to a hidden host.
 pub fn reclaim_keys_after_press(root: &Rc<dyn UIElementExt>) {
+    release_unreachable_in_window(root);
     let Some(focused) = window_focus(root) else {
         return;
     };
@@ -1170,6 +1172,14 @@ mod tests {
             &as_dyn(&n.p1)
         ));
         assert!(n.root_host.reclaimed.borrow().is_empty());
+
+        // The owner was collapsed since, and no key has released the focus yet.
+        n.owner
+            .as_ui_element()
+            .set_visibility(crate::layout::Visibility::Collapsed);
+        reclaim_keys_after_press(&root);
+        assert_eq!(n.page_host.reclaimed.borrow().len(), 1);
+        assert_eq!(n.p1.focus_state(), FocusState::Unfocused);
     }
 
     #[test]

@@ -404,6 +404,15 @@ pub(crate) fn compile_template_body_for(
     } else {
         ResolvedTypeRef::from_module(resolution_target.to_string(), &from, &table)
     };
+    let captures = collect_template_capture_names(
+        body,
+        lets,
+        on_mount,
+        on_unmount,
+        on_update,
+        &parent_alias,
+        &bare_parent_fields,
+    );
     let lowered = codegen::lower_template_body(
         body,
         lets,
@@ -416,16 +425,8 @@ pub(crate) fn compile_template_body_for(
         parent_alias.clone(),
         bare_parent_fields.clone(),
         template_parent_type.clone(),
+        &captures.read,
     )?;
-    let captured_names = collect_template_capture_names(
-        body,
-        lets,
-        on_mount,
-        on_unmount,
-        on_update,
-        &parent_alias,
-        &bare_parent_fields,
-    );
     let template_parent_ident = format_ident!("__elwindui_template_parent");
     let on_mount_tokens = on_mount.map(|block| {
         codegen::emit_template_event_closure_body_for_target_with_fields(
@@ -496,7 +497,7 @@ pub(crate) fn compile_template_body_for(
         root: lowered.root,
         refreshed_root: lowered.refreshed_root,
         let_statements: lowered.let_statements,
-        captured_names,
+        captured_names: captures.cloned,
         refresh: lowered.refresh,
         property_bounds: lowered.property_bounds,
         row_reads: lowered.row_reads,
@@ -849,6 +850,15 @@ pub(crate) fn validate_template_parent_alias_shadowing(
     }
 }
 
+/// The values of the surrounding function that a template body names.
+#[derive(Default)]
+struct TemplateCaptures {
+    /// Cloned at the start of each build, because an expression may move them.
+    cloned: Vec<syn::Ident>,
+    /// Every one of them, which a stored callback needs clones of.
+    read: Vec<syn::Ident>,
+}
+
 /// Finds ordinary Rust values referenced by a template body so the generated `Fn` factory can
 /// clone them once per build before the refresh callback moves its local copy.  A
 /// `ControlTemplate`/`ViewFactory` factory is callable more than once; moving a call-site capture
@@ -867,7 +877,7 @@ fn collect_template_capture_names(
     on_update: Option<&ast::OnUpdateHook>,
     parent_alias: &str,
     bare_parent_fields: &HashSet<String>,
-) -> Vec<syn::Ident> {
+) -> TemplateCaptures {
     fn collect_block_bindings(block: &syn::Block, bindings: &mut HashSet<String>) {
         struct BindingCollector<'a> {
             bindings: &'a mut HashSet<String>,
@@ -1109,7 +1119,12 @@ fn collect_template_capture_names(
         seen: &mut HashSet<String>,
     ) {
         match expr {
-            ast::ViewExpr::Path(_) => {}
+            // Elements read a bare value by reference, so it is not cloned for each build.
+            ast::ViewExpr::Path(path) => {
+                if let Some(name) = path.first().filter(|name| seen.insert(format!("&{name}"))) {
+                    names.push(format!("&{name}"));
+                }
+            }
             ast::ViewExpr::TFluent(_, args) => {
                 for (_, value) in args {
                     collect_view_expr_candidates(value, names, seen);
@@ -1266,14 +1281,12 @@ fn collect_template_capture_names(
     collect_view_body_candidates(
         body, lets, on_mount, on_unmount, on_update, &mut names, &mut seen,
     );
-    names
-        .into_iter()
-        .filter(|name| {
-            !bindings.contains(name)
+    let is_capture = |name: &str| {
+        !bindings.contains(name)
                 && name != parent_alias
                 && !bare_parent_fields.contains(name)
                 && !matches!(
-                    name.as_str(),
+                    name,
                     "self"
                         | "Self"
                         | "crate"
@@ -1286,11 +1299,24 @@ fn collect_template_capture_names(
                 // Uppercase single-segment paths conventionally denote `static`/`const` items,
                 // not values owned by the caller.  In particular, cloning a `thread_local!`
                 // `LocalKey` such as `TARGET_MOUNTS` is both unnecessary and invalid.
-                && name.chars().any(|character| character.is_lowercase())
+                && name.starts_with(|first: char| first.is_lowercase() || first == '_')
                 && !name.starts_with("__elwindui_")
-        })
-        .map(|name| format_ident!("{name}"))
-        .collect()
+    };
+    let mut captures = TemplateCaptures::default();
+    for name in names {
+        let read = name.trim_start_matches('&');
+        if !is_capture(read) {
+            continue;
+        }
+        let ident = format_ident!("{read}");
+        if read == name {
+            captures.cloned.push(ident.clone());
+        }
+        if !captures.read.contains(&ident) {
+            captures.read.push(ident);
+        }
+    }
+    captures
 }
 
 fn template_capture_clones(names: &[syn::Ident]) -> TokenStream {
@@ -1695,8 +1721,11 @@ pub(crate) fn emit_compiled_template_factory(
             // not own it.
             let __elwindui_template_refresh_cell_weak =
                 std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
+            let __elwindui_template_ended = std::rc::Rc::clone(&__elwindui_template_closed);
+            let __elwindui_region_refresh =
+                elwindui::core::reactive::RegionRefresh::default();
             let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
-                std::rc::Rc::new(move || {
+                std::rc::Rc::new(move || __elwindui_region_refresh.run(|| !__elwindui_template_closed.get(), |__elwindui_repeated: bool| {
                     let Some(__elwindui_template_refresh_cell) =
                         __elwindui_template_refresh_cell_weak.upgrade()
                     else {
@@ -1713,13 +1742,14 @@ pub(crate) fn emit_compiled_template_factory(
                         let _ = &this;
                     let __environment = __elwindui_template_refresh_environment.clone();
                     #refresh
-                });
+                }, |_| {}));
             *__elwindui_template_refresh_cell_for_callback.borrow_mut() =
                 Some(__elwindui_template_refresh_callback);
             // The instance keeps the cell until it is unmounted; its handlers hold it weakly.
             __subscriptions
                 .borrow_mut()
                 .push(elwindui::core::reactive::Subscription::new(move || {
+                    __elwindui_template_ended.set(true);
                     drop(__elwindui_template_refresh_cell_for_callback);
                 }));
     };
@@ -1972,8 +2002,11 @@ fn emit_view_factory(
                 // not own it.
                 let __elwindui_template_refresh_cell_weak =
                     std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
+                let __elwindui_template_ended = std::rc::Rc::clone(&__elwindui_template_closed);
+                let __elwindui_region_refresh =
+                    elwindui::core::reactive::RegionRefresh::default();
                 let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
-                    std::rc::Rc::new(move || {
+                    std::rc::Rc::new(move || __elwindui_region_refresh.run(|| !__elwindui_template_closed.get(), |__elwindui_repeated: bool| {
                         let Some(__elwindui_template_refresh_cell) =
                             __elwindui_template_refresh_cell_weak.upgrade()
                         else {
@@ -1990,13 +2023,14 @@ fn emit_view_factory(
                         let _ = &this;
                         let __environment = __elwindui_template_refresh_environment.clone();
                         #refresh
-                    });
+                    }, |_| {}));
                 *__elwindui_template_refresh_cell_for_callback.borrow_mut() =
                     Some(__elwindui_template_refresh_callback);
                 // The instance keeps the cell until it is unmounted; its handlers hold it weakly.
                 __subscriptions
                     .borrow_mut()
                     .push(elwindui::core::reactive::Subscription::new(move || {
+                        __elwindui_template_ended.set(true);
                         drop(__elwindui_template_refresh_cell_for_callback);
                     }));
     };

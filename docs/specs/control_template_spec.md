@@ -77,7 +77,7 @@ struct CustomCheckBox {
 }
 ```
 
-`template:` と並ぶ `body:` には、トップレベルの設定だけを、通常の構文と意味で書ける。要素、`let`、`if`/`match`/`for`、lifecycleブロックは、そこではコンパイルエラーになる（`template:` に書く）。設定は、templateの選択や適用とは独立に、構築時にControl自身へ適用する。templateが適用される前も、Environmentのoverrideがtemplateを置き換えた後も有効である。したがって、Controlが唯一のfocus対象になり、プログラムからのfocusとTabの移動は、同じgot-focus/lost-focusを届ける。設定は、基底componentの `body:`、派生componentの `body:`、使用箇所の順に適用し、後の値が優先される。フィールドを読む設定はそのフィールドに追従する。フィールドが後で変わると設定を再適用し、構築時に使用箇所で指定した値を置き換える。
+`template:` と並ぶ `body:` には、トップレベルの設定だけを、通常の構文と意味で書ける。要素、`let`、`if`/`match`/`for`、lifecycleブロックは、そこではコンパイルエラーになる（`template:` に書く）。設定は、templateの選択や適用とは独立に、構築時にControl自身へ適用する。templateが適用される前も、Environmentのoverrideがtemplateを置き換えた後も有効である。したがって、Controlが唯一のfocus対象になり、プログラムからのfocusとTabの移動は、同じgot-focus/lost-focusを届ける。設定は、基底componentの `body:`、派生componentの `body:`、使用箇所の順に適用し、後の値が優先される。属性を書いた順序や、設定が読むフィールドに誰が初期値を与えたかは、この優先順位を変えない（Issue #462）。フィールドを読む設定はそのフィールドに追従する。フィールドが後で変わると設定を再適用し、構築時に使用箇所で指定した値を置き換える。
 
 root要素を持つ `body: view!` は、通常のcomponentの合成のままである。componentは、root要素を持つ `body:` と `template:` のどちらか一方だけを宣言でき、両方は宣言できない。Controlから派生した宣言的な装飾には `template` を使わなければならない。Controlから派生したcomponentで、要素を持つ `body` を使うと、移行方法を示すエラーで拒否する。Layoutから派生した通常のcomponentは、引き続き `body` を使う。
 

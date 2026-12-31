@@ -100,5 +100,6 @@ fn shortcut_on_an_event_with_arguments_is_rejected() {
 #[test]
 fn a_view_root_rejects_an_unsettled_value_for_a_fixed_param() {
     let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/ancestor_fixed_param_changing_value.rs");
     cases.compile_fail("tests/ui/root_fixed_param_unsettled_value.rs");
 }

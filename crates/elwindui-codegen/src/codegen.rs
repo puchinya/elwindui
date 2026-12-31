@@ -1449,11 +1449,11 @@ fn build_constructor_macro(
         Some(props_macro) => quote! {
             (@validate_new props = []) => {};
             (@validate_new props = [($name:ident => @typed $value:expr) $(, $($rest:tt)*)?]) => {
-                let _: ::core::option::Option<#props_macro!(@field_type $name)> = None;
+                #props_macro!(@check_initial_name $name);
                 $crate::#macro_ident!(@validate_new props = [$($($rest)*)?]);
             };
             (@validate_new props = [($name:ident => $value:expr) $(, $($rest:tt)*)?]) => {
-                let _: ::core::option::Option<#props_macro!(@field_type $name)> = None;
+                #props_macro!(@check_initial_name $name);
                 $crate::#macro_ident!(@validate_new props = [$($($rest)*)?]);
             };
         },
@@ -1524,11 +1524,7 @@ fn build_constructor_macro(
                 },
             }
         };
-        let typed = if is_param {
-            quote! { $value }
-        } else {
-            generated_typed_prop_value(&field.ty, quote! { $value })
-        };
+        let typed = generated_typed_prop_value(&field.ty, quote! { $value });
         let set_typed = if field.hidden_setter {
             quote! { $recv.#setter_name(#typed); }
         } else {
@@ -1743,7 +1739,13 @@ fn build_constructor_macro(
         // on that class's own value, through its own trait — no trait import is needed here.
         Some(props_macro) => quote! {
             (@initial_named_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
-                #props_macro!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #props_macro!(@if_option_param $name, {
+                    #props_macro!(
+                        @set_chain_with_environment &$recv, $name, @typed $value, $environment
+                    );
+                }, {
+                    #props_macro!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                });
             };
             (@initial_named $recv:expr, $name:ident, $($rest:tt)*) => {
                 #props_macro!(@set_chain_with_environment &$recv, $name, $($rest)*);
@@ -1863,11 +1865,11 @@ fn build_constructor_macro(
     let resync_fallback = match (&chain_props, &props_macro) {
         (Some(delegate), _) => quote! {
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
-                #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #delegate!(@update_chain_with_environment &$recv, $name, $value, $environment);
             };
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
-                #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #delegate!(@update_chain_with_environment &$recv, $name, $value, $environment);
             };
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, $name:ident, $value:expr, $environment:expr) => {
@@ -1877,7 +1879,7 @@ fn build_constructor_macro(
                 #delegate!(@set_unless_fixed &$recv, $name, $value, $environment);
             };
             (@resync_named_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
-                #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #delegate!(@update_chain_with_environment &$recv, $name, $value, $environment);
             };
             (@refresh_brush $recv:expr, $name:ident, $value:expr, $environment:expr) => {
                 #delegate!(@initial_brush_with_environment &$recv, $name, $value, $environment);
@@ -2009,6 +2011,30 @@ fn build_constructor_macro(
         },
     };
 
+    let new_value = quote! {
+        <$target>::#new_method(
+            #(#ctor_args),*
+        )
+    };
+    // Issue #462: a use site's values win over the initial values the component's own levels set.
+    let (new_value, claim_arm) = if inheritable_base && delegate_props.is_none() {
+        (
+            quote! {
+                let __elwindui_new = #new_value;
+                $crate::#macro_ident!(@claim __elwindui_new, [$($props)*]);
+                __elwindui_new
+            },
+            quote! {
+                (@claim $recv:expr, []) => {};
+                (@claim $recv:expr, [$(($name:ident => $($value:tt)*)),+ $(,)?]) => {
+                    $recv.__elwindui_claim_use_site_values(&[$(stringify!($name)),+]);
+                };
+            },
+        )
+    } else {
+        (new_value, TokenStream::new())
+    };
+
     quote! {
         #[doc(hidden)]
         #[doc = #return_doc]
@@ -2017,10 +2043,9 @@ fn build_constructor_macro(
             macro_rules! #macro_ident {
             (@new $target:path, props = [$($props:tt)*]) => {{
                 $crate::#macro_ident!(@validate_new props = [$($props)*]);
-                <$target>::#new_method(
-                    #(#ctor_args),*
-                )
+                #new_value
             }};
+            #claim_arm
 
             // The application environment, through the type's own hidden associated function
             // (`application_environment_fn`), whose paths resolve in the defining crate: a
@@ -2903,7 +2928,7 @@ pub(crate) fn resolve_effective_fields<'m>(
             // composed root leaves unset is auto-forwarded as a constructor input of this
             // Component (see `generate_view`'s synthesized `name: name` root forward), so it stays
             // in the effective field set even when the view never mentions it.
-            let auto_forwards_required = !view.is_template && view.implicit_owner.is_none();
+            let auto_forwards_required = view.implicit_owner.is_none();
             base_fields
                 .into_iter()
                 .filter(|f| {
@@ -3001,8 +3026,13 @@ fn synthesize_external_base_fields(
     // composed base's constructor surface.  Those paths are not bare references to the external
     // ContentControl base and must never be synthesized as ad-hoc base properties (for example,
     // `parent.label` must not create a `label: ()` constructor slot on the base instance).
-    if view.implicit_owner.is_some() || view.template_header.is_some() {
+    if view.implicit_owner.is_some() {
         return c.fields.clone();
+    }
+    if view.template_header.is_some() {
+        let mut result = external_required;
+        result.extend(c.fields.iter().cloned());
+        return result;
     }
     let own_names: HashSet<&str> = c.fields.iter().map(|f| f.name.as_str()).collect();
     let bound_names = collect_locally_bound_names(view);
@@ -6194,21 +6224,18 @@ fn generate_view(
     // derived view sets itself (`title: "fixed"`) wins and adds no parameter; an authored
     // `title: title` is the same forward, never a duplicate.
     let auto_forwarded_view;
-    let view: &ViewDef = if has_own_view
-        && composed_shape.is_some()
-        && !view.is_template
-        && view.implicit_owner.is_none()
-    {
-        let declared: HashSet<&str> = source_component
-            .fields
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect();
-        let missing: Vec<String> = component
-            .fields
-            .iter()
-            .filter(|f| {
-                !declared.contains(f.name.as_str())
+    let view: &ViewDef =
+        if has_own_view && composed_shape.is_some() && view.implicit_owner.is_none() {
+            let declared: HashSet<&str> = source_component
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
+            let missing: Vec<String> = component
+                .fields
+                .iter()
+                .filter(|f| {
+                    !declared.contains(f.name.as_str())
                     // A cross-crate base field synthesized only from a bare reference
                     // (`synthesize_external_base_fields`) is not known to be required.
                     && !f.ty.contains("@field_type")
@@ -6216,33 +6243,33 @@ fn generate_view(
                     && f.kind == FieldKind::Param
                     && !crate::attr_frontend::is_event_schema_field(f)
                     && !view.root.attributes.iter().any(|a| a.name == f.name)
-            })
-            .map(|f| f.name.clone())
-            .collect();
-        if missing.is_empty() {
-            view
-        } else {
-            let mut owned = view.clone();
-            let span = crate::ast::SourceSpan {
-                start: 0,
-                end: 0,
-                line: 1,
-                column: 1,
-            };
-            for name in missing {
-                owned.root.attributes.push(ViewAttribute {
-                    value: ViewExpr::Path(vec![name.clone()]),
-                    name,
-                    kind: AssignmentKind::Normal,
-                    span,
-                });
+                })
+                .map(|f| f.name.clone())
+                .collect();
+            if missing.is_empty() {
+                view
+            } else {
+                let mut owned = view.clone();
+                let span = crate::ast::SourceSpan {
+                    start: 0,
+                    end: 0,
+                    line: 1,
+                    column: 1,
+                };
+                for name in missing {
+                    owned.root.attributes.push(ViewAttribute {
+                        value: ViewExpr::Path(vec![name.clone()]),
+                        name,
+                        kind: AssignmentKind::Normal,
+                        span,
+                    });
+                }
+                auto_forwarded_view = owned;
+                &auto_forwarded_view
             }
-            auto_forwarded_view = owned;
-            &auto_forwarded_view
-        }
-    } else {
-        view
-    };
+        } else {
+            view
+        };
     // `#[class]` derives an `XExt` trait from the component struct `X`.
     let struct_ident = target.clone();
 
@@ -6450,6 +6477,11 @@ fn generate_view(
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
         composition_base_prefix_root: None,
+        root_values_before_base_mount: HashSet::new(),
+        root_yielding_to_claims: None,
+        element_ids: Vec::new(),
+        root_constructor_inputs: HashSet::new(),
+        template_captures: Vec::new(),
         // Issue #166 (A1): host composition (`inherits Window`) too — while shown, the application
         // window registry is the owner's strong lifetime authority (Issue #254), so stored callbacks
         // must not keep it alive after close.
@@ -7698,6 +7730,7 @@ fn generate_view(
     }
     let mut wiring_stmts = TokenStream::new();
     let mut resync_stmts = TokenStream::new();
+    let mut resync_root_stmts = TokenStream::new();
     let mut mount_once_stmts = TokenStream::new();
     // `#[id("...")]` bindings (§13) — a monomorphized `pub fn <id>(&self) -> Rc<ConcreteType>`
     // per binding, not a runtime string-keyed lookup (every `#[id(...)]` name is fixed at compile
@@ -7903,6 +7936,21 @@ fn generate_view(
         };
         let update_dependents =
             own_dependents.update_stmts(&name.to_string(), &component_property_enum);
+        // Before the mount nothing observes the property yet: a derived class's or a caller's
+        // value reaches the settings that read it here.
+        let apply_settings = (is_composed
+            && view.is_template
+            && own_default_fields.iter().any(|own| own.name == field.name))
+        .then(|| {
+            let method = format_ident!("__elwindui_apply_settings_of_{}", field.name);
+            quote! {
+                if self.__lifecycle_state.get()
+                    == elwindui::core::ui::ComponentLifecycleState::Created
+                {
+                    self.#method();
+                }
+            }
+        });
         let post_mutation = generated_content_commit_field
             .as_ref()
             .zip(generated_content_commit_method.as_ref())
@@ -7911,6 +7959,7 @@ fn generate_view(
             .unwrap_or_else(|| {
                 quote! {
                     #update_dependents
+                    #apply_settings
                     self.on_property_changed(#component_property_enum::#name);
                 }
             });
@@ -7978,6 +8027,10 @@ fn generate_view(
         } else {
             format_ident!("__set_initial_prop_{}", field.name)
         };
+        let apply_settings = (is_composed && view.is_template).then(|| {
+            let method = format_ident!("__elwindui_apply_settings_of_{}", field.name);
+            quote! { self.#method(); }
+        });
         named_accessors.extend(quote! {
             #[doc(hidden)]
             pub fn #setter_name(&self, value: #ty) {
@@ -7988,6 +8041,7 @@ fn generate_view(
                 }
                 #set_body
                 #initial_recompute_calls
+                #apply_settings
             }
         });
     }
@@ -8114,6 +8168,9 @@ fn generate_view(
     // does for every other own-field change (`docs/design/runtime/theme_environment_design.md`,
     // "Change propagation"). Subscribes against `self.__mount_environment` (CI-5), installed from
     // `__build_view()` — i.e. always after `mount()` set it.
+    let mut build_observe_stmts = TokenStream::new();
+    let mut build_change_arms = TokenStream::new();
+    let mut environment_change_arms = TokenStream::new();
     let own_environment_subscribe_stmts: TokenStream = own_environment_fields
         .iter()
         .map(|f| {
@@ -8134,6 +8191,49 @@ fn generate_view(
                     let rebind = format_ident!("__rebind_{}", node.name);
                     quote! { this.#rebind(true); }
                 });
+            let property = &f.name;
+            let node = ctx
+                .owner_graph
+                .node(&environment_node_name(&f.name))
+                .filter(|node| node.kind == OwnerNodeKind::Environment);
+            let node_resyncs = |method: fn(&str) -> syn::Ident| -> TokenStream {
+                node.into_iter()
+                    .flat_map(|node| {
+                        let method = method(&node.name);
+                        node.properties
+                            .iter()
+                            .map(move |property| quote! { this.#method(#property); })
+                    })
+                    .collect()
+            };
+            let resync_root = node_resyncs(root_resync_ident);
+            let resync_elements = node_resyncs(|name| format_ident!("__resync_{}", name));
+            let notify = quote! {
+                #notify_dependents
+                this.on_property_changed(#component_property_enum::#name);
+            };
+            let rebind_only = node.map(|node| {
+                let rebind = format_ident!("__rebind_{}", node.name);
+                quote! { this.#rebind(false); }
+            });
+            // `root` is false when the root got the value while a region was refreshed.
+            let apply = quote! {
+                if root {
+                    this.#recompute();
+                    #rebind
+                    #notify
+                } else {
+                    #resync_elements
+                }
+                #target_ext::__refresh_dynamic_regions(&*this);
+            };
+            build_observe_stmts.extend(quote! {
+                self.__elwindui_build_changes.observe("#environment", |changes| {
+                    #key_type_preamble
+                    Some(environment.subscribe::<#key_type>(move || changes.record(#property)))
+                });
+            });
+            environment_change_arms.extend(quote! { #property => { #apply } });
             quote! {
                 {
                     #key_type_preamble
@@ -8144,11 +8244,15 @@ fn generate_view(
                         .expect("subscribe: component is not yet mounted")
                         .subscribe::<#key_type>(move || {
                             if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                                this.#recompute();
-                                #rebind
-                                #notify_dependents
-                                this.on_property_changed(#component_property_enum::#name);
-                                #target_ext::__refresh_dynamic_regions(&*this);
+                                if this.__elwindui_region_refresh.defer("#environment", #property) {
+                                    this.#recompute();
+                                    #rebind_only
+                                    #resync_root
+                                    #notify
+                                } else {
+                                    let root = true;
+                                    #apply
+                                }
                             }
                         });
                     this.__property_changed_subscriptions.borrow_mut().push(subscription);
@@ -8188,42 +8292,76 @@ fn generate_view(
     } else {
         Vec::new()
     };
-    let semantic_brush_subscribe_for = |queries: &[TokenStream], reapply: TokenStream| {
-        quote! {
-        if false #(|| #queries)* {
-            {
-                let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
-                let listener: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
-                    if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                        #reapply
-                    }
+    let mut observe_theme = |queries: &[TokenStream], reapply: &TokenStream| {
+        build_observe_stmts.extend(quote! {
+            if false #(|| #queries)* {
+                self.__elwindui_build_changes.observe("#theme", |changes| {
+                    elwindui::core::theme::subscribe_semantic_brushes(
+                        &environment,
+                        std::rc::Rc::new(move || changes.record("")),
+                    )
                 });
-                let subscriptions = elwindui::core::theme::subscribe_semantic_brushes(
-                    this.__mount_environment
-                        .get()
-                        .expect("semantic brush subscribe: component is not yet mounted"),
-                    listener,
-                );
-                this.__property_changed_subscriptions
-                    .borrow_mut()
-                    .extend(subscriptions);
             }
-        }
-        }
+        });
+        build_change_arms.extend(quote! { "#theme" => { #reapply } });
     };
+    let semantic_brush_subscribe_for =
+        |queries: &[TokenStream], reapply: TokenStream, reapply_root: Option<TokenStream>| {
+            quote! {
+            if false #(|| #queries)* {
+                {
+                    let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
+                    let listener: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                        if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                            if this.__elwindui_region_refresh.defer("#theme", "") {
+                                #reapply_root
+                            } else {
+                                #[allow(unused_variables)]
+                                let root = true;
+                                #reapply
+                            }
+                        }
+                    });
+                    let subscriptions = elwindui::core::theme::subscribe_semantic_brushes(
+                        this.__mount_environment
+                            .get()
+                            .expect("semantic brush subscribe: component is not yet mounted"),
+                        listener,
+                    );
+                    this.__property_changed_subscriptions
+                        .borrow_mut()
+                        .extend(subscriptions);
+                }
+            }
+            }
+        };
+    let reapply_brushes = quote! {
+        if root {
+            this.resync();
+        } else {
+            this.__elwindui_resync_elements();
+        }
+        this.__elwindui_refresh_scoped_brushes();
+        #target_ext::__refresh_dynamic_regions(&*this);
+    };
+    let reapply_template_brushes = quote! { this.__elwindui_apply_control_brushes(false); };
+    if view.is_template {
+        observe_theme(&template_semantic_brush_queries, &reapply_template_brushes);
+    } else {
+        observe_theme(&semantic_brush_queries, &reapply_brushes);
+    }
     let semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
         &semantic_brush_queries,
-        quote! {
-            this.resync();
-            #target_ext::__refresh_dynamic_regions(&*this);
-        },
+        reapply_brushes,
+        Some(quote! { this.__elwindui_resync_root(); }),
     );
     // Issue #362: a template component refreshes only its brush-dependent `body:` settings on a
     // theme change; replaying its other settings would override a use-site value whose source
     // did not change.
     let template_semantic_brush_subscribe_stmts = semantic_brush_subscribe_for(
         &template_semantic_brush_queries,
-        quote! { this.__elwindui_apply_control_brushes(false); },
+        reapply_template_brushes,
+        None,
     );
     // Real `#[environment(name)]` resolution (CI-5 of #80,
     // docs/design/runtime/component_lifecycle_design.md §4d) — spliced into `__build_view()`, before
@@ -8275,9 +8413,72 @@ fn generate_view(
                 .resolve(from, base)
                 .map_or(component.base_path.is_some(), |info| !info.is_builtin)
         });
+    ctx.element_ids = plan.iter().filter_map(|node| node.id.clone()).collect();
+    ctx.root_yielding_to_claims = is_shape_composition.then(|| plan[root_index].binding.clone());
     if is_shape_composition && base_is_generated_component {
         ctx.composition_base_prefix_root = Some(plan[root_index].binding.clone());
     }
+    // Issue #462: a generated base builds its view at the start of this Component's `mount`, from
+    // the values it has then. Its fixed inputs that are constructor arguments need theirs earlier
+    // still, which `fixed_root_input_errors` checks.
+    let mut root_input_errors = TokenStream::new();
+    let mut base_initial_stmts = TokenStream::new();
+    let mut template_base_sets: Vec<RootValueSet> = Vec::new();
+    if is_shape_composition && base_is_generated_component {
+        let root = &plan[root_index];
+        let unsettled: HashSet<String> = own_default_names
+            .iter()
+            .chain(own_computed_names.iter())
+            .chain(own_environment_names.iter())
+            .map(|name| name.to_string())
+            .collect();
+        (ctx.root_constructor_inputs, root_input_errors) =
+            fixed_root_input_errors(root, &ctx, from, table, component, &unsettled);
+        let sets = root_values_before_base_mount(root, &ctx, from, table, component);
+        ctx.root_values_before_base_mount = sets.iter().map(|set| set.name.clone()).collect();
+        if view.is_template {
+            // A use-site value wins over a setting, so a template component applies its settings
+            // when their sources get a value (`__elwindui_apply_settings_of_*`), not here.
+            template_base_sets = sets;
+        } else if !sets.is_empty() {
+            let applied = sets.iter().map(|RootValueSet { name, value, brush }| {
+                unless_claimed(name, quote! { #value #brush })
+            });
+            base_initial_stmts = quote! {
+                {
+                    #[allow(unused_imports)]
+                    use elwindui::core::ui::UIElementExt as _;
+                    #(#applied)*
+                }
+            };
+        }
+    }
+    // A template component's setting over an `#[environment(..)]` field first has a value here
+    // (`__elwindui_apply_environment_settings`). Applying it is no later change of the field, so a
+    // value given further out stays.
+    let reads_own_environment = |attribute: &ViewAttribute| {
+        own_environment_names
+            .iter()
+            .any(|name| view_expr_reads_own_field(&attribute.value, &name.to_string(), &ctx))
+    };
+    if view.is_template
+        && is_composed
+        && plan[root_index]
+            .attributes
+            .iter()
+            .any(reads_own_environment)
+    {
+        base_initial_stmts = quote! { self.__elwindui_apply_environment_settings(&environment); };
+    }
+    let mut region_slots: Vec<syn::Ident> = Vec::new();
+    // The values handed to the base may read an `#[environment(..)]` field, so those are resolved
+    // first in that case.
+    let (environment_before_base_mount, own_environment_resolve_stmts) =
+        if base_initial_stmts.is_empty() {
+            (TokenStream::new(), own_environment_resolve_stmts)
+        } else {
+            (own_environment_resolve_stmts, TokenStream::new())
+        };
     for node in &plan {
         if node.dynamic.is_none() {
             continue;
@@ -8321,6 +8522,7 @@ fn generate_view(
         struct_fields.extend(quote! {
             #slot: #slot_type,
         });
+        region_slots.push(slot.clone());
         field_inits.extend(quote! {
             #slot: <#slot_type as ::std::default::Default>::default(),
         });
@@ -8331,9 +8533,15 @@ fn generate_view(
     // (not gated by `is_list`/`is_inherited_view_composition` above, since a lazy leaf's own field is
     // never part of `plan` itself and so isn't touched by anything else in this function).
     for (field, ty) in receiver_unit_storage(&plan, &ctx, from, table) {
+        if field.to_string().starts_with("__dynamic_slot_") {
+            region_slots.push(field.clone());
+        }
         struct_fields.extend(quote! { #field: #ty, });
         field_inits.extend(quote! { #field: <#ty as ::std::default::Default>::default(), });
     }
+    let row_release_stmts = quote! {
+        #( elwindui::core::ui::DynamicRegionSlot::release_subscriptions(&self.#region_slots); )*
+    };
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
         let value_type = lazy_cache_value_type(leaf, table.resolve(from, &leaf.type_path));
         struct_fields.extend(quote! {
@@ -8384,12 +8592,17 @@ fn generate_view(
                         &ctx,
                         from,
                         table,
+                        component,
                         &required_own_names
                             .iter()
                             .chain(&own_default_construct_locals)
                             .cloned()
                             .collect::<Vec<_>>(),
                     );
+                    if base_is_generated_component {
+                        construct_stmts
+                            .extend(emit_initial_value_claims(node, &quote! { &#binding }));
+                    }
                     construct_stmts.extend(root_construct_sets);
                     root_mount_initial_stmts.extend(root_mount_sets);
                 }
@@ -8573,8 +8786,12 @@ fn generate_view(
                 &ctx,
                 from,
                 table,
-                ResyncFilter::Refresh,
-                &mut resync_stmts,
+                ResyncFilter::Repeat,
+                if self_is_node {
+                    &mut resync_root_stmts
+                } else {
+                    &mut resync_stmts
+                },
                 self_is_node,
             );
         }
@@ -8770,6 +8987,7 @@ fn generate_view(
         .iter()
         .map(|owner_ident| {
             let method = format_ident!("__resync_{}", owner_ident);
+            let root_method = root_resync_ident(&owner_ident.to_string());
             let owner_name = owner_ident.to_string();
             let owner = if ctx.weak_bindable_owners.contains(&owner_name) {
                 let upgrade_panic_message =
@@ -8785,7 +9003,10 @@ fn generate_view(
                     let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                     #owner
                     let subscription = elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*owner, move |property: &'static str| {
-                        if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) { this.#method(property); }
+                        if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                            this.#root_method(property);
+                            if !this.__elwindui_region_refresh.defer(#owner_name, property) { this.#method(property); }
+                        }
                     });
                     this.__property_changed_subscriptions.borrow_mut().push(subscription);
                 }
@@ -8810,7 +9031,9 @@ fn generate_view(
                 .field_name
                 .clone();
             let implicit_field = format_ident!("{}", implicit_field_name);
+            let owner_name = owner_ident.to_string();
             let method = format_ident!("__resync_{}", owner_ident);
+            let root_method = root_resync_ident(&owner_ident.to_string());
             let upgrade_panic_message = format!(
                 "source lexical owner `{implicit_field_name}` was dropped before its template instance"
             );
@@ -8820,7 +9043,10 @@ fn generate_view(
                     let __source_owner = this.#implicit_field.upgrade().expect(#upgrade_panic_message);
                     let owner = __source_owner.#owner_ident();
                     let subscription = elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*owner, move |property: &'static str| {
-                        if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) { this.#method(property); }
+                        if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                            this.#root_method(property);
+                            if !this.__elwindui_region_refresh.defer(#owner_name, property) { this.#method(property); }
+                        }
                     });
                     this.__property_changed_subscriptions.borrow_mut().push(subscription);
                 }
@@ -8832,6 +9058,59 @@ fn generate_view(
     } else {
         owner_graph_subscribe_stmts(&ctx.owner_graph, &ctx)
     };
+    let bindable_sources = bind_owners.iter().map(|owner_ident| {
+        let weak = ctx.weak_bindable_owners.contains(&owner_ident.to_string());
+        let owner = if weak {
+            quote! { self.#owner_ident.upgrade() }
+        } else {
+            quote! { Some(std::rc::Rc::clone(&self.#owner_ident)) }
+        };
+        (owner_ident.to_string(), owner)
+    });
+    let implicit_sources = implicit_bind_owners.iter().map(|owner_ident| {
+        let field = ctx.implicit_owner.as_ref().map(|owner| &owner.field_name);
+        let field = format_ident!("{}", field.expect("an implicit bind owner has a source"));
+        let owner = quote! { self.#field.upgrade().map(|owner| owner.#owner_ident()) };
+        (owner_ident.to_string(), owner)
+    });
+    let mut build_sources: Vec<(String, TokenStream)> =
+        bindable_sources.chain(implicit_sources).collect();
+    if !is_inherited_view_composition {
+        build_sources.extend(owner_graph_build_sources(&ctx.owner_graph, &ctx));
+    }
+    for (name, owner) in &build_sources {
+        let resync = format_ident!("__resync_{}", name);
+        build_observe_stmts.extend(quote! {
+            self.__elwindui_build_changes.observe(#name, |changes| {
+                #[allow(unused_imports)]
+                use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                #[allow(clippy::redundant_clone)]
+                let owner = #owner;
+                owner.and_then(|owner| {
+                    (&elwindui::core::reactive::ItemObservation(&*owner))
+                        .observe_item(move |property: &'static str| changes.record(property))
+                })
+            });
+        });
+        let root_resync = root_resync_ident(name);
+        build_change_arms.extend(quote! {
+            #name => {
+                if root { self.#root_resync(property); }
+                self.#resync(property);
+            }
+        });
+    }
+    if !is_inherited_view_composition {
+        // Not observed while the view is built, but a change may have to wait for a region.
+        for node in ctx.owner_graph.nodes.iter().filter(|node| {
+            node.has_slot() && !build_sources.iter().any(|(name, _)| name == &node.name)
+        }) {
+            let name = &node.name;
+            let resync = format_ident!("__resync_{}", name);
+            let notify_rows = binding_row_notifications(node, &ctx);
+            build_change_arms.extend(quote! { #name => { #notify_rows this.#resync(property); } });
+        }
+    }
     let subscribe_stmts: TokenStream = quote! {
         #subscribe_stmts
         #implicit_bindable_subscribe_stmts
@@ -8961,8 +9240,9 @@ fn generate_view(
             } else {
                 TokenStream::new()
             };
+            let live = ctx.view_is_live();
             Some(quote! {
-                {
+                if #live {
                     use #parent_ext_path as _;
                     #layout_children_use
                     #body
@@ -8990,14 +9270,30 @@ fn generate_view(
     let dynamic_region_refresh_method = if view.is_template {
         TokenStream::new()
     } else {
-        quote! { #binding_rebinds #dynamic_region_refresh_method #receiver_unit_refreshes }
+        let unmount_late_children = (!region_slots.is_empty()).then(|| {
+            quote! {
+                if !self.__elwindui_is_live() {
+                    #( elwindui::core::ui::DynamicRegionSlot::unmount_children(&self.#region_slots); )*
+                }
+            }
+        });
+        let bindings_ready = (!binding_rebinds.is_empty())
+            .then(|| quote! { self.__elwindui_region_refresh.bindings_ready(); });
+        quote! {
+            #binding_rebinds #bindings_ready #dynamic_region_refresh_method #receiver_unit_refreshes
+            #unmount_late_children
+        }
     };
     let dynamic_region_refresh_method = if dynamic_region_refresh_method.is_empty() {
         quote! { fn __refresh_dynamic_regions(&self) {} }
     } else {
         quote! {
             fn __refresh_dynamic_regions(&self) {
-                #dynamic_region_refresh_method
+                self.__elwindui_region_refresh.run(
+                    || self.__elwindui_is_live(),
+                    |_| { #dynamic_region_refresh_method },
+                    |changes| self.__elwindui_apply_changes(changes, false),
+                );
             }
         }
     };
@@ -9192,6 +9488,7 @@ fn generate_view(
                 drop(__elwindui_released_property_changed_handlers);
                 let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
                 drop(__elwindui_released_property_changed_subscriptions);
+                #row_release_stmts
                 #owner_graph_unmount_stmts
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
             }
@@ -9333,6 +9630,7 @@ fn generate_view(
                 drop(__elwindui_released_property_changed_handlers);
                 let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
                 drop(__elwindui_released_property_changed_subscriptions);
+                #row_release_stmts
                 #owner_graph_unmount_stmts
                 self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
             }
@@ -9394,6 +9692,7 @@ fn generate_view(
                 drop(__elwindui_released_property_changed_handlers);
             let __elwindui_released_property_changed_subscriptions = std::mem::take(&mut *self.__property_changed_subscriptions.borrow_mut());
                 drop(__elwindui_released_property_changed_subscriptions);
+            #row_release_stmts
             #owner_graph_unmount_stmts
             self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Unmounted);
         }
@@ -9907,6 +10206,45 @@ fn generate_view(
     } else {
         collect_lazy_leaves(&plan)
     };
+    // Issue #462: a theme change re-syncs the view's own elements (`resync`); the ones its
+    // branches built, and the ones inside an `EnvironmentScope` whose value was just written, get
+    // only their brushes resolved again.
+    let mut refresh_scoped_brushes = TokenStream::new();
+    if !view.is_template && !is_inherited_view_composition {
+        for node in plan.iter().filter(|node| node.environment_scope.is_some()) {
+            if semantic_brush_attributes(node, &ctx).next().is_some() {
+                emit_resync(
+                    node,
+                    &ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh_scoped_brushes,
+                    false,
+                );
+            }
+        }
+        for (cache_field, leaf) in &lazy_leaves_for_own_resync {
+            if semantic_brush_attributes(leaf, &ctx).next().is_some() {
+                emit_lazy_branch_resync(
+                    cache_field,
+                    leaf,
+                    &ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh_scoped_brushes,
+                );
+            }
+        }
+    }
+    let refresh_scoped_brushes_method = quote! {
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        fn __elwindui_refresh_scoped_brushes(&self) {
+            #refresh_scoped_brushes
+        }
+    };
     let invalidate_component_resync = component_root_invalidation.clone();
     // Issue #362: a template component's `body:` settings that read a field get their initial
     // value at the end of `construct` (where the value first exists), before any use-site value.
@@ -9915,6 +10253,13 @@ fn generate_view(
     // mount (with the static ones from `root_mount_initial_stmts`), the ordinary root timing.
     let mut template_control_initial_statements = TokenStream::new();
     let mut template_control_brush_statements = TokenStream::new();
+    // Issue #462: the settings that read each own defaulted field, applied again when a use site
+    // gives that field its initial value.
+    let mut template_settings_of: Vec<(String, TokenStream)> = own_default_names
+        .iter()
+        .map(|name| (name.to_string(), TokenStream::new()))
+        .collect();
+    let mut template_environment_settings = TokenStream::new();
     if view.is_template {
         let root = &plan[root_index];
         for attribute in &root.attributes {
@@ -9930,13 +10275,36 @@ fn generate_view(
                 &mut statements,
                 is_shape_composition || is_host_composition,
             );
-            if statements.is_empty() {
+            let base_set = template_base_sets
+                .iter()
+                .find(|set| set.name == attribute.name);
+            if statements.is_empty() && base_set.is_none() {
                 continue;
             }
             let is_brush = semantic_brush_query_for(root, &attribute.name, &ctx, from, table);
-            template_control_initial_statements.extend(quote! {
-                if !(#is_brush) { #statements }
-            });
+            let initial = match base_set {
+                Some(RootValueSet { name, value, .. }) => unless_claimed(
+                    name,
+                    quote! {
+                        #[allow(unused_variables)]
+                        let environment = elwindui::core::environment::application_environment();
+                        #value
+                    },
+                ),
+                None => quote! { if !(#is_brush) { #statements } },
+            };
+            for (source, applied) in &mut template_settings_of {
+                if view_expr_reads_own_field(&attribute.value, source, &ctx) {
+                    applied.extend(initial.clone());
+                }
+            }
+            if own_environment_names
+                .iter()
+                .any(|name| view_expr_reads_own_field(&attribute.value, &name.to_string(), &ctx))
+            {
+                template_environment_settings.extend(initial.clone());
+            }
+            template_control_initial_statements.extend(initial);
             // A `once!` value is applied at mount only; a brush role still follows the theme.
             let mount_only = attribute.kind == AssignmentKind::Once
                 && view_expr_changes_after_mount(&attribute.value, &ctx);
@@ -9950,8 +10318,37 @@ fn generate_view(
             });
         }
     }
+    let template_settings_methods: TokenStream = if view.is_template {
+        template_settings_of
+            .iter()
+            .map(|(source, statements)| {
+                let method = format_ident!("__elwindui_apply_settings_of_{source}");
+                quote! {
+                    #[doc(hidden)]
+                    fn #method(&self) {
+                        #statements
+                    }
+                }
+            })
+            .collect()
+    } else {
+        TokenStream::new()
+    };
     let template_control_initial_method = view.is_template.then(|| {
         quote! {
+            #template_settings_methods
+
+            /// The settings that read an `#[environment(..)]` field, which has its value only at
+            /// mount.
+            #[doc(hidden)]
+            #[allow(dead_code, unused_variables)]
+            fn __elwindui_apply_environment_settings(
+                &self,
+                environment: &elwindui::core::environment::EnvironmentContext,
+            ) {
+                #template_environment_settings
+            }
+
             #[doc(hidden)]
             fn __elwindui_apply_control_settings(&self) {
                 #template_control_initial_statements
@@ -9972,6 +10369,8 @@ fn generate_view(
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
             let property_name = property.to_string();
+            let root_method = root_resync_ident(&property_name);
+            let mut root_statements = TokenStream::new();
             let mut statements = TokenStream::new();
             for node in &resync_nodes {
                 let self_is_node = (is_shape_composition || is_host_composition)
@@ -9982,7 +10381,11 @@ fn generate_view(
                     from,
                     table,
                     ResyncFilter::Property("", &property_name),
-                    &mut statements,
+                    if self_is_node {
+                        &mut root_statements
+                    } else {
+                        &mut statements
+                    },
                     self_is_node,
                 );
             }
@@ -10003,9 +10406,16 @@ fn generate_view(
                     #statements
                     #invalidate_component_resync
                 }
+
+                #[doc(hidden)]
+                #[allow(dead_code)]
+                fn #root_method(&self) {
+                    #root_statements
+                }
             }
         })
         .chain(template_control_initial_method)
+        .chain([refresh_scoped_brushes_method])
         .collect();
     // Issue #362: a template component observes only the fields its `body:` settings read;
     // the template instance observes the rest.
@@ -10030,10 +10440,16 @@ fn generate_view(
         .iter()
         .map(|property| {
             let method = format_ident!("__resync_{}", property);
+            let name = property.to_string();
+            let root_method = root_resync_ident(&name);
             quote! {
                 #component_property_enum::#property => {
-                    this.#method();
-                    #refresh_own_dynamic_regions
+                    this.#root_method();
+                    if !this.__elwindui_region_refresh.defer("#own", #name) {
+                        this.__elwindui_build_changes.applied("#own", #name);
+                        this.#method();
+                        #refresh_own_dynamic_regions
+                    }
                 },
             }
         })
@@ -10091,7 +10507,9 @@ fn generate_view(
     };
     let mut inherited_resync_methods = TokenStream::new();
     let mut inherited_dispatch_arms = TokenStream::new();
+    let mut inherited_root_arms = TokenStream::new();
     for property_name in &inherited_dependency_names {
+        let mut root_statements = TokenStream::new();
         let mut statements = TokenStream::new();
         for node in &resync_nodes {
             let self_is_node = (is_shape_composition || is_host_composition)
@@ -10102,7 +10520,11 @@ fn generate_view(
                 from,
                 table,
                 ResyncFilter::Property("", property_name),
-                &mut statements,
+                if self_is_node {
+                    &mut root_statements
+                } else {
+                    &mut statements
+                },
                 self_is_node,
             );
         }
@@ -10139,10 +10561,21 @@ fn generate_view(
                 }
                 None => false,
             });
+        let property_literal = syn::LitStr::new(property_name, proc_macro2::Span::call_site());
+        if !root_statements.is_empty() {
+            let method = root_resync_ident(&format!("inherited_{property_name}"));
+            inherited_resync_methods.extend(quote! {
+                #[doc(hidden)]
+                fn #method(&self) {
+                    #root_statements
+                    #invalidate_component_resync
+                }
+            });
+            inherited_root_arms.extend(quote! { #property_literal => this.#method(), });
+        }
         if statements.is_empty() && !drives_dynamic_region {
             continue;
         }
-        let property_literal = syn::LitStr::new(property_name, proc_macro2::Span::call_site());
         let refresh = drives_dynamic_region
             .then(|| quote! { <#target as #target_ext>::__refresh_dynamic_regions(&*this); });
         if statements.is_empty() {
@@ -10179,6 +10612,18 @@ fn generate_view(
             }
         }
     });
+    let inherited_root = (!inherited_root_arms.is_empty())
+        .then(|| quote! { match property { #inherited_root_arms _ => {} } });
+    let embedded_own_root_arms: TokenStream = template_dependent_variants
+        .iter()
+        .map(|property| {
+            let name = property.to_string();
+            let method = root_resync_ident(&name);
+            quote! { #name => this.#method(), }
+        })
+        .collect();
+    let embedded_own_root = (!embedded_own_root_arms.is_empty())
+        .then(|| quote! { match property { #embedded_own_root_arms _ => {} } });
     let embedded_own_arms: TokenStream = template_dependent_variants
         .iter()
         .map(|property| {
@@ -10195,6 +10640,7 @@ fn generate_view(
         })
         .collect();
     let inherited_base_subscription = if inherited_dispatch_arms.is_empty()
+        && inherited_root.is_none()
         && embedded_forward.is_none()
     {
         TokenStream::new()
@@ -10208,6 +10654,11 @@ fn generate_view(
                 if let Some(subscription) = (&observation).observe_item(move |property| {
                     if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
                         #embedded_forward
+                        #inherited_root
+                        if this.__elwindui_region_refresh.defer("#base", property) {
+                            return;
+                        }
+                        this.__elwindui_build_changes.applied("#base", property);
                         match property {
                             #inherited_dispatch_arms
                             _ => {}
@@ -10231,6 +10682,82 @@ fn generate_view(
                     }
                 });
                 this.__property_changed_subscriptions.borrow_mut().push(subscription);
+            }
+        }
+    };
+
+    if !template_dependent_variants.is_empty() {
+        let names = template_dependent_variants.iter().map(ToString::to_string);
+        build_observe_stmts.extend(quote! {
+            self.__elwindui_build_changes.observe("#own", |changes| {
+                Some(self.subscribe_property_changed(move |property| match property {
+                    #(#component_property_enum::#template_dependent_variants => changes.record(#names),)*
+                    #component_property_dispatch_rest
+                }))
+            });
+        });
+        build_change_arms.extend(quote! {
+            "#own" => {
+                if root { #embedded_own_root }
+                match property { #embedded_own_arms _ => {} }
+            }
+        });
+    }
+    if !inherited_dispatch_arms.is_empty() || inherited_root.is_some() {
+        build_observe_stmts.extend(quote! {
+            self.__elwindui_build_changes.observe("#base", |changes| {
+                #[allow(unused_imports)]
+                use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                (&elwindui::core::reactive::ItemObservation(&self.base))
+                    .observe_item(move |property| changes.record(property))
+            });
+        });
+        build_change_arms.extend(quote! {
+            "#base" => {
+                if root { #inherited_root }
+                match property { #inherited_dispatch_arms _ => {} }
+            }
+        });
+    }
+    if !environment_change_arms.is_empty() {
+        build_change_arms.extend(
+            quote! { "#environment" => match property { #environment_change_arms _ => {} }, },
+        );
+    }
+    // Issue #462: what changed since the mount began reaches the view as an ordinary change, right
+    // after the level subscribed. Its `on_update` is not installed yet: these are initial values.
+    let apply_build_changes = quote! { self.__elwindui_apply_build_changes(); };
+    let build_changes_method = quote! {
+        #[doc(hidden)]
+        fn __elwindui_apply_build_changes(&self) {
+            self.__elwindui_apply_changes(self.__elwindui_build_changes.finish(), true);
+        }
+
+        #[doc(hidden)]
+        fn __elwindui_is_live(&self) -> bool {
+            !matches!(
+                self.__lifecycle_state.get(),
+                elwindui::core::ui::ComponentLifecycleState::Unmounting
+                    | elwindui::core::ui::ComponentLifecycleState::Unmounted
+            )
+        }
+
+        /// `root` is false for changes the root already got while a region was refreshed.
+        #[doc(hidden)]
+        #[allow(unused_variables)]
+        fn __elwindui_apply_changes(&self, changes: Vec<(&'static str, &'static str)>, root: bool) {
+            #[allow(unused_variables)]
+            let this = self;
+            #[allow(unused_variables)]
+            for (source, property) in changes {
+                if !self.__elwindui_is_live() {
+                    return;
+                }
+                #[allow(clippy::match_single_binding)]
+                match source {
+                    #build_change_arms
+                    _ => {}
+                }
             }
         }
     };
@@ -10387,10 +10914,13 @@ fn generate_view(
             #subscribe_stmts
             #own_environment_subscribe_stmts
             #semantic_brush_subscribe_stmts
+            #apply_build_changes
             #own_on_update_subscription
             #on_mount_stmt
         }
     });
+    let embedded_own_mount =
+        Some(embedded_own_mount.unwrap_or_else(|| apply_build_changes.clone()));
     let embedded_base_span = if base_is_generated_component {
         quote! {
             ({
@@ -10456,6 +10986,7 @@ fn generate_view(
                 #subscribe_stmts
                 #own_environment_subscribe_stmts
                 #template_semantic_brush_subscribe_stmts
+                #apply_build_changes
             },
         )
     } else {
@@ -10478,12 +11009,36 @@ fn generate_view(
     let embedded_property_changed = quote! {
         let this = self;
         #embedded_forward
+        #embedded_own_root
+        #inherited_root
+        if this.__elwindui_region_refresh.defer("#own", property) {
+            this.__elwindui_region_refresh.defer("#base", property);
+            return;
+        }
+        this.__elwindui_build_changes.applied("#own", property);
+        this.__elwindui_build_changes.applied("#base", property);
         match property {
             #embedded_own_arms
             #inherited_dispatch_arms
             _ => {}
         }
     };
+    // Only a level that sets something of its base after construction has to know what is claimed.
+    let keeps_claims = ctx.root_yielding_to_claims.is_some();
+    let claimed_values_decl = keeps_claims.then(|| {
+        quote! { __elwindui_claimed_values: elwindui::core::reactive::ClaimedValues, }
+    });
+    let claimed_values_init = keeps_claims
+        .then(|| quote! { __elwindui_claimed_values: ::std::default::Default::default(), });
+    let claim_own = keeps_claims.then(|| {
+        quote! { self.__elwindui_claimed_values.claim(names); }
+    });
+    let claim_forward = base_is_generated_component.then(|| {
+        quote! {
+            #embedded_dispatch_use
+            (&elwindui::core::reactive::EmbeddedNotify(&self.base)).claim_initial_values(names);
+        }
+    });
     let embedded_view_sync_impl = quote! {
         impl elwindui::core::reactive::EmbeddedViewSync for #target {
             fn __elwindui_embedded_property_changed(&self, property: &'static str) {
@@ -10503,6 +11058,12 @@ fn generate_view(
 
             fn __elwindui_root_content_span(&self) -> usize {
                 #embedded_base_span + #embedded_own_span
+            }
+
+            #[allow(unused_variables)]
+            fn __elwindui_claim_initial_values(&self, names: &[&'static str]) {
+                #claim_own
+                #claim_forward
             }
         }
     };
@@ -10623,6 +11184,7 @@ fn generate_view(
                     #template_unmount_hook_attach
                     #own_environment_subscribe_stmts
                     #template_semantic_brush_subscribe_stmts
+                    #apply_build_changes
                     #on_mount_stmt
                 }
                 return;
@@ -10764,7 +11326,7 @@ fn generate_view(
             std::rc::Rc<std::cell::Cell<bool>>,
             std::rc::Rc<dyn Fn(#component_property_enum)>,
         )>::new()));
-        let __elwindui_constructed = Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None) };
+        let __elwindui_constructed = Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __elwindui_build_changes: ::std::default::Default::default(), __elwindui_region_refresh: ::std::default::Default::default(), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None), #claimed_values_init };
         #template_control_initial
         __elwindui_constructed
     };
@@ -10841,20 +11403,8 @@ fn generate_view(
         // receives the ordinary sequence after an unconditional return. This preserves the
         // existing template runtime behavior while avoiding an `unreachable_code` diagnostic.
         let build_view_stmts = if view.is_template {
-            // Issue #362: the Control applies the settings that read a mount-resolved
-            // `#[environment(..)]` field itself, through that field's own property resync (the
-            // same path a later Environment change takes), not a blanket resync that would replay
-            // unrelated settings over their use-site values.
-            let environment_dependent_resyncs = template_dependent_variants
-                .iter()
-                .filter(|property| own_environment_names.contains(property))
-                .map(|property| {
-                    let method = format_ident!("__resync_{}", property);
-                    quote! { self.#method(); }
-                });
             quote! {
                 #own_environment_resolve_stmts
-                #(#environment_dependent_resyncs)*
                 self.__elwindui_apply_control_brushes(true);
                 #custom_template_branch
             }
@@ -10896,6 +11446,7 @@ fn generate_view(
                     #subscribe_stmts
                     #own_environment_subscribe_stmts
                     #semantic_brush_subscribe_stmts
+                    #apply_build_changes
                     #own_on_update_subscription
                     #on_mount_stmt
                 }
@@ -10922,10 +11473,23 @@ fn generate_view(
         let own_computed_recompute_methods = mark_inherent(own_computed_recompute_methods);
         let own_environment_recompute_methods = mark_inherent(own_environment_recompute_methods);
 
+        let build_changes_method = mark_inherent(build_changes_method);
         let resync_method = mark_inherent(quote! {
             fn resync(&self) {
-                #resync_stmts
+                self.__elwindui_resync_elements();
+                self.__elwindui_resync_root();
                 #invalidate_component_resync
+            }
+
+            #[doc(hidden)]
+            fn __elwindui_resync_elements(&self) {
+                #resync_stmts
+            }
+
+            /// The values this view gives its own element, which no region holds.
+            #[doc(hidden)]
+            fn __elwindui_resync_root(&self) {
+                #resync_root_stmts
             }
         });
         let root_embed_method = mark_inherent(root_embed_method);
@@ -10986,6 +11550,14 @@ fn generate_view(
                     }
                 }
 
+                /// For the constructor ABI, which names no framework path.
+                #[doc(hidden)]
+                pub fn __elwindui_claim_use_site_values(&self, names: &[&'static str]) {
+                    elwindui::core::reactive::EmbeddedViewSync::__elwindui_claim_initial_values(
+                        self, names,
+                    );
+                }
+
                 #[doc(hidden)]
                 pub fn __elwindui_is_created(&self) -> bool {
                     self.__lifecycle_state.get()
@@ -11013,6 +11585,8 @@ fn generate_view(
                 #own_environment_field_decls
                 #struct_fields
                 __property_changed_subscriptions: std::cell::RefCell<Vec<elwindui::core::reactive::Subscription>>,
+                __elwindui_build_changes: elwindui::core::reactive::BuildChanges,
+                __elwindui_region_refresh: elwindui::core::reactive::RegionRefresh,
                 __property_changed_handlers: std::rc::Rc<std::cell::RefCell<Vec<(std::rc::Rc<std::cell::Cell<bool>>, std::rc::Rc<dyn Fn(#component_property_enum)>)>>>,
                 // Erased to `dyn Any` (not e.g. `dyn elwindui::core::ui::UIElementExt`) so this same
                 // field shape works uniformly whether `#target`'s own chain reaches `UIElementExt`
@@ -11034,9 +11608,11 @@ fn generate_view(
                 // Issue #166: set by the embedding level when this Component is embedded as a
                 // generated Component's `base` (see `__elwindui_self_handle`).
                 __elwindui_embedded_self: std::cell::RefCell<Option<elwindui::core::reactive::WeakEmbeddedHandle<Self>>>,
+                #claimed_values_decl
             }
 
             #generated_construct_helper
+            #root_input_errors
 
             #[elwindui::class]
             impl #target {
@@ -11089,10 +11665,13 @@ fn generate_view(
                     if self.__lifecycle_state.get() != elwindui::core::ui::ComponentLifecycleState::Created {
                         panic!("mount: component is already mounted or unmounted");
                     }
-                    #inherited_base_mount
                     self.__mount_environment
                         .set(environment.clone())
                         .expect("mount: component is already mounted");
+                    #environment_before_base_mount
+                    #base_initial_stmts
+                    #build_observe_stmts
+                    #inherited_base_mount
                     self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Mounted);
                     #mount_set_env
                     #mount_override_call
@@ -11129,6 +11708,7 @@ fn generate_view(
                 #on_unmount_method
                 #mount_helper
                 #lifecycle_state_helper
+                #build_changes_method
             }
 
             #component_observable_impl
@@ -11185,7 +11765,7 @@ fn generate_view(
                             std::rc::Rc<std::cell::Cell<bool>>,
                             std::rc::Rc<dyn Fn(#component_property_enum)>,
                         )>::new()));
-                        std::rc::Rc::<Self>::new(Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created) })
+                        std::rc::Rc::<Self>::new(Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __elwindui_build_changes: ::std::default::Default::default(), __elwindui_region_refresh: ::std::default::Default::default(), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created) })
                     }
                 }
 
@@ -11202,6 +11782,7 @@ fn generate_view(
                     self.__mount_environment
                         .set(environment.clone())
                         .expect("mount: component is already mounted");
+                    #build_observe_stmts
                     self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Mounted);
                     #mount_set_env
                     #mount_override_call
@@ -11255,14 +11836,29 @@ fn generate_view(
                     #subscribe_stmts
                     #own_environment_subscribe_stmts
                     #semantic_brush_subscribe_stmts
+                    #apply_build_changes
                     #own_on_update_subscription
                     #on_mount_stmt
                 }
 
                 fn resync(&self) {
-                    #resync_stmts
+                    self.__elwindui_resync_elements();
+                    self.__elwindui_resync_root();
                     #invalidate_component_resync
                 }
+
+                #[doc(hidden)]
+                fn __elwindui_resync_elements(&self) {
+                    #resync_stmts
+                }
+
+                /// The values this view gives its own element, which no region holds.
+                #[doc(hidden)]
+                fn __elwindui_resync_root(&self) {
+                    #resync_root_stmts
+                }
+
+                #build_changes_method
 
                 #plain_unmount_method
                 #property_resync_methods
@@ -11289,6 +11885,8 @@ fn generate_view(
                 #own_environment_field_decls
                 #struct_fields
                 __property_changed_subscriptions: std::cell::RefCell<Vec<elwindui::core::reactive::Subscription>>,
+                __elwindui_build_changes: elwindui::core::reactive::BuildChanges,
+                __elwindui_region_refresh: elwindui::core::reactive::RegionRefresh,
                 __property_changed_handlers: std::rc::Rc<std::cell::RefCell<Vec<(std::rc::Rc<std::cell::Cell<bool>>, std::rc::Rc<dyn Fn(#component_property_enum)>)>>>,
                 // See the composed-shape struct's own `__mount_environment` doc comment above
                 // (docs/design/runtime/component_lifecycle_design.md §4a, CI-3 of #80) — same guard,
@@ -11468,6 +12066,22 @@ struct ViewCtx {
     /// shared content collection. Root-direct dynamic regions then start after that base-owned
     /// prefix (`dynamic_region_start`). `None` for builtin bases, which start empty.
     composition_base_prefix_root: Option<syn::Ident>,
+    /// Issue #462: the composed root's attributes whose value reads one of this Component's own
+    /// fields and is handed to the generated base right before the base is mounted
+    /// (`root_values_before_base_mount`), so the base builds its own view from it. The mount's
+    /// own resync leaves out the ones that never change afterwards.
+    root_values_before_base_mount: HashSet<String>,
+    /// Issue #462: the composed root each of whose values applies only while no more-derived class
+    /// and no use site gives the same name (`__elwindui_claimed_values`).
+    root_yielding_to_claims: Option<syn::Ident>,
+    /// The `#[id]`s of the view's elements, which exist only once all of them are built.
+    element_ids: Vec<String>,
+    /// Issue #462: the composed root's attributes a later re-sync never touches: the base's
+    /// constructor arguments, and the values `fixed_root_input_errors` rejected.
+    root_constructor_inputs: HashSet<String>,
+    /// Issue #462: the values of the surrounding function a standalone template reads. The template
+    /// may be built many times, so a stored callback keeps clones of its own.
+    template_captures: Vec<syn::Ident>,
     /// Issue #166 (PR #311 A/P1-1): this Component is itself the tree node (shape / inherited-view
     /// composition), so whoever holds its tree holds it. Stored view callbacks (event handlers,
     /// two-way bindings, `for` item handlers) then capture only a weak owner and upgrade it when
@@ -11565,6 +12179,11 @@ struct ViewCtx {
 }
 
 impl ViewCtx {
+    /// Whether the emitted `value` reads one of the view's elements by its `#[id]`.
+    fn reads_element(&self, value: &TokenStream) -> bool {
+        self.element_ids.iter().any(|id| contains_ident(value, id))
+    }
+
     /// The next binding-name number of this view (see `binding_serial`).
     fn next_binding_index(&self) -> usize {
         let index = self.binding_serial.get();
@@ -11880,6 +12499,16 @@ impl ViewCtx {
         }
     }
 
+    /// Whether the view, or the template instance, has not been unmounted.
+    fn view_is_live(&self) -> TokenStream {
+        if self.is_template_storage() {
+            let closed = template_closed_ident();
+            quote! { !#closed.get() }
+        } else {
+            quote! { self.__elwindui_is_live() }
+        }
+    }
+
     /// Issue #166: every generated Component with its own view declares `__refresh_dynamic_regions`
     /// in its own `{Target}Ext` trait, and a derived Component also implements each ancestor's
     /// `*Ext` trait through `#[class]` forwarding — so unqualified method-call syntax on a derived
@@ -12032,6 +12661,28 @@ pub(crate) struct LoweredTemplateBody {
     pub(crate) requires_parent: bool,
 }
 
+/// Gives `tokens` clones of the captured values they read: the template's construction may move the
+/// originals into its elements. Returns the statements that make the clones, to run first.
+fn with_own_captures(
+    tokens: TokenStream,
+    captures: &[syn::Ident],
+    purpose: &str,
+) -> (TokenStream, TokenStream) {
+    let mut kept = TokenStream::new();
+    let mut rebinds = TokenStream::new();
+    for name in captures {
+        if contains_ident(&tokens, &name.to_string()) {
+            let own = format_ident!("__elwindui_{purpose}_{name}");
+            kept.extend(quote! { let #own = #name.clone(); });
+            rebinds.extend(quote! { let #name = #own.clone(); });
+        }
+    }
+    if kept.is_empty() {
+        return (kept, tokens);
+    }
+    (kept, quote! { { #rebinds #tokens } })
+}
+
 /// Lowers a parsed template body through the ordinary view planner and emitters.  Template-specific
 /// behavior is limited to `ViewCtx`'s storage/receiver adapter and the returned refresh closure;
 /// there is intentionally no recursive template compiler here.
@@ -12048,6 +12699,7 @@ pub(crate) fn lower_template_body(
     parent_alias: String,
     bare_parent_fields: HashSet<String>,
     template_parent_type: ResolvedTypeRef,
+    captures: &[syn::Ident],
 ) -> Result<LoweredTemplateBody, String> {
     // Issue #362 R1: a ControlTemplate holds only the visual tree. Top-level settings would
     // otherwise need a target, and the Control's own settings belong to the component's `body: view! { .. }`
@@ -12086,6 +12738,11 @@ pub(crate) fn lower_template_body(
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
         composition_base_prefix_root: None,
+        root_values_before_base_mount: HashSet::new(),
+        root_yielding_to_claims: None,
+        element_ids: Vec::new(),
+        root_constructor_inputs: HashSet::new(),
+        template_captures: captures.to_vec(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),
@@ -12227,7 +12884,11 @@ pub(crate) fn lower_template_body(
     // lazy branch.  Keep the let-binding construction in a separate prelude until the complete
     // plan is known, then emit caches, lets, and the ordinary post-order construction in that
     // source order.
+    let mut region_slots: Vec<syn::Ident> = Vec::new();
     for (field, ty) in receiver_unit_storage(&plan, &ctx, from, table) {
+        if field.to_string().starts_with("__dynamic_slot_") {
+            region_slots.push(field.clone());
+        }
         statements.extend(quote! {
             let #field: #ty = <#ty as ::std::default::Default>::default();
         });
@@ -12242,12 +12903,12 @@ pub(crate) fn lower_template_body(
     }
     let has_row_reads = !ctx.row_reads.borrow().is_empty();
     let row_observers = template_row_observers_ident();
-    if has_row_reads {
-        statements.extend(quote! {
+    let row_observers_decl = has_row_reads.then(|| {
+        quote! {
             let #row_observers =
                 std::rc::Rc::new(elwindui::core::reactive::RowObservers::default());
-        });
-    }
+        }
+    });
     let row_dependencies = template_row_dependencies(&ctx);
     if !row_dependencies.properties.is_empty() {
         let notifier = template_row_notifier_ident();
@@ -12283,6 +12944,7 @@ pub(crate) fn lower_template_body(
                 props_macro.clone(),
             );
             let slot = dynamic_slot_ident(&node.binding);
+            region_slots.push(slot.clone());
             statements.extend(quote! {
                 let #slot: #props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) =
                     <#props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) as ::std::default::Default>::default();
@@ -12305,6 +12967,7 @@ pub(crate) fn lower_template_body(
         } else {
             quote! { #props_macro!(@content_slot_type #item_ext, elwindui::core::ui::DynamicChildSlot<#item_ext>) }
         };
+        region_slots.push(slot.clone());
         statements.extend(quote! {
             let #slot: #slot_type = <#slot_type as ::std::default::Default>::default();
         });
@@ -12318,31 +12981,26 @@ pub(crate) fn lower_template_body(
 
     let mut wiring = TokenStream::new();
     let mut resync = TokenStream::new();
+    let mut first_resync = TokenStream::new();
     for node in &plan {
         if node.dynamic.is_some() {
             continue;
         }
         emit_wiring(node, &ctx, from, table, &mut wiring, false);
-        emit_resync(
-            node,
-            &ctx,
-            from,
-            table,
-            ResyncFilter::Refresh,
-            &mut resync,
-            false,
-        );
+        for (filter, resync) in [
+            (ResyncFilter::Refresh, &mut resync),
+            (ResyncFilter::Repeat, &mut first_resync),
+        ] {
+            emit_resync(node, &ctx, from, table, filter, resync, false);
+        }
     }
     for (cache_field, leaf) in collect_lazy_leaves(&plan) {
-        emit_lazy_branch_resync(
-            &cache_field,
-            leaf,
-            &ctx,
-            from,
-            table,
-            ResyncFilter::Refresh,
-            &mut resync,
-        );
+        for (filter, resync) in [
+            (ResyncFilter::Refresh, &mut resync),
+            (ResyncFilter::Repeat, &mut first_resync),
+        ] {
+            emit_lazy_branch_resync(&cache_field, leaf, &ctx, from, table, filter, resync);
+        }
     }
     emit_content_presenter_wiring(&plan, &ctx, &mut wiring);
 
@@ -12355,10 +13013,73 @@ pub(crate) fn lower_template_body(
     );
     statements.extend(owner_observers.clone().unwrap_or_default());
     statements.extend(wiring.clone());
-    statements.extend(resync.clone());
-    statements.extend(dynamic_regions.clone());
     let receiver_unit_refreshes = emit_receiver_unit_refreshes(&plan, &ctx, from, table);
-    statements.extend(receiver_unit_refreshes.clone());
+    // Issue #462: nothing refreshes the instance before it is complete, so its sources are observed
+    // from the start and a change made meanwhile is applied here.
+    let build_observers =
+        template_build_observers(&property_bounds, &ctx.owner_graph, &row_dependencies, &ctx);
+    let (kept_for_build, first_pass) = if build_observers.is_some() {
+        let owner_rebind = owner_observers
+            .as_ref()
+            .map(|_| quote! { (__elwindui_owner_rebind)(); });
+        let repeat_notified = has_row_reads
+            .then(|| quote! { #row_observers.repeat_notified(__elwindui_build_pass > 0); });
+        let pass = quote! {
+            if __elwindui_build_changed.take() {
+                #owner_rebind
+                #resync
+                #repeat_notified
+                if __elwindui_build_pass == elwindui::core::reactive::RegionRefresh::MAX_PASSES {
+                    elwindui::core::reactive::RegionRefresh::unsettled();
+                }
+            } else if __elwindui_build_pass == 0 {
+                #first_resync
+            } else {
+                break;
+            }
+            #dynamic_regions
+            #receiver_unit_refreshes
+        };
+        let (kept, pass) = with_own_captures(pass, captures, "build");
+        (
+            kept,
+            quote! { for __elwindui_build_pass in 0usize.. { #pass } },
+        )
+    } else {
+        (
+            TokenStream::new(),
+            quote! { #first_resync #dynamic_regions #receiver_unit_refreshes },
+        )
+    };
+    statements.extend(first_pass);
+    let closed = template_closed_ident();
+    statements = quote! {
+        #[allow(unused_variables)]
+        let #closed: std::rc::Rc<std::cell::Cell<bool>> = ::std::default::Default::default();
+        #row_observers_decl
+        #build_observers
+        #kept_for_build
+        #statements
+    };
+    // Issue #462: the theme reaches the instance's elements on its own, not only with the next
+    // refresh. The scopes the instance built are locals here.
+    let scopes: Vec<syn::Ident> = plan
+        .iter()
+        .filter(|node| node.type_path == ENVIRONMENT_SCOPE_MARKER)
+        .map(|node| node.binding.clone())
+        .collect();
+    let brush_observers = emit_semantic_brush_observers(
+        &plan,
+        &collect_lazy_leaves(&plan),
+        &scopes,
+        &ctx,
+        from,
+        table,
+        &quote! { __subscriptions.borrow_mut() },
+    );
+    let (kept, brush_observers) = with_own_captures(brush_observers, captures, "brush");
+    statements = quote! { #kept #statements };
+    statements.extend(brush_observers.clone());
 
     let (root_binding, root_type) = root;
     let root_is_dynamic = root_type == DYNAMIC_CHILD_SLOT_MARKER;
@@ -12393,13 +13114,23 @@ pub(crate) fn lower_template_body(
         TokenStream::new()
     };
     let owner_rebind = owner_observers.map(|_| quote! { (__elwindui_owner_rebind)(); });
+    let notify_rows =
+        has_row_reads.then(|| quote! { #row_observers.repeat_notified(__elwindui_repeated); });
+    let closed = template_closed_ident();
     let refresh = quote! {
         #owner_rebind
         #resync
+        #notify_rows
         #dynamic_regions
         #root_refresh
         #receiver_unit_refreshes
+        if #closed.get() {
+            #( elwindui::core::ui::DynamicRegionSlot::unmount_children(&#region_slots); )*
+        }
     };
+
+    let (kept, refresh) = with_own_captures(refresh, captures, "refresh");
+    statements = quote! { #kept #statements };
 
     let mut writable_properties = BTreeSet::new();
     collect_template_writable_property_keys(
@@ -12413,7 +13144,8 @@ pub(crate) fn lower_template_body(
         &mut writable_properties,
     );
     let has_deferred_views = template_body_has_deferred_views(body, lets);
-    let requires_parent = !wiring.is_empty() || root_is_dynamic;
+    // The templated parent keeps the instance's subscriptions.
+    let requires_parent = !wiring.is_empty() || root_is_dynamic || !brush_observers.is_empty();
     let refreshed_root = if root_is_dynamic {
         Vec::new()
     } else {
@@ -12565,8 +13297,9 @@ fn emit_template_dynamic_regions(
             } else {
                 TokenStream::new()
             };
+            let live = ctx.view_is_live();
             Some(quote! {
-                {
+                if #live {
                     use #parent_ext_path as _;
                     #layout_children_use
                     #body
@@ -14011,9 +14744,12 @@ fn emit_lazy_branch_resync(
     // `Clone::clone`: the cache holds an element's `Rc` or, for a unit's `EnvironmentScope`, its
     // (shared-handle) `EnvironmentContext`.
     out.extend(quote! {
-        if let Some(__elwindui_lazy_receiver) = #cache.borrow().as_ref() {
-            let __elwindui_lazy_receiver = ::core::clone::Clone::clone(__elwindui_lazy_receiver);
-            #inner
+        {
+            // Setting a value may drop the branch, and its cache with it.
+            let __elwindui_lazy_receiver = ::core::clone::Clone::clone(&*#cache.borrow());
+            if let Some(__elwindui_lazy_receiver) = __elwindui_lazy_receiver {
+                #inner
+            }
         }
     });
 }
@@ -14448,6 +15184,15 @@ fn emit_for_renderer(
         .unwrap_or_default();
     let outside_subscriptions =
         emit_row_outside_observers(&plan, &row_locals, &closure_ctx, from, table);
+    let brush_subscriptions = emit_semantic_brush_observers(
+        &plan,
+        &[],
+        &row_locals,
+        &closure_ctx,
+        from,
+        table,
+        &quote! { __dynamic_item_subscriptions },
+    );
     let renderer_local_dynamic_subscriptions =
         emit_renderer_local_dynamic_subscriptions(&plan, &row_locals, &closure_ctx, from, table);
     let children = roots.iter().map(|(binding, ty)| {
@@ -14502,6 +15247,7 @@ fn emit_for_renderer(
             #renderer_local_dynamic_subscriptions
             #subscriptions
             #outside_subscriptions
+            #brush_subscriptions
             #dynamic_item
         }
     }
@@ -14637,8 +15383,10 @@ fn capture_scope(
         }
     }
     let observers = template_row_observers_ident();
+    let closed = template_closed_ident();
     for name in locals
         .iter()
+        .chain(ctx.is_template_storage().then_some(&closed))
         .chain(ctx.template_environment().iter())
         .chain(ctx.template_refresh_cell().iter())
         .chain(ctx.is_template_storage().then_some(&observers))
@@ -14766,6 +15514,11 @@ fn collect_owner_reads(
     for subject in binding_subjects(expr, ctx) {
         collect_owner_reads(subject, &ctx.subject_ctx(), out, parents);
     }
+}
+
+/// The `Rc<Cell<bool>>` a template instance sets when it is unmounted.
+pub(crate) fn template_closed_ident() -> syn::Ident {
+    format_ident!("__elwindui_template_closed")
 }
 
 /// The name of a template instance's `RowObservers`, which a component keeps in a field instead.
@@ -17244,8 +17997,25 @@ fn emit_scalar_branch_value(
     let value = lazy_leaf_or_field_value(lazy, binding, ctx, from, table);
     let value = dynamic_child_binding(value, ty, item_ext, from, table);
     let receiver = ctx.node_receiver(owner_binding, owner_is_self, None);
+    // The view's own unmount did not see an element that was being built.
+    let unmount_late = lazy
+        .is_some_and(|lazy| lazy.iter().any(|leaf| &leaf.binding == binding))
+        .then(|| {
+            let cache = lazy_cache_expr(binding, ctx);
+            let live = ctx.view_is_live();
+            quote! {
+                if !(#live) {
+                    let __elwindui_late = #cache.borrow().clone();
+                    if let Some(__elwindui_late) = __elwindui_late {
+                        let __elwindui_late: std::rc::Rc<dyn elwindui::core::ui::UIElementExt> =
+                            __elwindui_late;
+                        elwindui::core::ui::unmount_region_subtree(&__elwindui_late);
+                    }
+                }
+            }
+        });
     if let Some(setter) = setter {
-        quote! { #receiver.#setter(#value); }
+        quote! { #receiver.#setter(#value); #unmount_late }
     } else {
         let props_macro = if ctx.is_template_storage() {
             template_dynamic_props_macro_path(
@@ -17257,12 +18027,14 @@ fn emit_scalar_branch_value(
         };
         let content = quote! {
             #props_macro!(@children_erased #receiver, [#value]);
+            #unmount_late
         };
         if template_presentation {
             quote! {
                 {
                     use elwindui::core::ui::ControlExt as _;
                     #receiver.__set_template_root(#value);
+                    #unmount_late
                 }
             }
         } else {
@@ -18298,7 +19070,17 @@ fn semantic_brush_query_for(
 }
 
 fn semantic_brush_resync_environment(node: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
-    match &node.environment_scope {
+    semantic_brush_scope_environment(node.environment_scope.as_ref(), ctx)
+}
+
+/// The environment of the elements directly inside `scope`, or of the view or template itself.
+fn semantic_brush_scope_environment(scope: Option<&syn::Ident>, ctx: &ViewCtx) -> TokenStream {
+    match scope {
+        // A branch's own scope is cached with the branch (`lazy_scope_value`).
+        Some(scope) if ctx.lazy_scopes.borrow().contains_key(&scope.to_string()) => {
+            let environment = ctx.environment_scope_value(scope);
+            quote! { &#environment }
+        }
         Some(scope) if ctx.is_template_storage() || ctx.environment_scope_bindings_are_lexical => {
             quote! { &#scope }
         }
@@ -18847,6 +19629,7 @@ fn emit_environment_scope_resync(
         }
     };
     let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
+    let mut writes = TokenStream::new();
     for attribute in &node.attributes {
         // Writable resolver — see `emit_environment_scope_construction`'s matching call for why
         // (this is the same `EnvironmentScope` write path, just re-run on resync).
@@ -18863,7 +19646,7 @@ fn emit_environment_scope_resync(
         let key_type: syn::Type = syn::parse_str(&key_type_name)
             .expect("registered environment key type name must parse");
         let value = emit_expr(&attribute.value, ctx, &self_mode);
-        out.extend(environment_scope_write(
+        writes.extend(environment_scope_write(
             environment.clone(),
             &key_type,
             value,
@@ -18877,11 +19660,20 @@ fn emit_environment_scope_resync(
             environment_key_type_by_name(field, Some(owner), &alias_seed);
         let value = emit_expr(value_expr, ctx, &self_mode);
         let write = environment_scope_write(environment.clone(), &key_type, value, optional);
-        out.extend(quote! {
+        writes.extend(quote! {
             #key_type_preamble
             #write
         });
     }
+    // Issue #462: the elements inside the scope resolve their brushes through it. A row's and a
+    // template instance's subscribe to it themselves.
+    if !writes.is_empty()
+        && !ctx.is_template_storage()
+        && !ctx.environment_scope_bindings_are_lexical
+    {
+        writes.extend(quote! { self.__elwindui_refresh_scoped_brushes(); });
+    }
+    out.extend(writes);
 }
 
 fn emit_construction(
@@ -19622,14 +20414,26 @@ fn build_component_optional_setters(
     info: &TypeInfo,
 ) -> Vec<TokenStream> {
     let binding = &node.binding;
+    // Only the class that declares a field has its hidden setter; an ancestor's goes through the
+    // class chain below.
+    let target_name = dsl_type_ident(&node.type_path).to_string();
+    let inherited = |name: &str| {
+        info.declaring_types
+            .get(name)
+            .is_some_and(|owner| owner != &target_name)
+    };
     let initial_fields = info.effective_fields.iter().filter(|f| {
         !crate::attr_frontend::is_event_schema_field(f)
+            && !inherited(&f.name)
             && ((f.kind == FieldKind::Prop)
                 || (f.kind == FieldKind::Param
                     && matches!(f.initializer, Some(Initializer::Expr(_)))))
     });
 
     let mut setters = Vec::new();
+    if info.has_view && info.composed_shape.is_some() {
+        setters.push(emit_initial_value_claims(node, &quote! { &*#binding }));
+    }
     for field in initial_fields {
         let name = field.name.as_str();
         let ty = field.ty.as_str();
@@ -19692,8 +20496,11 @@ fn build_component_optional_setters(
                     // type, e.g. `String` — not `&str` the way a hand-written builtin's setter does
                     // (`build_component_setters`) — matching `build_component_args`'s own
                     // `has_view`-conditional `.to_string()` convention.
-                    if inner_ty == "String" {
+                    if inner_ty == "String" && !is_own_option_field(other, ctx) {
                         quote! { (#value).to_string() }
+                    } else if is_own_option_field(other, ctx) {
+                        // The field also stays on `self` and may be passed again.
+                        quote! { (#value).clone() }
                     } else {
                         value
                     }
@@ -19703,6 +20510,7 @@ fn build_component_optional_setters(
         };
         let value = if is_option
             && !matches!(find_attr(node, name), Some(ViewExpr::Path(path)) if path.len() == 1 && path[0] == "None")
+            && !find_attr(node, name).is_some_and(|expr| is_own_option_field(expr, ctx))
         {
             quote! { Some(#value) }
         } else {
@@ -19721,6 +20529,7 @@ fn build_component_optional_setters(
         .effective_fields
         .iter()
         .map(|field| field.name.as_str())
+        .filter(|name| !inherited(name))
         .chain(info.param_fields.iter().map(|(name, _)| name.as_str()))
         .collect();
     let unresolved: Vec<ExternalAttributeValue> = external_attribute_values(node, ctx, from, table)
@@ -19732,12 +20541,37 @@ fn build_component_optional_setters(
         .collect();
     if !unresolved.is_empty() {
         let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
-        setters.push(emit_external_attribute_sets_from_values(
-            node,
-            ctx,
-            &props_macro,
-            &unresolved,
-        ));
+        // Issue #462: the class chain rather than a plain property set, because the name may be a
+        // defaulted `#[param]` of a base in another crate, which only its declaring class knows.
+        let environment = semantic_brush_construction_environment(node, ctx);
+        setters.extend(unresolved.iter().map(|attribute| {
+            let name = &attribute.name;
+            let value = &attribute.value;
+            let own_option = !attribute.synthesized
+                && find_attr(node, &name.to_string())
+                    .is_some_and(|expr| is_own_option_field(expr, ctx));
+            let set = |value: TokenStream| {
+                emit_chain_set(
+                    &props_macro,
+                    quote! { @set_chain_with_environment },
+                    quote! { &#binding },
+                    name,
+                    &value,
+                    environment.clone(),
+                    own_option,
+                )
+            };
+            if attribute.synthesized {
+                let set = set(quote! { __v });
+                quote! {
+                    if let ::std::option::Option::Some(__v) = ::std::option::Option::from(#value) {
+                        #set
+                    }
+                }
+            } else {
+                set(value.clone())
+            }
+        }));
     }
     setters
 }
@@ -19876,26 +20710,30 @@ fn local_content_initial_setter_applies(node: &PlannedNode, info: &TypeInfo) -> 
 /// Every value goes through the base's exported property-shape macro (`@initial_with_environment`),
 /// the same way for a base in this crate or another one. The macro walks the class chain declared
 /// by `#[class]` attributes, so whichever class declares the name (a generated ancestor's Prop or
-/// defaulted Param, or a builtin's property) applies it; a required constructor input is ignored
-/// there, since `build_component_value` already passed it to the constructor.
+/// defaulted Param, or a builtin's property) applies it; a required constructor input is left out
+/// here, since `build_component_value` already passed it to the constructor.
 fn shape_root_initial_sets(
     node: &PlannedNode,
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
+    component: &ComponentDef,
     construct_locals: &[syn::Ident],
 ) -> (TokenStream, TokenStream) {
     let props_macro = dsl_props_macro_path(
         &node.type_path,
         resolve_context_info(ctx, from, table, &node.type_path),
     );
+    // The constructor already received these.
+    let (required, _) = base_fixed_inputs(node, from, table, component);
     let is_static = |name: &str| {
-        find_attr(node, name).is_some_and(|expr| {
-            !matches!(
-                expr,
-                ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
-            ) && !view_expr_has_reactive_dependency(expr, ctx)
-        })
+        !required.iter().any(|input| input == name)
+            && find_attr(node, name).is_some_and(|expr| {
+                !matches!(
+                    expr,
+                    ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+                ) && !view_expr_has_reactive_dependency(expr, ctx)
+            })
     };
     let environment = format_ident!("__elwindui_root_environment");
     let sets: Vec<TokenStream> = external_attribute_values(node, ctx, from, table)
@@ -19905,7 +20743,16 @@ fn shape_root_initial_sets(
             let binding = &node.binding;
             let name = &attribute.name;
             let value = &attribute.value;
-            quote! { #props_macro!(@initial_with_environment &#binding, #name, #value, &#environment); }
+            emit_chain_set(
+                &props_macro,
+                quote! { @initial_with_environment },
+                quote! { &#binding },
+                name,
+                value,
+                quote! { &#environment },
+                find_attr(node, &name.to_string())
+                    .is_some_and(|expr| is_own_option_field(expr, ctx)),
+            )
         })
         .collect();
     // A semantic brush resolves against the environment the derived Component is mounted with,
@@ -19920,8 +20767,13 @@ fn shape_root_initial_sets(
         .map(|attribute| {
             let name = format_ident!("{}", attribute.name);
             let value = emit_expr(&attribute.value, ctx, &self_mode);
-            quote! {
+            let set = quote! {
                 #props_macro!(@initial_brush_with_environment &self.base, #name, #value, #mount_environment);
+            };
+            if ctx.root_yielding_to_claims.is_some() {
+                unless_claimed(&attribute.name, set)
+            } else {
+                set
             }
         })
         .collect();
@@ -19950,6 +20802,228 @@ fn shape_root_initial_sets(
         }
     };
     (construct, mount)
+}
+
+/// Whether `expr` is one of this Component's own fields declared `Option<..>`, which an `Option`
+/// input takes as it is.
+fn is_own_option_field(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
+    matches!(expr, ViewExpr::Path(path) if matches!(path.as_slice(), [name]
+        if ctx.own_fields.get(name).is_some_and(|ty| strip_option(ty).1)))
+}
+
+/// `#props_macro!(#rule receiver, name, value, environment)`; an own `Option` field reaches a
+/// defaulted `Option` `#[param]` unwrapped (`@if_option_param`).
+fn emit_chain_set(
+    props_macro: &TokenStream,
+    rule: TokenStream,
+    receiver: TokenStream,
+    name: &syn::Ident,
+    value: &TokenStream,
+    environment: TokenStream,
+    own_option: bool,
+) -> TokenStream {
+    let plain = quote! { #props_macro!(#rule #receiver, #name, #value, #environment); };
+    if !own_option {
+        return plain;
+    }
+    quote! {
+        #props_macro!(@if_option_param #name, {
+            #props_macro!(#rule #receiver, #name, @typed #value, #environment);
+        }, { #plain });
+    }
+}
+
+/// The names `node`'s author gives an initial value, as `&'static str` literals.
+fn authored_value_names(node: &PlannedNode) -> Vec<&str> {
+    node.attributes
+        .iter()
+        .map(|attribute| attribute.name.as_str())
+        .filter(|name| !name.starts_with("on_") && *name != "content")
+        .collect()
+}
+
+/// Issue #462: announces the values `node`'s author is about to set to the levels of the generated
+/// component `receiver` (`EmbeddedViewSync::__elwindui_claim_initial_values`), whose own initial
+/// values for the same names must not win. Nothing for a builtin.
+fn emit_initial_value_claims(node: &PlannedNode, receiver: &TokenStream) -> TokenStream {
+    let names = authored_value_names(node);
+    if names.is_empty() {
+        return TokenStream::new();
+    }
+    quote! {
+        {
+            #[allow(unused_imports)]
+            use elwindui::core::reactive::{EmbeddedNotifyForward as _, EmbeddedNotifyIgnore as _};
+            (&elwindui::core::reactive::EmbeddedNotify(#receiver))
+                .claim_initial_values(&[#(#names),*]);
+        }
+    }
+}
+
+/// Runs `tokens`, which give the base an initial value for `name`, unless someone further out does
+/// (`emit_initial_value_claims`).
+fn unless_claimed(name: &str, tokens: TokenStream) -> TokenStream {
+    quote! {
+        if !self.__elwindui_claimed_values.yields(#name) { #tokens }
+    }
+}
+
+/// Whether `expr` reads this Component's own field `source`, directly or through a `#[computed]`
+/// field that depends on it.
+fn view_expr_reads_own_field(expr: &ViewExpr, source: &str, ctx: &ViewCtx) -> bool {
+    view_expr_references_closure_parameter(expr, source)
+        || ctx
+            .property_dependencies
+            .get(source)
+            .is_some_and(|computed| {
+                computed
+                    .iter()
+                    .any(|name| view_expr_references_closure_parameter(expr, name))
+            })
+}
+
+/// The composed base's constructor arguments (its required `#[param]`s and `#[bindable]`s) and its
+/// defaulted `#[param]`s, as far as this expansion can see them: another crate's defaulted ones are
+/// only known to its constructor ABI, which reports a changing value itself.
+fn base_fixed_inputs(
+    root: &PlannedNode,
+    from: &Module,
+    table: &SymbolTable,
+    component: &ComponentDef,
+) -> (Vec<String>, Vec<String>) {
+    let names = |fields: &[(String, String)]| fields.iter().map(|(name, _)| name.clone()).collect();
+    let info = table.resolve(from, &root.type_path);
+    let required = external_base_params(&component.name)
+        .or_else(|| info.map(|info| names(&info.param_fields)))
+        .unwrap_or_default();
+    let defaulted = info
+        .map(|info| names(&info.defaulted_param_fields))
+        .unwrap_or_default();
+    (required, defaulted)
+}
+
+/// Issue #462: a composed root's value for a fixed input of its base that the base could not
+/// receive as written. A constructor argument is needed while the base is constructed, before this
+/// Component's own defaulted fields (`unsettled`) have their values, and neither kind follows a
+/// value that changes later. Returns the names no re-sync may touch along with the errors.
+fn fixed_root_input_errors(
+    root: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    component: &ComponentDef,
+    unsettled: &HashSet<String>,
+) -> (HashSet<String>, TokenStream) {
+    let (required, defaulted) = base_fixed_inputs(root, from, table, component);
+    let mut errors = TokenStream::new();
+    let mut settled: HashSet<String> = required.iter().cloned().collect();
+    for attribute in &root.attributes {
+        let name = &attribute.name;
+        let is_required = required.contains(name);
+        if !is_required && !defaulted.contains(name) {
+            continue;
+        }
+        let base = &root.type_path;
+        let mut read: Vec<&String> = unsettled
+            .iter()
+            .filter(|field| view_expr_references_closure_parameter(&attribute.value, field))
+            .collect();
+        read.sort();
+        let message = match read.first() {
+            Some(field) if is_required => format!(
+                "`{name}` is a constructor input of `{base}`, which is constructed before `{field}` \
+                 has its value; declare `{field}` as a required `#[param]` (without a default), or \
+                 give `{name}` a default in `{base}`"
+            ),
+            _ if attribute.kind == AssignmentKind::Once
+                || !view_expr_changes_after_mount(&attribute.value, ctx) =>
+            {
+                continue;
+            }
+            // A `#[param]` or a `#[bindable]`: another crate's base does not say which.
+            _ if is_required => format!(
+                "`{name}` is a constructor input of `{base}` and cannot follow a value that \
+                 changes; write `once!(..)` to pass only its first value"
+            ),
+            _ => {
+                format!(
+                    "`{name}` is a fixed `#[param]` of `{base}` and cannot follow a value that \
+                     changes; write `once!(..)` to pass only its first value, or declare `{name}` \
+                     as a `#[prop]` in `{base}`"
+                )
+            }
+        };
+        settled.insert(name.clone());
+        errors.extend(quote! { compile_error!(#message); });
+    }
+    (settled, errors)
+}
+
+/// One root value handed to the generated base before it is mounted
+/// (`root_values_before_base_mount`): `value` applies it unless it is a semantic brush, `brush`
+/// only if it is one, resolved in the environment bound to `environment`.
+struct RootValueSet {
+    name: String,
+    value: TokenStream,
+    brush: TokenStream,
+}
+
+/// Issue #462: hands a generated base the root values that read this Component's own fields, once
+/// those are settled and before the base builds its view (`mount`). The class chain applies each
+/// name to the class that declares it, as `shape_root_initial_sets` does at construction for the
+/// values that read none. A value that reads a view element by its id cannot exist yet, and is
+/// left to the mount's resync.
+fn root_values_before_base_mount(
+    root: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    component: &ComponentDef,
+) -> Vec<RootValueSet> {
+    let props_macro = dsl_props_macro_path(
+        &root.type_path,
+        resolve_context_info(ctx, from, table, &root.type_path),
+    );
+    let (required, _) = base_fixed_inputs(root, from, table, component);
+    let self_mode = EmitMode::WithSelf(quote! { self });
+    let mut sets = Vec::new();
+    for attribute in &root.attributes {
+        let name = &attribute.name;
+        if name.starts_with("on_")
+            || name == "content"
+            || required.contains(name)
+            || matches!(
+                attribute.value,
+                ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+            )
+            || !view_expr_has_reactive_dependency(&attribute.value, ctx)
+        {
+            continue;
+        }
+        let value = emit_expr(&attribute.value, ctx, &self_mode);
+        if ctx.reads_element(&value) {
+            continue;
+        }
+        let name_ident = format_ident!("{name}");
+        sets.push(RootValueSet {
+            name: name.clone(),
+            value: emit_chain_set(
+                &props_macro,
+                quote! { @initial_with_environment },
+                quote! { &self.base },
+                &name_ident,
+                &value,
+                quote! { &environment },
+                is_own_option_field(&attribute.value, ctx),
+            ),
+            brush: quote! {
+                #props_macro!(
+                    @initial_brush_with_environment &self.base, #name_ident, #value, &environment
+                );
+            },
+        });
+    }
+    sets
 }
 
 /// Issue #166 (A2): the root initial values run inside `construct()` before `Self { .. }` takes
@@ -22859,6 +23933,13 @@ fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
     }
 }
 
+/// The method that sets what the view's own element (its root, or a composed base) reads through
+/// `name`. No region holds that element, so a change reaches it even while the regions are
+/// refreshed, and in the order in which the values of the outer levels arrive.
+fn root_resync_ident(name: &str) -> syn::Ident {
+    format_ident!("__elwindui_resync_root_{}", name)
+}
+
 /// Builds one `fn __resync_<owner>(&self, property: &'static str)` per `bind_owners` entry — a
 /// `match` arm per distinct `<owner>.<property>` path this component's view body actually
 /// references (`collect_view_expr_owner_properties`), string-keyed rather than the per-viewmodel
@@ -22960,9 +24041,12 @@ fn property_resync_methods_for(
                 );
             }
             let method = format_ident!("__resync_{}", owner_ident);
+            let root_method = root_resync_ident(&owner_ident.to_string());
+            let mut root_branches = TokenStream::new();
             let branches: TokenStream = properties
                 .iter()
                 .map(|property_name| {
+                    let mut root_statements = TokenStream::new();
                     let mut statements = TokenStream::new();
                     for node in plan {
                         let self_is_node =
@@ -22973,7 +24057,11 @@ fn property_resync_methods_for(
                             from,
                             table,
                             ResyncFilter::Property(&owner_name, property_name),
-                            &mut statements,
+                            if self_is_node {
+                                &mut root_statements
+                            } else {
+                                &mut statements
+                            },
                             self_is_node,
                         );
                     }
@@ -23005,6 +24093,19 @@ fn property_resync_methods_for(
                             quote! { self.#rebind(false); }
                         });
                     let statements = quote! { #(#rebinds)* #statements };
+                    // An arm binding is bound again with its region.
+                    let nested_rebinds = ctx
+                        .owner_graph
+                        .children_through(&owner_name, property_name)
+                        .into_iter()
+                        .filter(|child| !ctx.owner_graph.is_binding(child))
+                        .map(|child| {
+                            let rebind = format_ident!("__rebind_{}", child);
+                            quote! { self.#rebind(false); }
+                        });
+                    root_branches.extend(quote! {
+                        #property_name => { #(#nested_rebinds)* #root_statements }
+                    });
                     let invalidate = if invalidate_component {
                         if root_is_self {
                             Some(quote! { elwindui::core::ui::UIElementExt::invalidate(self); })
@@ -23031,6 +24132,15 @@ fn property_resync_methods_for(
                 fn #method(&self, property: &'static str) {
                     match property {
                         #branches
+                        _ => {}
+                    }
+                }
+
+                #[doc(hidden)]
+                #[allow(dead_code)]
+                fn #root_method(&self, property: &'static str) {
+                    match property {
+                        #root_branches
                         _ => {}
                     }
                 }
@@ -23182,7 +24292,174 @@ enum ResyncFilter<'a> {
     /// Every attribute a later re-sync applies again: all but `once!`. A brush role written as
     /// `once!(BrushStyle::Primary)` is still resolved against the current theme.
     Refresh,
+    /// Issue #462: `Refresh` at the end of a mount and on a theme change. A generated component has
+    /// its values, and a change made while the view was built reaches it on its own
+    /// (`BuildChanges`), so only its brushes are resolved: a repeated value would run its
+    /// `on_update` and make it apply what reads the value over the values its use site gave it.
+    Repeat,
     Property(&'a str, &'a str),
+    /// Issue #462: only the semantic brushes, resolved again against the current theme; every
+    /// other value is left alone (`semantic_brush_attributes`).
+    Brushes,
+}
+
+/// The attributes of `node` a theme change may resolve differently: a value that could hold a
+/// brush role. Whether the property is a brush is the declaring class's answer
+/// (`semantic_brush_query_for`). A literal names no role, and `once!` over a value that changes
+/// keeps what it first got.
+fn semantic_brush_attributes<'a>(
+    node: &'a PlannedNode,
+    ctx: &'a ViewCtx,
+) -> impl Iterator<Item = &'a ViewAttribute> {
+    let is_element = node.type_path != ENVIRONMENT_SCOPE_MARKER && node.dynamic.is_none();
+    node.attributes.iter().filter(move |attribute| {
+        is_element
+            && !attribute.name.starts_with("on_")
+            && attribute.name != "content"
+            && match &attribute.value {
+                ViewExpr::Path(_) => true,
+                ViewExpr::Expr(syn::Expr::Lit(_)) => false,
+                ViewExpr::Expr(syn::Expr::Macro(node)) => !is_format_macro(&node.mac),
+                ViewExpr::Expr(_) => true,
+                ViewExpr::TFluent(..)
+                | ViewExpr::Element(_)
+                | ViewExpr::Closure { .. }
+                | ViewExpr::DeferredView(_) => false,
+            }
+            && (attribute.kind != AssignmentKind::Once
+                || !view_expr_changes_after_mount(&attribute.value, ctx))
+    })
+}
+
+/// Issue #462: for the elements a `for` row or a template instance built, resolves their brushes
+/// again whenever a semantic key of the environment they live in changes. `subscriptions` takes
+/// the handles, so the row or the instance ends them; the elements and lazily built branches
+/// (`caches`) are held weakly. An element without a brush costs nothing: the subscriptions of an
+/// environment are made only if one of its elements has a brush property.
+fn emit_semantic_brush_observers(
+    plan: &[PlannedNode],
+    caches: &[(syn::Ident, &PlannedNode)],
+    locals: &[syn::Ident],
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    subscriptions: &TokenStream,
+) -> TokenStream {
+    struct Observer {
+        scope: Option<syn::Ident>,
+        environment: TokenStream,
+        queries: Vec<TokenStream>,
+        refreshes: TokenStream,
+        weak: Vec<syn::Ident>,
+    }
+    let mut observers: Vec<Observer> = Vec::new();
+    let locals: Vec<syn::Ident> = locals
+        .iter()
+        .chain(&ctx.template_captures)
+        .cloned()
+        .collect();
+    let elements = plan
+        .iter()
+        .filter(|node| node.stored)
+        .map(|node| (None, node));
+    let leaves = caches.iter().map(|(cache, node)| (Some(cache), *node));
+    for (cache, node) in elements.chain(leaves) {
+        let queries: Vec<TokenStream> = semantic_brush_attributes(node, ctx)
+            .map(|attribute| semantic_brush_query_for(node, &attribute.name, ctx, from, table))
+            .filter(|query| query.to_string() != "false")
+            .collect();
+        if queries.is_empty() {
+            continue;
+        }
+        let mut refresh = TokenStream::new();
+        let held = match cache {
+            Some(cache) => {
+                emit_lazy_branch_resync(
+                    cache,
+                    node,
+                    ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh,
+                );
+                cache.clone()
+            }
+            None => {
+                let binding = &node.binding;
+                emit_resync_with_receiver(
+                    node,
+                    ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh,
+                    false,
+                    Some(quote! { #binding }),
+                );
+                binding.clone()
+            }
+        };
+        // A scope inside a branch lives and dies with it, so the environment around the branch is
+        // observed; a value the scope itself sets is written, and its elements refreshed, by the
+        // re-sync.
+        let mut scope = node.environment_scope.clone();
+        let mut scope_caches = Vec::new();
+        while let Some(name) = &scope {
+            let Some(outer) = ctx
+                .lazy_scopes
+                .borrow()
+                .get(&name.to_string())
+                .map(|marker| marker.environment_scope.clone())
+            else {
+                break;
+            };
+            scope_caches.push(lazy_branch_cache_ident(name));
+            scope = outer;
+        }
+        let index = observers
+            .iter()
+            .position(|observer| observer.scope == scope)
+            .unwrap_or_else(|| {
+                observers.push(Observer {
+                    environment: semantic_brush_scope_environment(scope.as_ref(), ctx),
+                    scope,
+                    queries: Vec::new(),
+                    refreshes: TokenStream::new(),
+                    weak: Vec::new(),
+                });
+                observers.len() - 1
+            });
+        let observer = &mut observers[index];
+        observer.queries.extend(queries);
+        observer.refreshes.extend(quote! { { #refresh } });
+        for name in scope_caches.into_iter().chain([held]) {
+            if !observer.weak.contains(&name) {
+                observer.weak.push(name);
+            }
+        }
+    }
+    observers
+        .into_iter()
+        .map(|observer| {
+            let Observer {
+                environment,
+                queries,
+                refreshes,
+                weak,
+                ..
+            } = observer;
+            let update = emit_row_update(&refreshes, ctx, &locals, &weak);
+            quote! {
+                if false #(|| #queries)* {
+                    let update = #update;
+                    #subscriptions.extend(
+                        elwindui::core::theme::subscribe_semantic_brushes(#environment, update),
+                    );
+                }
+            }
+        })
+        .collect()
 }
 
 fn emit_resync(
@@ -23247,6 +24524,81 @@ fn emit_resync(
 // under an `if let Some(..)` guard — this function itself has no opinion on cache presence, it just
 // emits setter calls against whatever receiver expression it's given.
 fn emit_resync_with_receiver(
+    node: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    filter: ResyncFilter<'_>,
+    out: &mut TokenStream,
+    self_is_node: bool,
+    receiver_override: Option<TokenStream>,
+) {
+    let yields = self_is_node
+        && receiver_override.is_none()
+        && ctx.root_yielding_to_claims.as_ref() == Some(&node.binding);
+    if !yields {
+        emit_attributes_resync(
+            node,
+            ctx,
+            from,
+            table,
+            filter,
+            out,
+            self_is_node,
+            receiver_override,
+        );
+        return;
+    }
+    // An outer value replaces the one written here until a field this one reads changes.
+    let emit = |attributes: Vec<ViewAttribute>, filter: ResyncFilter<'_>| {
+        let mut part = node.clone();
+        part.attributes = attributes;
+        let mut statements = TokenStream::new();
+        emit_attributes_resync(
+            &part,
+            ctx,
+            from,
+            table,
+            filter,
+            &mut statements,
+            self_is_node,
+            None,
+        );
+        statements
+    };
+    let imports = emit(Vec::new(), filter).to_string();
+    for attribute in &node.attributes {
+        let statements = emit(vec![attribute.clone()], filter);
+        if statements.to_string() == imports {
+            continue;
+        }
+        let name = &attribute.name;
+        out.extend(match filter {
+            ResyncFilter::Property(_, _) => quote! {
+                self.__elwindui_claimed_values.replace(#name);
+                #statements
+            },
+            // This level's value is in effect, but the outer one may have changed since.
+            ResyncFilter::Repeat => {
+                let brushes = emit(vec![attribute.clone()], ResyncFilter::Brushes);
+                if brushes.to_string() == statements.to_string() {
+                    out.extend(unless_claimed(name, statements));
+                    continue;
+                }
+                quote! {
+                    if self.__elwindui_claimed_values.is_replaced(#name) {
+                        #brushes
+                    } else if !self.__elwindui_claimed_values.yields(#name) {
+                        #statements
+                    }
+                }
+            }
+            _ => unless_claimed(name, statements),
+        });
+    }
+}
+
+fn emit_attributes_resync(
     node: &PlannedNode,
     ctx: &ViewCtx,
     from: &Module,
@@ -23327,14 +24679,58 @@ fn emit_resync_with_receiver(
         // Issue #458: a templated control's property is followed too.
         let follows = reactive || view_expr_reads_template_property(expr, ctx);
         let changes = view_expr_changes_after_mount(expr, ctx);
+        // Issue #462: the generated base of a composed root already has this value.
+        let on_generated_base =
+            self_is_node && ctx.composition_base_prefix_root.as_ref() == Some(&node.binding);
+        let before_base_mount =
+            on_generated_base && ctx.root_values_before_base_mount.contains(name);
+        if (before_base_mount && matches!(filter, ResyncFilter::Once))
+            || (on_generated_base && ctx.root_constructor_inputs.contains(name))
+        {
+            continue;
+        }
         // Set through the class chain or the constructor ABI of a generated component, so a value
         // that never changes is not pushed again below.
         let component_property = info.is_some_and(|i| !type_info_declares(i, name))
             || element_ctor_macro_path(&node.type_path, info).is_some();
+        let is_plain_value = !matches!(
+            expr,
+            ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+        );
+        let given_at_construction = on_generated_base && is_plain_value && !follows && !changes;
+        let has_its_value = !self_is_node
+            && is_plain_value
+            && info.is_none_or(|i| i.has_view)
+            && (component_property || info.is_some_and(|i| i.has_view))
+            && !ctx.reads_element(&emit_expr(expr, ctx, &self_mode));
+        let brushes_only = match filter {
+            ResyncFilter::Brushes => {
+                if !semantic_brush_attributes(node, ctx)
+                    .any(|candidate| std::ptr::eq(candidate, attribute))
+                {
+                    continue;
+                }
+                true
+            }
+            // Keeps what it first got, a brush included.
+            ResyncFilter::Refresh | ResyncFilter::Repeat if once && changes => false,
+            // Each source applies its own later changes (`BuildChanges` those made meanwhile), so
+            // a component that has its value does not get it again.
+            ResyncFilter::Refresh | ResyncFilter::Repeat
+                if before_base_mount || given_at_construction =>
+            {
+                true
+            }
+            ResyncFilter::Repeat if has_its_value => true,
+            ResyncFilter::Refresh | ResyncFilter::Repeat => {
+                once || (component_property && !follows)
+            }
+            _ => false,
+        };
         match filter {
             ResyncFilter::All => {}
-            ResyncFilter::Once if once => {}
-            ResyncFilter::Refresh if (once && !changes) || (component_property && !follows) => {
+            ResyncFilter::Once if once && !has_its_value => {}
+            _ if brushes_only => {
                 // Only a plain value can be a brush; an event or an element has no such query.
                 if name.starts_with("on_")
                     || name == "content"
@@ -23384,7 +24780,7 @@ fn emit_resync_with_receiver(
                 out.extend(quote! { if #is_brush { #statements } });
                 continue;
             }
-            ResyncFilter::Refresh if !once => {}
+            ResyncFilter::Refresh | ResyncFilter::Repeat if !once => {}
             ResyncFilter::Property(_, _)
                 if !once && (reactive || attribute.kind != AssignmentKind::Normal) => {}
             _ => continue,
@@ -23400,11 +24796,11 @@ fn emit_resync_with_receiver(
         //
         // Issue #458: a template body and a `for` row may pass a changing value to a fixed Param,
         // which keeps the value its element was built with. Only the declaring class knows which
-        // property is one. A value that never changes may be passed to one anywhere; only a view
-        // root is constructed before the author's own defaulted Params and Props have their values.
+        // property is one. A value that never changes may be passed to one anywhere, except from a
+        // view root to a constructor argument (`fixed_root_input_errors`).
         let keeps_fixed = ctx.is_template_storage()
             || !ctx.rows.is_empty()
-            || ((once || !changes) && !self_is_node);
+            || ((once || !changes) && (!self_is_node || before_base_mount));
         let unresolved_inherited =
             name != "content" && info.is_some_and(|i| !type_info_declares(i, name)) && follows;
         if undeclared && !unresolved_inherited {
@@ -23420,7 +24816,11 @@ fn emit_resync_with_receiver(
             continue;
         }
         match filter {
-            ResyncFilter::All | ResyncFilter::Once | ResyncFilter::Refresh => {}
+            ResyncFilter::All
+            | ResyncFilter::Once
+            | ResyncFilter::Refresh
+            | ResyncFilter::Repeat
+            | ResyncFilter::Brushes => {}
             ResyncFilter::Property(owner, property)
                 if !view_expr_depends_on(expr, ctx, owner, property) =>
             {
@@ -25388,22 +26788,7 @@ fn template_owner_observers(
     let rebinds = graph.nodes.iter().map(|node| {
         let slot = slot_ident(&node.name);
         let value = value_ident(&node.name);
-        let evaluate = match &node.kind {
-            OwnerNodeKind::Nested {
-                parent,
-                segment,
-                optional,
-            } => {
-                let parent = value_ident(parent);
-                let getter = format_ident!("{}", segment);
-                if *optional {
-                    quote! { #parent.clone().and_then(|__elwindui_parent| __elwindui_parent.#getter()) }
-                } else {
-                    quote! { #parent.clone().map(|__elwindui_parent| __elwindui_parent.#getter()) }
-                }
-            }
-            _ => owner_node_option_value(graph, &node.name, ctx, &EmitMode::Construction),
-        };
+        let evaluate = template_owner_node_value(graph, node, ctx);
         let properties: Vec<&String> = node
             .properties
             .iter()
@@ -25415,7 +26800,9 @@ fn template_owner_observers(
             quote! { matches!(property, #(#properties)|*) }
         };
         let notifications = properties.iter().filter_map(|property| {
-            let ids = row_dependencies.owners.get(&(node.name.clone(), (*property).clone()))?;
+            let ids = row_dependencies
+                .owners
+                .get(&(node.name.clone(), (*property).clone()))?;
             Some(quote! { #property => #row_observers.notify(&[#(#ids),*]), })
         });
         let notifications: TokenStream = notifications.collect();
@@ -25435,7 +26822,9 @@ fn template_owner_observers(
             _ => None,
         };
         let rebuilds = match &node.kind {
-            OwnerNodeKind::Binding(binding) => lazy_rebuilds.get(binding).cloned().unwrap_or_default(),
+            OwnerNodeKind::Binding(binding) => {
+                lazy_rebuilds.get(binding).cloned().unwrap_or_default()
+            }
             _ => Vec::new(),
         };
         quote! {
@@ -25505,6 +26894,96 @@ fn template_owner_observers(
     })
 }
 
+/// Issue #462: declares `__elwindui_build_changed`, set when something the template body reads
+/// changes before the instance has its subscriptions. `None` when the body reads nothing.
+fn template_build_observers(
+    property_bounds: &Rc<RefCell<BTreeMap<u64, Option<TokenStream>>>>,
+    graph: &OwnerGraph,
+    row_dependencies: &TemplateRowDependencies,
+    ctx: &ViewCtx,
+) -> Option<TokenStream> {
+    let keys: Vec<u64> = property_bounds.borrow().keys().copied().collect();
+    if keys.is_empty() && graph.nodes.is_empty() {
+        return None;
+    }
+    let parent = ctx.template_parent.as_ref()?;
+    let target = ctx.template_target.as_ref()?;
+    let owners = graph.nodes.iter().map(|node| {
+        let value = format_ident!("__elwindui_owner_{}", node.name.trim_start_matches('_'));
+        let evaluate = template_owner_node_value(graph, node, ctx);
+        quote! {
+            #[allow(clippy::redundant_clone, unused_variables)]
+            let #value = #evaluate;
+            if let ::core::option::Option::Some(owner) = &#value {
+                #[allow(unused_imports)]
+                use elwindui::core::reactive::{PlainBinding as _, RcBinding as _};
+                let slot = elwindui::core::reactive::OwnerSlot::new();
+                (&elwindui::core::reactive::BindingValue(owner)).rebind_slot(&slot, |owner, _token| {
+                    #[allow(unused_imports)]
+                    use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                    let changed = std::rc::Rc::clone(&__elwindui_build_changed);
+                    (&elwindui::core::reactive::ItemObservation(owner))
+                        .observe_item(move |_: &'static str| changed.set(true))
+                });
+                owners.push(slot);
+            }
+        }
+    });
+    let row_observers = template_row_observers_ident();
+    let subscriptions = keys.iter().map(|key| {
+        let (observers, mark) = match row_dependencies.properties.get(key) {
+            Some(ids) => (
+                Some(quote! { let rows = std::rc::Rc::clone(&#row_observers); }),
+                Some(quote! { rows.mark_notified(&[#(#ids),*]); }),
+            ),
+            None => (None, None),
+        };
+        let key = proc_macro2::Literal::u64_suffixed(*key);
+        quote! {{
+            let changed = std::rc::Rc::clone(&__elwindui_build_changed);
+            #observers
+            <#target as elwindui::core::ui::TemplateProperty<#key>>::__template_subscribe(
+                &*#parent,
+                move || {
+                    #mark
+                    changed.set(true);
+                },
+            )
+        }}
+    });
+    Some(quote! {
+        let __elwindui_build_changed: std::rc::Rc<std::cell::Cell<bool>> =
+            ::std::default::Default::default();
+        let _build_owners = {
+            #[allow(unused_mut)]
+            let mut owners: Vec<elwindui::core::reactive::OwnerSlot> = Vec::new();
+            #(#owners)*
+            owners
+        };
+        let _build_subscriptions: Vec<elwindui::core::reactive::Subscription> = vec![#(#subscriptions),*];
+    })
+}
+
+/// The value of `node` as an `Option`, from the `__elwindui_owner_*` locals of the nodes before it.
+fn template_owner_node_value(graph: &OwnerGraph, node: &OwnerNode, ctx: &ViewCtx) -> TokenStream {
+    match &node.kind {
+        OwnerNodeKind::Nested {
+            parent,
+            segment,
+            optional,
+        } => {
+            let parent = format_ident!("__elwindui_owner_{}", parent.trim_start_matches('_'));
+            let getter = format_ident!("{}", segment);
+            if *optional {
+                quote! { #parent.clone().and_then(|__elwindui_parent| __elwindui_parent.#getter()) }
+            } else {
+                quote! { #parent.clone().map(|__elwindui_parent| __elwindui_parent.#getter()) }
+            }
+        }
+        _ => owner_node_option_value(graph, &node.name, ctx, &EmitMode::Construction),
+    }
+}
+
 /// `build_owner_graph` for a ControlTemplate body (its root attributes, children and `let`s).
 fn build_template_owner_graph(
     body: &ViewBody,
@@ -25526,6 +27005,59 @@ fn build_template_owner_graph(
     graph
 }
 
+/// The row reads a change of `property` read through an arm binding concerns.
+fn binding_row_notifications(node: &OwnerNode, ctx: &ViewCtx) -> Option<TokenStream> {
+    if !matches!(node.kind, OwnerNodeKind::Binding(_)) {
+        return None;
+    }
+    let notifications: TokenStream = node
+        .properties
+        .iter()
+        .filter_map(|property| {
+            let notify = ctx.row_notification(&node.name, property);
+            (!notify.is_empty()).then(|| {
+                let notify = replace_ident(notify, "self", &quote! { this });
+                quote! { #property => { #notify } }
+            })
+        })
+        .collect();
+    (!notifications.is_empty()).then(|| quote! { match property { #notifications _ => {} } })
+}
+
+/// The owners a view observes while it is built (`BuildChanges`), as `Option<Rc<_>>` read through
+/// `self`. An arm binding is left out: its first bind re-synchronizes everything that reads it.
+fn owner_graph_build_sources(graph: &OwnerGraph, ctx: &ViewCtx) -> Vec<(String, TokenStream)> {
+    let self_mode = EmitMode::WithSelf(quote! { self });
+    let under_binding = |node: &OwnerNode| {
+        let mut kind = &node.kind;
+        while let OwnerNodeKind::Nested { parent, .. } = kind {
+            let Some(parent) = graph.node(parent) else {
+                return false;
+            };
+            kind = &parent.kind;
+        }
+        matches!(kind, OwnerNodeKind::Binding(_) | OwnerNodeKind::Item(_))
+    };
+    graph
+        .nodes
+        .iter()
+        .filter(|node| !under_binding(node))
+        .filter_map(|node| {
+            let owner = match &node.kind {
+                OwnerNodeKind::Store(path) => {
+                    let owner = store_instance_tokens(path);
+                    quote! { Some(#owner) }
+                }
+                OwnerNodeKind::Environment | OwnerNodeKind::Nested { .. } => {
+                    owner_node_option_value(graph, &node.name, ctx, &self_mode)
+                }
+                _ => return None,
+            };
+            Some((node.name.clone(), owner))
+        })
+        .collect()
+}
+
 /// Per-node subscription statements, spliced after the bindable subscriptions in the mount path
 /// (`this` is the wiring owner there). Store nodes subscribe once; slot nodes install their
 /// dispatcher, then every slot node whose parent has no slot is bound (binding cascades to its
@@ -25534,6 +27066,8 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream
     let mut out = TokenStream::new();
     for node in &graph.nodes {
         let resync = format_ident!("__resync_{}", node.name);
+        let root_resync = root_resync_ident(&node.name);
+        let name = &node.name;
         match &node.kind {
             // `for` items are observed per item (`for_item_nested_observer`), templated parent
             // properties per template instance (`template_owner_observers`).
@@ -25547,7 +27081,10 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream
                         let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                         let owner = #owner;
                         let subscription = elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*owner, move |property: &'static str| {
-                            if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) { this.#resync(property); }
+                            if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
+                                this.#root_resync(property);
+                                if !this.__elwindui_region_refresh.defer(#name, property) { this.#resync(property); }
+                            }
                         });
                         this.__property_changed_subscriptions.borrow_mut().push(subscription);
                     }
@@ -25558,27 +27095,20 @@ fn owner_graph_subscribe_stmts(graph: &OwnerGraph, ctx: &ViewCtx) -> TokenStream
             | OwnerNodeKind::Binding(_) => {
                 let slot = format_ident!("__owner_slot_{}", node.name);
                 let dispatch = format_ident!("__owner_dispatch_{}", node.name);
-                let notifications: TokenStream = node
-                    .properties
-                    .iter()
-                    .filter(|_| matches!(node.kind, OwnerNodeKind::Binding(_)))
-                    .filter_map(|property| {
-                        let notify = ctx.row_notification(&node.name, property);
-                        (!notify.is_empty()).then(|| {
-                            let notify = replace_ident(notify, "self", &quote! { this });
-                            quote! { #property => { #notify } }
-                        })
-                    })
-                    .collect();
-                let notify_rows = (!notifications.is_empty())
-                    .then(|| quote! { match property { #notifications _ => {} } });
+                let notify_rows = binding_row_notifications(node, ctx);
                 out.extend(quote! {
                     {
                         let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                         let dispatch: std::rc::Rc<dyn Fn(elwindui::core::reactive::OwnerSlotToken, &'static str)> =
                             std::rc::Rc::new(move |token, property| {
                                 if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
-                                    if this.#slot.is_current(token) { #notify_rows this.#resync(property); }
+                                    if this.#slot.is_current(token) {
+                                        this.#root_resync(property);
+                                        if !this.__elwindui_region_refresh.defer(#name, property) {
+                                            #notify_rows
+                                            this.#resync(property);
+                                        }
+                                    }
                                 }
                             });
                         *this.#dispatch.borrow_mut() = Some(dispatch);
@@ -25668,11 +27198,26 @@ fn owner_graph_rebind_methods(
         let dispatch = format_ident!("__owner_dispatch_{}", node.name);
         let rebind = format_ident!("__rebind_{}", node.name);
         let resync = format_ident!("__resync_{}", node.name);
+        let root_resync = root_resync_ident(&node.name);
         let owner = owner_node_option_value(graph, &node.name, ctx, &self_mode);
-        let children = node
+        let (bindings, children): (Vec<_>, Vec<_>) = node
             .children
             .iter()
+            .partition(|(_, child)| graph.is_binding(child));
+        let children = children
+            .into_iter()
             .map(|(_, child)| format_ident!("__rebind_{}", child));
+        // A region refresh binds every arm binding again, and holds the branches they drop.
+        let binding_rebinds = (!bindings.is_empty()).then(|| {
+            let bindings = bindings
+                .into_iter()
+                .map(|(_, child)| format_ident!("__rebind_{}", child));
+            quote! {
+                if !self.__elwindui_region_refresh.is_running() {
+                    #( self.#bindings(resync); )*
+                }
+            }
+        });
         let properties = node.properties.iter();
         out.extend(quote! {
             #[doc(hidden)]
@@ -25689,8 +27234,9 @@ fn owner_graph_rebind_methods(
                 });
                 if changed {
                     #( self.#children(resync); )*
+                    #binding_rebinds
                     if resync {
-                        #( self.#resync(#properties); )*
+                        #( self.#root_resync(#properties); self.#resync(#properties); )*
                     }
                 }
             }
@@ -25864,6 +27410,11 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
         composition_base_prefix_root: None,
+        root_values_before_base_mount: HashSet::new(),
+        root_yielding_to_claims: None,
+        element_ids: Vec::new(),
+        root_constructor_inputs: HashSet::new(),
+        template_captures: Vec::new(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),
@@ -29977,13 +31528,9 @@ struct NotepadWindow {
         let generated_str = generated.to_string();
         assert!(
             generated_str.contains(
-                "Into :: < elwindui :: core :: theme :: BrushStyle > :: into (\"#3a3a3c\")"
+                "(@ set_chain_with_environment & __rectangle_0 , fill , \"#3a3a3c\" , self . __mount_environment"
             ),
-            "the semantic brush path must preserve the authored concrete value: {generated_str}"
-        );
-        assert!(
-            generated_str.contains("ResolvedValue :: Value"),
-            "the resolved brush must be assigned only after environment resolution: {generated_str}"
+            "the authored value must reach the class chain, which converts it: {generated_str}"
         );
     }
 
@@ -30006,7 +31553,11 @@ struct NotepadWindow {
         let generated = generate_module(&module, &table);
         assert_valid_rust("malformed_rectangle_fill_literal", &generated);
         let generated_str = generated.to_string();
-        assert!(generated_str.contains("BrushStyle") && generated_str.contains("#zzzzzz"));
+        assert!(
+            generated_str
+                .contains("(@ set_chain_with_environment & __rectangle_0 , fill , \"#zzzzzz\" ,"),
+            "{generated_str}"
+        );
     }
 
     /// `ContentControl inherits Control` (docs/specs/ui_spec.md#contentcontrol) — the

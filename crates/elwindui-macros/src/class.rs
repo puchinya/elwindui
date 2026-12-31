@@ -1265,6 +1265,10 @@ struct PropDecls {
     /// `@required_params` with this list, empty for a class that declares none (every builtin), so
     /// a derived Component in another crate asks any base the same way.
     constructor_inputs: Vec<Ident>,
+    /// Issue #464: `#[bindable_inputs(a, b, ..)]` — every `#[bindable]` a generated Component and
+    /// its ancestors declare, the second list of the `@required_params` answer. A class without the
+    /// attribute (a hand-written one) asks its parent.
+    bindable_inputs: Option<Vec<Ident>>,
     /// Whether `#[constructor_inputs(..)]` is present at all — including an explicit empty
     /// `#[constructor_inputs()]`. The marker alone makes a class-backed Component (see
     /// `component_class::is_class_shape_attr`), so it must also emit the property-shape macro a
@@ -1365,6 +1369,11 @@ fn take_prop_decls(attrs: &[syn::Attribute]) -> syn::Result<(PropDecls, Vec<syn:
                 )?
                 .into_iter()
                 .collect();
+        } else if attr.path().is_ident("bindable_inputs") {
+            let names = attr.parse_args_with(
+                syn::punctuated::Punctuated::<Ident, syn::Token![,]>::parse_terminated,
+            )?;
+            shape.bindable_inputs = Some(names.into_iter().collect());
         } else if attr.path().is_ident("text_style") {
             shape.text_style = true;
         } else {
@@ -1486,12 +1495,6 @@ fn build_dyn_default_methods(
     out
 }
 
-/// Whether `ty` is written `Option<..>`.
-fn is_option_type(ty: &Type) -> bool {
-    matches!(ty, Type::Path(path) if path.qself.is_none()
-        && path.path.segments.last().is_some_and(|segment| segment.ident == "Option"))
-}
-
 /// Issue #166 (A2): converts a derived root's initial value for a defaulted constructor input
 /// (`#[fixed(name: Type, default)]`) the way the constructor ABI converts a constructor value
 /// (`elwindui-codegen`'s `generated_constructor_value`): `String`/`Vec` targets accept a literal
@@ -1522,6 +1525,9 @@ fn fixed_initial_value(ty: Option<&Type>, value: TokenStream2) -> TokenStream2 {
         None => (ty, false),
     };
     let value = match last_segment(target).map(|segment| segment.ident.to_string()) {
+        Some(ident) if ident == "String" && is_option => {
+            return optional_text_value(value);
+        }
         Some(ident) if ident == "String" => quote! { (#value).to_string() },
         Some(ident) if ident == "Vec" => quote! { (#value).to_vec() },
         _ => value,
@@ -1828,14 +1834,15 @@ fn build_props_macro(
                     .map(|(_, ty)| ty);
                 let converted = fixed_initial_value(ty, quote! { $value });
                 // `@typed`: a field of the author's, whose value may be the `Option` itself.
-                let option_arms = ty.is_some_and(is_option_type).then(|| {
+                let option_arms = ty.and_then(option_inner).map(|inner| {
+                    let given = optional_value(inner, quote! { $value });
                     quote! {
                         (@if_option_param_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
                         (@initial_with_environment_from $recv:expr, #name, @typed $value:expr, $environment:expr) => {{
-                            $recv.#setter(::core::convert::Into::into($value));
+                            $recv.#setter(#given);
                         }};
                         (@set_chain_with_environment_from $recv:expr, #name, @typed $value:expr, $environment:expr) => {{
-                            $recv.#setter(::core::convert::Into::into($value));
+                            $recv.#setter(#given);
                         }};
                     }
                 });
@@ -1940,6 +1947,36 @@ fn build_props_macro(
                 ));
             };
         },
+    };
+    let required_params_arms = {
+        // The answer for `inputs`. A generated Component gives its own list; only a class without
+        // one passes the question on.
+        let answer = |inputs: TokenStream2| match (&shape.bindable_inputs, parent) {
+            (None, Some((parent_bare, parent_ty))) => {
+                let parent_macro = inherit_macro_self_ref_path(
+                    parent_bare,
+                    parent_ty,
+                    props_macro_ident(parent_bare),
+                );
+                quote! {
+                    #parent_macro!(@bindables_from $cb, { $($item)* }, [#inputs]);
+                }
+            }
+            (names, _) => {
+                let names = names.iter().flatten();
+                quote! { $cb! { { $($item)* } [#inputs] [#(#names),*] } }
+            }
+        };
+        let required = answer(quote! { #(#constructor_inputs),* });
+        let passed_on = answer(quote! { $($inputs)* });
+        quote! {
+            (@required_params $cb:path, { $($item:tt)* }) => {
+                #required
+            };
+            (@bindables_from $cb:path, { $($item:tt)* }, [$($inputs:tt)*]) => {
+                #passed_on
+            };
+        }
     };
     let inherited_access_fallback = match parent {
         Some((parent_bare, parent_ty)) => {
@@ -2992,9 +3029,7 @@ fn build_props_macro(
             #(#inherited_access_arms)*
             #(#inherited_fixed_arms)*
             #inherited_access_fallback
-            (@required_params $cb:path, { $($item:tt)* }) => {
-                $cb! { { $($item)* } [#(#constructor_inputs),*] }
-            };
+            #required_params_arms
             (@initial_with_environment $recv:expr, $name:ident, $($rest:tt)*) => {
                 $crate::#macro_ident!(@initial_with_environment_from $recv, $name, $($rest)*);
             };
@@ -3598,16 +3633,56 @@ fn wrap_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
     value
 }
 
+/// The value of an `Option<String>` input, written as an `Option<String>` or as text.
+fn optional_text_value(value: TokenStream2) -> TokenStream2 {
+    let framework = exported_framework_path();
+    quote! {{
+        #[allow(unused_imports)]
+        use #framework::ui::OptionalText as _;
+        ::core::option::Option::<::std::string::String>::from((#value).to_string())
+    }}
+}
+
+/// The value of an `Option<T>` input whose author may have written a `T` or an `Option<T>`, told
+/// apart by its type (Issue #464).
+fn optional_value(inner: &Type, value: TokenStream2) -> TokenStream2 {
+    let framework = exported_framework_path();
+    match last_type_segment(inner).map(|segment| segment.ident.to_string()) {
+        Some(ident) if ident == "String" => optional_text_value(value),
+        Some(ident) if ident == "Vec" => quote! {{
+            #[allow(unused_imports)]
+            use #framework::ui::OptionalItems as _;
+            ::core::option::Option::<::std::vec::Vec<_>>::from((#value).to_vec())
+        }},
+        // Only `From` can tell the levels of a nested `Option` apart.
+        Some(ident) if ident == "Option" => quote! { ::core::convert::From::from(#value) },
+        _ => quote! {
+            match #value {
+                __elwindui_value => {
+                    #[allow(unused_imports)]
+                    use #framework::ui::AnyOptionalValue as _;
+                    #framework::ui::OptionalValue(&__elwindui_value)
+                        .given()
+                        .into_option(__elwindui_value)
+                }
+            }
+        },
+    }
+}
+
 /// Generated `#[component]` setters keep owned field types in their public class trait (for
 /// example, `set_title(&self, String)`), whereas hand-written builtin setters historically accept
 /// borrowed strings (`set_text(&self, &str)`). The internal `#[prop(owned, ..)]` declaration
 /// emitted for a generated component carries that one convention difference across the crate
 /// boundary. Its type is already the actual setter parameter selected by `ComponentPublicShape`,
 /// so it must not inherit the builtin-oriented `wrap_prop_value` conversions for `Vec`, `Option`,
-/// brushes, or trait-object content.
+/// brushes, or trait-object content. An `Option<String>` takes plain text too (Issue #464).
 fn wrap_owned_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
     if is_string_type(ty) {
         return quote! { (#value).to_string() };
+    }
+    if option_inner(ty).is_some_and(is_string_type) {
+        return optional_text_value(value);
     }
     value
 }

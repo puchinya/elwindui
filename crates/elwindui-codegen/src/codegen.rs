@@ -54,6 +54,9 @@ pub struct TypeInfo {
     /// another crate (`__component_with_base_params`). Same-crate code constructs or inherits it
     /// through that macro rather than from this table's `param_fields`.
     pub deferred_constructor: bool,
+    /// Issue #464: every `#[bindable]` this Component and its same-crate ancestors declare. A
+    /// derived view observes the ones it reads.
+    pub chain_bindables: Vec<String>,
     pub fields: HashMap<String, FieldKind>,
     /// Required fixed construction inputs (`#[param]`/`#[bindable]` without a default), in
     /// declaration order. Ordinary Props are intentionally absent: they are runtime-mutable
@@ -453,13 +456,38 @@ thread_local! {
     /// Issue #166 (A2): required constructor inputs of a generated base from another crate, keyed
     /// by the derived Component being generated in phase two
     /// (`generate_component_with_base_params`). Empty outside that phase.
-    static EXTERNAL_BASE_PARAMS: std::cell::RefCell<HashMap<String, Vec<String>>> =
+    static EXTERNAL_BASE_PARAMS: std::cell::RefCell<HashMap<String, ExternalBaseInputs>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+/// What a base's shape macro answers to `@required_params`.
+#[derive(Clone)]
+pub(crate) struct ExternalBaseInputs {
+    /// The required constructor inputs, in constructor order.
+    pub(crate) required: Vec<String>,
+    /// Issue #464: every `#[bindable]` the base and its ancestors declare.
+    pub(crate) bindables: Vec<String>,
 }
 
 /// The required constructor inputs of `component`'s cross-crate generated base, when known.
 pub(crate) fn external_base_params(component: &str) -> Option<Vec<String>> {
-    EXTERNAL_BASE_PARAMS.with(|params| params.borrow().get(component).cloned())
+    EXTERNAL_BASE_PARAMS.with(|params| Some(params.borrow().get(component)?.required.clone()))
+}
+
+/// Every `#[bindable]` the ancestors of `component` declare.
+pub(crate) fn ancestor_bindables(
+    component: &ComponentDef,
+    from: &Module,
+    table: &SymbolTable,
+) -> Vec<String> {
+    let external = EXTERNAL_BASE_PARAMS
+        .with(|params| Some(params.borrow().get(&component.name)?.bindables.clone()));
+    external.unwrap_or_else(|| {
+        let base = component.base.as_deref();
+        base.and_then(|base| table.resolve(from, base))
+            .map(|info| info.chain_bindables.clone())
+            .unwrap_or_default()
+    })
 }
 
 /// Scope guard publishing a derived Component's cross-crate base inputs for one generation.
@@ -468,9 +496,9 @@ pub(crate) struct ExternalBaseParamsScope {
 }
 
 impl ExternalBaseParamsScope {
-    pub(crate) fn enter(component: &str, names: Vec<String>) -> Self {
+    pub(crate) fn enter(component: &str, inputs: ExternalBaseInputs) -> Self {
         EXTERNAL_BASE_PARAMS.with(|params| {
-            params.borrow_mut().insert(component.to_string(), names);
+            params.borrow_mut().insert(component.to_string(), inputs);
         });
         Self {
             component: component.to_string(),
@@ -660,8 +688,317 @@ fn new_expr_is_typed_option_value(expr: &syn::Expr) -> bool {
         )
 }
 
+/// Whether the value's type has to tell if it is an `Option`.
+fn new_expr_may_be_option(expr: &syn::Expr) -> bool {
+    new_expr_is_typed_option_value(expr)
+        && !new_expr_is_none(expr)
+        && (new_expr_is_some(expr) || !new_expr_takes_its_type_from_the_input(expr))
+}
+
+/// The last two names of the path that `expr` calls: `Rc::new(..)`, `std::rc::Rc::new(..)`.
+fn called_function(expr: &syn::Expr) -> Option<(String, String)> {
+    let syn::Expr::Call(call) = expr else {
+        return None;
+    };
+    let syn::Expr::Path(function) = &*call.func else {
+        return None;
+    };
+    let mut names = function.path.segments.iter().rev();
+    let name = names.next()?.ident.to_string();
+    Some((names.next()?.ident.to_string(), name))
+}
+
+/// Whether nothing but the input gives `expr` its type, so that the input has to receive it as it is
+/// written: a closure, `Rc::new(|x| ..)`, `x.into()`, `text.parse().unwrap()`, `xs.iter().sum()`.
+/// Only the spelling is known, so a method of the author's own (`shop.product()`) must not match.
+fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
+    const POINTERS: [&str; 5] = ["Rc", "Arc", "Box", "Cell", "RefCell"];
+    const UNWRAPS: [&str; 5] = [
+        "unwrap",
+        "expect",
+        "unwrap_or",
+        "unwrap_or_else",
+        "unwrap_or_default",
+    ];
+    fn wraps_a_closure(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Closure(_) => true,
+            syn::Expr::Call(call) => {
+                called_function(expr).is_some_and(|(owner, name)| {
+                    name == "new" && POINTERS.contains(&owner.as_str())
+                }) && call.args.iter().any(wraps_a_closure)
+            }
+            _ => false,
+        }
+    }
+    /// A conversion to `Result` or `Option` that is not unwrapped yet.
+    fn converts(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Paren(inner) => converts(&inner.expr),
+            syn::Expr::MethodCall(call) if call.method == "ok" || call.method == "map_err" => {
+                converts(&call.receiver)
+            }
+            syn::Expr::MethodCall(call) => {
+                call.turbofish.is_none() && (call.method == "parse" || call.method == "try_into")
+            }
+            _ => false,
+        }
+    }
+    fn iterates(expr: &syn::Expr) -> bool {
+        const ITERATORS: [&str; 58] = [
+            // An iterator held in a variable is copied to be read more than once.
+            "clone",
+            "iter",
+            "iter_mut",
+            "into_iter",
+            "drain",
+            "chars",
+            "char_indices",
+            "bytes",
+            "lines",
+            "split",
+            "split_whitespace",
+            "keys",
+            "values",
+            "into_keys",
+            "into_values",
+            "windows",
+            "chunks",
+            "chunks_exact",
+            "map",
+            "filter",
+            "filter_map",
+            "flat_map",
+            "flatten",
+            "copied",
+            "cloned",
+            "enumerate",
+            "zip",
+            "chain",
+            "rev",
+            "take",
+            "skip",
+            "take_while",
+            "skip_while",
+            "map_while",
+            "step_by",
+            "inspect",
+            "scan",
+            "peekable",
+            "fuse",
+            "by_ref",
+            "cycle",
+            "difference",
+            "symmetric_difference",
+            "intersection",
+            "union",
+            "range",
+            "split_ascii_whitespace",
+            "split_terminator",
+            "splitn",
+            "rsplit",
+            "rsplitn",
+            "split_inclusive",
+            "matches",
+            "rchunks",
+            "rmatches",
+            "values_mut",
+            "array_windows",
+            "chunk_by",
+        ];
+        match expr {
+            syn::Expr::Paren(inner) => iterates(&inner.expr),
+            syn::Expr::Range(_) => true,
+            syn::Expr::MethodCall(call) => ITERATORS.iter().any(|name| call.method == name),
+            _ => called_function(expr).is_some_and(|(owner, _)| owner == "iter"),
+        }
+    }
+    fn tail(block: &syn::Block) -> Option<&syn::Expr> {
+        match block.stmts.last()? {
+            syn::Stmt::Expr(expr, None) => Some(expr),
+            _ => None,
+        }
+    }
+    /// Whether a branch leaves without a value.
+    fn diverges(expr: &syn::Expr) -> bool {
+        let macro_diverges = |call: &syn::Macro| {
+            call.path.segments.last().is_some_and(|name| {
+                ["panic", "unreachable", "todo", "unimplemented"]
+                    .iter()
+                    .any(|known| name.ident == known)
+            })
+        };
+        match expr {
+            syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => true,
+            syn::Expr::Macro(call) => macro_diverges(&call.mac),
+            syn::Expr::Block(block) => match block.block.stmts.last() {
+                Some(syn::Stmt::Expr(expr, _)) => diverges(expr),
+                Some(syn::Stmt::Macro(call)) => macro_diverges(&call.mac),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    /// A branch that has a type of its own decides for the others.
+    fn branches(branches: &[&syn::Expr]) -> bool {
+        let undecided = |branch: &&syn::Expr| new_expr_takes_its_type_from_the_input(branch);
+        branches.iter().any(undecided)
+            && branches.iter().all(|branch| {
+                let value = match branch {
+                    syn::Expr::Block(block) => tail(&block.block),
+                    value => Some(*value),
+                };
+                undecided(branch) || diverges(branch) || matches!(value, Some(syn::Expr::Lit(_)))
+            })
+    }
+    match expr {
+        syn::Expr::Paren(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
+        syn::Expr::Block(block) => {
+            tail(&block.block).is_some_and(new_expr_takes_its_type_from_the_input)
+        }
+        syn::Expr::If(choice) => choice.else_branch.as_ref().is_some_and(|(_, other)| {
+            let then = syn::Expr::Block(syn::ExprBlock {
+                attrs: Vec::new(),
+                label: None,
+                block: choice.then_branch.clone(),
+            });
+            branches(&[&then, &**other])
+        }),
+        syn::Expr::Match(choice) => {
+            let arms: Vec<_> = choice.arms.iter().map(|arm| &*arm.body).collect();
+            branches(&arms)
+        }
+        syn::Expr::Try(inner) => converts(&inner.expr),
+        syn::Expr::MethodCall(call) if UNWRAPS.iter().any(|name| call.method == name) => {
+            converts(&call.receiver)
+        }
+        syn::Expr::MethodCall(call) => {
+            let folds = ["collect", "sum", "product"]
+                .iter()
+                .any(|name| call.method == name)
+                && iterates(&call.receiver);
+            call.turbofish.is_none() && call.args.is_empty() && (call.method == "into" || folds)
+        }
+        syn::Expr::Call(_) => {
+            called_function(expr).is_some_and(|(owner, name)| {
+                matches!((&*owner, &*name), ("From", "from") | ("Into", "into"))
+            }) || wraps_a_closure(expr)
+        }
+        _ => wraps_a_closure(expr),
+    }
+}
+
+/// Whether `expr` holds a value whose type arguments only its destination decides.
+fn new_expr_needs_destination(expr: &syn::Expr) -> bool {
+    const METHODS: [&str; 6] = ["into", "try_into", "parse", "collect", "sum", "product"];
+    const GENERIC: [&str; 18] = [
+        "Vec",
+        "VecDeque",
+        "BinaryHeap",
+        "LinkedList",
+        "HashMap",
+        "HashSet",
+        "BTreeMap",
+        "BTreeSet",
+        "Default",
+        "Option",
+        "Weak",
+        "Rc",
+        "Arc",
+        "Box",
+        "Cell",
+        "RefCell",
+        "OnceCell",
+        "Mutex",
+    ];
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            self.0 |= path.path.is_ident("None");
+        }
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(function) = &*call.func
+                && let Some(owner) = function.path.segments.iter().rev().nth(1)
+            {
+                // `Rc::new(value)` gets its type from the value; `Vec::with_capacity(1)` does not.
+                let function = &function.path.segments.last().expect("a path").ident;
+                self.0 |= owner.arguments.is_none()
+                    && (call.args.is_empty() || function == "with_capacity")
+                    && GENERIC.iter().any(|name| owner.ident == name)
+                    || owner.ident == "From"
+                    || owner.ident == "Into";
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.0 |= call.turbofish.is_none() && METHODS.iter().any(|name| call.method == name);
+            syn::visit::visit_expr_method_call(self, call);
+        }
+        fn visit_macro(&mut self, call: &'ast syn::Macro) {
+            self.0 |= call.path.is_ident("vec") && call.tokens.is_empty();
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_expr(expr);
+    finder.0
+}
+
+/// Whether `ty` is spelled with nothing but names that every module knows.
+fn type_names_only_the_prelude(ty: &syn::Type) -> bool {
+    const NAMES: [&str; 21] = [
+        "Option", "Vec", "String", "Box", "bool", "char", "str", "u8", "u16", "u32", "u64", "u128",
+        "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+    ];
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            self.0 &= path
+                .get_ident()
+                .or_else(|| {
+                    Some(
+                        &path
+                            .segments
+                            .first()
+                            .filter(|_| path.segments.len() == 1)?
+                            .ident,
+                    )
+                })
+                .is_some_and(|ident| NAMES.iter().any(|name| ident == name));
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut finder = Finder(true);
+    finder.visit_type(ty);
+    finder.0
+}
+
+/// Text by its spelling alone. `new!` takes a value of the declared type, so only such a value is
+/// made `Some` for an own `Option<String>`; anything else keeps the type it is declared with.
+fn new_expr_is_text(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(literal) => matches!(literal.lit, syn::Lit::Str(_)),
+        syn::Expr::Macro(call) => call
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|name| name.ident == "format"),
+        syn::Expr::MethodCall(call) => call.method == "to_string" && call.args.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_optional_string(ty: &syn::Type) -> bool {
+    constructor_option_inner(ty)
+        .and_then(constructor_type_last_ident)
+        .is_some_and(|ident| ident == "String")
+}
+
 fn new_constructor_value(ty: &syn::Type, expr: &syn::Expr) -> TokenStream {
     let value = quote! { #expr };
+    if is_optional_string(ty) && new_expr_is_text(expr) {
+        return optional_text_value(value);
+    }
     if let Some(inner) = constructor_option_inner(ty) {
         if new_expr_is_none(expr) {
             return value;
@@ -718,33 +1055,17 @@ fn new_local_expression(
         .map(|(name, _, _)| name.as_str())
         .collect();
 
-    // A direct shape-composition component forwards inherited fields into its composed base rather
-    // than exposing them as parameters of its own generated `new`.  This is the same slicing that
-    // `generate_view` applies to `ctor_param_names`; all other generated component forms expose the
-    // effective required field order from `TypeInfo::param_fields` unchanged.
-    let inherited_shape_fields: HashSet<&str> = if view.is_some() && info.composed_shape.is_some() {
-        info.effective_fields
-            .iter()
-            .filter(|field| !own_field_names.contains(field.name.as_str()))
-            .map(|field| field.name.as_str())
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    let inherited_composed_fields: HashSet<&str> = if info.composed_shape.is_some() {
-        info.effective_fields
-            .iter()
-            .filter(|field| !own_field_names.contains(field.name.as_str()))
-            .map(|field| field.name.as_str())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    // Issue #464: an inherited input is the base's to name and to convert, in this crate or
+    // another, so a Component with a base is built through its constructor macro, as `view!` does.
+    // Only the inputs it declares itself are handled here, where their types are known.
+    // A Component composed on a native host (`inherits Window`) has no such base.
+    let derived = source_component.base.is_some() && info.host_composition_base.is_none();
+    let handled_here = |name: &str| !derived || own_field_names.contains(name);
     let required_fields: Vec<(String, String)> = info
         .param_fields
         .iter()
         .filter(|(name, _)| {
-            !inherited_shape_fields.contains(name.as_str())
+            handled_here(name)
                 && (!own_field_names.contains(name.as_str())
                     || own_required.contains(name.as_str()))
         })
@@ -754,40 +1075,36 @@ fn new_local_expression(
         .defaulted_param_fields
         .iter()
         .filter(|(name, _)| {
-            !inherited_composed_fields.contains(name.as_str())
+            handled_here(name)
                 && (!own_field_names.contains(name.as_str())
                     || own_defaulted.contains(name.as_str()))
         })
         .cloned()
         .collect();
-    let writable_props: Vec<(String, String, bool)> = info
+    let writable_props: Vec<(String, String)> = info
         .effective_fields
         .iter()
         .filter(|field| {
             field.kind == FieldKind::Prop
                 && !crate::attr_frontend::is_event_schema_field(field)
-                && (!own_field_names.contains(field.name.as_str())
-                    || own_writable.contains(field.name.as_str()))
+                && own_writable.contains(field.name.as_str())
         })
-        .map(|field| {
-            // Only a Prop declared by this generated component has a hidden Created-state
-            // setter on the target itself. Inherited Props are forwarded through the generated
-            // class hierarchy and must use their declaring owner's public setter.
-            let hidden_setter = own_field_names.contains(field.name.as_str())
-                && !inherited_shape_fields.contains(field.name.as_str());
-            (field.name.clone(), field.ty.clone(), hidden_setter)
-        })
+        .map(|field| (field.name.clone(), field.ty.clone()))
         .collect();
     let accepted_names: HashSet<&str> = required_fields
         .iter()
         .map(|(name, _)| name.as_str())
         .chain(defaulted_fields.iter().map(|(name, _)| name.as_str()))
-        .chain(writable_props.iter().map(|(name, _, _)| name.as_str()))
+        .chain(writable_props.iter().map(|(name, _)| name.as_str()))
         .collect();
     let non_writable_names: HashSet<&str> = info
         .effective_fields
         .iter()
-        .filter(|field| !accepted_names.contains(field.name.as_str()))
+        .filter(|field| {
+            !accepted_names.contains(field.name.as_str())
+                && (handled_here(&field.name)
+                    || !matches!(field.kind, FieldKind::Param | FieldKind::Prop))
+        })
         .map(|field| field.name.as_str())
         .collect();
     let supplied: HashMap<String, &syn::Expr> = args
@@ -795,16 +1112,21 @@ fn new_local_expression(
         .map(|(name, value)| (name.to_string(), value))
         .collect();
 
-    for (name, _) in args {
-        let name = name.to_string();
-        if accepted_names.contains(name.as_str()) {
+    let mut inherited_args = Vec::new();
+    for (name, value) in args {
+        let name_text = name.to_string();
+        if accepted_names.contains(name_text.as_str()) {
             continue;
         }
-        if non_writable_names.contains(name.as_str()) {
+        if non_writable_names.contains(name_text.as_str()) {
             return Err(format!(
                 "field '{name}' is not writable by new! on '{}'",
                 source_component.name
             ));
+        }
+        if derived {
+            inherited_args.push((name, value));
+            continue;
         }
         return Err(format!(
             "unknown constructor field '{name}' on '{}'",
@@ -828,26 +1150,69 @@ fn new_local_expression(
     } else {
         quote! { #target }
     };
-    let required_values = required_fields.iter().map(|(name, ty)| {
-        let expr = supplied
-            .get(name)
-            .expect("required constructor value was checked above");
-        let ty: syn::Type = syn::parse_str(ty).expect("constructor field type must parse");
-        new_constructor_value(&ty, expr)
-    });
-    let construct = match if info.has_view {
-        crate::component_frontend::ComponentConstructorReturn::RcSelf
+    let required_values: Vec<TokenStream> = required_fields
+        .iter()
+        .map(|(name, ty)| {
+            let expr = supplied
+                .get(name)
+                .expect("required constructor value was checked above");
+            let ty: syn::Type = syn::parse_str(ty).expect("constructor field type must parse");
+            new_constructor_value(&ty, expr)
+        })
+        .collect();
+    let ctor_macro = external_ctor_macro_path(&source_component.name);
+    // An inherited input whose type is declared in this crate, converted as an own one is.
+    let inherited_value = |name: &syn::Ident, expr: &syn::Expr| -> Option<TokenStream> {
+        let field = info
+            .effective_fields
+            .iter()
+            .find(|field| name == &field.name)?;
+        let ty: syn::Type = syn::parse_str(&field.ty).ok()?;
+        if matches!(ty, syn::Type::Macro(_)) || required_param_alias_base(&ty).is_some() {
+            return None;
+        }
+        Some(match field.kind {
+            FieldKind::Param => new_constructor_value(&ty, expr),
+            _ => generated_prop_initial_value(&ty, quote! { #expr }),
+        })
+    };
+    let construct = if derived {
+        // `@new` takes the required inputs out of the list and checks every name in it.
+        let props = args.iter().map(|(name, expr)| {
+            let own = required_fields.iter().position(|(field, _)| name == field);
+            let value = own.map(|index| required_values[index].clone());
+            match value.or_else(|| inherited_value(name, expr)) {
+                Some(value) => quote! { (#name => @typed #value) },
+                None => quote! { (#name => #expr) },
+            }
+        });
+        quote! { #ctor_macro!(@new #concrete, props = [#(#props),*]) }
+    } else if info.has_view {
+        quote! { #concrete::__new_unmounted(#(#required_values),*) }
     } else {
-        crate::component_frontend::ComponentConstructorReturn::SelfValue
-    } {
-        crate::component_frontend::ComponentConstructorReturn::SelfValue => {
-            quote! { #concrete::new(#(#required_values),*) }
-        }
-        crate::component_frontend::ComponentConstructorReturn::RcSelf => {
-            quote! { #concrete::__new_unmounted(#(#required_values),*) }
-        }
+        quote! { #concrete::new(#(#required_values),*) }
     };
     let value = format_ident!("__elwindui_new_value");
+    let inherited_sets: Vec<TokenStream> = inherited_args
+        .iter()
+        .map(|(name, expr)| {
+            // A converted value, or one the author typed as an `Option`, is taken as it is.
+            let converted = inherited_value(name, expr);
+            let undecided = new_expr_is_typed_option_value(expr) && !new_expr_may_be_option(expr);
+            let rule = if converted.is_some() && !undecided || new_expr_may_be_option(expr) {
+                quote! { @initial_named_typed }
+            } else {
+                quote! { @initial_named }
+            };
+            let expr = converted.unwrap_or_else(|| quote! { #expr });
+            quote! {
+                #ctor_macro!(
+                    #rule #value, #name, #expr,
+                    &elwindui::core::environment::application_environment()
+                );
+            }
+        })
+        .collect();
     let defaulted_sets = defaulted_fields.iter().filter_map(|(name, ty)| {
         let expr = supplied.get(name)?;
         let ty: syn::Type = syn::parse_str(ty).expect("constructor field type must parse");
@@ -855,22 +1220,17 @@ fn new_local_expression(
         let value_tokens = new_constructor_value(&ty, expr);
         Some(quote! { #value.#setter(#value_tokens); })
     });
-    let needs_ext_import = writable_props
-        .iter()
-        .any(|(name, _, hidden_setter)| supplied.contains_key(name) && !hidden_setter);
-    let prop_sets = writable_props
-        .iter()
-        .filter_map(|(name, ty, hidden_setter)| {
-            let expr = supplied.get(name)?;
-            let ty: syn::Type = syn::parse_str(ty).expect("property field type must parse");
-            let setter = if *hidden_setter {
-                format_ident!("__set_initial_prop_{name}")
-            } else {
-                format_ident!("set_{name}")
-            };
-            let value_tokens = generated_prop_initial_value(&ty, quote! { #expr });
-            Some(quote! { #value.#setter(#value_tokens); })
-        });
+    let prop_sets = writable_props.iter().filter_map(|(name, ty)| {
+        let expr = supplied.get(name)?;
+        let ty: syn::Type = syn::parse_str(ty).expect("property field type must parse");
+        let setter = format_ident!("__set_initial_prop_{name}");
+        let value_tokens = if is_optional_string(&ty) && new_expr_is_text(expr) {
+            optional_text_value(quote! { #expr })
+        } else {
+            generated_prop_initial_value(&ty, quote! { #expr })
+        };
+        Some(quote! { #value.#setter(#value_tokens); })
+    });
     // Host-composition components (`inherits Window`) are mounted by their first `show()` call,
     // not by `new!`.  Keep the constructor's pre-mount property-setting path, but leave the
     // lifecycle transition to the generated Window override so `new!` preserves Created state.
@@ -882,21 +1242,75 @@ fn new_local_expression(
         );
         }
     });
-    let ext_path = dsl_ext_path(&target.to_token_stream().to_string(), Some(info));
-    let ext_import = if needs_ext_import {
-        quote! {
-            #[allow(unused_imports)]
-            use #ext_path as _;
-        }
-    } else {
-        TokenStream::new()
-    };
-    Ok(quote! {{
-        #ext_import
+    let build = quote! {
         let #value = #construct;
+        #(#inherited_sets)*
         #(#defaulted_sets)*
         #(#prop_sets)*
         #mount
+        #value
+    };
+    if !derived {
+        return Ok(quote! {{ #build }});
+    }
+    // rust-analyzer sees a generated Component's shadow, which has no constructor macro: it gets the
+    // values and the type of the result.
+    let result = if info.has_view {
+        quote! { std::rc::Rc<#concrete> }
+    } else {
+        quote! { #concrete }
+    };
+    let values = args.iter().filter_map(|(name, expr)| {
+        // A value whose type only its destination decides (`None`, `Vec::new()`, `x.into()`).
+        let destined = new_expr_is_none(expr)
+            || new_expr_is_some(expr)
+            || matches!(
+                expr,
+                syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Macro(_)
+            );
+        let as_written = Some(quote! { let _ = &(#expr); });
+        // The constructor macro would tell the type of a block or a branch that ends in such a value.
+        if !destined
+            && !matches!(expr, syn::Expr::Closure(_))
+            && new_expr_takes_its_type_from_the_input(expr)
+        {
+            return None;
+        }
+        if !destined || new_expr_is_text(expr) {
+            return as_written;
+        }
+        let field = info
+            .effective_fields
+            .iter()
+            .find(|field| name == &field.name);
+        let ty: Option<syn::Type> = field.and_then(|field| syn::parse_str(&field.ty).ok());
+        match ty {
+            // The declaring module may know a type by a name that means nothing here.
+            Some(ty) if !type_names_only_the_prelude(&ty) => {
+                as_written.filter(|_| !new_expr_needs_destination(expr))
+            }
+            // Several types of value are accepted here, so the destination decides nothing.
+            Some(ty) if constructor_type_last_ident(&ty).is_some_and(|ty| ty == "String") => {
+                as_written
+            }
+            Some(ty) if constructor_option_inner(&ty).is_some() || !new_expr_is_some(expr) => {
+                Some(quote! { let _: #ty = #expr; })
+            }
+            _ => None,
+        }
+    });
+    Ok(quote! {{
+        #[allow(unexpected_cfgs)]
+        let #value = {
+            #[cfg(not(rust_analyzer))]
+            let #value = { #build };
+            #[cfg(rust_analyzer)]
+            let #value = {
+                #(#values)*
+                (|| -> #result { ::core::unimplemented!() })()
+            };
+            #value
+        };
         #value
     }})
 }
@@ -935,16 +1349,28 @@ fn new_expression_through_ctor(
         .iter()
         .map(|(name, value)| quote! { (#name => #value) })
         .collect();
-    let props_for_new = props.clone();
-    let props_for_params = props.clone();
-    let props_for_props = props.clone();
+    // Only the defining crate knows what is the component's own and how it is declared, so each
+    // value carries what its spelling tells.
+    let marked: Vec<_> = args
+        .iter()
+        .map(|(name, value)| {
+            let mark = if new_expr_is_text(value) {
+                quote! { @text }
+            } else if new_expr_may_be_option(value) {
+                quote! { @typed }
+            } else {
+                TokenStream::new()
+            };
+            quote! { (#name => #mark #value) }
+        })
+        .collect();
     let value = format_ident!("__elwindui_new_value");
     let environment = format_ident!("__elwindui_new_environment");
     quote! {{
-        let #value = #ctor_macro!(@new #target, props = [#(#props_for_new),*]);
+        let #value = #ctor_macro!(@new #target, props = [#(#props),*]);
         let #environment = #ctor_macro!(@environment #target);
-        #ctor_macro!(@new_initial_params #value, props = [#(#props_for_params),*], environment = #environment);
-        #ctor_macro!(@new_initial_props #value, props = [#(#props_for_props),*], environment = #environment);
+        #ctor_macro!(@new_initial_params #value, props = [#(#marked),*], environment = &#environment);
+        #ctor_macro!(@new_initial_props #value, props = [#(#marked),*], environment = &#environment);
         #ctor_macro!(@mount #value, #environment);
         #value
     }}
@@ -1139,6 +1565,43 @@ fn constructor_option_inner(ty: &syn::Type) -> Option<&syn::Type> {
     })
 }
 
+/// Converts a value for an `Option<String>` input: an `Option<String>` is taken as it is, and any
+/// other text becomes `Some` (Issue #464). Which one it is depends on the value's type, which only
+/// rustc knows.
+fn optional_text_value(value: TokenStream) -> TokenStream {
+    quote! {{
+        #[allow(unused_imports)]
+        use elwindui::core::ui::OptionalText as _;
+        ::core::option::Option::<::std::string::String>::from((#value).to_string())
+    }}
+}
+
+/// The value of an `Option<T>` input whose author may have written a `T` or an `Option<T>`, told
+/// apart by its type (Issue #464).
+fn optional_value(inner: &syn::Type, value: TokenStream) -> TokenStream {
+    match constructor_type_last_ident(inner) {
+        Some(ident) if ident == "String" => optional_text_value(value),
+        Some(ident) if ident == "Vec" => quote! {{
+            #[allow(unused_imports)]
+            use elwindui::core::ui::OptionalItems as _;
+            ::core::option::Option::<::std::vec::Vec<_>>::from((#value).to_vec())
+        }},
+        // Only `From` can tell the levels of a nested `Option` apart.
+        Some(ident) if ident == "Option" => quote! { ::core::convert::From::from(#value) },
+        _ => quote! {
+            match #value {
+                __elwindui_value => {
+                    #[allow(unused_imports)]
+                    use elwindui::core::ui::AnyOptionalValue as _;
+                    elwindui::core::ui::OptionalValue(&__elwindui_value)
+                        .given()
+                        .into_option(__elwindui_value)
+                }
+            }
+        },
+    }
+}
+
 /// Converts one DSL-side constructor value using the same generated-component conventions as the
 /// in-crate argument builder: owned `String`, `Vec` array literals, and inner values for
 /// `Option<T>`.  The exported macro has a separate literal `None` arm, so an explicit `None` stays
@@ -1149,6 +1612,9 @@ fn generated_constructor_value(ty: &syn::Type, value: TokenStream) -> TokenStrea
         None => (ty, false),
     };
     let value = if constructor_type_last_ident(target).is_some_and(|ident| ident == "String") {
+        if is_option {
+            return optional_text_value(value);
+        }
         quote! { (#value).to_string() }
     } else if constructor_type_last_ident(target).is_some_and(|ident| ident == "Vec") {
         quote! { (#value).to_vec() }
@@ -1183,12 +1649,9 @@ fn generated_declared_prop_value(ty: &syn::Type, value: TokenStream) -> TokenStr
 /// a Prop: an `Option<T>` Prop takes both `T` and `Option<T>`, `String` included, since the type is
 /// concrete. A trait-object target keeps its unsizing coercion.
 fn generated_typed_prop_value(ty: &syn::Type, value: TokenStream) -> TokenStream {
-    let converts = constructor_option_inner(ty)
-        .is_some_and(|inner| !contains_ident(&quote! { #inner }, "dyn"));
-    if converts {
-        quote! { ::core::convert::From::from(#value) }
-    } else {
-        value
+    match constructor_option_inner(ty) {
+        Some(inner) if !contains_ident(&quote! { #inner }, "dyn") => optional_value(inner, value),
+        _ => value,
     }
 }
 
@@ -1576,6 +2039,9 @@ fn build_constructor_macro(
                 $recv.#setter(None);
             };
             #option_some_arms
+            (@new_initial $recv:expr, #name_literal, @text $value:expr, $environment:expr) => {
+                $recv.#setter(#converted);
+            };
             (@new_initial $recv:expr, #name_literal, $value:expr, $environment:expr) => {
                 $recv.#setter(#converted);
             };
@@ -1622,9 +2088,19 @@ fn build_constructor_macro(
                 },
             }
         };
+        let set_text = if field.hidden_setter && is_optional_string(&field.ty) {
+            let setter = format_ident!("__set_initial_prop_{}", field.name);
+            let converted = optional_text_value(quote! { $value });
+            quote! { $recv.#setter(#converted); }
+        } else {
+            set_value.clone()
+        };
         new_initial_field_arms.extend(quote! {
             (@new_initial $recv:expr, #name_literal, None, $environment:expr) => {
                 #set_none
+            };
+            (@new_initial $recv:expr, #name_literal, @text $value:expr, $environment:expr) => {
+                #set_text
             };
             (@new_initial $recv:expr, #name_literal, $value:expr, $environment:expr) => {
                 #set_value
@@ -1643,87 +2119,88 @@ fn build_constructor_macro(
         })
         .collect();
     let mut new_initial_lookup_arms = TokenStream::new();
-    let mut new_initial_param_calls = TokenStream::new();
-    for field in &shape.defaulted_params {
-        let helper = format_ident!("__new_initial_param_{}", field.name);
-        let name = &field.name;
-        let name_literal =
-            syn::LitStr::new(&field.name.to_string(), proc_macro2::Span::call_site());
-        let option_some_lookup_arms = constructor_option_inner(&field.ty)
-            .map(|_| {
-                quote! {
-                    (@#helper $recv:expr, props = [(#name => Some($some_value:expr)), $($rest:tt)*], environment = $environment:expr) => {
-                        $crate::#macro_ident!(@new_initial $recv, #name_literal, Some($some_value), $environment);
-                    };
-                    (@#helper $recv:expr, props = [(#name => Some($some_value:expr))], environment = $environment:expr) => {
-                        $crate::#macro_ident!(@new_initial $recv, #name_literal, Some($some_value), $environment);
-                    };
-                }
-            })
-            .unwrap_or_default();
+    // The arms that find `field` among the named values, and the call that starts the search.
+    let mut look_up = |helper: syn::Ident, name: &syn::Ident| {
+        let name_literal = syn::LitStr::new(&name.to_string(), proc_macro2::Span::call_site());
         new_initial_lookup_arms.extend(quote! {
-            #option_some_lookup_arms
-            (@#helper $recv:expr, props = [(#name => $value:expr), $($rest:tt)*], environment = $environment:expr) => {
-                $crate::#macro_ident!(@new_initial $recv, #name_literal, $value, $environment);
+            (@#helper $recv:expr, [], $environment:expr) => {};
+            (@#helper $recv:expr, [(#name => @typed $($value:tt)*) $(, $($rest:tt)*)?], $environment:expr) => {
+                $crate::#macro_ident!(@new_initial $recv, #name_literal, $($value)*, $environment);
             };
-            (@#helper $recv:expr, props = [(#name => $value:expr)], environment = $environment:expr) => {
-                $crate::#macro_ident!(@new_initial $recv, #name_literal, $value, $environment);
+            (@#helper $recv:expr, [(#name => $($value:tt)*) $(, $($rest:tt)*)?], $environment:expr) => {
+                $crate::#macro_ident!(@new_initial $recv, #name_literal, $($value)*, $environment);
             };
-            (@#helper $recv:expr, props = [($other:ident => $value:expr), $($rest:tt)*], environment = $environment:expr) => {
-                $crate::#macro_ident!(@#helper $recv, props = [$($rest)*], environment = $environment);
+            (@#helper $recv:expr, [$other:tt $(, $($rest:tt)*)?], $environment:expr) => {
+                $crate::#macro_ident!(@#helper $recv, [$($($rest)*)?], $environment);
             };
-            (@#helper $recv:expr, props = [($other:ident => $value:expr)], environment = $environment:expr) => {};
-            (@#helper $recv:expr, props = [], environment = $environment:expr) => {};
         });
-        new_initial_param_calls.extend(quote! {
-            $crate::#macro_ident!(@#helper $recv, props = [$($props)*], environment = $environment);
-        });
-    }
-    let mut new_initial_prop_calls = TokenStream::new();
-    for field in &shape.props {
-        let helper = format_ident!("__new_initial_prop_{}", field.name);
-        let name = &field.name;
-        let name_literal =
-            syn::LitStr::new(&field.name.to_string(), proc_macro2::Span::call_site());
-        new_initial_lookup_arms.extend(quote! {
-            (@#helper $recv:expr, props = [(#name => $value:expr), $($rest:tt)*], environment = $environment:expr) => {
-                $crate::#macro_ident!(@new_initial $recv, #name_literal, $value, $environment);
+        quote! { $crate::#macro_ident!(@#helper $recv, [$($props)*], $environment); }
+    };
+    let new_initial_param_calls: TokenStream = shape
+        .defaulted_params
+        .iter()
+        .map(|field| {
+            look_up(
+                format_ident!("__new_initial_param_{}", field.name),
+                &field.name,
+            )
+        })
+        .collect();
+    let new_initial_prop_calls: TokenStream = shape
+        .props
+        .iter()
+        .map(|field| {
+            look_up(
+                format_ident!("__new_initial_prop_{}", field.name),
+                &field.name,
+            )
+        })
+        .collect();
+    // Issue #464: a name that this component does not declare is set by the class that does. A
+    // class-backed Component has only such names, besides its constructor inputs.
+    let own_names = shape.params.iter();
+    let own_names = own_names.chain(shape.defaulted_params.iter().chain(&shape.props));
+    let own_names: Vec<&syn::Ident> = if delegate_props.is_some() {
+        shape.params.iter().map(|field| &field.name).collect()
+    } else {
+        own_names.map(|field| &field.name).collect()
+    };
+    let new_inherited_calls = quote! {
+        $crate::#macro_ident!(@new_inherited $recv, [$($props)*], $environment);
+    };
+    let (new_initial_param_calls, new_initial_prop_calls) = if delegate_props.is_some() {
+        (TokenStream::new(), new_inherited_calls)
+    } else {
+        (
+            quote! { #new_inherited_calls #new_initial_param_calls },
+            new_initial_prop_calls,
+        )
+    };
+    let new_initial_dispatchers = quote! {
+        (@new_inherited $recv:expr, [], $environment:expr) => {};
+        #(
+            (@new_inherited $recv:expr, [(#own_names => $($value:tt)*) $(, $($rest:tt)*)?], $environment:expr) => {
+                $crate::#macro_ident!(@new_inherited $recv, [$($($rest)*)?], $environment);
             };
-            (@#helper $recv:expr, props = [(#name => $value:expr)], environment = $environment:expr) => {
-                $crate::#macro_ident!(@new_initial $recv, #name_literal, $value, $environment);
-            };
-            (@#helper $recv:expr, props = [($other:ident => $value:expr), $($rest:tt)*], environment = $environment:expr) => {
-                $crate::#macro_ident!(@#helper $recv, props = [$($rest)*], environment = $environment);
-            };
-            (@#helper $recv:expr, props = [($other:ident => $value:expr)], environment = $environment:expr) => {};
-            (@#helper $recv:expr, props = [], environment = $environment:expr) => {};
-        });
-        new_initial_prop_calls.extend(quote! {
-            $crate::#macro_ident!(@#helper $recv, props = [$($props)*], environment = $environment);
-        });
-    }
-    let new_initial_dispatchers = match &delegate_props {
-        // A class-backed Component sets every named value that is not a constructor input through
-        // its class chain's property shape (`@initial_named`'s delegating arm).
-        Some(_) => quote! {
-            (@new_initial_params $recv:expr, props = [$($props:tt)*], environment = $environment:expr) => {};
-            (@new_initial_props $recv:expr, props = [$($props:tt)*], environment = $environment:expr) => {{
-                $crate::#macro_ident!(@__new_initial_each $recv, [$($props)*], $environment);
-            }};
-            (@__new_initial_each $recv:expr, [], $environment:expr) => {};
-            (@__new_initial_each $recv:expr, [($name:ident => $($value:tt)*) $(, $($rest:tt)*)?], $environment:expr) => {
-                $crate::#macro_ident!(@initial_named $recv, $name, $($value)*, $environment);
-                $crate::#macro_ident!(@__new_initial_each $recv, [$($($rest)*)?], $environment);
-            };
-        },
-        None => quote! {
-            (@new_initial_params $recv:expr, props = [$($props:tt)*], environment = $environment:expr) => {{
-                #new_initial_param_calls
-            }};
-            (@new_initial_props $recv:expr, props = [$($props:tt)*], environment = $environment:expr) => {{
-                #new_initial_prop_calls
-            }};
-        },
+        )*
+        (@new_inherited $recv:expr, [($name:ident => @typed $value:expr) $(, $($rest:tt)*)?], $environment:expr) => {
+            $crate::#macro_ident!(@initial_named_typed $recv, $name, $value, $environment);
+            $crate::#macro_ident!(@new_inherited $recv, [$($($rest)*)?], $environment);
+        };
+        (@new_inherited $recv:expr, [($name:ident => @text $value:expr) $(, $($rest:tt)*)?], $environment:expr) => {
+            $crate::#macro_ident!(@initial_named $recv, $name, $value, $environment);
+            $crate::#macro_ident!(@new_inherited $recv, [$($($rest)*)?], $environment);
+        };
+        (@new_inherited $recv:expr, [($name:ident => $($value:tt)*) $(, $($rest:tt)*)?], $environment:expr) => {
+            $crate::#macro_ident!(@initial_named $recv, $name, $($value)*, $environment);
+            $crate::#macro_ident!(@new_inherited $recv, [$($($rest)*)?], $environment);
+        };
+        (@new_initial_params $recv:expr, props = [$($props:tt)*], environment = $environment:expr) => {{
+            #new_initial_param_calls
+        }};
+        (@new_initial_props $recv:expr, props = [$($props:tt)*], environment = $environment:expr) => {{
+            #new_initial_prop_calls
+        }};
     };
     let new_initial_unknown = quote! {
         (@new_initial $recv:expr, $name:literal, $value:expr, $environment:expr) => {
@@ -2305,12 +2782,54 @@ pub(crate) fn implicit_owner_schema(
             | FieldKind::AsyncComputed => {}
         }
     }
+    // Issue #464: what an ancestor declares is read through the base's shape macro, which reaches the
+    // declaring class in any crate.
+    let mut bindable_fields = info.bindable_fields.clone();
+    let source = from.items.iter().find_map(|item| match item {
+        Item::Component(c) if c.name == component_name => Some(c),
+        _ => None,
+    });
+    let inherited = source.and_then(|component| {
+        let base = component.base.as_deref()?;
+        let own: HashSet<&str> = component.fields.iter().map(|f| f.name.as_str()).collect();
+        let bindables = ancestor_bindables(component, from, table).into_iter();
+        let mut names: HashSet<String> = bindables
+            .filter(|name| !own.contains(name.as_str()))
+            .collect();
+        bindable_fields.extend(names.iter().cloned());
+        readable_fields.extend(names.iter().cloned());
+        // Any other name that the view reads from around it may be a property of an ancestor in
+        // another crate, which only the shape macro knows. It leaves an undeclared name as written.
+        let views = from.items.iter().filter_map(|item| match item {
+            Item::View(view) if view.target == component_name => Some(view),
+            _ => None,
+        });
+        for free in views.flat_map(|view| crate::free_names::free_names(view.parts())) {
+            let is_property_name = free.name.starts_with(|c: char| c.is_ascii_lowercase())
+                && !matches!(free.name.as_str(), "self" | "crate" | "super" | "base");
+            if is_property_name
+                && !own.contains(free.name.as_str())
+                && !readable_fields.contains(&free.name)
+            {
+                readable_fields.insert(free.name.clone());
+                writable_fields.insert(free.name.clone());
+                reactive_fields.insert(free.name.clone());
+                names.insert(free.name);
+            }
+        }
+        let base_path = component.base_path.as_deref().unwrap_or(base);
+        Some((
+            names,
+            dsl_props_macro_path(base_path, table.resolve(from, base)),
+        ))
+    });
     crate::ast::ImplicitOwnerDef {
         field_name: "__view_owner".to_string(),
         readable_fields,
         writable_fields,
         reactive_fields,
-        bindable_fields: info.bindable_fields.clone(),
+        bindable_fields,
+        inherited,
         field_types: info.field_types.clone(),
     }
 }
@@ -2518,6 +3037,7 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
                             // Finalized in the same later pass as `is_native`, for the same reason.
                             composed_shape: None,
                             deferred_constructor: false,
+                            chain_bindables: Vec::new(),
                             host_composition_base: None,
                             sealed: c.sealed,
                             is_abstract: c.is_abstract,
@@ -2594,6 +3114,7 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
                             own_on_unmount: None,
                             composed_shape: None,
                             deferred_constructor: false,
+                            chain_bindables: Vec::new(),
                             host_composition_base: None,
                             sealed: false,
                             is_abstract: false,
@@ -2672,6 +3193,7 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
                             own_on_unmount: None,
                             composed_shape: None,
                             deferred_constructor: false,
+                            chain_bindables: Vec::new(),
                             host_composition_base: None,
                             sealed: false,
                             is_abstract: false,
@@ -2722,9 +3244,14 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
     for key in &keys {
         resolve_deferred_constructor(key, modules, &table, &mut deferred_memo);
     }
+    let mut chain_bindables: HashMap<(Vec<String>, String), Vec<String>> = keys
+        .iter()
+        .map(|key| (key.clone(), resolve_chain_bindables(key, modules, &table)))
+        .collect();
     let mut types = table.types;
     for (key, info) in types.iter_mut() {
         info.deferred_constructor = deferred_memo.get(key).copied().unwrap_or(false);
+        info.chain_bindables = chain_bindables.remove(key).unwrap_or_default();
         info.is_native = memo.get(key).copied().unwrap_or(false);
         info.composed_shape = composed_shape_memo.get(key).cloned().flatten();
         info.host_composition_base = host_composition_memo
@@ -4099,6 +4626,47 @@ fn resolve_is_native(
     is_native
 }
 
+/// `TypeInfo::chain_bindables` of the component at `key`, nearest class first.
+fn resolve_chain_bindables(
+    key: &(Vec<String>, String),
+    modules: &[Module],
+    table: &SymbolTable,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut next = Some(key.clone());
+    while let Some(key) = next.take().filter(|key| visited.insert(key.clone())) {
+        let declared = modules
+            .iter()
+            .filter(|module| module.path == key.0)
+            .find_map(|module| {
+                module.items.iter().find_map(|item| match item {
+                    Item::Component(c) if c.name == key.1 => Some((module, c)),
+                    _ => None,
+                })
+            });
+        if let Some((module, component)) = declared {
+            names.extend(own_bindable_names(component));
+            let base = component.base.as_deref();
+            next = base.and_then(|base| table.resolve_key(module, base));
+        }
+    }
+    names
+}
+
+fn own_bindable_names(component: &ComponentDef) -> impl Iterator<Item = String> + '_ {
+    component
+        .fields
+        .iter()
+        .filter(|field| {
+            field
+                .attrs
+                .iter()
+                .any(|attr| matches!(attr, Attr::Bindable))
+        })
+        .map(|field| field.name.clone())
+}
+
 /// Recursively resolves the virtual-builtin shape (if any) the component at `key` composes over via
 /// a real `base: <Impl>` field — see `TypeInfo::composed_shape`'s doc comment and
 /// `codegen::generate_view`'s `composed_shape`-driven branch.
@@ -4336,12 +4904,17 @@ fn coerce_to_owned_string(ty: &str, expr: syn::Expr) -> syn::Expr {
     expr
 }
 
-/// Copy-able field types get `Cell<T>`, everything else gets `RefCell<T>` (docs/design/runtime/state_management_design.md).
-fn is_copy_type(ty: &str) -> bool {
+/// The types known to be `Copy`, where `is_copy_type` also guesses.
+fn is_primitive_type(ty: &str) -> bool {
     matches!(
         ty,
         "i32" | "i64" | "f32" | "f64" | "bool" | "u32" | "u64" | "usize"
-    ) || {
+    )
+}
+
+/// Copy-able field types get `Cell<T>`, everything else gets `RefCell<T>` (docs/design/runtime/state_management_design.md).
+fn is_copy_type(ty: &str) -> bool {
+    is_primitive_type(ty) || {
         // A bare, capitalized single-*word* type (no generic `<..>`/`::` of its own — `Vec<T>`/
         // `Box<dyn Fn()>`/`Rc<T>` are never Copy no matter what's inside the brackets) that isn't a
         // known non-Copy std type is assumed to be one of this file's own enums (all generated with
@@ -6475,6 +7048,7 @@ fn generate_view(
         fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
+        inherited_bindables: None,
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
@@ -6819,9 +7393,8 @@ fn generate_view(
         component
             .fields
             .iter()
-            // Issue #166 (A2): an inherited `#[bindable]` (auto-forwarded into the embedded base)
-            // is subscribed by the base itself (`EmbeddedViewSync::__elwindui_mount_embedded`) and
-            // has no storage on this Component.
+            // An inherited `#[bindable]` has no storage on this Component
+            // (`inherited_bind_owners`).
             .filter(|f| !inherited_shape_field_names.contains(&f.name))
             .filter(|f| {
                 f.attrs.iter().any(|a| matches!(a, Attr::Bindable)) || is_reserved_weak_owner(f)
@@ -6830,6 +7403,18 @@ fn generate_view(
             .collect()
     };
     ctx.bindable_owners = bind_owners.iter().map(ToString::to_string).collect();
+    if let Some(base) = component.base.as_deref().filter(|_| is_shape_composition) {
+        let names: HashSet<String> = ancestor_bindables(component, from, table)
+            .into_iter()
+            .filter(|name| !declared_own_field_names.contains(name.as_str()))
+            .collect();
+        if !names.is_empty() {
+            ctx.bindable_owners.extend(names.iter().cloned());
+            let base_path = component.base_path.as_deref().unwrap_or(base);
+            let props_macro = dsl_props_macro_path(base_path, table.resolve(from, base));
+            ctx.inherited_bindables = Some((names, props_macro));
+        }
+    }
     ctx.weak_bindable_owners = component
         .fields
         .iter()
@@ -6912,6 +7497,23 @@ fn generate_view(
                 .filter(|name| declared_own_field_names.contains(name.as_str())),
         )
         .collect();
+
+    // Issue #166 (A2): an inherited param the composed root forwards by the same name (authored
+    // `name: name`, or synthesized above for a required base param the view leaves unset) stays a
+    // constructor parameter; it is consumed by the base construction and never stored again here.
+    // Planning renders the handlers of a `for` item, which read such a name from the base.
+    let root_forwarded_inherited: HashSet<String> = if is_shape_composition {
+        view.root
+            .attributes
+            .iter()
+            .filter(|a| matches!(&a.value, ViewExpr::Path(p) if p.len() == 1 && p[0] == a.name))
+            .map(|a| a.name.clone())
+            .filter(|name| inherited_shape_field_names.contains(name))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    ctx.forwarded_inherited_fields = root_forwarded_inherited.clone();
 
     // Every node that has a callback or a value that can change after construction gets a
     // generated field name and is stored on the component so `resync`/closures can reach it later.
@@ -7145,21 +7747,6 @@ fn generate_view(
     let required_own_names: Vec<syn::Ident> = own_struct_param_names.clone();
     let required_own_types: Vec<syn::Type> = own_struct_param_types.clone();
     // `new(..)`/`create_<snake case>(..)`'s own argument list — required Params only.
-    // Issue #166 (A2): an inherited param the composed root forwards by the same name (authored
-    // `name: name`, or synthesized above for a required base param the view leaves unset) stays a
-    // constructor parameter; it is consumed by the base construction and never stored again here.
-    let root_forwarded_inherited: HashSet<String> = if is_shape_composition {
-        view.root
-            .attributes
-            .iter()
-            .filter(|a| matches!(&a.value, ViewExpr::Path(p) if p.len() == 1 && p[0] == a.name))
-            .map(|a| a.name.clone())
-            .filter(|name| inherited_shape_field_names.contains(name))
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    ctx.forwarded_inherited_fields = root_forwarded_inherited.clone();
     let ctor_param_names: Vec<syn::Ident> = param_names
         .iter()
         .filter(|n| {
@@ -8983,7 +9570,28 @@ fn generate_view(
     // not `this.#owner_ident.subscribe_property_changed`) since this component's own codegen has no
     // name for `#owner_ident`'s concrete type to resolve an inherent method against — only that it
     // implements `ObservableExt`, satisfied generically for any type that does.
-    let subscribe_stmts: TokenStream = bind_owners
+    // Issue #362: a component default template constructs only the Control itself; its `body:`
+    // settings are the only nodes an owner notification re-syncs here, and there are no dynamic
+    // regions of its own to refresh (the template instance owns the visual tree).
+    let own_resync_plan: &[PlannedNode] = if view.is_template {
+        &plan[root_index..]
+    } else {
+        &plan
+    };
+    // An inherited `#[bindable]` this view does not read costs it nothing.
+    let inherited_bind_owners: Vec<syn::Ident> = ctx
+        .inherited_bindables
+        .iter()
+        .flat_map(|(names, _)| names.iter().collect::<std::collections::BTreeSet<_>>())
+        .filter(|name| !owner_properties_read(name, own_resync_plan, &ctx).is_empty())
+        .map(|name| format_ident!("{}", name))
+        .collect();
+    let subscribed_owners: Vec<syn::Ident> = bind_owners
+        .iter()
+        .chain(&inherited_bind_owners)
+        .cloned()
+        .collect();
+    let subscribe_stmts: TokenStream = subscribed_owners
         .iter()
         .map(|owner_ident| {
             let method = format_ident!("__resync_{}", owner_ident);
@@ -8996,7 +9604,11 @@ fn generate_view(
                     let owner = this.#owner_ident.upgrade().expect(#upgrade_panic_message);
                 }
             } else {
-                quote! { let owner = std::rc::Rc::clone(&this.#owner_ident); }
+                let this = EmitMode::WithSelf(quote! { this });
+                match inherited_bindable_read(&ctx, &this, &owner_name) {
+                    Some(owner) => quote! { let owner = #owner; },
+                    None => quote! { let owner = std::rc::Rc::clone(&this.#owner_ident); },
+                }
             };
             quote! {
                 {
@@ -9024,12 +9636,12 @@ fn generate_view(
     let implicit_bindable_subscribe_stmts: TokenStream = implicit_bind_owners
         .iter()
         .map(|owner_ident| {
-            let implicit_field_name = ctx
+            let implicit = ctx
                 .implicit_owner
                 .as_ref()
-                .expect("implicit_bind_owners is only ever non-empty when ctx.implicit_owner is Some")
-                .field_name
-                .clone();
+                .expect("implicit_bind_owners is only ever non-empty when ctx.implicit_owner is Some");
+            let implicit_field_name = implicit.field_name.clone();
+            let bindable = implicit.read(quote! { __source_owner }, &owner_ident.to_string());
             let implicit_field = format_ident!("{}", implicit_field_name);
             let owner_name = owner_ident.to_string();
             let method = format_ident!("__resync_{}", owner_ident);
@@ -9041,7 +9653,7 @@ fn generate_view(
                 {
                     let weak = elwindui::core::reactive::WiringOwner::downgrade_wiring(&this);
                     let __source_owner = this.#implicit_field.upgrade().expect(#upgrade_panic_message);
-                    let owner = __source_owner.#owner_ident();
+                    let owner = #bindable;
                     let subscription = elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*owner, move |property: &'static str| {
                         if let Some(this) = elwindui::core::reactive::WiringWeak::upgrade_wiring(&weak) {
                             this.#root_method(property);
@@ -9058,19 +9670,23 @@ fn generate_view(
     } else {
         owner_graph_subscribe_stmts(&ctx.owner_graph, &ctx)
     };
-    let bindable_sources = bind_owners.iter().map(|owner_ident| {
-        let weak = ctx.weak_bindable_owners.contains(&owner_ident.to_string());
-        let owner = if weak {
+    let bindable_sources = subscribed_owners.iter().map(|owner_ident| {
+        let name = owner_ident.to_string();
+        let owner = if ctx.weak_bindable_owners.contains(&name) {
             quote! { self.#owner_ident.upgrade() }
+        } else if let Some(owner) = inherited_bindable_read(&ctx, &EmitMode::Construction, &name) {
+            quote! { Some(#owner) }
         } else {
             quote! { Some(std::rc::Rc::clone(&self.#owner_ident)) }
         };
         (owner_ident.to_string(), owner)
     });
     let implicit_sources = implicit_bind_owners.iter().map(|owner_ident| {
-        let field = ctx.implicit_owner.as_ref().map(|owner| &owner.field_name);
-        let field = format_ident!("{}", field.expect("an implicit bind owner has a source"));
-        let owner = quote! { self.#field.upgrade().map(|owner| owner.#owner_ident()) };
+        let implicit = ctx.implicit_owner.as_ref();
+        let implicit = implicit.expect("an implicit bind owner has a source");
+        let field = format_ident!("{}", implicit.field_name);
+        let bindable = implicit.read(quote! { owner }, &owner_ident.to_string());
+        let owner = quote! { self.#field.upgrade().map(|owner| #bindable) };
         (owner_ident.to_string(), owner)
     });
     let mut build_sources: Vec<(String, TokenStream)> =
@@ -10026,9 +10642,18 @@ fn generate_view(
     // Issue #166 (A2): the required constructor inputs in constructor order, answered by the
     // exported shape macro's `@required_params` to a derived Component in another crate (which asks
     // every base, generated or builtin, through the same shape macro).
-    let generated_class_constructor_inputs = (is_shape_composition
-        || is_inherited_view_composition)
-        .then(|| quote! { #[constructor_inputs(#(#ctor_param_names),*)] });
+    let generated_class_constructor_inputs =
+        (is_shape_composition || is_inherited_view_composition).then(|| {
+            // Issue #464: the `#[bindable]`s a derived view may observe.
+            let own = own_bindable_names(source_component);
+            let inherited = ancestor_bindables(source_component, from, table);
+            let bindables: std::collections::BTreeSet<String> = own.chain(inherited).collect();
+            let bindables = bindables.iter().map(|name| format_ident!("{}", name));
+            quote! {
+                #[constructor_inputs(#(#ctor_param_names),*)]
+                #[bindable_inputs(#(#bindables),*)]
+            }
+        });
     let generated_class_fixed_decls: Vec<TokenStream> =
         if is_shape_composition || is_inherited_view_composition {
             own_field_shape
@@ -10131,17 +10756,9 @@ fn generate_view(
     // `implicit_bind_owners` (`["vm"]`) already produces a correct `__resync_vm` method whose
     // per-property read expressions go through `emit_expr`/`path_owner_value_tokens` (already
     // fixed to bridge `vm.field` through `__view_owner`, A8) unmodified.
-    // Issue #362: a component default template constructs only the Control itself; its `body:`
-    // settings are the only nodes an owner notification re-syncs here, and there are no dynamic
-    // regions of its own to refresh (the template instance owns the visual tree).
-    let own_resync_plan: &[PlannedNode] = if view.is_template {
-        &plan[root_index..]
-    } else {
-        &plan
-    };
     let own_resync_refresh = !view.is_template;
     let property_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
-        &bind_owners,
+        &subscribed_owners,
         own_resync_plan,
         &ctx,
         from,
@@ -11928,7 +12545,40 @@ struct ImplicitOwnerCtx {
     writable_fields: HashSet<String>,
     reactive_fields: HashSet<String>,
     bindable_fields: HashSet<String>,
+    inherited: Option<(HashSet<String>, TokenStream)>,
     field_types: HashMap<String, String>,
+}
+
+impl ImplicitOwnerCtx {
+    fn is_inherited(&self, name: &str) -> bool {
+        let inherited = self.inherited.as_ref();
+        inherited.is_some_and(|(names, _)| names.contains(name))
+    }
+
+    /// A field of the source Component `source`, through its getter.
+    fn read(&self, source: TokenStream, name: &str) -> TokenStream {
+        let getter = format_ident!("{}", name);
+        match &self.inherited {
+            Some((names, props_macro)) if names.contains(name) => {
+                quote! { #props_macro!(@inherited_get #source.base, #getter) }
+            }
+            _ => quote! { #source.#getter() },
+        }
+    }
+
+    /// Sets a field of the source Component `source`, through its setter.
+    fn write(&self, source: TokenStream, name: &str, value: TokenStream) -> TokenStream {
+        match &self.inherited {
+            Some((names, props_macro)) if names.contains(name) => {
+                let name = format_ident!("{}", name);
+                quote! { #props_macro!(@inherited_set #source.base, #name, #value) }
+            }
+            _ => {
+                let setter = format_ident!("set_{}", name);
+                quote! { #source.#setter(#value) }
+            }
+        }
+    }
 }
 
 impl From<&crate::ast::ImplicitOwnerDef> for ImplicitOwnerCtx {
@@ -11939,6 +12589,7 @@ impl From<&crate::ast::ImplicitOwnerDef> for ImplicitOwnerCtx {
             writable_fields: def.writable_fields.clone(),
             reactive_fields: def.reactive_fields.clone(),
             bindable_fields: def.bindable_fields.clone(),
+            inherited: def.inherited.clone(),
             field_types: def.field_types.clone(),
         }
     }
@@ -12061,6 +12712,10 @@ struct ViewCtx {
     /// the declaring ancestor's shape (same-crate and cross-crate alike) and leave any undeclared
     /// name untouched for rustc.
     inherited_props_macro: Option<TokenStream>,
+    /// Issue #464: the `#[bindable]`s the ancestors declare and this Component does not, with the
+    /// immediate base's shape macro, whose `@inherited_get` reads them. This view subscribes to the
+    /// ones it reads, in addition to the ancestor's own subscription.
+    inherited_bindables: Option<(HashSet<String>, TokenStream)>,
     /// Issue #166: the composition root's binding when this Component composes over a
     /// user-defined (generated) base, whose own view may already have placed children in the
     /// shared content collection. Root-direct dynamic regions then start after that base-owned
@@ -12215,6 +12870,9 @@ impl ViewCtx {
         ctx.inherited_fields.remove(name);
         ctx.forwarded_inherited_fields.remove(name);
         ctx.bindable_owners.remove(name);
+        if let Some((names, _)) = &mut ctx.inherited_bindables {
+            names.remove(name);
+        }
         ctx.weak_bindable_owners.remove(name);
         ctx.environment_fields.remove(name);
         ctx.template_base_fields.remove(name);
@@ -12223,6 +12881,9 @@ impl ViewCtx {
             owner.readable_fields.remove(name);
             owner.writable_fields.remove(name);
             owner.bindable_fields.remove(name);
+            if let Some((names, _)) = &mut owner.inherited {
+                names.remove(name);
+            }
             owner.reactive_fields.remove(name);
         }
         if ctx.bindings.contains_key(name) {
@@ -12673,8 +13334,8 @@ fn with_own_captures(
     for name in captures {
         if contains_ident(&tokens, &name.to_string()) {
             let own = format_ident!("__elwindui_{purpose}_{name}");
-            kept.extend(quote! { let #own = #name.clone(); });
-            rebinds.extend(quote! { let #name = #own.clone(); });
+            kept.extend(quote! { let #own = ::core::clone::Clone::clone(&#name); });
+            rebinds.extend(quote! { let #name = ::core::clone::Clone::clone(&#own); });
         }
     }
     if kept.is_empty() {
@@ -12736,6 +13397,7 @@ pub(crate) fn lower_template_body(
         fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
+        inherited_bindables: None,
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
@@ -13145,7 +13807,13 @@ pub(crate) fn lower_template_body(
     );
     let has_deferred_views = template_body_has_deferred_views(body, lets);
     // The templated parent keeps the instance's subscriptions.
-    let requires_parent = !wiring.is_empty() || root_is_dynamic || !brush_observers.is_empty();
+    let requires_parent = !wiring.is_empty()
+        || root_is_dynamic
+        || !brush_observers.is_empty()
+        // The handlers of a row or of a branch are wired where that is built.
+        || [&parent_ident, &refresh_cell_ident]
+            .iter()
+            .any(|name| contains_ident(&statements, &name.to_string()));
     let refreshed_root = if root_is_dynamic {
         Vec::new()
     } else {
@@ -15235,8 +15903,21 @@ fn emit_for_renderer(
             },
         )
     };
+    // The renderer runs once per row, and a row may keep what it reads.
+    let row = quote! {
+        #construct #renderer_local_dynamic_refreshes #wiring #renderer_local_dynamic_subscriptions
+        #subscriptions #outside_subscriptions #brush_subscriptions #dynamic_item
+    };
+    let own_captures = ctx
+        .template_captures
+        .iter()
+        .filter(|name| **name != binding && contains_ident(&row, &name.to_string()));
+    let own_captures: TokenStream = own_captures
+        .map(|name| quote! { let #name = ::core::clone::Clone::clone(&#name); })
+        .collect();
     quote! {
         |#parameter| {
+            #own_captures
             #item
             #scope_setup
             #renderer_local_dynamic_slot_declarations
@@ -15932,7 +16613,7 @@ fn item_property_filter(properties: &Option<BTreeSet<String>>) -> TokenStream {
     }
 }
 
-fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
+pub(crate) fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
     tokens.clone().into_iter().any(|token| match token {
         proc_macro2::TokenTree::Ident(ident) => ident == name,
         proc_macro2::TokenTree::Group(group) => contains_ident(&group.stream(), name),
@@ -17741,7 +18422,7 @@ fn emit_dynamic_node_refresh(
             let refresh_else = refresh_nested(&else_nested);
             let drop_else = emit_drop_lazy_caches(else_lazy.as_deref(), ctx);
             let drop_then = emit_drop_lazy_caches(then_lazy.as_deref(), ctx);
-            quote! {
+            guard_binding_reads(quote! {
                 if #condition {
                     #clear_else
                     #slot.replace_dynamic_children(#host_ref, #start, vec![#(#then_children),*]);
@@ -17753,7 +18434,7 @@ fn emit_dynamic_node_refresh(
                     #drop_then
                     #refresh_else
                 }
-            }
+            })
         }
         DynamicPlan::Match { value, arms } => {
             let receiver = ctx.semantic_receiver();
@@ -17819,9 +18500,9 @@ fn emit_dynamic_node_refresh(
                         }
                     }
                 });
-            quote! {
+            guard_binding_reads(quote! {
                 match #value { #(#arm_stmts)* }
-            }
+            })
         }
     }
 }
@@ -17907,9 +18588,9 @@ fn emit_scalar_dynamic_node_refresh(
             // when it is selected again.
             let drop_else = emit_drop_branch_caches(plan, else_bindings, else_lazy.as_deref(), ctx);
             let drop_then = emit_drop_branch_caches(plan, then_bindings, then_lazy.as_deref(), ctx);
-            quote! {
+            guard_binding_reads(quote! {
                 if #condition { #then_value #drop_else } else { #else_value #drop_then }
-            }
+            })
         }
         DynamicPlan::Match { value, arms } => {
             let receiver = ctx.semantic_receiver();
@@ -17947,9 +18628,9 @@ fn emit_scalar_dynamic_node_refresh(
                     .collect();
                 quote! { #[allow(unused_variables)] #pattern => { #arm_value #drop_other_arms } }
             });
-            quote! {
+            guard_binding_reads(quote! {
                 match #value { #(#arm_stmts)* }
-            }
+            })
         }
     }
 }
@@ -19387,22 +20068,9 @@ fn external_attribute_values(
                 }
             }
             other => {
-                let value = emit_expr(other, ctx, &ctx.construction_mode());
-                // A bare-forwarded own field (`content: fills_canvas`, `ViewExpr::Path`) — mirrors
-                // `build_component_args`/`build_virtual_value`'s identically-named branch
-                // (`bare_own_field_type`'s own doc comment): the referenced field is *also* kept on
-                // `Self` (`generate_view`'s own `field_inits`), so this needs `.clone()` (an `Rc`
-                // refcount bump, not a bare move) the same way any other reused planned binding
-                // does — see this fn's own `element_attr_bindings` branch above. Unlike that known-
-                // `TypeInfo` branch, this one can't check whether the *target* field wants `dyn
-                // UIElement` specifically (no shape table here at all) — `.clone()` is correct
-                // either way, since the target's real setter's own unsized coercion (or an identical
-                // concrete type) accepts it regardless.
-                if bare_own_field_type(other, ctx).is_some() {
-                    quote! { (#value).clone() }
-                } else {
-                    value
-                }
+                // A bare-forwarded own field arrives as a clone, so the target's own unsizing
+                // coercion (or an identical type) accepts it.
+                emit_expr(other, ctx, &ctx.construction_mode())
             }
         };
         // Same `synthesize_external_base_fields`-synthesized-field unwrap as `emit_resync`'s own
@@ -20139,10 +20807,12 @@ fn build_component_args(
                     // taking an already-owned `String` expression (a fresh, harmless copy), so this
                     // applies uniformly regardless of which shape the DSL expression itself has.
                     if inner_ty == "String" {
-                        if info.has_view {
-                            quote! { (#value).to_string() }
-                        } else {
+                        if !info.has_view {
                             quote! { &(#value) }
+                        } else if is_option {
+                            value
+                        } else {
+                            quote! { (#value).to_string() }
                         }
                     } else if is_ui_element_type(inner_ty) {
                         // A bare-forwarded own field (`content: canvas`, `ViewExpr::Path`) whose
@@ -20200,11 +20870,15 @@ fn build_component_args(
         if ty.contains('!') {
             args.push(quote! { (#value).into() });
         } else {
-            args.push(if is_option {
-                quote! { Some(#value) }
-            } else {
-                value
-            });
+            args.push(
+                if !is_option || attr.is_some_and(|expr| is_own_option_field(expr, ctx)) {
+                    value
+                } else if inner_ty == "String" && info.has_view {
+                    optional_text_value(value)
+                } else {
+                    quote! { Some(#value) }
+                },
+            );
         }
     }
     args
@@ -20496,11 +21170,10 @@ fn build_component_optional_setters(
                     // type, e.g. `String` — not `&str` the way a hand-written builtin's setter does
                     // (`build_component_setters`) — matching `build_component_args`'s own
                     // `has_view`-conditional `.to_string()` convention.
-                    if inner_ty == "String" && !is_own_option_field(other, ctx) {
+                    if inner_ty == "String" && is_option {
+                        value
+                    } else if inner_ty == "String" {
                         quote! { (#value).to_string() }
-                    } else if is_own_option_field(other, ctx) {
-                        // The field also stays on `self` and may be passed again.
-                        quote! { (#value).clone() }
                     } else {
                         value
                     }
@@ -20512,7 +21185,11 @@ fn build_component_optional_setters(
             && !matches!(find_attr(node, name), Some(ViewExpr::Path(path)) if path.len() == 1 && path[0] == "None")
             && !find_attr(node, name).is_some_and(|expr| is_own_option_field(expr, ctx))
         {
-            quote! { Some(#value) }
+            if inner_ty == "String" {
+                optional_text_value(value)
+            } else {
+                quote! { Some(#value) }
+            }
         } else {
             value
         };
@@ -21723,11 +22400,7 @@ fn build_virtual_value(
             if is_option && is_brush_type(inner_ty) {
                 quote! { Some(#value) }
             } else if is_option && inner_ty == "String" {
-                if is_own_option_field(expr) {
-                    value
-                } else {
-                    quote! { Some((#value).to_string()) }
-                }
+                optional_text_value(value)
             } else if is_option && is_own_option_field(expr) {
                 quote! { (#value).unwrap_or_default() }
             } else if inner_ty == "String" {
@@ -22545,9 +23218,20 @@ fn bind_row_items(
     quote! { { #(#bindings)* #body } }
 }
 
-/// Declares the copies of the row's items that `handler` moves in (`bind_row_items`).
+/// Declares the copies that `handler` moves in: of the row's items (`bind_row_items`), and of the
+/// values a template captures, which the rest of the template may read too.
 fn capture_row_items(handler: &TokenStream, ctx: &ViewCtx) -> TokenStream {
-    ctx.rows
+    let captures = ctx.template_captures.iter().filter(|name| {
+        ctx.rows.iter().all(|row| **name != row.name) && contains_ident(handler, &name.to_string())
+    });
+    let captures = captures.map(|name| {
+        quote! {
+            #[allow(unused_variables)]
+            let #name = ::core::clone::Clone::clone(&#name);
+        }
+    });
+    let items = ctx
+        .rows
         .iter()
         .map(|row| row.name.as_str())
         .collect::<BTreeSet<_>>()
@@ -22559,8 +23243,8 @@ fn capture_row_items(handler: &TokenStream, ctx: &ViewCtx) -> TokenStream {
             let source = ctx.shared_row_item(name).unwrap_or(item);
             contains_ident(handler, &captured.to_string())
                 .then(|| quote! { let #captured = ::core::clone::Clone::clone(#source); })
-        })
-        .collect()
+        });
+    captures.chain(items).collect()
 }
 
 /// Rewrites bare references to one of this component's own fields (for example `vm`) inside an
@@ -22749,8 +23433,7 @@ impl<'a> ViewClosureRewriter<'a> {
             return None;
         }
         let base = self.resolved_owner(&owner.field_name)?;
-        let getter = format_ident!("{}", name);
-        Some(quote! { #base.#getter() })
+        Some(owner.read(base, name))
     }
 
     /// PR #165 final rereview remediation, A2 (§6): the write-side counterpart to
@@ -22763,7 +23446,11 @@ impl<'a> ViewClosureRewriter<'a> {
     /// to an unrelated same-named local/module item). Consulted by `Expr::Assign` handling in
     /// `visit_expr_mut`, after the hidden Component's own mutable-field case has already been ruled
     /// out.
-    fn resolved_implicit_owner_setter(&self, name: &str) -> Option<TokenStream> {
+    fn resolved_implicit_owner_setter(
+        &self,
+        name: &str,
+        value: TokenStream,
+    ) -> Option<TokenStream> {
         if self.is_shadowed(name) {
             return None;
         }
@@ -22772,8 +23459,7 @@ impl<'a> ViewClosureRewriter<'a> {
             return None;
         }
         let base = self.resolved_owner(&owner.field_name)?;
-        let setter = format_ident!("set_{}", name);
-        Some(quote! { #base.#setter })
+        Some(owner.write(base, name, value))
     }
 
     /// Issue #166: whether an unresolved bare name in raw Rust may be an inherited property that
@@ -22853,8 +23539,7 @@ impl<'a> ViewClosureRewriter<'a> {
             return None;
         }
         let source = self.resolved_owner(&implicit.field_name)?;
-        let getter = format_ident!("{}", owner);
-        Some(quote! { #source.#getter() })
+        Some(implicit.read(source, owner))
     }
 }
 
@@ -23095,12 +23780,15 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                         return;
                     }
                     if !is_mutable_own_field {
-                        if let Some(setter) = self.resolved_implicit_owner_setter(&name) {
+                        if let Some(setter) = self.resolved_implicit_owner_setter(
+                            &name,
+                            quote! { __elwindui_assigned_value },
+                        ) {
                             self.visit_expr_mut(&mut assign.right);
                             let rhs = &assign.right;
                             *node = syn::parse_quote! {{
                                 let __elwindui_assigned_value = #rhs;
-                                #setter(__elwindui_assigned_value)
+                                #setter
                             }};
                             return;
                         }
@@ -23940,6 +24628,72 @@ fn root_resync_ident(name: &str) -> syn::Ident {
     format_ident!("__elwindui_resync_root_{}", name)
 }
 
+/// The properties of `owner_name` that `plan` reads.
+fn owner_properties_read(
+    owner_name: &str,
+    plan: &[PlannedNode],
+    ctx: &ViewCtx,
+) -> std::collections::BTreeSet<String> {
+    let lazy_leaves = collect_lazy_leaves(plan);
+    let unit_markers = receiver_unit_all_markers(plan);
+    let mut properties: std::collections::BTreeSet<String> = Default::default();
+    for node in plan
+        .iter()
+        .chain(unit_markers.iter().map(|(_, marker)| *marker))
+    {
+        for attribute in &node.attributes {
+            if attribute.kind != AssignmentKind::Once {
+                collect_view_expr_owner_properties(
+                    &attribute.value,
+                    ctx,
+                    owner_name,
+                    &mut properties,
+                );
+            }
+        }
+        // `plan` is already flat — `plan_dynamic_entry` plans every eager branch/arm's own
+        // content straight into the same `out` before pushing the region's own marker node,
+        // so this single pass also reaches nested dynamic regions without recursing. Only
+        // the condition/value/collection expression itself is missing from the attribute
+        // scan above; a bind owner referenced *only* there (never in a sibling attribute)
+        // must still get a `__resync_<owner>` arm, or its `PropertyChanged` notifications
+        // never reach `__refresh_dynamic_regions()` (issue #58).
+        match node.dynamic.as_ref() {
+            Some(DynamicPlan::If { condition, .. }) => {
+                collect_view_expr_owner_properties(condition, ctx, owner_name, &mut properties);
+            }
+            Some(DynamicPlan::Match { value, .. }) => {
+                collect_view_expr_owner_properties(value, ctx, owner_name, &mut properties);
+            }
+            Some(DynamicPlan::For { collection, .. }) => {
+                collect_view_expr_owner_properties(collection, ctx, owner_name, &mut properties);
+            }
+            None => {}
+        }
+    }
+    for (_, leaf) in &lazy_leaves {
+        for attribute in &leaf.attributes {
+            if attribute.kind != AssignmentKind::Once {
+                collect_view_expr_owner_properties(
+                    &attribute.value,
+                    ctx,
+                    owner_name,
+                    &mut properties,
+                );
+            }
+        }
+    }
+    for read in ctx.component_row_reads() {
+        collect_view_expr_owner_properties(
+            &read.expr,
+            &ctx.with_rows(&read.rows),
+            owner_name,
+            &mut properties,
+        );
+    }
+    properties
+}
+
 /// Builds one `fn __resync_<owner>(&self, property: &'static str)` per `bind_owners` entry — a
 /// `match` arm per distinct `<owner>.<property>` path this component's view body actually
 /// references (`collect_view_expr_owner_properties`), string-keyed rather than the per-viewmodel
@@ -23965,81 +24719,11 @@ fn property_resync_methods_for(
 ) -> TokenStream {
     let root_binding = plan.last().map(|r| r.binding.clone());
     let lazy_leaves = collect_lazy_leaves(plan);
-    let unit_markers = receiver_unit_all_markers(plan);
     bind_owners
         .iter()
         .map(|owner_ident| {
             let owner_name = owner_ident.to_string();
-            let mut properties: std::collections::BTreeSet<String> = Default::default();
-            for node in plan
-                .iter()
-                .chain(unit_markers.iter().map(|(_, marker)| *marker))
-            {
-                for attribute in &node.attributes {
-                    if attribute.kind != AssignmentKind::Once {
-                        collect_view_expr_owner_properties(
-                            &attribute.value,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                }
-                // `plan` is already flat — `plan_dynamic_entry` plans every eager branch/arm's own
-                // content straight into the same `out` before pushing the region's own marker node,
-                // so this single pass also reaches nested dynamic regions without recursing. Only
-                // the condition/value/collection expression itself is missing from the attribute
-                // scan above; a bind owner referenced *only* there (never in a sibling attribute)
-                // must still get a `__resync_<owner>` arm, or its `PropertyChanged` notifications
-                // never reach `__refresh_dynamic_regions()` (issue #58).
-                match node.dynamic.as_ref() {
-                    Some(DynamicPlan::If { condition, .. }) => {
-                        collect_view_expr_owner_properties(
-                            condition,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                    Some(DynamicPlan::Match { value, .. }) => {
-                        collect_view_expr_owner_properties(
-                            value,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                    Some(DynamicPlan::For { collection, .. }) => {
-                        collect_view_expr_owner_properties(
-                            collection,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                    None => {}
-                }
-            }
-            for (_, leaf) in &lazy_leaves {
-                for attribute in &leaf.attributes {
-                    if attribute.kind != AssignmentKind::Once {
-                        collect_view_expr_owner_properties(
-                            &attribute.value,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                }
-            }
-            for read in ctx.component_row_reads() {
-                collect_view_expr_owner_properties(
-                    &read.expr,
-                    &ctx.with_rows(&read.rows),
-                    &owner_name,
-                    &mut properties,
-                );
-            }
+            let properties = owner_properties_read(&owner_name, plan, ctx);
             let method = format_ident!("__resync_{}", owner_ident);
             let root_method = root_resync_ident(&owner_ident.to_string());
             let mut root_branches = TokenStream::new();
@@ -25030,7 +25714,12 @@ fn emit_attributes_resync(
             continue;
         }
         let is_copy = field_ty.is_some_and(|ty| is_copy_type(strip_option(ty).0));
-        if is_copy {
+        // An own `Option` field, or `None`, already is the value an `Option` property takes.
+        let is_forwarded_option = field_ty.is_some_and(|ty| strip_option(ty).1)
+            && node_uses_owned_setters
+            && (is_own_option_field(expr, ctx)
+                || matches!(expr, ViewExpr::Path(path) if path.len() == 1 && path[0] == "None"));
+        if is_copy || is_forwarded_option {
             out.extend(emit_field_setter_call(
                 name,
                 &node.type_path,
@@ -25113,8 +25802,8 @@ fn emit_attributes_resync(
 /// conversions (a `Vec<T>`-typed field is handled earlier, by the caller's own type-agnostic
 /// `.to_vec()` branch — see that call site's doc comment):
 /// - `Option<String>` (`Shape::fill`/`stroke`, `TextBlock::color`) — the real setter takes an owned
-///   `Option<String>`, so a supplied (non-absent, since this is only reached when the attribute was
-///   actually given) value is `Some`-wrapped and `.to_string()`-coerced.
+///   `Option<String>`, so text is `Some`-wrapped and `.to_string()`-coerced, and a value that is
+///   already an `Option<String>` is taken as it is (`optional_text_value`).
 /// - bare `String` (`TextBlock::text`) — the real setter takes an owned `String`.
 ///
 /// Every other non-Copy shape that can appear in `field_types` (a `fn(..)` callback, an `Element`/
@@ -25127,7 +25816,7 @@ fn virtual_builtin_resync_value(ty: &str, value: TokenStream) -> TokenStream {
     let ty = ty.trim();
     if let Some(inner) = ty.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
         if inner.trim() == "String" {
-            quote! { Some((#value).to_string()) }
+            optional_text_value(value)
         } else {
             quote! { Some(#value) }
         }
@@ -25159,6 +25848,18 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
                     let ident = format_ident!("{}", only);
                     return quote! { #ident.clone() };
                 }
+                if ctx.template_captures.iter().any(|name| name == only)
+                    && !ctx.own_fields.contains_key(only)
+                {
+                    // The factory is an `Fn`: each build takes its own copy of a captured value (of
+                    // the reference itself, when that is what the variable holds).
+                    let ident = format_ident!("{}", only);
+                    // Cloned as its own type first, so that the copy coerces like the variable does.
+                    return quote! {{
+                        let __elwindui_captured = ::core::clone::Clone::clone(&#ident);
+                        __elwindui_captured
+                    }};
+                }
                 // A bare reference to one of this component's own `#[param]` fields, used as a
                 // value in its own right (e.g. `RoundedPanel`'s `TextBlock { text: label }`) rather than
                 // as the owner of a `.getter()` call — the field/constructor-parameter itself, not
@@ -25189,13 +25890,23 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
                     // Fixed Params and other readable own fields are stored directly on the
                     // component. In a post-construction expression, read them through the generated
                     // value getter so non-Copy values (notably `Rc<dyn UIElementExt>`) are cloned
-                    // instead of being moved out of `&self`. Construction mode still returns the
-                    // bare local above, where moving the constructor input is intentional.
+                    // instead of being moved out of `&self`. Construction mode clones its local for
+                    // the same reason: any other value of the view may read the field too (Issue
+                    // #464). Every field's getter already requires `Clone`.
                     if let EmitMode::WithSelf(self_tok) = mode {
                         let ident = format_ident!("{}", only);
                         return quote! { #self_tok.#ident() };
                     }
-                    return mode.owner_tokens(only);
+                    let local = mode.owner_tokens(only);
+                    return if ctx
+                        .own_fields
+                        .get(only)
+                        .is_some_and(|ty| is_primitive_type(ty))
+                    {
+                        local
+                    } else {
+                        quote! { #local.clone() }
+                    };
                 }
                 if ctx.inherited_fields.contains(only) {
                     return inherited_field_read(ctx, mode, only);
@@ -25220,6 +25931,10 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
                 // duplicating it. Only reached once the closure-param/own-field checks above have
                 // already ruled out a local binding, preserving ordinary lexical shadowing.
                 if let Some(owner) = &ctx.implicit_owner {
+                    if owner.is_inherited(only) {
+                        let source = owner_value_tokens(ctx, mode, &owner.field_name);
+                        return owner.read(source, only);
+                    }
                     if owner.readable_fields.contains(only) {
                         let owner_path = [owner.field_name.clone(), only.clone()];
                         return emit_path_get(&owner_path, ctx, mode);
@@ -25304,6 +26019,14 @@ fn inherited_field_read(ctx: &ViewCtx, mode: &EmitMode, name: &str) -> TokenStre
     }
 }
 
+/// Issue #464: a `#[bindable]` that only an ancestor declares, read through that ancestor's getter.
+fn inherited_bindable_read(ctx: &ViewCtx, mode: &EmitMode, name: &str) -> Option<TokenStream> {
+    let (names, props_macro) = ctx.inherited_bindables.as_ref()?;
+    let receiver = inherited_field_receiver(mode);
+    let getter = format_ident!("{}", names.get(name)?);
+    Some(quote! { #props_macro!(@inherited_get #receiver.base, #getter) })
+}
+
 /// A resolved `["vm", "content"]`-style path -> `vm.content()` (construction) /
 /// `self.vm.content()` (with self). A viewmodel action (`vm.save`) resolves through this exact
 /// same 2-segment shape — there is no separate `Command`-wrapper indirection to fold in.
@@ -25372,14 +26095,19 @@ fn path_owner_value_tokens(ctx: &ViewCtx, mode: &EmitMode, owner: &str) -> Token
         let ident = format_ident!("{owner}");
         return quote! { #ident };
     }
+    // While the base is being built, an input forwarded to it is still a constructor local.
+    let is_local =
+        matches!(mode, EmitMode::Construction) && ctx.forwarded_inherited_fields.contains(owner);
+    if let Some(value) = inherited_bindable_read(ctx, mode, owner).filter(|_| !is_local) {
+        return value;
+    }
     if ctx.own_fields.contains_key(owner) {
         return owner_value_tokens(ctx, mode, owner);
     }
     if let Some(implicit) = &ctx.implicit_owner {
         if implicit.bindable_fields.contains(owner) {
             let source = owner_value_tokens(ctx, mode, &implicit.field_name);
-            let getter = format_ident!("{}", owner);
-            return quote! { #source.#getter() };
+            return implicit.read(source, owner);
         }
     }
     owner_value_tokens(ctx, mode, owner)
@@ -27408,6 +28136,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
+        inherited_bindables: None,
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),

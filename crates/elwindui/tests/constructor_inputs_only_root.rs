@@ -65,7 +65,7 @@ impl EmptyInputsRoot {
 
 /// Receives a shape macro's `@required_params` answer as a list of names.
 macro_rules! required_names {
-    ({ const $name:ident; } [$($input:ident),*]) => {
+    ({ const $name:ident; } [$($input:ident),*] []) => {
         const $name: &[&str] = &[$(stringify!($input)),*];
     };
 }

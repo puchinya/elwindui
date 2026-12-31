@@ -403,7 +403,10 @@ fn rust_analyzer_shape_stub(
         #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #macro_ident {
             (@required_params $cb:path, { $($item:tt)* }) => {
-                $cb! { { $($item)* } [#(#inputs),*] }
+                $cb! { { $($item)* } [#(#inputs),*] [] }
+            };
+            (@bindables_from $cb:path, { $($item:tt)* }, [$($inputs:tt)*]) => {
+                $cb! { { $($item)* } [$($inputs)*] [] }
             };
             (@field_type $name:ident) => { () };
             ($($tokens:tt)*) => {};

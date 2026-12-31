@@ -7,6 +7,7 @@ use crate::ast::{
     Item, Module, ViewAttribute, ViewExpr, ViewModifier,
 };
 use crate::codegen::{self, SymbolTable, strip_option, strip_rc_wrapper, strip_weak_wrapper};
+use crate::free_names;
 use crate::type_resolution::{
     CollectionIdentity, ResolutionContext, ResolvedTypeRef, resolve_collection,
     resolve_type_ref_info,
@@ -557,6 +558,16 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                                     &mut errors,
                                 );
                                 check_arm_bindings(&resolved_root, c, &mut errors);
+                                let parts = view.parts();
+                                if let Some(name) = free_names::binding_read_outside_its_arm(parts)
+                                    && !c.fields.iter().any(|field| field.name == name)
+                                {
+                                    errors.item_local(format!(
+                                        "{}: {}",
+                                        c.name,
+                                        free_names::outside_its_arm_message(&name)
+                                    ));
+                                }
                                 check_for_body_regions(&resolved_root, c, &mut errors);
                                 for binding in &view.lets {
                                     check_for_body_regions(&binding.element, c, &mut errors);
@@ -649,6 +660,8 @@ fn check_binding_assignments(
             }
         }
         if attribute.kind == AssignmentKind::TwoWay
+            && !(for_binding.is_some()
+                && targets_inherited_bindable(&attribute.value, from, component, table))
             && let Some(path) = two_way_owner_path(&attribute.value, component, &lexical_roots)
         {
             match target_info {
@@ -1141,6 +1154,26 @@ fn view_expr_checked_owner_paths(
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Whether a TwoWay target is a property of a `#[bindable]` that an ancestor declares. An arm
+/// binding of that name comes first (`free_names::binding_read_outside_its_arm`).
+fn targets_inherited_bindable(
+    expr: &ViewExpr,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+) -> bool {
+    let ViewExpr::Path(path) = expr else {
+        return false;
+    };
+    let is_bound = from.items.iter().any(|item| {
+        matches!(item, Item::View(view) if view.target == component.name
+            && free_names::arm_bindings(view.parts()).contains(&path[0]))
+    });
+    path.len() == 2
+        && !is_bound
+        && codegen::ancestor_bindables(component, from, table).contains(&path[0])
 }
 
 /// A TwoWay target that is a single owner path handled by `check_owner_path`.

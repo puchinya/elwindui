@@ -241,6 +241,74 @@ pub fn inherited_text_style(base: &UIElement) -> crate::graphics::ComputedTextSt
         .materialize(&crate::graphics::text_backend().default_text_style())
 }
 
+/// Lets generated code write `Option::<String>::from(value.to_string())` for an `Option<String>`
+/// input where it cannot see whether the author wrote an `Option<String>` or text: the method
+/// lookup finds this for an `Option<String>`, and the value's own `to_string` for anything else.
+#[doc(hidden)]
+pub trait OptionalText {
+    fn to_string(&self) -> Option<String>;
+}
+
+impl OptionalText for Option<String> {
+    fn to_string(&self) -> Option<String> {
+        self.clone()
+    }
+}
+
+/// [`OptionalText`] for an `Option<Vec<T>>` input, whose items are copied with `to_vec`.
+#[doc(hidden)]
+pub trait OptionalItems<T> {
+    fn to_vec(self) -> Option<Vec<T>>;
+}
+
+impl<T> OptionalItems<T> for Option<Vec<T>> {
+    fn to_vec(self) -> Option<Vec<T>> {
+        self
+    }
+}
+
+/// Lets generated code write `OptionalValue(&value).given().into_option(value)` for any other
+/// `Option<T>` input: the method lookup tells an `Option` from a plain value, and `into_option`
+/// takes the value where it still coerces to `T`, as `Some(value)` would.
+#[doc(hidden)]
+pub struct OptionalValue<'a, V>(pub &'a V);
+
+#[doc(hidden)]
+pub struct GivenOption;
+
+#[doc(hidden)]
+pub struct GivenValue;
+
+impl<T> OptionalValue<'_, Option<T>> {
+    pub fn given(&self) -> GivenOption {
+        GivenOption
+    }
+}
+
+/// An inherent method comes before this one.
+#[doc(hidden)]
+pub trait AnyOptionalValue {
+    fn given(&self) -> GivenValue;
+}
+
+impl<V> AnyOptionalValue for OptionalValue<'_, V> {
+    fn given(&self) -> GivenValue {
+        GivenValue
+    }
+}
+
+impl GivenOption {
+    pub fn into_option<T>(self, value: Option<T>) -> Option<T> {
+        value
+    }
+}
+
+impl GivenValue {
+    pub fn into_option<T>(self, value: T) -> Option<T> {
+        Some(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

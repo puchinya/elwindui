@@ -426,3 +426,59 @@ pub struct ExternalSummaryCard {
 
 #[component]
 impl ExternalSummaryCard {}
+
+/// Issue #464: a model that a base in this crate observes for its derived Components.
+#[elwindui::viewmodel]
+mod external_entry {
+    pub struct ExternalEntry {
+        #[observable(default = String::from("init"))]
+        label: String,
+        #[observable(default = false)]
+        open: bool,
+        #[observable(default = vec![1])]
+        lines: Vec<i32>,
+    }
+}
+
+/// Issue #464: a base with one input of every kind.
+#[component(inherits VerticalLayout)]
+pub struct ExternalEntryBase {
+    #[bindable]
+    entry: Rc<ExternalEntry>,
+    #[param]
+    mark: Option<String>,
+    #[param(default = 1)]
+    size: i32,
+    #[prop(default = String::from("-"))]
+    note: String,
+    #[prop(default = None)]
+    tail: Option<String>,
+    body: view! {
+        TextBlock { text: format!("{}/{mark:?}/{size}/{note}/{tail:?}", entry.label) }
+    },
+}
+
+#[component]
+impl ExternalEntryBase {}
+
+/// Issue #464: a second level, which sets one of the inherited inputs.
+#[component(inherits crate::ExternalEntryBase)]
+pub struct ExternalEntryCard {
+    #[prop(default = String::from("card"))]
+    title: String,
+    body: view! { note: title },
+}
+
+#[component]
+impl ExternalEntryCard {}
+
+/// Issue #464: a level that sets the inherited model itself, so a derived Component cannot.
+#[component(inherits crate::ExternalEntryBase)]
+pub struct ExternalOwnEntryCard {
+    #[bindable]
+    own_entry: Rc<ExternalEntry>,
+    body: view! { entry: own_entry mark: "own" },
+}
+
+#[component]
+impl ExternalOwnEntryCard {}

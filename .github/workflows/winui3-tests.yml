@@ -1,0 +1,49 @@
+# Compiles the test code of elwindui-backend-winui3, which no build of the library or of an example
+# does. It does not run the tests: they need the interactive Windows session described in
+# docs/agents/winui3.md. Separate from winui3-prebuilt.yml, which is an input of the prebuilt bundle.
+name: winui3-tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/winui3-tests.yml"
+      - "crates/elwindui-backend-winui3/**"
+      - "crates/elwindui-core/**"
+      - "crates/elwindui-macros/**"
+      - "crates/elwindui-codegen/**"
+      - "tools/restore-winui3.ps1"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winui3-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  compile-tests:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Compile the tests
+        run: |
+          . ./tools/restore-winui3.ps1
+          rustc -vV
+          cargo test -p elwindui-backend-winui3 --no-run
+          if ($LASTEXITCODE -ne 0) { throw "the tests do not compile" }

@@ -1559,6 +1559,14 @@ pub(crate) fn run_all() {
     ax_focus_reports_the_synthetic_owner();
     keyboard_traversal_moves_the_first_responder();
     tab_from_a_native_text_control_moves_core_focus();
+    tab_crosses_nested_hosts();
+    hiding_the_focused_page_moves_focus_to_the_tab_view();
+    tab_onto_a_refusing_control_keeps_keys_in_its_host();
+    focus_moved_by_a_lost_handler_wins_natively();
+    focus_taken_back_by_the_losing_field_stays_there();
+    collapsing_a_scroll_view_releases_focus_in_it();
+    press_on_blank_space_keeps_keys_with_nested_focus();
+    replaced_and_removed_content_leaves_the_tab_order();
     native_controls_settle_on_their_final_size();
     tab_pages_keep_settled_native_sizes();
     hidden_native_controls_follow_a_backing_scale_change();
@@ -3767,5 +3775,599 @@ fn scroll_view_root_margin_included_in_content_host_frame_and_hit_test() {
 
     eprintln!(
         "native_peer_runtime: PASS scroll_view_root_margin_included_in_content_host_frame_and_hit_test"
+    );
+}
+
+/// The nearest `TreeHost` above `view`.
+fn enclosing_host(view: &objc2_app_kit::NSView) -> Retained<crate::host::TreeHost> {
+    let mut current = unsafe { view.superview() };
+    loop {
+        let candidate = current.expect("the view sits under a TreeHost");
+        match candidate.downcast::<crate::host::TreeHost>() {
+            Ok(host) => return host,
+            Err(candidate) => current = unsafe { candidate.superview() },
+        }
+    }
+}
+
+/// `before, TabView [page 0: text, pad, ScrollView [top, 400pt gap, bottom]; page 1: other], after`,
+/// shown in a key window.
+struct NestedTabStops {
+    window: Rc<Window>,
+    ns_window: Retained<objc2_app_kit::NSWindow>,
+    before: Rc<VerticalLayout>,
+    tabs: Rc<TabView>,
+    text: Rc<TextBox>,
+    pad: Rc<VerticalLayout>,
+    scroll: Rc<ScrollView>,
+    top: Rc<VerticalLayout>,
+    bottom: Rc<TextBox>,
+    other: Rc<TextBox>,
+    after: Rc<VerticalLayout>,
+}
+
+impl NestedTabStops {
+    fn new() -> Self {
+        let pad = || {
+            let pad = VerticalLayout::new();
+            pad.set_tab_stop(true);
+            pad.set_height(20.0);
+            pad
+        };
+        let (before, page_pad, top, after) = (pad(), pad(), pad(), pad());
+        let (text, bottom, other) = (TextBox::new(), TextBox::new(), TextBox::new());
+        let gap = VerticalLayout::new();
+        gap.set_height(400.0);
+        let scrolled = VerticalLayout::new();
+        scrolled.children().add(top.clone() as Rc<dyn UIElementExt>);
+        scrolled.children().add(gap as Rc<dyn UIElementExt>);
+        scrolled
+            .children()
+            .add(bottom.clone() as Rc<dyn UIElementExt>);
+        let scroll = ScrollView::new();
+        scroll.set_height(80.0);
+        scroll.set_content(scrolled as Rc<dyn UIElementExt>);
+        let page = VerticalLayout::new();
+        page.children().add(text.clone() as Rc<dyn UIElementExt>);
+        page.children()
+            .add(page_pad.clone() as Rc<dyn UIElementExt>);
+        page.children().add(scroll.clone() as Rc<dyn UIElementExt>);
+        let other_page = VerticalLayout::new();
+        other_page
+            .children()
+            .add(other.clone() as Rc<dyn UIElementExt>);
+        let item = |header: &str, content: Rc<dyn UIElementExt>| {
+            let item = TabViewItem::new();
+            item.set_header(header);
+            item.set_content(content);
+            item
+        };
+        let tabs = TabView::new();
+        tabs.set_height(260.0);
+        tabs.set_children(vec![
+            item("One", page as Rc<dyn UIElementExt>),
+            item("Two", other_page as Rc<dyn UIElementExt>),
+        ]);
+        let root = VerticalLayout::new();
+        root.children().add(before.clone() as Rc<dyn UIElementExt>);
+        root.children().add(tabs.clone() as Rc<dyn UIElementExt>);
+        root.children().add(after.clone() as Rc<dyn UIElementExt>);
+        let window = Window::new();
+        window.set_content(root as Rc<dyn UIElementExt>);
+        window.__window_peer();
+        let tabs_ns: Retained<objc2_app_kit::NSView> = native(&tabs);
+        let ns_window = tabs_ns.window().expect("the TabView is in the Window");
+        ns_window.makeKeyAndOrderFront(None);
+        let this = Self {
+            window,
+            ns_window,
+            before,
+            tabs,
+            text,
+            pad: page_pad,
+            scroll,
+            top,
+            bottom,
+            other,
+            after,
+        };
+        this.settle();
+        this
+    }
+
+    fn settle(&self) {
+        for _ in 0..3 {
+            self.ns_window.layoutIfNeeded();
+        }
+    }
+
+    fn stops(&self) -> Vec<(&'static str, Rc<dyn UIElementExt>)> {
+        vec![
+            ("before", self.before.clone() as Rc<dyn UIElementExt>),
+            ("tabs", self.tabs.clone() as Rc<dyn UIElementExt>),
+            ("text", self.text.clone() as Rc<dyn UIElementExt>),
+            ("pad", self.pad.clone() as Rc<dyn UIElementExt>),
+            ("top", self.top.clone() as Rc<dyn UIElementExt>),
+            ("bottom", self.bottom.clone() as Rc<dyn UIElementExt>),
+            ("other", self.other.clone() as Rc<dyn UIElementExt>),
+            ("after", self.after.clone() as Rc<dyn UIElementExt>),
+        ]
+    }
+
+    /// The names of every element that reports focus.
+    fn focused(&self) -> Vec<&'static str> {
+        self.stops()
+            .iter()
+            .filter(|(_, stop)| stop.focus_state() != elwindui_core::input::FocusState::Unfocused)
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    fn send(&self, code: u16, chars: &str, flags: objc2_app_kit::NSEventModifierFlags) {
+        let chars = NSString::from_str(chars);
+        self.ns_window.sendEvent(
+            &objc2_app_kit::NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                objc2_app_kit::NSEventType::KeyDown,
+                objc2_foundation::NSPoint::new(0.0, 0.0),
+                flags,
+                0.0,
+                self.ns_window.windowNumber(),
+                None,
+                &chars,
+                &chars,
+                false,
+                code,
+            )
+            .expect("synthetic key event"),
+        );
+    }
+
+    fn tab(&self, shift: bool) {
+        use objc2_app_kit::NSEventModifierFlags as Flags;
+        if shift {
+            self.send(48, "\u{19}", Flags::Shift);
+        } else {
+            self.send(48, "\t", Flags::empty());
+        }
+    }
+
+    fn first_responder_is_in(&self, view: &objc2_app_kit::NSView) -> bool {
+        self.ns_window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<objc2_app_kit::NSView>().ok())
+            .is_some_and(|responder| responder.isDescendantOf(view))
+    }
+
+    /// Asserts that only `name` has focus, and that keys arrive there: a text field's own view is
+    /// first responder, or the host of a self-drawn element.
+    fn assert_focus(&self, name: &str, step: &str) {
+        assert_eq!(self.focused(), [name], "{step}: the only focused element");
+        let field = |field: &Rc<TextBox>| native::<_, objc2_app_kit::NSView>(field);
+        let host_of = |view: &objc2_app_kit::NSView| {
+            Retained::into_super(enclosing_host(view)) as Retained<objc2_app_kit::NSView>
+        };
+        let tabs: Retained<objc2_app_kit::NSView> = native(&self.tabs);
+        let is_first_responder = |host: Retained<objc2_app_kit::NSView>| {
+            self.ns_window.firstResponder().is_some_and(|responder| {
+                std::ptr::eq(
+                    Retained::as_ptr(&responder).cast::<()>(),
+                    Retained::as_ptr(&host).cast::<()>(),
+                )
+            })
+        };
+        let follows = match name {
+            "text" => self.first_responder_is_in(&field(&self.text)),
+            "bottom" => self.first_responder_is_in(&field(&self.bottom)),
+            "other" => self.first_responder_is_in(&field(&self.other)),
+            "pad" => is_first_responder(host_of(&field(&self.text))),
+            "top" => is_first_responder(host_of(&field(&self.bottom))),
+            // AppKit refuses the native tab view without keyboard navigation; its host takes over.
+            "tabs" => is_first_responder(tabs.clone()) || is_first_responder(host_of(&tabs)),
+            _ => is_first_responder(host_of(&tabs)),
+        };
+        assert!(follows, "{step}: the first responder follows to {name}");
+    }
+
+    /// `(visible top, visible height, document height)` of the ScrollView.
+    fn scroll_position(&self) -> (f64, f64, f64) {
+        let scroll: Retained<NSScrollView> = native(&self.scroll);
+        let visible = scroll.contentView().bounds();
+        let document = scroll.documentView().expect("document view").frame();
+        (visible.origin.y, visible.size.height, document.size.height)
+    }
+}
+
+/// Issue #342: Tab and Shift+Tab run through the selected `TabView` page and the `ScrollView`
+/// inside it as one order. The first responder follows into and out of each nested host, typed
+/// text lands in the field just reached, each move is one lost and one got, and a stop scrolled
+/// out of view is scrolled in.
+fn tab_crosses_nested_hosts() {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+
+    let n = NestedTabStops::new();
+    let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    for (name, stop) in n.stops() {
+        for event in ["on_got_focus", "on_lost_focus"] {
+            let log = Rc::clone(&log);
+            register_routed_handler::<()>(
+                &stop.as_ui_element().routed_handlers,
+                event,
+                Box::new(move |_, _| log.borrow_mut().push(format!("{name} {event}"))),
+            );
+        }
+    }
+    let order = ["before", "tabs", "text", "pad", "top", "bottom", "after"];
+    assert!(n.before.focus());
+    n.assert_focus("before", "start");
+    for shift in [false, true] {
+        let mut previous = "before";
+        for step in 1..=order.len() {
+            let index = if shift {
+                order.len() - step
+            } else {
+                step % order.len()
+            };
+            let name = order[index];
+            log.borrow_mut().clear();
+            n.tab(shift);
+            let step = format!("Tab (shift={shift}) from {previous}");
+            n.assert_focus(name, &step);
+            assert_eq!(
+                *log.borrow(),
+                [
+                    format!("{previous} on_lost_focus"),
+                    format!("{name} on_got_focus")
+                ],
+                "{step}: one lost, then one got"
+            );
+            let (top, height, document) = n.scroll_position();
+            match name {
+                "bottom" => assert!(
+                    top > 0.0 && (top + height - document).abs() < 1.0,
+                    "{step}: the bottom stop is scrolled into view ({top}+{height}/{document})"
+                ),
+                "top" => assert!(top.abs() < 1.0, "{step}: the top stop is in view ({top})"),
+                _ => {}
+            }
+            previous = name;
+        }
+    }
+    for (field, name) in [(&n.text, "text"), (&n.bottom, "bottom")] {
+        assert!(field.focus(), "focus() on {name}, in another host");
+        n.assert_focus(name, "focus()");
+        n.send(7, "x", Flags::empty());
+        let native: Retained<objc2_app_kit::NSTextField> = native(field);
+        assert_eq!(native.stringValue().to_string(), "x", "typed into {name}");
+    }
+
+    // `focus()` does not scroll, and Tab to a stop already in view does not either.
+    let scroll: Retained<NSScrollView> = native(&n.scroll);
+    scroll
+        .contentView()
+        .scrollToPoint(objc2_foundation::NSPoint::new(0.0, 5.0));
+    assert!(n.pad.focus());
+    assert_eq!(n.scroll_position().0, 5.0, "focus() leaves the position");
+    n.tab(false);
+    n.assert_focus("top", "Tab from pad");
+    assert_eq!(
+        n.scroll_position().0,
+        0.0,
+        "the partly hidden stop is shown"
+    );
+    scroll
+        .contentView()
+        .scrollToPoint(objc2_foundation::NSPoint::new(0.0, 0.0));
+    n.tab(true);
+    n.tab(false);
+    assert_eq!(n.scroll_position().0, 0.0, "a visible stop does not scroll");
+    n.window.close();
+    eprintln!(
+        "native_peer_runtime: PASS tab_crosses_nested_hosts ({} both ways, first responder follows, one lost/got per move, scrolled into view)",
+        order.join(" -> ")
+    );
+}
+
+/// Issue #342: hiding the page that holds focus moves focus to the `TabView`, and the next Tab
+/// enters the page now shown. No first responder stays in the hidden page.
+fn hiding_the_focused_page_moves_focus_to_the_tab_view() {
+    for user in [false, true] {
+        // In the page itself, then in the ScrollView nested in it; native and self-drawn.
+        for from in ["text", "pad", "bottom", "top"] {
+            let n = NestedTabStops::new();
+            let label = format!("user={user} from={from}");
+            let page_host = enclosing_host(&native::<_, objc2_app_kit::NSView>(&n.text));
+            let stops = n.stops();
+            let (_, stop) = stops.iter().find(|(name, _)| *name == from).unwrap();
+            assert!(stop.focus());
+            n.assert_focus(from, &label);
+            if user {
+                n.tabs
+                    .__tab_view_peer()
+                    .as_any()
+                    .downcast_ref::<AppKitTabViewPeer>()
+                    .expect("AppKit TabView peer")
+                    .regression_user_select(1);
+            } else {
+                n.tabs.set_selected_index(1);
+            }
+            n.settle();
+            n.assert_focus("tabs", &label);
+            assert!(!n.first_responder_is_in(&page_host), "{label}");
+            assert!(!stop.focus(), "{label}: a hidden page refuses focus()");
+            n.assert_focus("tabs", &label);
+            n.tab(false);
+            n.assert_focus("other", &label);
+            n.tab(false);
+            n.assert_focus("after", &label);
+            n.window.close();
+        }
+    }
+    // A TabView that takes no focus: focus is released, and keys still reach the outer host. The
+    // same holds for a removed page.
+    for remove in [false, true] {
+        for from in ["text", "pad", "bottom", "top"] {
+            let n = NestedTabStops::new();
+            let label = format!("remove={remove} from={from}");
+            let stops = n.stops();
+            let (_, stop) = stops.iter().find(|(name, _)| *name == from).unwrap();
+            n.tabs.set_tab_stop(false);
+            assert!(stop.focus());
+            if remove {
+                ListExt::remove_at(&*n.tabs, 0);
+            } else {
+                n.tabs.set_selected_index(1);
+            }
+            n.settle();
+            assert!(n.focused().is_empty(), "{label}: released");
+            n.tab(false);
+            n.assert_focus("before", &label);
+            n.window.close();
+        }
+    }
+    eprintln!(
+        "native_peer_runtime: PASS hiding_the_focused_page (focus to TabView, then the new page)"
+    );
+}
+
+/// Issue #342: AppKit refuses a native control reached by Tab, as it does for most controls when
+/// keyboard navigation is off. The control's own host takes first responder, so the next Tab goes
+/// on from it instead of from where focus came.
+fn tab_onto_a_refusing_control_keeps_keys_in_its_host() {
+    let n = NestedTabStops::new();
+    let refusing: Retained<NSControl> = native(&n.text);
+    refusing.setRefusesFirstResponder(true);
+    assert!(!refusing.acceptsFirstResponder());
+    assert!(n.tabs.focus());
+    n.tab(false);
+    assert_eq!(n.focused(), ["text"], "Core focus reaches the control");
+    let host = enclosing_host(&refusing);
+    assert!(n.ns_window.firstResponder().is_some_and(|responder| {
+        std::ptr::eq(
+            Retained::as_ptr(&responder).cast::<()>(),
+            Retained::as_ptr(&host).cast::<()>(),
+        )
+    }));
+    n.tab(false);
+    n.assert_focus("pad", "Tab from the refusing control");
+    n.tab(true);
+    n.tab(true);
+    n.assert_focus("tabs", "Shift+Tab over the refusing control");
+    n.window.close();
+    eprintln!(
+        "native_peer_runtime: PASS refusing_control (its host is first responder, Tab goes on)"
+    );
+}
+
+/// Issue #342: an `on_lost_focus` handler that moves focus on wins over the move that fired it, and
+/// the first responder ends where Core focus does. By `focus()` and by Tab, onto a self-drawn
+/// element and onto a native control.
+fn focus_moved_by_a_lost_handler_wins_natively() {
+    for by_tab in [false, true] {
+        for to_native in [false, true] {
+            let n = NestedTabStops::new();
+            let (winner, name): (Rc<dyn UIElementExt>, _) = if to_native {
+                (n.bottom.clone(), "bottom")
+            } else {
+                (n.pad.clone(), "pad")
+            };
+            assert!(n.text.focus());
+            n.text.register_routed_handler::<()>(
+                "on_lost_focus",
+                Box::new(move |_, _| {
+                    winner.focus();
+                }),
+            );
+            let label = format!("tab={by_tab} native={to_native}");
+            if by_tab {
+                // Backward, so the move itself heads for the TabView.
+                n.tab(true);
+            } else {
+                assert!(!n.after.focus(), "{label}: the older request loses");
+            }
+            n.assert_focus(name, &label);
+            n.window.close();
+        }
+    }
+    eprintln!(
+        "native_peer_runtime: PASS lost_handler_wins (focus() and Tab, self-drawn and native)"
+    );
+}
+
+/// Issue #342: a text field that takes focus back once when it loses it (validation) keeps it: the
+/// request that made it lose focus reports failure, and typed text still lands in the field.
+fn focus_taken_back_by_the_losing_field_stays_there() {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+
+    for to in ["other field", "self-drawn", "same host"] {
+        let n = NestedTabStops::new();
+        assert!(n.text.focus());
+        let (losses, field) = (Rc::new(Cell::new(0)), Rc::downgrade(&n.text));
+        let count = Rc::clone(&losses);
+        n.text.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| {
+                count.set(count.get() + 1);
+                if count.get() == 1 {
+                    field.upgrade().expect("the field is alive").focus();
+                }
+            }),
+        );
+        let moved = match to {
+            "other field" => n.bottom.focus(),
+            "self-drawn" => n.after.focus(),
+            _ => n.pad.focus(),
+        };
+        assert!(!moved, "{to}: the older request loses");
+        n.assert_focus("text", to);
+        assert_eq!(losses.get(), 1, "{to}: lost once");
+        n.send(7, "x", Flags::empty());
+        let native: Retained<objc2_app_kit::NSTextField> = native(&n.text);
+        assert_eq!(native.stringValue().to_string(), "x", "{to}: typed into it");
+        n.window.close();
+    }
+    eprintln!("native_peer_runtime: PASS focus_taken_back (the losing field keeps focus and keys)");
+}
+
+/// Issue #342: collapsing a `ScrollView` whose content has focus releases that focus with the next
+/// key, which the enclosing host receives.
+fn collapsing_a_scroll_view_releases_focus_in_it() {
+    for from in ["top", "bottom"] {
+        let n = NestedTabStops::new();
+        if from == "top" {
+            assert!(n.top.focus());
+        } else {
+            assert!(n.bottom.focus());
+        }
+        n.scroll
+            .set_visibility(elwindui_core::layout::Visibility::Collapsed);
+        n.settle();
+        n.tab(false);
+        n.assert_focus("text", from);
+        n.window.close();
+    }
+    eprintln!("native_peer_runtime: PASS collapsing_a_scroll_view (its focus is released)");
+}
+
+/// Issue #454: a press on nothing focusable in the outer host leaves focus on a self-drawn element
+/// of a nested host, and that element still receives keys. A focused text field ends editing, as it
+/// does after such a press in its own host, and a press on a focusable element moves focus there.
+fn press_on_blank_space_keeps_keys_with_nested_focus() {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+
+    for from in ["pad", "top", "text", "hidden"] {
+        for button in [
+            objc2_app_kit::NSEventType::LeftMouseDown,
+            objc2_app_kit::NSEventType::RightMouseDown,
+        ] {
+            let n = NestedTabStops::new();
+            let label = format!("from={from} button={}", button.0);
+            let stops = n.stops();
+            // "hidden": `top`, in a ScrollView collapsed before the press.
+            let start = if from == "hidden" { "top" } else { from };
+            let (_, stop) = stops.iter().find(|(name, _)| *name == start).unwrap();
+            let keys = Rc::new(Cell::new(0));
+            let count = Rc::clone(&keys);
+            register_routed_handler::<elwindui_core::input::KeyEventArgs>(
+                &stop.as_ui_element().routed_handlers,
+                "on_key_down",
+                Box::new(move |_, _| count.set(count.get() + 1)),
+            );
+            assert!(stop.focus());
+            let tabs: Retained<objc2_app_kit::NSView> = native(&n.tabs);
+            let outer = enclosing_host(&tabs);
+            if from == "hidden" {
+                n.scroll
+                    .set_visibility(elwindui_core::layout::Visibility::Collapsed);
+                n.settle();
+            }
+            let press = |y: f64| {
+                let point =
+                    outer.convertPoint_toView(objc2_foundation::NSPoint::new(100.0, y), None);
+                let event = objc2_app_kit::NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    button, point, Flags::empty(), 0.0, n.ns_window.windowNumber(), None, 0, 1, 1.0,
+                )
+                .expect("synthetic mouse event");
+                // Through the window: it makes the pressed view first responder before `mouseDown:`.
+                n.ns_window.sendEvent(&event);
+            };
+            // Below the 300pt of content, clear of the window's resize edge.
+            press(outer.bounds().size.height - 30.0);
+            if from == "text" {
+                // AppKit reports a loss through the window on the next main-queue turn.
+                objc2_core_foundation::CFRunLoop::run_in_mode(
+                    unsafe { objc2_core_foundation::kCFRunLoopDefaultMode },
+                    0.05,
+                    false,
+                );
+                assert!(n.focused().is_empty(), "{label}: editing ended");
+            } else if from == "hidden" {
+                assert!(n.focused().is_empty(), "{label}: released");
+                assert!(
+                    !n.first_responder_is_in(&enclosing_host(&native::<_, objc2_app_kit::NSView>(
+                        &n.bottom
+                    ))),
+                    "{label}: keys do not go to the hidden host"
+                );
+            } else {
+                n.assert_focus(from, &label);
+                n.send(7, "x", Flags::empty());
+                assert_eq!(keys.get(), 1, "{label}: the key arrives");
+            }
+            // A panel is hit only where it paints.
+            LayoutExt::set_background(
+                &*n.before,
+                Some(elwindui_core::graphics::Brush::Solid(
+                    elwindui_core::graphics::Color::rgba(0, 0, 0, 255),
+                )),
+            );
+            n.settle();
+            press(5.0);
+            n.assert_focus("before", &label);
+            n.window.close();
+        }
+    }
+    eprintln!("native_peer_runtime: PASS press_on_blank_space (nested focus keeps its keys)");
+}
+
+/// Issue #342: replaced `ScrollView` content and a removed `TabView` page leave the tab order at
+/// once, also when they hold focus, and what replaces them joins it.
+fn replaced_and_removed_content_leaves_the_tab_order() {
+    let n = NestedTabStops::new();
+    assert!(n.top.focus());
+    let replacement = VerticalLayout::new();
+    replacement.set_tab_stop(true);
+    replacement.set_height(20.0);
+    let content = VerticalLayout::new();
+    content
+        .children()
+        .add(replacement.clone() as Rc<dyn UIElementExt>);
+    n.scroll.set_content(content as Rc<dyn UIElementExt>);
+    n.settle();
+    assert!(n.focused().is_empty(), "the replaced content lost focus");
+    assert!(n.pad.focus());
+    n.tab(false);
+    assert!(n.focused().is_empty(), "only the replacement has focus");
+    assert_eq!(
+        replacement.focus_state(),
+        elwindui_core::input::FocusState::Keyboard
+    );
+    n.tab(false);
+    n.assert_focus("after", "Tab from the replacement");
+
+    assert!(n.text.focus());
+    ListExt::remove_at(&*n.tabs, 0);
+    n.settle();
+    assert!(
+        !n.focused().contains(&"text"),
+        "the removed page lost focus"
+    );
+    assert!(n.tabs.focus());
+    n.tab(false);
+    n.assert_focus("other", "Tab into the page left");
+    n.tab(false);
+    n.assert_focus("after", "Tab out of it");
+    n.window.close();
+    eprintln!(
+        "native_peer_runtime: PASS replaced_and_removed_content (old content left the order)"
     );
 }

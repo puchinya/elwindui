@@ -152,23 +152,27 @@ impl TabViewState {
             let index = displayed.iter().position(|key| *key == active_key)?;
             self.content_hosts.borrow().get(index).cloned()
         });
+        // Recorded first: hiding a page that holds focus runs focus handlers, and one that changes
+        // the selection again must see the page it replaces.
+        self.active.set(selected_key);
         if let Some(host) = old_host {
             host.set_active(false);
+        }
+        if self.active.get() != selected_key {
+            return;
         }
         let new_host = selected_key.and_then(|selected_key| {
             let displayed = self.displayed.borrow();
             let index = displayed.iter().position(|key| *key == selected_key)?;
             self.content_hosts.borrow().get(index).cloned()
         });
-        let active_key = if let (Some(selected_key), Some(host)) = (selected_key, new_host) {
+        if let Some(host) = new_host {
             let (width, height) = self.inner.content_size();
             self.inner.resize_content_host(&host, width, height);
             host.set_active(true);
-            Some(selected_key)
         } else {
-            None
-        };
-        self.active.set(active_key);
+            self.active.set(None);
+        }
     }
 
     /// Keyed diff (pointer identity): retires and removes displayed tabs whose item is gone,

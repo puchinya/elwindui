@@ -38,6 +38,9 @@ impl InnerScrollView {
         let scroll_viewer = ScrollViewer::new().expect("ScrollViewer::new");
         let content_host = TreeHost::new();
         let _ = scroll_viewer.SetContent(&content_host.as_element());
+        // XAML would scroll on every focus change, and to the whole content Canvas for a self-drawn
+        // element. Core focus scrolls to the element itself, on Tab only (Issue #342).
+        let _ = scroll_viewer.SetBringIntoViewOnFocusChange(false);
         let handle = AnyView::from(scroll_viewer.clone());
         // Vertical-only scrolling by default — matches `ScrollView`'s own `#[class]` declaration and its
         // default.

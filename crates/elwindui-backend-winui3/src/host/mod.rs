@@ -26,7 +26,7 @@ use crate::bindings::Microsoft::UI::Xaml::Input::{
 };
 use crate::bindings::Microsoft::UI::Xaml::Media::CompositionTarget;
 use crate::bindings::Microsoft::UI::Xaml::Shapes::Rectangle;
-use crate::bindings::Microsoft::UI::Xaml::{FrameworkElement, UIElement};
+use crate::bindings::Microsoft::UI::Xaml::{DependencyObject, FrameworkElement, UIElement};
 use crate::render::composition::{
     CompositionClipSpec, CompositionPrimitive, CompositionRenderer, DesiredCompositionIsland,
     DesiredCompositionNode, IslandId,
@@ -169,23 +169,177 @@ fn register_context_host(host: &TreeHost) {
 /// registered host canvas. Walks `VisualTreeHelper::GetParent`, falling back to
 /// `FrameworkElement.Parent`.
 fn registered_context_host_of(element: &UIElement) -> Option<ContextHostHandles> {
+    nearest_registered_context_host(element.cast().ok(), xaml_parent)
+}
+
+/// `node`'s visual parent, or its `FrameworkElement.Parent` when it has none.
+fn xaml_parent(node: &DependencyObject) -> Option<DependencyObject> {
     use crate::bindings::Microsoft::UI::Xaml::Media::VisualTreeHelper;
-    nearest_registered_context_host(element.cast().ok(), |node| {
-        VisualTreeHelper::GetParent(node).ok().or_else(|| {
-            node.cast::<FrameworkElement>()
-                .ok()
-                .and_then(|element| element.Parent().ok())
-        })
+    VisualTreeHelper::GetParent(node).ok().or_else(|| {
+        node.cast::<FrameworkElement>()
+            .ok()
+            .and_then(|element| element.Parent().ok())
     })
+}
+
+/// Whether a focus event that reached `handler` was raised inside another host nested in it, such
+/// as a `TabView` page. That host reports its own focus; taking the event for the nesting control
+/// would steal it (Issue #342). `source` is the event's `OriginalSource`.
+pub(crate) fn raised_in_nested_host(
+    source: Option<windows::core::IInspectable>,
+    handler: &impl Interface,
+) -> bool {
+    is_below_nested_host(
+        source.and_then(|source| source.cast().ok()),
+        handler,
+        xaml_parent,
+    )
+}
+
+/// [`raised_in_nested_host`] over an explicit parent relation, for tests.
+fn is_below_nested_host(
+    source: Option<DependencyObject>,
+    handler: &impl Interface,
+    parent: impl Fn(&DependencyObject) -> Option<DependencyObject>,
+) -> bool {
+    let Ok(handler) = handler.cast::<windows::core::IUnknown>() else {
+        return false;
+    };
+    let mut current = source;
+    while let Some(node) = current {
+        if node
+            .cast::<windows::core::IUnknown>()
+            .is_ok_and(|node| node == handler)
+        {
+            return false;
+        }
+        if let Ok(canvas) = node.cast::<Canvas>() {
+            let key = popup_canvas_key(&canvas);
+            if CONTEXT_HOSTS.with(|hosts| hosts.borrow().iter().any(|entry| entry.key == key)) {
+                return true;
+            }
+        }
+        current = parent(&node);
+    }
+    false
+}
+
+/// After a pointer press that Core handled: gives XAML focus to `canvas` when Core focus is on a
+/// self-drawn element of its host and XAML focus is elsewhere, such as in a `TextBox` of another
+/// host. The press is marked handled, so XAML does not move focus itself, and keys and text would
+/// keep going to that control (Issue #342).
+fn focus_canvas_for_self_drawn_focus(
+    canvas: &Canvas,
+    keyboard: &Weak<KeyboardDispatcher>,
+    native_children: &Weak<RefCell<NativeChildMap>>,
+) {
+    let keyboard: Option<Rc<KeyboardDispatcher>> = keyboard.upgrade();
+    let native_children: Option<Rc<RefCell<NativeChildMap>>> = native_children.upgrade();
+    let (Some(keyboard), Some(native_children)) = (keyboard, native_children) else {
+        return;
+    };
+    let focused: Option<Rc<dyn UIElementExt>> = keyboard.as_ref().focus.focused();
+    let is_self_drawn = focused.is_some_and(|focused| {
+        native_focus_element(&native_children, focused.render_group_id()).is_none()
+    });
+    let Ok(canvas) = canvas.cast::<UIElement>() else {
+        return;
+    };
+    let unfocused = Microsoft::UI::Xaml::FocusState::Unfocused;
+    if is_self_drawn && canvas.FocusState().is_ok_and(|state| state == unfocused) {
+        let _ = canvas.Focus(Microsoft::UI::Xaml::FocusState::Pointer);
+    }
+}
+
+/// Scrolls every `ScrollViewer` around `canvas`, innermost first, by the least amount that shows
+/// `bounds` (in `canvas` coordinates). An axis whose scrolling is disabled stays where it is.
+fn scroll_into_view(canvas: &Canvas, bounds: Rect) {
+    use crate::bindings::Microsoft::UI::Xaml::Controls::{ScrollMode, ScrollViewer};
+    use windows::Foundation::{IReference, PropertyValue};
+
+    let boxed = |value: f64| {
+        PropertyValue::CreateDouble(value)
+            .ok()
+            .and_then(|value| value.cast::<IReference<f64>>().ok())
+    };
+    let Ok(mut inner) = canvas.cast::<UIElement>() else {
+        return;
+    };
+    // A focus handler may have invalidated layout; the offsets and extents must be current.
+    let _ = inner.UpdateLayout();
+    let mut rect = bounds;
+    let mut node: Option<DependencyObject> = canvas.cast().ok();
+    while let Some(current) = node {
+        node = xaml_parent(&current);
+        let (Ok(viewer), Ok(outer)) = (current.cast::<ScrollViewer>(), current.cast::<UIElement>())
+        else {
+            continue;
+        };
+        let Ok(in_viewer) = inner.TransformToVisual(&outer).and_then(|transform| {
+            transform.TransformBounds(windows::Foundation::Rect {
+                X: rect.x,
+                Y: rect.y,
+                Width: rect.width,
+                Height: rect.height,
+            })
+        }) else {
+            return;
+        };
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewer.ViewportWidth().unwrap_or(0.0) as f32,
+            height: viewer.ViewportHeight().unwrap_or(0.0) as f32,
+        };
+        rect = Rect {
+            x: in_viewer.X,
+            y: in_viewer.Y,
+            width: in_viewer.Width,
+            height: in_viewer.Height,
+        };
+        let scrolls = |mode: windows::core::Result<ScrollMode>| {
+            mode.is_ok_and(|mode| mode != ScrollMode::Disabled)
+        };
+        let offset = elwindui_core::focus::reveal_offset(
+            viewport,
+            rect,
+            scrolls(viewer.HorizontalScrollMode()),
+            scrolls(viewer.VerticalScrollMode()),
+        );
+        if offset.x != 0.0 || offset.y != 0.0 {
+            // `None` leaves an axis alone. Without animation, so a quick next Tab starts from the
+            // final position.
+            let to = |current: windows::core::Result<f64>, by: f32| {
+                (by != 0.0)
+                    .then(|| boxed(current.unwrap_or(0.0) + f64::from(by)))
+                    .flatten()
+            };
+            let _ = viewer.ChangeViewWithOptionalAnimation(
+                to(viewer.HorizontalOffset(), offset.x).as_ref(),
+                to(viewer.VerticalOffset(), offset.y).as_ref(),
+                None::<&IReference<f32>>,
+                true,
+            );
+        }
+        // `ChangeView` applies at the next layout, so carry the position it leads to. Outer
+        // viewers show the part this one shows.
+        rect = elwindui_core::focus::visible_part(
+            viewport,
+            Rect {
+                x: rect.x - offset.x,
+                y: rect.y - offset.y,
+                ..rect
+            },
+        );
+        inner = outer;
+    }
 }
 
 /// [`registered_context_host_of`] over an explicit parent relation (tests supply their own,
 /// because XAML reports parents only for elements in a live tree).
 fn nearest_registered_context_host(
-    start: Option<crate::bindings::Microsoft::UI::Xaml::DependencyObject>,
-    parent: impl Fn(
-        &crate::bindings::Microsoft::UI::Xaml::DependencyObject,
-    ) -> Option<crate::bindings::Microsoft::UI::Xaml::DependencyObject>,
+    start: Option<DependencyObject>,
+    parent: impl Fn(&DependencyObject) -> Option<DependencyObject>,
 ) -> Option<ContextHostHandles> {
     let mut current = start;
     while let Some(node) = current {
@@ -1020,6 +1174,29 @@ impl AnimationFrameHost for WinUI3RelayoutHost {
 pub(crate) struct WinUI3FocusHost {
     keyboard: Weak<KeyboardDispatcher>,
     native_children: Weak<RefCell<NativeChildMap>>,
+    canvas: windows::core::Weak<Canvas>,
+    active: Weak<Cell<bool>>,
+}
+
+impl WinUI3FocusHost {
+    /// The native control projected for `target`, if it has one.
+    fn native_element(&self, target: &Rc<dyn UIElementExt>) -> Option<UIElement> {
+        let native_children = self.native_children.upgrade()?;
+        native_focus_element(&native_children, target.render_group_id())?
+            .cast()
+            .ok()
+    }
+
+    /// Gives XAML focus to this host's own Canvas, where keys for self-drawn elements arrive.
+    fn focus_canvas(&self, state: Microsoft::UI::Xaml::FocusState) {
+        if let Some(canvas) = self
+            .canvas
+            .upgrade()
+            .and_then(|canvas| canvas.cast::<UIElement>().ok())
+        {
+            let _ = canvas.Focus(state);
+        }
+    }
 }
 
 impl FocusHost for WinUI3FocusHost {
@@ -1040,29 +1217,50 @@ impl FocusHost for WinUI3FocusHost {
         // A native leaf receives real XAML focus first so WinUI3 emits GotFocus through the
         // existing native-to-Core bridge while the target is changing. The semantic peer remains
         // the only public UIA node; this lookup uses private projection bookkeeping solely for
-        // the native synchronization step.
-        let Some(native_children) = self.native_children.upgrade() else {
-            return focus.set_focus(target, FocusState::Programmatic);
-        };
-        let Some(element) = native_focus_element(&native_children, target.render_group_id()) else {
-            return focus.set_focus(target, FocusState::Programmatic);
-        };
-        let Ok(element) = element.cast::<UIElement>() else {
-            return false;
-        };
-        if !element
-            .Focus(Microsoft::UI::Xaml::FocusState::Programmatic)
-            .unwrap_or(false)
-        {
-            return false;
+        // the native synchronization step. A self-drawn target takes keys through this host's
+        // Canvas, which may not be where XAML focus is when it comes from another host.
+        let watch = elwindui_core::focus::FocusWatch::new(target);
+        match self.native_element(target) {
+            Some(element) => {
+                if !element
+                    .Focus(Microsoft::UI::Xaml::FocusState::Programmatic)
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+            None => self.focus_canvas(Microsoft::UI::Xaml::FocusState::Programmatic),
         }
-        if focus
-            .focused()
-            .is_some_and(|focused| Rc::ptr_eq(&focused, target))
-        {
-            return true;
+        // Focus handlers may have run meanwhile; focus they moved elsewhere is a newer request.
+        if let Some(moved) = watch.moved() {
+            return Rc::ptr_eq(&moved, target);
         }
         focus.set_focus(target, FocusState::Programmatic)
+    }
+
+    fn is_active(&self) -> bool {
+        let active: Option<Rc<Cell<bool>>> = self.active.upgrade();
+        active.is_some_and(|active| active.get())
+    }
+
+    fn focus_tracker(&self) -> Option<Rc<elwindui_core::focus::FocusTracker>> {
+        let keyboard: Rc<KeyboardDispatcher> = self.keyboard.upgrade()?;
+        Some(Rc::clone(&keyboard.focus))
+    }
+
+    /// `Tab` moved Core focus here, possibly from another host: XAML focus follows, then the
+    /// target scrolls into view (Issue #342).
+    fn follow_keyboard_focus(&self, target: &Rc<dyn UIElementExt>) {
+        let keyboard = Microsoft::UI::Xaml::FocusState::Keyboard;
+        let accepted = self
+            .native_element(target)
+            .is_some_and(|element| element.Focus(keyboard).unwrap_or(false));
+        if !accepted {
+            self.focus_canvas(keyboard);
+        }
+        if let Some(canvas) = self.canvas.upgrade() {
+            scroll_into_view(&canvas, elwindui_core::focus::focus_bounds(target));
+        }
     }
 
     fn clear_focus_in_subtree(&self, subtree: &Rc<dyn elwindui_core::ui::UIElementExt>) -> bool {
@@ -1406,6 +1604,12 @@ impl TreeHost {
                             timestamp_ms: 0.0,
                         },
                     );
+                    // Core moves focus on Tab across nested hosts. Left unhandled, the key would
+                    // bubble to an enclosing host and to XAML's own Tab navigation and move it
+                    // again (Issue #342).
+                    if elwindui_core::input::is_focus_traversal_key(key, modifiers) {
+                        let _ = args.SetHandled(true);
+                    }
                     Ok(())
                 }));
         }
@@ -1483,6 +1687,7 @@ impl TreeHost {
             }));
         }
         {
+            let native_children = Rc::downgrade(&this.native_children);
             let tree = Rc::downgrade(&this.tree);
             let pointer = Rc::downgrade(&this.pointer);
             let keyboard = Rc::downgrade(&this.keyboard);
@@ -1510,6 +1715,11 @@ impl TreeHost {
                         &pointer_trace,
                         "PointerPressed",
                     ) {
+                        focus_canvas_for_self_drawn_focus(
+                            &canvas_for_callback,
+                            &keyboard,
+                            &native_children,
+                        );
                         if let Ok(native_pointer) = args.Pointer() {
                             let capture_success =
                                 canvas_for_callback.CapturePointer(&native_pointer).is_ok();
@@ -2248,7 +2458,16 @@ impl TreeHost {
         let canvas_ui: UIElement = self.canvas.clone().cast().expect("Canvas is a UIElement");
         let _ = canvas_ui.SetIsHitTestVisible(false);
         self.rendering.stop();
-        self.keyboard.as_ref().focus.clear_focus();
+        // Focus leaves a hidden page for the control owning it (Issue #342), before the native
+        // child holding it is detached.
+        let tree = self.tree.borrow().clone();
+        if let Some(tree) = tree {
+            elwindui_core::focus::release_deactivated_host(&tree);
+        }
+        if self.active.get() {
+            // A focus handler showed this page again.
+            return;
+        }
         let _ = self
             .composition
             .borrow_mut()
@@ -2319,6 +2538,11 @@ impl TreeHost {
             .set_focus_host(Some(Rc::new(WinUI3FocusHost {
                 keyboard: Rc::downgrade(&self.keyboard),
                 native_children: Rc::downgrade(&self.native_children),
+                canvas: self
+                    .canvas
+                    .downgrade()
+                    .unwrap_or_else(|_| windows::core::Weak::new()),
+                active: Rc::downgrade(&self.active),
             })));
         tree.as_ui_element()
             .set_accessibility_host(Some(Rc::new(WinUI3AccessibilityHost::new(Rc::downgrade(
@@ -2375,6 +2599,9 @@ impl TreeHost {
             old_tree.set_pointer_gesture_host(None);
             old_tree.set_animation_frame_host(None);
             old_tree.set_focus_host(None);
+            if let Some(owner) = self.accessibility.hosted_owner() {
+                elwindui_core::ui::unlink_hosted_content(&old_tree, &owner);
+            }
             old_tree.set_accessibility_host(None);
         }
         self.accessibility.clear();
@@ -2524,6 +2751,11 @@ impl TreeHost {
             self.set_tree(content);
             // Spliced into the owning host's accessibility tree at the owner's position.
             self.accessibility.set_hosted_owner(owner.as_ref());
+            // ... and into its window for focus (Issue #342).
+            let published = self.tree.borrow().clone();
+            if let (Some(published), Some(owner)) = (published, owner.as_ref()) {
+                elwindui_core::ui::link_hosted_content(&published, owner);
+            }
         }
     }
 
@@ -5275,6 +5507,14 @@ pub(crate) mod hosted_context_lifecycle_tests {
             Some(outer_key),
             "outer content -> outer host"
         );
+
+        // Issue #342: a focus event bubbling out of the nested host is not the outer control's.
+        let nested_for = |source: &Rectangle, handler: &UIElement| {
+            is_below_nested_host(Some(dep(&source.cast().unwrap())), handler, parent)
+        };
+        assert!(nested_for(&in_inner, &outer_element));
+        assert!(!nested_for(&in_inner, &inner_element), "its own handler");
+        assert!(!nested_for(&in_outer, &outer_element));
 
         inner.set_active(false);
         assert!(

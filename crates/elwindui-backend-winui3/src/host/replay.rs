@@ -239,6 +239,28 @@ impl NativeChildElement {
     }
 }
 
+/// [`raised_in_nested_host`] for a `GotFocus`/`LostFocus` handler's own arguments.
+fn bubbled_from_nested_host(
+    sender: Option<&windows::core::IInspectable>,
+    args: Option<&crate::bindings::Microsoft::UI::Xaml::RoutedEventArgs>,
+) -> bool {
+    match (sender, args) {
+        (Some(sender), Some(args)) => raised_in_nested_host(args.OriginalSource().ok(), sender),
+        _ => false,
+    }
+}
+
+/// Whether the element that raised a `GotFocus`/`LostFocus` has XAML focus now. XAML raises both
+/// some time after focus moved, so an event may describe a state that has passed: focus that a
+/// lost-focus handler moved on, or took back (Issue #342). `None` when it cannot be told.
+fn source_has_focus(
+    args: Option<&crate::bindings::Microsoft::UI::Xaml::RoutedEventArgs>,
+) -> Option<bool> {
+    let source: UIElement = args?.OriginalSource().ok()?.cast().ok()?;
+    let state = source.FocusState().ok()?;
+    Some(state != crate::bindings::Microsoft::UI::Xaml::FocusState::Unfocused)
+}
+
 /// Returns the projected native control for a Core owner, if this host currently has one.
 /// Semantic accessibility peers intentionally do not expose these XAML children, but the host's
 /// Core focus request still needs to synchronize a native control's real keyboard focus with the
@@ -666,8 +688,17 @@ pub(crate) fn reconcile_native_children(
                         let callback_owner = UiCallbackRegistryOwner::default();
                         let pending_focus_state = Rc::new(Cell::new(None));
                         let pending_focus_state_for_getting = pending_focus_state.clone();
+                        let element_for_getting = element.clone();
                         let getting_focus_id = callback_owner.register_getting_focus(Rc::new(
                             move |args| {
+                                // Focus events bubble here out of hosts nested in this control.
+                                if raised_in_nested_host(
+                                    args.OriginalSource().ok(),
+                                    &element_for_getting,
+                                ) {
+                                    pending_focus_state_for_getting.set(None);
+                                    return;
+                                }
                                 let state = args
                                     .FocusState()
                                     .ok()
@@ -737,8 +768,12 @@ pub(crate) fn reconcile_native_children(
                             }
                         }));
                         let got_focus_token = element
-                            .GotFocus(&RoutedEventHandler::new(move |_, _| {
-                                invoke_ui_event_callback(got_focus_id);
+                            .GotFocus(&RoutedEventHandler::new(move |sender, args| {
+                                if !bubbled_from_nested_host(sender.as_ref(), args.as_ref())
+                                    && source_has_focus(args.as_ref()) != Some(false)
+                                {
+                                    invoke_ui_event_callback(got_focus_id);
+                                }
                                 Ok(())
                             }))
                             .ok();
@@ -756,8 +791,12 @@ pub(crate) fn reconcile_native_children(
                             }
                         }));
                         let lost_focus_token = element
-                            .LostFocus(&RoutedEventHandler::new(move |_, _| {
-                                invoke_ui_event_callback(lost_focus_id);
+                            .LostFocus(&RoutedEventHandler::new(move |sender, args| {
+                                if !bubbled_from_nested_host(sender.as_ref(), args.as_ref())
+                                    && source_has_focus(args.as_ref()) != Some(true)
+                                {
+                                    invoke_ui_event_callback(lost_focus_id);
+                                }
                                 Ok(())
                             }))
                             .ok();

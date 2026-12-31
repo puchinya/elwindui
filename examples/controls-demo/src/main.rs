@@ -21,6 +21,7 @@
 mod menu_fixture;
 mod popup_hosts;
 mod rich_popup;
+mod tab_order;
 
 use elwindui::core::input::Key;
 #[allow(unused_imports)]
@@ -336,6 +337,21 @@ mod controls_demo_view_model {
         }
     }
 }
+
+/// Keyboard traversal through nested hosts, built imperatively in `tab_order.rs` because its
+/// status line follows the focus events of every stop.
+#[elwindui::component(inherits VerticalLayout)]
+struct TabOrderPanel {
+    body: view! {
+        on_mount {
+            crate::tab_order::populate(this.as_ref());
+        }
+        TextBlock { text: "Tab / Shift+Tab across nested content (Issue #342)" }
+    },
+}
+
+#[elwindui::component]
+impl TabOrderPanel {}
 
 /// Cross-host / nested-content lifecycle fixtures, built imperatively in `popup_hosts.rs` because
 /// they need native TabView / ScrollView handles at runtime (removing tabs, replacing content).
@@ -897,6 +913,12 @@ struct ControlsDemoWindow {
             TabViewItem {
                 header: "Popup Hosts"
                 content: PopupHostsPanel {
+                    margin: 12.0
+                }
+            }
+            TabViewItem {
+                header: "Tab Order"
+                content: TabOrderPanel {
                     margin: 12.0
                 }
             }

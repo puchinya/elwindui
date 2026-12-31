@@ -104,6 +104,29 @@ pub trait FocusHost {
 
     /// Clears focus only when the currently focused element belongs to `subtree`.
     fn clear_focus_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool;
+
+    /// Whether the hosted tree is presented. A nested host that is not (the page of a `TabView`
+    /// tab that is not selected) is left out of the tab order, and its elements refuse focus.
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    /// The tracker holding this host's own focus. Core uses it to keep a single focused element
+    /// across the nested hosts of one window and to move focus into another host. `None` keeps
+    /// this host out of both.
+    fn focus_tracker(&self) -> Option<Rc<crate::focus::FocusTracker>> {
+        None
+    }
+
+    /// Called after `Tab`/`Shift+Tab` moved Core focus to `target`, an element of this host: make
+    /// the platform's keyboard focus follow it, then scroll it into view.
+    fn follow_keyboard_focus(&self, _target: &Rc<dyn UIElementExt>) {}
+
+    /// Called after a pointer press in another host of the window took platform keyboard focus and
+    /// left Core focus on `target`, an element of this host. Takes platform focus back if `target`
+    /// gets its keys through this host. A native control with keyboard focus of its own is left
+    /// alone: the press ended its focus, and the platform may report that later.
+    fn reclaim_keys(&self, _target: &Rc<dyn UIElementExt>) {}
 }
 
 /// The fields every `UIElement` carries (WinUI3's `FrameworkElement` base class, via composition
@@ -328,6 +351,11 @@ pub struct UIElement {
     /// The `FocusHost` counterpart to `invalidate_host` — see that field's own doc comment and
     /// `FocusHost`'s own.
     pub focus_host: RefCell<Option<Rc<dyn FocusHost>>>,
+    /// Roots of the nested hosted trees this element owns (a native `TabView`'s pages, a native
+    /// `ScrollView`'s content). Focus only; see [`link_hosted_content`].
+    pub(crate) hosted_content: RefCell<Vec<Weak<dyn UIElementExt>>>,
+    /// The inverse of `hosted_content`, set on the root of a nested hosted tree.
+    pub(crate) hosting_owner: RefCell<Option<Weak<dyn UIElementExt>>>,
     pub accessibility_role: Cell<Option<crate::accessibility::AccessibilityRole>>,
     pub accessibility_label: RefCell<Option<String>>,
     pub accessibility_value: RefCell<Option<String>>,
@@ -559,6 +587,8 @@ impl UIElement {
             focus_order: Cell::new(None),
             focus_state: Cell::new(FocusState::Unfocused),
             focus_host: RefCell::new(None),
+            hosted_content: RefCell::new(Vec::new()),
+            hosting_owner: RefCell::new(None),
             accessibility_role: Cell::new(None),
             accessibility_label: RefCell::new(None),
             accessibility_value: RefCell::new(None),
@@ -2226,6 +2256,68 @@ pub(crate) fn flush_interactive_relayout(base: &UIElement) {
     }
 }
 
+/// Records that `owner` hosts the tree rooted at `root` in a nested backend host, so focus can move
+/// between that tree and the one `owner` is in (`docs/design/runtime/input_focus_design.md`). A
+/// previous owner of `root` is replaced. Both directions are weak, and neither the logical parent
+/// nor environment inheritance is affected.
+pub fn link_hosted_content(root: &Rc<dyn UIElementExt>, owner: &Rc<dyn UIElementExt>) {
+    let previous = root
+        .as_ui_element()
+        .hosting_owner
+        .replace(Some(Rc::downgrade(owner)))
+        .and_then(|previous| previous.upgrade());
+    if let Some(previous) = previous {
+        remove_hosted_content(&previous, root);
+    }
+    remove_hosted_content(owner, root);
+    owner
+        .as_ui_element()
+        .hosted_content
+        .borrow_mut()
+        .push(Rc::downgrade(root));
+}
+
+/// Undoes [`link_hosted_content`] for `root` if `owner` still is its owner; a `root` another owner
+/// has adopted meanwhile is left alone.
+pub fn unlink_hosted_content(root: &Rc<dyn UIElementExt>, owner: &Rc<dyn UIElementExt>) {
+    remove_hosted_content(owner, root);
+    if hosting_owner(root).is_some_and(|current| Rc::ptr_eq(&current, owner)) {
+        *root.as_ui_element().hosting_owner.borrow_mut() = None;
+    }
+}
+
+fn remove_hosted_content(owner: &Rc<dyn UIElementExt>, root: &Rc<dyn UIElementExt>) {
+    owner
+        .as_ui_element()
+        .hosted_content
+        .borrow_mut()
+        .retain(|hosted| {
+            hosted
+                .upgrade()
+                .is_some_and(|hosted| !Rc::ptr_eq(&hosted, root))
+        });
+}
+
+/// The control hosting the nested tree rooted at `root`, if any.
+pub(crate) fn hosting_owner(root: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
+    root.as_ui_element()
+        .hosting_owner
+        .borrow()
+        .as_ref()
+        .and_then(Weak::upgrade)
+}
+
+/// The roots of the nested trees `owner` hosts, active or not.
+pub(crate) fn hosted_content(owner: &Rc<dyn UIElementExt>) -> Vec<Rc<dyn UIElementExt>> {
+    owner
+        .as_ui_element()
+        .hosted_content
+        .borrow()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect()
+}
+
 /// Shared implementation for `UIElementExt::focus` — mirrors `request_relayout`'s "walk
 /// `visual_parent` to the root, looking for the nearest registered host" shape, but (unlike
 /// `request_relayout`, which only ever needs `base.render_group_id`, a plain `u64`) keeps `target`
@@ -2250,14 +2342,32 @@ pub(crate) fn request_focus(target: &Rc<dyn UIElementExt>) -> bool {
     }
 }
 
+/// Clears the focus held in the nested hosts that elements of `subtree` own, at any depth.
+fn clear_focus_in_hosted_content(subtree: &Rc<dyn UIElementExt>) -> bool {
+    // Collected first: clearing runs focus handlers, which may change the tree.
+    let mut nested = Vec::new();
+    let mut pending = vec![Rc::clone(subtree)];
+    while let Some(element) = pending.pop() {
+        nested.extend(hosted_content(&element));
+        pending.extend(element.visual_children());
+    }
+    let mut cleared = false;
+    for root in &nested {
+        cleared |= clear_focus_in_subtree(root);
+    }
+    cleared
+}
+
+/// Clears the focus held in `subtree`, including in the nested hosts its elements own.
 pub(crate) fn clear_focus_in_subtree(subtree: &Rc<dyn UIElementExt>) -> bool {
+    let cleared = clear_focus_in_hosted_content(subtree);
     let mut current = Some(Rc::clone(subtree));
     let mut host = subtree.as_ui_element().focus_host.borrow().clone();
     while let Some(element) = current {
         host = element.as_ui_element().focus_host.borrow().clone().or(host);
         current = element.visual_parent();
     }
-    host.is_some_and(|host| host.clear_focus_in_subtree(subtree))
+    cleared | host.is_some_and(|host| host.clear_focus_in_subtree(subtree))
 }
 
 /// Finds the nearest coordinate host registered on `base`'s Visual ancestry.
@@ -2366,6 +2476,9 @@ pub fn unmount_subtree(node: &Rc<dyn UIElementExt>) {
     if let Some(host) = pointer_gesture_host(node.as_ui_element()) {
         host.cancel_pointer_gesture_in_subtree(node);
     }
+    // The host `node` is in notices that a focused element left its tree; it cannot see into the
+    // hosts nested in `node`.
+    clear_focus_in_hosted_content(node);
     let _teardown = TeardownScope::enter();
     unmount_subtree_inner(node);
 }
@@ -2519,6 +2632,7 @@ pub fn unmount_region_subtree(node: &Rc<dyn UIElementExt>) {
     }
     let _leave = Leave;
     // The region removed the element itself: the slot has already taken it out of its host.
+    clear_focus_in_hosted_content(node);
     if survives_region_teardown(node) {
         return;
     }

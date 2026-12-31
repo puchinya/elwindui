@@ -469,7 +469,7 @@ fn collect_template_accessibility_children(
     }
 }
 
-fn bounds_in_root(node: &Rc<dyn UIElementExt>) -> Rect {
+pub(crate) fn bounds_in_root(node: &Rc<dyn UIElementExt>) -> Rect {
     let mut chain = Vec::new();
     let mut current = Some(Rc::clone(node));
     while let Some(item) = current {

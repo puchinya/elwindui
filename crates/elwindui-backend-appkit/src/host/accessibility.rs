@@ -635,14 +635,24 @@ impl TreeHost {
         Some(Retained::into_super(host_view))
     }
 
-    /// Records (or clears) the control owning this nested host, then lets the hosts that anchor
-    /// the previous and the new owner re-enumerate (Issue #330).
+    /// Records (or clears) the control owning this nested host, links its tree into that
+    /// control's window for focus (Issue #342), then lets the hosts that anchor the previous and
+    /// the new owner re-enumerate (Issue #330).
     pub(crate) fn set_hosted_owner(&self, owner: Option<&Rc<dyn UIElementExt>>) {
         let previous = self
             .ivars()
             .hosted_owner
             .replace(owner.map(Rc::downgrade))
             .and_then(|owner| owner.upgrade());
+        let tree = self.ivars().tree.borrow().clone();
+        if let Some(tree) = tree {
+            if let Some(previous) = &previous {
+                elwindui_core::ui::unlink_hosted_content(&tree, previous);
+            }
+            if let Some(owner) = owner {
+                elwindui_core::ui::link_hosted_content(&tree, owner);
+            }
+        }
         if let Some(previous) = previous {
             notify_hosts_anchoring(self, &previous);
         }
@@ -669,6 +679,11 @@ impl TreeHost {
         if !self.ivars().active.get() {
             return None;
         }
+        self.hosted_owner()
+    }
+
+    /// The control owning this nested host, active or not.
+    pub(crate) fn hosted_owner(&self) -> Option<Rc<dyn UIElementExt>> {
         self.ivars()
             .hosted_owner
             .borrow()

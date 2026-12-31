@@ -311,7 +311,7 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 `once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。テンプレートのinstanceはテーマの変更を購読しない。
 
-固定`#[param]`へは、変化しない値(作者自身の`#[param]`を含む)と`once!`の値を、行の外の通常の`view!`でも渡せる。型の変換はconstructor ABIの規則に従う。別クレートの`Option<T>`の`#[param]`は、リテラル・式・`None`と、作者自身の`Option<T>`型のフィールドを受け取り、`Option<T>`型の定数や`T`型のフィールドは受け取らない。
+固定`#[param]`へは、変化しない値(作者自身の`#[param]`を含む)と`once!`の値を、行の外の通常の`view!`でも渡せる。型の変換はconstructor ABIの規則に従う。別クレートの`Option<T>`の`#[param]`は、`T`型のリテラルと式(`Some(..)`は不可)、`None`、作者自身の`Option<T>`型のフィールドを受け取り、`Option<T>`型の定数や`T`型のフィールドは受け取らない。
 
 view rootの要素は、作者自身の既定値付き`#[param]`と`#[prop]`の値が決まる前に構築するので、`once!`の有無にかかわらず、これらを基底の固定`#[param]`へ渡せない。別クレートの基底ではコンパイルエラーになる。同じクレートの基底ではエラーにならず、既定値が渡る(未対応の制限)。
 

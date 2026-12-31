@@ -1120,6 +1120,25 @@ fn an_inherited_optional_input_tells_an_undecided_type_from_a_method_of_the_auth
         number: if flag { small.into() } else { 5 }
     ));
     assert_eq!(view.number(), Some(4));
+    let (low, high) = (
+        std::collections::BTreeSet::from([1_i64, 2, 3]),
+        std::collections::BTreeSet::from([2_i64]),
+    );
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: low.difference(&high).sum()));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(GeneratedKinds(id: "i", number: low.range(3..).sum()));
+    assert_eq!(view.number(), Some(3));
+    // A branch without a value decides nothing.
+    let view = elwindui::new!(HandWrittenKinds(
+        id: "i",
+        number: if flag { low.iter().sum() } else { panic!("no") }
+    ));
+    assert_eq!(view.number(), Some(6));
+    let view = elwindui::new!(GeneratedKinds(
+        id: "i",
+        number: match flag { true => { let add = 1; low.iter().map(|n| n + add).sum() } _ => unreachable!() }
+    ));
+    assert_eq!(view.number(), Some(9));
     // A branch with a type of its own decides.
     let view = elwindui::new!(HandWrittenKinds(
         id: "i",

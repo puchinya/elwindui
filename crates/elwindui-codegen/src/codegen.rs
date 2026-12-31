@@ -745,7 +745,7 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
         }
     }
     fn iterates(expr: &syn::Expr) -> bool {
-        const ITERATORS: [&str; 41] = [
+        const ITERATORS: [&str; 58] = [
             // An iterator held in a variable is copied to be read more than once.
             "clone",
             "iter",
@@ -788,6 +788,23 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
             "fuse",
             "by_ref",
             "cycle",
+            "difference",
+            "symmetric_difference",
+            "intersection",
+            "union",
+            "range",
+            "split_ascii_whitespace",
+            "split_terminator",
+            "splitn",
+            "rsplit",
+            "rsplitn",
+            "split_inclusive",
+            "matches",
+            "rchunks",
+            "rmatches",
+            "values_mut",
+            "array_windows",
+            "chunk_by",
         ];
         match expr {
             syn::Expr::Paren(inner) => iterates(&inner.expr),
@@ -802,25 +819,53 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
             _ => None,
         }
     }
-    /// A branch that has a type of its own decides for the others.
-    fn branches(branches: &[Option<&syn::Expr>]) -> bool {
-        let undecided = |branch: &Option<&syn::Expr>| {
-            branch.is_some_and(new_expr_takes_its_type_from_the_input)
+    /// Whether a branch leaves without a value.
+    fn diverges(expr: &syn::Expr) -> bool {
+        let macro_diverges = |call: &syn::Macro| {
+            call.path.segments.last().is_some_and(|name| {
+                ["panic", "unreachable", "todo", "unimplemented"]
+                    .iter()
+                    .any(|known| name.ident == known)
+            })
         };
+        match expr {
+            syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => true,
+            syn::Expr::Macro(call) => macro_diverges(&call.mac),
+            syn::Expr::Block(block) => match block.block.stmts.last() {
+                Some(syn::Stmt::Expr(expr, _)) => diverges(expr),
+                Some(syn::Stmt::Macro(call)) => macro_diverges(&call.mac),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    /// A branch that has a type of its own decides for the others.
+    fn branches(branches: &[&syn::Expr]) -> bool {
+        let undecided = |branch: &&syn::Expr| new_expr_takes_its_type_from_the_input(branch);
         branches.iter().any(undecided)
-            && branches
-                .iter()
-                .all(|branch| undecided(branch) || matches!(branch, Some(syn::Expr::Lit(_))))
+            && branches.iter().all(|branch| {
+                let value = match branch {
+                    syn::Expr::Block(block) => tail(&block.block),
+                    value => Some(*value),
+                };
+                undecided(branch) || diverges(branch) || matches!(value, Some(syn::Expr::Lit(_)))
+            })
     }
     match expr {
         syn::Expr::Paren(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
-        syn::Expr::Block(block) => branches(&[tail(&block.block)]),
-        syn::Expr::If(choice) => branches(&[
-            tail(&choice.then_branch),
-            choice.else_branch.as_ref().map(|(_, other)| &**other),
-        ]),
+        syn::Expr::Block(block) => {
+            tail(&block.block).is_some_and(new_expr_takes_its_type_from_the_input)
+        }
+        syn::Expr::If(choice) => choice.else_branch.as_ref().is_some_and(|(_, other)| {
+            let then = syn::Expr::Block(syn::ExprBlock {
+                attrs: Vec::new(),
+                label: None,
+                block: choice.then_branch.clone(),
+            });
+            branches(&[&then, &**other])
+        }),
         syn::Expr::Match(choice) => {
-            let arms: Vec<_> = choice.arms.iter().map(|arm| Some(&*arm.body)).collect();
+            let arms: Vec<_> = choice.arms.iter().map(|arm| &*arm.body).collect();
             branches(&arms)
         }
         syn::Expr::Try(inner) => converts(&inner.expr),
@@ -1224,6 +1269,13 @@ fn new_local_expression(
                 syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Macro(_)
             );
         let as_written = Some(quote! { let _ = &(#expr); });
+        // The constructor macro would tell the type of a block or a branch that ends in such a value.
+        if !destined
+            && !matches!(expr, syn::Expr::Closure(_))
+            && new_expr_takes_its_type_from_the_input(expr)
+        {
+            return None;
+        }
         if !destined || new_expr_is_text(expr) {
             return as_written;
         }

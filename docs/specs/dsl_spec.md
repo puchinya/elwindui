@@ -150,12 +150,14 @@ required fieldの欠落、未知field、getter-only/computed/stateなど書き�
 `#[param]`/`#[bindable]`(「基底の必須入力の自動転送」参照)と、祖先が宣言した既定値付き`#[param]`・`#[prop]`
 (builtinの`background`などを含む)である。同一クレートでも別クレートでも、何段の継承でも同じである。
 途中のclassが設定した任意の入力に渡した値は、使用箇所の値として優先される。
-継承した任意の`Option<T>`には、`T`の値も`Option<T>`の値も書け、どちらかは値の型で決まる。受け取る側が型を決める値
+継承した既定値付き`#[param]`の`Option<T>`には、`T`の値も`Option<T>`の値も書け、どちらかは値の型で決まる。
+`#[prop]`の`Option<T>`には、自身のものも継承したものも`Option<T>`の値を書く(`Some(4)`)。`Option<String>`だけは文字列も書ける。受け取る側が型を決める値
 (`x.into()`、`text.parse().unwrap()`と`try_into()`の同じ形、`xs.iter().sum()`のように標準のiteratorのメソッド、`clone()`、範囲に直接続く
 `sum()`/`product()`/`collect()`、`Rc::new(|x| ..)`)は、既定値付き`#[param]`では`T`、`#[prop]`では`Option<T>`とみなす。同じ名前の
-自作のメソッド(`shop.product()`)と区別できないので、変数やfieldに入れたiteratorは型を書く(`it.sum::<i64>()`)。
+自作のメソッド(`shop.product()`)と区別できないので、変数やfieldに入れたiteratorや、iteratorを返す自作のメソッドに続けるときは型を書く
+(`it.sum::<i64>()`)。
 component自身が宣言した入力の値は、宣言した型の式で書く(`x.into()`や`Default::default()`の型は、宣言した型で決まる)。
-`Option<T>`には`T`型のリテラルなども書け、`Option<String>`には文字列リテラル、`format!(..)`、`.to_string()`も書ける。
+`#[param]`の`Option<T>`には`T`型のリテラルなども書け、`Option<String>`には文字列リテラル、`format!(..)`、`.to_string()`も書ける。
 ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
 
 外部生成componentが`#[content]`に具体的な`Vec<Rc<T>>`を公開する場合、`for`/`if`/`match`のdynamic contentを

@@ -12499,10 +12499,6 @@ impl ViewCtx {
         }
     }
 
-    /// Issue #166: every generated Component with its own view declares `__refresh_dynamic_regions`
-    /// in its own `{Target}Ext` trait, and a derived Component also implements each ancestor's
-    /// `*Ext` trait through `#[class]` forwarding — so unqualified method-call syntax on a derived
-    /// receiver is ambiguous (E0034). Always name this Component's own trait explicitly.
     /// Whether the view, or the template instance, has not been unmounted.
     fn view_is_live(&self) -> TokenStream {
         if self.is_template_storage() {
@@ -12513,6 +12509,10 @@ impl ViewCtx {
         }
     }
 
+    /// Issue #166: every generated Component with its own view declares `__refresh_dynamic_regions`
+    /// in its own `{Target}Ext` trait, and a derived Component also implements each ancestor's
+    /// `*Ext` trait through `#[class]` forwarding — so unqualified method-call syntax on a derived
+    /// receiver is ambiguous (E0034). Always name this Component's own trait explicitly.
     fn refresh_call(&self, receiver: TokenStream) -> TokenStream {
         let target = &self.target;
         let target_ext = format_ident!("{}Ext", target);

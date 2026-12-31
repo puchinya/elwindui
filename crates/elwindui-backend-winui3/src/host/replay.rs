@@ -250,6 +250,17 @@ fn bubbled_from_nested_host(
     }
 }
 
+/// Whether the element that raised a `GotFocus`/`LostFocus` has XAML focus now. XAML raises both
+/// some time after focus moved, so an event may describe a state that has passed: focus that a
+/// lost-focus handler moved on, or took back (Issue #342). `None` when it cannot be told.
+fn source_has_focus(
+    args: Option<&crate::bindings::Microsoft::UI::Xaml::RoutedEventArgs>,
+) -> Option<bool> {
+    let source: UIElement = args?.OriginalSource().ok()?.cast().ok()?;
+    let state = source.FocusState().ok()?;
+    Some(state != crate::bindings::Microsoft::UI::Xaml::FocusState::Unfocused)
+}
+
 /// Returns the projected native control for a Core owner, if this host currently has one.
 /// Semantic accessibility peers intentionally do not expose these XAML children, but the host's
 /// Core focus request still needs to synchronize a native control's real keyboard focus with the
@@ -758,7 +769,9 @@ pub(crate) fn reconcile_native_children(
                         }));
                         let got_focus_token = element
                             .GotFocus(&RoutedEventHandler::new(move |sender, args| {
-                                if !bubbled_from_nested_host(sender.as_ref(), args.as_ref()) {
+                                if !bubbled_from_nested_host(sender.as_ref(), args.as_ref())
+                                    && source_has_focus(args.as_ref()) != Some(false)
+                                {
                                     invoke_ui_event_callback(got_focus_id);
                                 }
                                 Ok(())
@@ -779,7 +792,9 @@ pub(crate) fn reconcile_native_children(
                         }));
                         let lost_focus_token = element
                             .LostFocus(&RoutedEventHandler::new(move |sender, args| {
-                                if !bubbled_from_nested_host(sender.as_ref(), args.as_ref()) {
+                                if !bubbled_from_nested_host(sender.as_ref(), args.as_ref())
+                                    && source_has_focus(args.as_ref()) != Some(true)
+                                {
                                     invoke_ui_event_callback(lost_focus_id);
                                 }
                                 Ok(())

@@ -1565,6 +1565,7 @@ pub(crate) fn run_all() {
     focus_moved_by_a_lost_handler_wins_natively();
     focus_taken_back_by_the_losing_field_stays_there();
     collapsing_a_scroll_view_releases_focus_in_it();
+    press_on_blank_space_keeps_keys_with_nested_focus();
     replaced_and_removed_content_leaves_the_tab_order();
     native_controls_settle_on_their_final_size();
     tab_pages_keep_settled_native_sizes();
@@ -4240,13 +4241,78 @@ fn collapsing_a_scroll_view_releases_focus_in_it() {
         n.scroll
             .set_visibility(elwindui_core::layout::Visibility::Collapsed);
         n.settle();
-        let host = enclosing_host(&native::<_, objc2_app_kit::NSView>(&n.text));
-        let _ = n.ns_window.makeFirstResponder(Some(&host));
         n.tab(false);
         n.assert_focus("text", from);
         n.window.close();
     }
     eprintln!("native_peer_runtime: PASS collapsing_a_scroll_view (its focus is released)");
+}
+
+/// Issue #454: a press on nothing focusable in the outer host leaves focus on a self-drawn element
+/// of a nested host, and that element still receives keys. A focused text field ends editing, as it
+/// does after such a press in its own host, and a press on a focusable element moves focus there.
+fn press_on_blank_space_keeps_keys_with_nested_focus() {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+
+    for from in ["pad", "top", "text"] {
+        for button in [
+            objc2_app_kit::NSEventType::LeftMouseDown,
+            objc2_app_kit::NSEventType::RightMouseDown,
+        ] {
+            let n = NestedTabStops::new();
+            let label = format!("from={from} button={}", button.0);
+            let stops = n.stops();
+            let (_, stop) = stops.iter().find(|(name, _)| *name == from).unwrap();
+            let keys = Rc::new(Cell::new(0));
+            let count = Rc::clone(&keys);
+            register_routed_handler::<elwindui_core::input::KeyEventArgs>(
+                &stop.as_ui_element().routed_handlers,
+                "on_key_down",
+                Box::new(move |_, _| count.set(count.get() + 1)),
+            );
+            assert!(stop.focus());
+            let tabs: Retained<objc2_app_kit::NSView> = native(&n.tabs);
+            let outer = enclosing_host(&tabs);
+            let press = |y: f64| {
+                let point = outer.convertPoint_toView(objc2_foundation::NSPoint::new(5.0, y), None);
+                let event = objc2_app_kit::NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    button, point, Flags::empty(), 0.0, n.ns_window.windowNumber(), None, 0, 1, 1.0,
+                )
+                .expect("synthetic mouse event");
+                if button == objc2_app_kit::NSEventType::LeftMouseDown {
+                    outer.mouseDown(&event);
+                } else {
+                    outer.rightMouseDown(&event);
+                }
+            };
+            press(outer.bounds().size.height - 2.0);
+            if from == "text" {
+                // AppKit reports a loss through the window on the next main-queue turn.
+                objc2_core_foundation::CFRunLoop::run_in_mode(
+                    unsafe { objc2_core_foundation::kCFRunLoopDefaultMode },
+                    0.05,
+                    false,
+                );
+                assert!(n.focused().is_empty(), "{label}: editing ended");
+            } else {
+                n.assert_focus(from, &label);
+                n.send(7, "x", Flags::empty());
+                assert_eq!(keys.get(), 1, "{label}: the key arrives");
+            }
+            // A panel is hit only where it paints.
+            LayoutExt::set_background(
+                &*n.before,
+                Some(elwindui_core::graphics::Brush::Solid(
+                    elwindui_core::graphics::Color::rgba(0, 0, 0, 255),
+                )),
+            );
+            n.settle();
+            press(5.0);
+            n.assert_focus("before", &label);
+            n.window.close();
+        }
+    }
+    eprintln!("native_peer_runtime: PASS press_on_blank_space (nested focus keeps its keys)");
 }
 
 /// Issue #342: replaced `ScrollView` content and a removed `TabView` page leave the tab order at

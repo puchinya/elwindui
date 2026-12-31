@@ -2336,8 +2336,8 @@ pub(crate) fn request_focus(target: &Rc<dyn UIElementExt>) -> bool {
     }
 }
 
-/// Clears the focus held in `subtree`, including in the nested hosts its elements own.
-pub(crate) fn clear_focus_in_subtree(subtree: &Rc<dyn UIElementExt>) -> bool {
+/// Clears the focus held in the nested hosts that elements of `subtree` own, at any depth.
+fn clear_focus_in_hosted_content(subtree: &Rc<dyn UIElementExt>) -> bool {
     // Collected first: clearing runs focus handlers, which may change the tree.
     let mut nested = Vec::new();
     let mut pending = vec![Rc::clone(subtree)];
@@ -2349,6 +2349,12 @@ pub(crate) fn clear_focus_in_subtree(subtree: &Rc<dyn UIElementExt>) -> bool {
     for root in &nested {
         cleared |= clear_focus_in_subtree(root);
     }
+    cleared
+}
+
+/// Clears the focus held in `subtree`, including in the nested hosts its elements own.
+pub(crate) fn clear_focus_in_subtree(subtree: &Rc<dyn UIElementExt>) -> bool {
+    let cleared = clear_focus_in_hosted_content(subtree);
     let mut current = Some(Rc::clone(subtree));
     let mut host = subtree.as_ui_element().focus_host.borrow().clone();
     while let Some(element) = current {
@@ -2464,6 +2470,9 @@ pub fn unmount_subtree(node: &Rc<dyn UIElementExt>) {
     if let Some(host) = pointer_gesture_host(node.as_ui_element()) {
         host.cancel_pointer_gesture_in_subtree(node);
     }
+    // The host `node` is in notices that a focused element left its tree; it cannot see into the
+    // hosts nested in `node`.
+    clear_focus_in_hosted_content(node);
     let _teardown = TeardownScope::enter();
     unmount_subtree_inner(node);
 }
@@ -2617,6 +2626,7 @@ pub fn unmount_region_subtree(node: &Rc<dyn UIElementExt>) {
     }
     let _leave = Leave;
     // The region removed the element itself: the slot has already taken it out of its host.
+    clear_focus_in_hosted_content(node);
     if survives_region_teardown(node) {
         return;
     }

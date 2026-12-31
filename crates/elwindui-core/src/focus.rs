@@ -149,6 +149,12 @@ fn window_focus(elem: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
         .find_map(|tracker| tracker.focused())
 }
 
+/// The focused element of the window `root` is in, when it is in another host than the one
+/// presenting the tree rooted at `root`.
+pub fn focus_in_another_host(root: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
+    window_focus(root).filter(|focused| !Rc::ptr_eq(&visual_root(focused), root))
+}
+
 /// Notices focus given to an element of a window while a host moves platform focus, during which
 /// focus handlers run and may move focus on. Focus that leaves an element and comes back to it
 /// counts, which comparing the focused elements would miss.
@@ -1121,6 +1127,31 @@ mod tests {
         assert!(inner.focus());
         crate::ui::release_input_in_subtree(&as_dyn(&n.owner));
         assert_eq!(inner.focus_state(), FocusState::Unfocused);
+
+        // Removed from the tree without an exit transition.
+        assert!(inner.focus());
+        let lost = Rc::new(Cell::new(0));
+        let count = Rc::clone(&lost);
+        inner.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| count.set(count.get() + 1)),
+        );
+        crate::ui::unmount_region_subtree(&as_dyn(&scroll));
+        assert_eq!(inner.focus_state(), FocusState::Unfocused);
+        assert_eq!(lost.get(), 1);
+    }
+
+    #[test]
+    fn focus_in_another_host_is_relative_to_the_asking_host() {
+        let n = nested();
+        let (root, page) = (as_dyn(&n.root), as_dyn(&n.page));
+        assert!(focus_in_another_host(&root).is_none());
+        assert!(n.p1.focus());
+        assert!(Rc::ptr_eq(
+            &focus_in_another_host(&root).unwrap(),
+            &as_dyn(&n.p1)
+        ));
+        assert!(focus_in_another_host(&page).is_none());
     }
 
     #[test]

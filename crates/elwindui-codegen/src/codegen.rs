@@ -23401,11 +23401,10 @@ fn emit_resync_with_receiver(
         // Issue #458: a template body and a `for` row may pass a changing value to a fixed Param,
         // which keeps the value its element was built with. Only the declaring class knows which
         // property is one. A value that never changes may be passed to one anywhere; only a view
-        // root is constructed before the author's own defaulted Params have their values.
-        let keeps_fixed = once
-            || ctx.is_template_storage()
+        // root is constructed before the author's own defaulted Params and Props have their values.
+        let keeps_fixed = ctx.is_template_storage()
             || !ctx.rows.is_empty()
-            || (!changes && !self_is_node);
+            || ((once || !changes) && !self_is_node);
         let unresolved_inherited =
             name != "content" && info.is_some_and(|i| !type_info_declares(i, name)) && follows;
         if undeclared && !unresolved_inherited {

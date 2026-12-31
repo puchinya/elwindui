@@ -1,0 +1,23 @@
+error: ExternalDefaultsBase.title is a fixed constructor field and cannot be updated reactively
+  --> tests/ui/root_fixed_param_unsettled_value.rs:16:1
+   |
+16 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `elwindui_external_component_fixture::__elwindui_ctor_ExternalDefaultsBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ExternalDefaultsBase.title is a fixed constructor field and cannot be updated reactively
+  --> tests/ui/root_fixed_param_unsettled_value.rs:29:1
+   |
+29 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `elwindui_external_component_fixture::__elwindui_ctor_ExternalDefaultsBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: ExternalDefaultsBase.title is a fixed constructor field and cannot be updated reactively
+  --> tests/ui/root_fixed_param_unsettled_value.rs:42:1
+   |
+42 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `elwindui_external_component_fixture::__elwindui_ctor_ExternalDefaultsBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

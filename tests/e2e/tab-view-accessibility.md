@@ -25,6 +25,9 @@ did not come from the accessibility tree.
   exactly one of them is the shown tab. The shown page's elements follow the tabs under the same list.
 - **TA-02 select.** Select `Tab Order` through accessibility. PASS: the page changes, `Tab Order` is the
   shown tab, and the page has a second tab list with exactly `Page 1` (shown) and `Page 2`.
+- **TA-02b shortened tabs.** With the window so narrow that the titles are shortened, click the center of
+  the reported bounds of every window tab in turn. PASS: each click shows exactly that tab. Return to
+  `Tab Order`.
 - **TA-03 place.** Click the center of the reported bounds of `Page 2` with the pointer. PASS: `Page 2` is
   the shown tab, and `T4` is in the tree while `T1` is not.
 - **TA-04 nested select.** Select `Page 1` through accessibility. PASS: `T1` is in the tree again.

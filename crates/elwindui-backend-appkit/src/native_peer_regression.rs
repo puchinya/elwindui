@@ -682,15 +682,16 @@ fn tab_view_exposes_its_tabs() {
                 area.size.width > 20.0 && area.size.height > 10.0,
                 "{step}: {area:?}"
             );
-            for x in [1.0, area.size.width / 2.0, area.size.width - 1.0] {
-                let point = NSPoint::new(area.origin.x + x, area.origin.y + area.size.height / 2.0);
-                let point =
-                    native_view.convertPoint_fromView(window.convertPointFromScreen(point), None);
-                let hit = native_view
-                    .tabViewItemAtPoint(point)
-                    .map(|item| item.label().to_string());
-                assert_eq!(hit, Some(label(tab)), "{step}: at {x} of {area:?}");
-            }
+            let center = NSPoint::new(
+                area.origin.x + area.size.width / 2.0,
+                area.origin.y + area.size.height / 2.0,
+            );
+            let point =
+                native_view.convertPoint_fromView(window.convertPointFromScreen(center), None);
+            let hit = native_view
+                .tabViewItemAtPoint(point)
+                .map(|item| item.label().to_string());
+            assert_eq!(hit, Some(label(tab)), "{step}: {area:?}");
         }
         let shown: Vec<String> = tabs
             .iter()
@@ -780,6 +781,32 @@ fn tab_view_exposes_its_tabs() {
             "Second tab"
         )
     );
+
+    // Headers that do not fit are shortened by different amounts, which the hit test above does not
+    // know. macOS reports at least 24pt for a very narrow one, around its center.
+    let items = tab_view.children();
+    for title in [
+        "A title that is long enough to be cut off",
+        "B",
+        "Another long title",
+    ] {
+        items.add(tab(title) as Rc<dyn TabViewItemExt>);
+    }
+    let areas: Vec<NSRect> = tabs().iter().map(|tab| frame(tab)).collect();
+    let bounds = frame(&group());
+    let end = |area: &NSRect| area.origin.x + area.size.width;
+    assert!(areas[0].origin.x >= bounds.origin.x - 1.0 && end(&areas[5]) <= end(&bounds) + 1.0);
+    let center = |area: &NSRect| area.origin.x + area.size.width / 2.0;
+    assert!(
+        areas
+            .windows(2)
+            .all(|pair| center(&pair[0]) < center(&pair[1])),
+        "{areas:?}"
+    );
+    assert!(areas[3].size.width > 2.0 * areas[4].size.width, "{areas:?}");
+    for _ in 0..3 {
+        items.remove_at(3);
+    }
 
     // Focus on the TabView is on its group; the native elements stay out of the tree.
     let focused =

@@ -15,12 +15,13 @@
 use crate::ffi::{AnyView, AppKitHandle, mtm};
 use crate::host::TreeHost;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSTabView, NSTabViewBorderType, NSTabViewDelegate, NSTabViewItem, NSTabViewType, NSView,
+    NSSegmentedControl, NSTabView, NSTabViewBorderType, NSTabViewDelegate, NSTabViewItem,
+    NSTabViewType, NSView,
 };
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -180,8 +181,35 @@ pub(crate) struct InnerTabView {
     header_areas: RefCell<Option<(NSSize, Vec<Option<NSRect>>)>>,
 }
 
-/// The areas `NSTabView` gives each of its headers, in its own (flipped) coordinates. It has no
-/// API for them, so its public hit test is sampled. The headers sit together around the middle, so
+/// Where the headers are drawn, in the tab view's own (flipped) coordinates. `NSTabView` draws them
+/// with an `NSSegmentedControl`, whose segments report their place. `None` when there is no such
+/// control, or it is not on a window.
+fn segment_areas(tab_view: &NSTabView) -> Option<Vec<Option<NSRect>>> {
+    let window = tab_view.window()?;
+    let control = tab_view
+        .subviews()
+        .iter()
+        .find_map(|view| view.downcast::<NSSegmentedControl>().ok())?;
+    // It places its segments in its own layout, which may not have run for the latest change.
+    control.layoutSubtreeIfNeeded();
+    let cell = control.cell()?;
+    let segments: Option<Retained<NSArray<AnyObject>>> =
+        unsafe { msg_send![&*cell, accessibilityChildren] };
+    let segments = segments?;
+    if segments.count() != tab_view.tabViewItems().count() {
+        return None;
+    }
+    let areas = segments.iter().map(|segment| {
+        let on_screen: NSRect = unsafe { msg_send![&*segment, accessibilityFrame] };
+        let area = tab_view.convertRect_fromView(window.convertRectFromScreen(on_screen), None);
+        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
+    });
+    Some(areas.collect())
+}
+
+/// The header areas by `NSTabView`'s public hit test, for a system where [`segment_areas`] finds
+/// nothing. The test is wrong for headers macOS 26 shortens to fit, so it is not the first choice.
+/// It is sampled, as there is no API for the areas. The headers sit together around the middle, so
 /// the search runs outwards from there and ends with the last tab. A header is wider than the
 /// step; its ends are found to half a point.
 fn find_header_areas(tab_view: &NSTabView) -> Vec<Option<NSRect>> {
@@ -264,7 +292,9 @@ impl InnerTabView {
         let size = tab_view.bounds().size;
         let mut cached = self.header_areas.borrow_mut();
         if cached.as_ref().is_none_or(|(found, _)| *found != size) {
-            *cached = Some((size, find_header_areas(tab_view)));
+            tab_view.window()?;
+            let areas = segment_areas(tab_view).unwrap_or_else(|| find_header_areas(tab_view));
+            *cached = Some((size, areas));
         }
         cached.as_ref()?.1.get(position).copied().flatten()
     }

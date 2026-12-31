@@ -59,7 +59,7 @@ nativeの `TabView` のtab（`TabViewItem`）は `UIElement` ではなく、visu
 
 actionは、ownerの参加状態と、ownerが今もそのノードを提供し、そのactionを公開していることを確かめてから、`__perform_owned_accessibility_action` へ渡す。利用者のcallbackへのfallbackはない。
 
-`TabView` は、見出しの矩形を `TabViewPeer::tab_header_bounds` から得る。AppKitは、公開APIの `tabViewItemAtPoint:` で範囲を探し、大きさ・見出し・リストが変わるまで結果を保持する。WinUI 3は、XAMLの `TabViewItem` の配置から求める。XAMLはCoreのlayoutより後に見出しを配置することがあるため、`LayoutUpdated` で矩形が変わったときだけpeerがCoreへ知らせ、Coreが意味の更新を要求する。矩形が得られないtabは、空のboundsで公開する。
+`TabView` は、見出しの矩形を `TabViewPeer::tab_header_bounds` から得る。AppKitは、`NSTabView` が見出しの描画に使う `NSSegmentedControl` の各segmentのAXの矩形を使う。それがないシステムでは、公開APIの `tabViewItemAtPoint:` で範囲を探す（macOS 26では、収まらずに短縮された見出しについて、この問い合わせが描画と異なる位置を返すため、第1の手段にはしない）。大きさ・見出し・リストが変わるまで結果を保持する。WinUI 3は、XAMLの `TabViewItem` の配置から求める。XAMLはCoreのlayoutより後に見出しを配置することがあるため、`LayoutUpdated` で矩形が変わったときだけpeerがCoreへ知らせ、Coreが意味の更新を要求する。矩形が得られないtabは、空のboundsで公開する。
 
 ## 入れ子のhostの木
 

@@ -8,6 +8,7 @@ use crate::ast::{
     ViewExpr,
 };
 use crate::owner_path::{OwnerPath, owner_paths_in_tokens};
+use proc_macro2::TokenTree;
 use std::collections::HashSet;
 use syn::visit::Visit;
 
@@ -39,19 +40,7 @@ pub(crate) struct FreeName {
     pub in_rust: bool,
 }
 
-/// The macros of `std` that take a format string after `n` other arguments, all of them expressions.
-/// Codegen leaves their arguments as written, unlike those of [`EXPRESSION_MACROS`].
-fn arguments_before_format(name: &str) -> Option<usize> {
-    Some(match name {
-        "print" | "println" | "eprint" | "eprintln" | "panic" | "todo" | "unimplemented"
-        | "unreachable" => 0,
-        "write" | "writeln" | "assert" | "debug_assert" => 1,
-        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 2,
-        _ => return None,
-    })
-}
-
-/// The macros whose arguments are ordinary expressions, which codegen resolves.
+/// The macros whose arguments are ordinary expressions.
 const EXPRESSION_MACROS: [&str; 3] = ["format", "format_args", "vec"];
 
 /// Every free name of `view`, once per way it is read, in source order. The arguments of a macro
@@ -326,13 +315,7 @@ impl Collector {
         let name = name
             .map(|segment| segment.ident.to_string())
             .unwrap_or_default();
-        let format_at = match name.as_str() {
-            "vec" => None,
-            name if EXPRESSION_MACROS.contains(&name) => Some(0),
-            name if !self.owner_paths => arguments_before_format(name),
-            _ => None,
-        };
-        if name == "vec" || format_at.is_some() {
+        if EXPRESSION_MACROS.contains(&name.as_str()) {
             let arguments = syn::parse::Parser::parse2(
                 syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
                 call.tokens.clone(),
@@ -351,11 +334,11 @@ impl Collector {
                     _ => None,
                 })
                 .collect();
-            if let Some(at) = format_at
+            if name != "vec"
                 && let Some(syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(format),
                     ..
-                })) = arguments.iter().nth(at)
+                })) = arguments.first()
             {
                 self.scoped(named, |this| this.format_string(&format.value()));
             }
@@ -366,25 +349,14 @@ impl Collector {
                 }
             }
         } else if name == "matches" {
-            let matched = syn::parse::Parser::parse2(
-                |input: syn::parse::ParseStream<'_>| {
-                    let value: syn::Expr = input.parse()?;
-                    input.parse::<syn::Token![,]>()?;
-                    let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
-                    let guard = match input.parse::<Option<syn::Token![if]>>()? {
-                        Some(_) => Some(input.parse::<syn::Expr>()?),
-                        None => None,
-                    };
-                    input.parse::<Option<syn::Token![,]>>()?;
-                    Ok((value, pattern, guard))
-                },
-                call.tokens.clone(),
-            );
-            if let Ok((value, pattern, guard)) = matched {
-                self.visit_expr(&value);
-                if let Some(guard) = guard {
-                    self.scoped(rust_pattern_names(&pattern), |this| this.visit_expr(&guard));
-                }
+            // A bare subject would be moved. A capture for anything else in there would only ask
+            // for a `Clone` that the code does not need.
+            let mut tokens = call.tokens.clone().into_iter();
+            if let (Some(TokenTree::Ident(subject)), Some(TokenTree::Punct(comma))) =
+                (tokens.next(), tokens.next())
+                && comma.as_char() == ','
+            {
+                self.read(&subject.to_string(), true);
             }
         }
     }
@@ -567,12 +539,9 @@ mod tests {
         let names: Vec<_> = collector.names.iter().map(|free| &free.name).collect();
         assert_eq!(names, ["e"]);
         assert_eq!(free(r#"format!("{x} {y}", x = z)"#), ["y", "z"]);
-        assert_eq!(free("matches!(a, Some(b) if b > c)"), ["a", "c"]);
-        assert_eq!(free(r#"println!("{a}", "{b}")"#), ["a"]);
-        assert_eq!(
-            free(r#"assert!(list.iter().all(|a| a > b), "{c}")"#),
-            ["c", "list", "b"]
-        );
+        assert_eq!(free("matches!(a, Some(b) if b > c)"), ["a"]);
+        assert!(free("matches!(a.b, c if c > d)").is_empty());
+        assert!(free(r#"println!("{a}", b)"#).is_empty());
     }
 
     fn misread(view: &str) -> Option<String> {

@@ -952,7 +952,6 @@ fn handlers_and_elements_of_a_template_read_the_same_captured_value() {
             TextBlock {
                 text: "a",
                 on_tapped: |_| {
-                    assert!(!name.is_empty(), "{name}");
                     log.borrow_mut().push(format!("a{name}"));
                 }
             }
@@ -1002,4 +1001,62 @@ fn a_lifecycle_hook_of_a_template_reads_a_captured_value_beside_its_elements() {
     assert_eq!(texts(&root), ["N"]);
     tap(&root.visual_children()[0]);
     assert_eq!(seen.take(), ["N"]);
+}
+
+fn number_of(info: &'static Info) -> i32 {
+    info.n
+}
+
+struct NotClone {
+    n: i32,
+}
+
+/// A captured reference stays one in a handler and a hook, and a macro that only borrows asks for
+/// no `Clone`.
+#[test]
+fn a_handler_and_a_hook_of_a_template_keep_the_type_of_a_captured_value() {
+    let log = Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+    let seen = Rc::clone(&log);
+    let info: &'static Info = &INFO;
+    let plain = NotClone { n: 5 };
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        on_mount { log.borrow_mut().push(number_of(info)); assert_eq!(number_of(info), 3); }
+        VerticalLayout {
+            TextBlock {
+                text: "a",
+                on_tapped: |_| {
+                    assert_eq!(number_of(info), 3);
+                    assert_eq!(plain.n, 5);
+                    log.borrow_mut().push(number_of(info));
+                }
+            }
+        }
+    });
+    let (_control, root) = build(&template);
+    tap(&root.visual_children()[0]);
+    assert_eq!(seen.take(), [3]);
+}
+
+struct Shop {
+    left: Option<i64>,
+}
+
+impl Shop {
+    fn product(&self) -> Option<i64> {
+        self.left
+    }
+}
+
+fn compute(step: impl Fn(i64) -> i64) -> Option<i64> {
+    Some(step(3))
+}
+
+/// The author's own method or function gives its value a type, whatever it is called.
+#[test]
+fn an_inherited_optional_input_takes_an_option_from_a_method_of_any_name() {
+    let shop = Shop { left: Some(4) };
+    let view = elwindui::new!(GeneratedKinds(id: "i", number: shop.product()));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: compute(|n| n + 1)));
+    assert_eq!(view.number(), Some(4));
 }

@@ -696,45 +696,57 @@ fn new_expr_may_be_option(expr: &syn::Expr) -> bool {
 }
 
 /// Whether nothing but the input gives `expr` its type, so that the input has to receive it as it is
-/// written: a closure, `Rc::new(|x| ..)`, `x.into()`, `text.parse().unwrap()`.
+/// written: a closure, `Rc::new(|x| ..)`, `x.into()`, `text.parse().unwrap()`, `xs.iter().sum()`.
+/// Only the spelling is known, so a method of the author's own (`shop.product()`) must not match.
 fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
-    const METHODS: [&str; 6] = ["into", "try_into", "parse", "collect", "sum", "product"];
-    const UNWRAPS: [&str; 6] = [
+    const UNWRAPS: [&str; 5] = [
         "unwrap",
         "expect",
         "unwrap_or",
         "unwrap_or_else",
         "unwrap_or_default",
-        "unwrap_unchecked",
     ];
-    match expr {
-        syn::Expr::Closure(_) => true,
-        syn::Expr::Paren(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
-        syn::Expr::Try(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
-        syn::Expr::Call(call) if matches!(&*call.func, syn::Expr::Path(_)) => {
-            fn holds_closure(expr: &syn::Expr) -> bool {
-                match expr {
-                    syn::Expr::Closure(_) => true,
-                    syn::Expr::Call(call) if matches!(&*call.func, syn::Expr::Path(_)) => {
-                        call.args.iter().any(holds_closure)
-                    }
-                    _ => false,
-                }
+    fn wraps_a_closure(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Closure(_) => true,
+            syn::Expr::Call(call) => {
+                matches!(&*call.func, syn::Expr::Path(function)
+                    if function.path.segments.len() > 1
+                        && function.path.segments.last().is_some_and(|name| name.ident == "new"))
+                    && call.args.iter().any(wraps_a_closure)
             }
-            holds_closure(expr)
+            _ => false,
         }
+    }
+    fn converts(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Paren(inner) => converts(&inner.expr),
+            syn::Expr::MethodCall(call) => {
+                call.turbofish.is_none() && (call.method == "parse" || call.method == "try_into")
+            }
+            _ => false,
+        }
+    }
+    match expr {
+        syn::Expr::Paren(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
+        syn::Expr::Try(inner) => converts(&inner.expr),
         syn::Expr::MethodCall(call) if UNWRAPS.iter().any(|name| call.method == name) => {
-            new_expr_takes_its_type_from_the_input(&call.receiver)
+            converts(&call.receiver)
         }
         syn::Expr::MethodCall(call) => {
-            call.turbofish.is_none() && METHODS.iter().any(|name| call.method == name)
+            let folds = ["collect", "sum", "product"]
+                .iter()
+                .any(|name| call.method == name)
+                && !matches!(&*call.receiver, syn::Expr::Path(_) | syn::Expr::Field(_));
+            call.turbofish.is_none() && call.args.is_empty() && (call.method == "into" || folds)
         }
-        _ => false,
+        _ => wraps_a_closure(expr),
     }
 }
 
 /// Whether `expr` holds a value whose type arguments only its destination decides.
 fn new_expr_needs_destination(expr: &syn::Expr) -> bool {
+    const METHODS: [&str; 6] = ["into", "try_into", "parse", "collect", "sum", "product"];
     const GENERIC: [&str; 18] = [
         "Vec",
         "VecDeque",
@@ -773,7 +785,7 @@ fn new_expr_needs_destination(expr: &syn::Expr) -> bool {
             syn::visit::visit_expr_call(self, call);
         }
         fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            self.0 |= new_expr_takes_its_type_from_the_input(&syn::Expr::MethodCall(call.clone()));
+            self.0 |= call.turbofish.is_none() && METHODS.iter().any(|name| call.method == name);
             syn::visit::visit_expr_method_call(self, call);
         }
         fn visit_macro(&mut self, call: &'ast syn::Macro) {

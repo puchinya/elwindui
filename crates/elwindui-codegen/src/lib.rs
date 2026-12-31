@@ -914,7 +914,7 @@ fn collect_template_capture_names(
 fn template_capture_clones(names: &[syn::Ident]) -> TokenStream {
     names
         .iter()
-        .map(|name| quote! { let #name = #name.clone(); })
+        .map(|name| quote! { let #name = ::core::clone::Clone::clone(&#name); })
         .collect()
 }
 

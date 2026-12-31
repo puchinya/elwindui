@@ -50,9 +50,9 @@ Give the reviewer:
 
 Do not switch branches or edit the reviewed checkout while the review runs.
 
-Check every finding against the code yourself, then treat it as an actionable comment under [Review handling](#review-handling). Rejecting one needs a stated reason. Record in the PR body's `Verification` section the reviewed HEAD, the reviewer model and effort, the number of findings, and how each was resolved. If remediation changes behavior, have the same reviewer check the new commits.
+Check every finding against the code yourself, then treat it as an actionable comment under [Review handling](#review-handling). Rejecting one needs a stated reason. Post the result as a PR comment (`gh pr comment --body-file`): the reviewed HEAD, the reviewer model and effort, the verdict, every finding, how each was resolved, and what was not verified. State that it is an agent review. If remediation changes behavior, have the same reviewer check the new commits.
 
-The independent review does not replace the implementer self-review, required checks, or user approval. If no suitable sub-agent is available, say in the PR body that the review was not run; do not substitute another self-review.
+The independent review does not replace the implementer self-review, required checks, or user approval. If no suitable sub-agent is available, say in a PR comment that the review was not run; do not substitute another self-review.
 
 ## GitHub Markdown and image evidence
 

@@ -8224,6 +8224,7 @@ fn generate_view(
         &semantic_brush_queries,
         quote! {
             this.resync();
+            this.__elwindui_refresh_scoped_brushes();
             #target_ext::__refresh_dynamic_regions(&*this);
         },
     );
@@ -9961,6 +9962,45 @@ fn generate_view(
     } else {
         collect_lazy_leaves(&plan)
     };
+    // Issue #462: a theme change re-syncs the view's own elements (`resync`); the ones its
+    // branches built, and the ones inside an `EnvironmentScope` whose value was just written, get
+    // only their brushes resolved again.
+    let mut refresh_scoped_brushes = TokenStream::new();
+    if !view.is_template && !is_inherited_view_composition {
+        for node in plan.iter().filter(|node| node.environment_scope.is_some()) {
+            if semantic_brush_attributes(node, &ctx).next().is_some() {
+                emit_resync(
+                    node,
+                    &ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh_scoped_brushes,
+                    false,
+                );
+            }
+        }
+        for (cache_field, leaf) in &lazy_leaves_for_own_resync {
+            if semantic_brush_attributes(leaf, &ctx).next().is_some() {
+                emit_lazy_branch_resync(
+                    cache_field,
+                    leaf,
+                    &ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh_scoped_brushes,
+                );
+            }
+        }
+    }
+    let refresh_scoped_brushes_method = quote! {
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        fn __elwindui_refresh_scoped_brushes(&self) {
+            #refresh_scoped_brushes
+        }
+    };
     let invalidate_component_resync = component_root_invalidation.clone();
     // Issue #362: a template component's `body:` settings that read a field get their initial
     // value at the end of `construct` (where the value first exists), before any use-site value.
@@ -10100,6 +10140,7 @@ fn generate_view(
             }
         })
         .chain(template_control_initial_method)
+        .chain([refresh_scoped_brushes_method])
         .collect();
     // Issue #362: a template component observes only the fields its `body:` settings read;
     // the template instance observes the rest.
@@ -12466,6 +12507,23 @@ pub(crate) fn lower_template_body(
     statements.extend(dynamic_regions.clone());
     let receiver_unit_refreshes = emit_receiver_unit_refreshes(&plan, &ctx, from, table);
     statements.extend(receiver_unit_refreshes.clone());
+    // Issue #462: the theme reaches the instance's elements on its own, not only with the next
+    // refresh. The scopes the instance built are locals here.
+    let scopes: Vec<syn::Ident> = plan
+        .iter()
+        .filter(|node| node.type_path == ENVIRONMENT_SCOPE_MARKER)
+        .map(|node| node.binding.clone())
+        .collect();
+    let brush_observers = emit_semantic_brush_observers(
+        &plan,
+        &collect_lazy_leaves(&plan),
+        &scopes,
+        &ctx,
+        from,
+        table,
+        &quote! { __subscriptions.borrow_mut() },
+    );
+    statements.extend(brush_observers.clone());
 
     let (root_binding, root_type) = root;
     let root_is_dynamic = root_type == DYNAMIC_CHILD_SLOT_MARKER;
@@ -12520,7 +12578,8 @@ pub(crate) fn lower_template_body(
         &mut writable_properties,
     );
     let has_deferred_views = template_body_has_deferred_views(body, lets);
-    let requires_parent = !wiring.is_empty() || root_is_dynamic;
+    // The templated parent keeps the instance's subscriptions.
+    let requires_parent = !wiring.is_empty() || root_is_dynamic || !brush_observers.is_empty();
     let refreshed_root = if root_is_dynamic {
         Vec::new()
     } else {
@@ -14555,6 +14614,15 @@ fn emit_for_renderer(
         .unwrap_or_default();
     let outside_subscriptions =
         emit_row_outside_observers(&plan, &row_locals, &closure_ctx, from, table);
+    let brush_subscriptions = emit_semantic_brush_observers(
+        &plan,
+        &[],
+        &row_locals,
+        &closure_ctx,
+        from,
+        table,
+        &quote! { __dynamic_item_subscriptions },
+    );
     let renderer_local_dynamic_subscriptions =
         emit_renderer_local_dynamic_subscriptions(&plan, &row_locals, &closure_ctx, from, table);
     let children = roots.iter().map(|(binding, ty)| {
@@ -14609,6 +14677,7 @@ fn emit_for_renderer(
             #renderer_local_dynamic_subscriptions
             #subscriptions
             #outside_subscriptions
+            #brush_subscriptions
             #dynamic_item
         }
     }
@@ -18405,7 +18474,17 @@ fn semantic_brush_query_for(
 }
 
 fn semantic_brush_resync_environment(node: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
-    match &node.environment_scope {
+    semantic_brush_scope_environment(node.environment_scope.as_ref(), ctx)
+}
+
+/// The environment of the elements directly inside `scope`, or of the view or template itself.
+fn semantic_brush_scope_environment(scope: Option<&syn::Ident>, ctx: &ViewCtx) -> TokenStream {
+    match scope {
+        // A branch's own scope is cached with the branch (`lazy_scope_value`).
+        Some(scope) if ctx.lazy_scopes.borrow().contains_key(&scope.to_string()) => {
+            let environment = ctx.environment_scope_value(scope);
+            quote! { &#environment }
+        }
         Some(scope) if ctx.is_template_storage() || ctx.environment_scope_bindings_are_lexical => {
             quote! { &#scope }
         }
@@ -18954,6 +19033,7 @@ fn emit_environment_scope_resync(
         }
     };
     let self_mode = EmitMode::WithSelf(ctx.semantic_receiver());
+    let mut writes = TokenStream::new();
     for attribute in &node.attributes {
         // Writable resolver — see `emit_environment_scope_construction`'s matching call for why
         // (this is the same `EnvironmentScope` write path, just re-run on resync).
@@ -18970,7 +19050,7 @@ fn emit_environment_scope_resync(
         let key_type: syn::Type = syn::parse_str(&key_type_name)
             .expect("registered environment key type name must parse");
         let value = emit_expr(&attribute.value, ctx, &self_mode);
-        out.extend(environment_scope_write(
+        writes.extend(environment_scope_write(
             environment.clone(),
             &key_type,
             value,
@@ -18984,11 +19064,20 @@ fn emit_environment_scope_resync(
             environment_key_type_by_name(field, Some(owner), &alias_seed);
         let value = emit_expr(value_expr, ctx, &self_mode);
         let write = environment_scope_write(environment.clone(), &key_type, value, optional);
-        out.extend(quote! {
+        writes.extend(quote! {
             #key_type_preamble
             #write
         });
     }
+    // Issue #462: the elements inside the scope resolve their brushes through it. A row's and a
+    // template instance's subscribe to it themselves.
+    if !writes.is_empty()
+        && !ctx.is_template_storage()
+        && !ctx.environment_scope_bindings_are_lexical
+    {
+        writes.extend(quote! { self.__elwindui_refresh_scoped_brushes(); });
+    }
+    out.extend(writes);
 }
 
 fn emit_construction(
@@ -23458,6 +23547,164 @@ enum ResyncFilter<'a> {
     /// `once!(BrushStyle::Primary)` is still resolved against the current theme.
     Refresh,
     Property(&'a str, &'a str),
+    /// Issue #462: only the semantic brushes, resolved again against the current theme; every
+    /// other value is left alone (`semantic_brush_attributes`).
+    Brushes,
+}
+
+/// The attributes of `node` a theme change may resolve differently: a value that could hold a
+/// brush role. Whether the property is a brush is the declaring class's answer
+/// (`semantic_brush_query_for`). A literal names no role, and `once!` over a value that changes
+/// keeps what it first got.
+fn semantic_brush_attributes<'a>(
+    node: &'a PlannedNode,
+    ctx: &'a ViewCtx,
+) -> impl Iterator<Item = &'a ViewAttribute> {
+    let is_element = node.type_path != ENVIRONMENT_SCOPE_MARKER && node.dynamic.is_none();
+    node.attributes.iter().filter(move |attribute| {
+        is_element
+            && !attribute.name.starts_with("on_")
+            && attribute.name != "content"
+            && match &attribute.value {
+                ViewExpr::Path(_) => true,
+                ViewExpr::Expr(expr) => !matches!(
+                    expr,
+                    syn::Expr::Lit(_) | syn::Expr::Unary(_) | syn::Expr::Macro(_)
+                ),
+                ViewExpr::TFluent(..)
+                | ViewExpr::Element(_)
+                | ViewExpr::Closure { .. }
+                | ViewExpr::DeferredView(_) => false,
+            }
+            && (attribute.kind != AssignmentKind::Once
+                || !view_expr_changes_after_mount(&attribute.value, ctx))
+    })
+}
+
+/// Issue #462: for the elements a `for` row or a template instance built, resolves their brushes
+/// again whenever a semantic key of the environment they live in changes. `subscriptions` takes
+/// the handles, so the row or the instance ends them; the elements and lazily built branches
+/// (`caches`) are held weakly. An element without a brush costs nothing: the subscriptions of an
+/// environment are made only if one of its elements has a brush property.
+fn emit_semantic_brush_observers(
+    plan: &[PlannedNode],
+    caches: &[(syn::Ident, &PlannedNode)],
+    locals: &[syn::Ident],
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    subscriptions: &TokenStream,
+) -> TokenStream {
+    struct Observer {
+        scope: Option<syn::Ident>,
+        environment: TokenStream,
+        queries: Vec<TokenStream>,
+        refreshes: TokenStream,
+        weak: Vec<syn::Ident>,
+    }
+    let mut observers: Vec<Observer> = Vec::new();
+    let elements = plan
+        .iter()
+        .filter(|node| node.stored)
+        .map(|node| (None, node));
+    let leaves = caches.iter().map(|(cache, node)| (Some(cache), *node));
+    for (cache, node) in elements.chain(leaves) {
+        let queries: Vec<TokenStream> = semantic_brush_attributes(node, ctx)
+            .map(|attribute| semantic_brush_query_for(node, &attribute.name, ctx, from, table))
+            .filter(|query| query.to_string() != "false")
+            .collect();
+        if queries.is_empty() {
+            continue;
+        }
+        let mut refresh = TokenStream::new();
+        let held = match cache {
+            Some(cache) => {
+                emit_lazy_branch_resync(
+                    cache,
+                    node,
+                    ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh,
+                );
+                cache.clone()
+            }
+            None => {
+                let binding = &node.binding;
+                emit_resync_with_receiver(
+                    node,
+                    ctx,
+                    from,
+                    table,
+                    ResyncFilter::Brushes,
+                    &mut refresh,
+                    false,
+                    Some(quote! { #binding }),
+                );
+                binding.clone()
+            }
+        };
+        // A scope inside a branch lives and dies with it, so the environment around the branch is
+        // observed; a value the scope itself sets is written, and its elements refreshed, by the
+        // re-sync.
+        let mut scope = node.environment_scope.clone();
+        let mut scope_caches = Vec::new();
+        while let Some(name) = &scope {
+            let Some(outer) = ctx
+                .lazy_scopes
+                .borrow()
+                .get(&name.to_string())
+                .map(|marker| marker.environment_scope.clone())
+            else {
+                break;
+            };
+            scope_caches.push(lazy_branch_cache_ident(name));
+            scope = outer;
+        }
+        let index = observers
+            .iter()
+            .position(|observer| observer.scope == scope)
+            .unwrap_or_else(|| {
+                observers.push(Observer {
+                    environment: semantic_brush_scope_environment(scope.as_ref(), ctx),
+                    scope,
+                    queries: Vec::new(),
+                    refreshes: TokenStream::new(),
+                    weak: Vec::new(),
+                });
+                observers.len() - 1
+            });
+        let observer = &mut observers[index];
+        observer.queries.extend(queries);
+        observer.refreshes.extend(quote! { { #refresh } });
+        for name in scope_caches.into_iter().chain([held]) {
+            if !observer.weak.contains(&name) {
+                observer.weak.push(name);
+            }
+        }
+    }
+    observers
+        .into_iter()
+        .map(|observer| {
+            let Observer {
+                environment,
+                queries,
+                refreshes,
+                weak,
+                ..
+            } = observer;
+            let update = emit_row_update(&refreshes, ctx, locals, &weak);
+            quote! {
+                if false #(|| #queries)* {
+                    let update = #update;
+                    #subscriptions.extend(
+                        elwindui::core::theme::subscribe_semantic_brushes(#environment, update),
+                    );
+                }
+            }
+        })
+        .collect()
 }
 
 fn emit_resync(
@@ -23616,10 +23863,22 @@ fn emit_resync_with_receiver(
         // that never changes is not pushed again below.
         let component_property = info.is_some_and(|i| !type_info_declares(i, name))
             || element_ctor_macro_path(&node.type_path, info).is_some();
+        let brushes_only = match filter {
+            ResyncFilter::Brushes => {
+                if !semantic_brush_attributes(node, ctx)
+                    .any(|candidate| std::ptr::eq(candidate, attribute))
+                {
+                    continue;
+                }
+                true
+            }
+            ResyncFilter::Refresh => (once && !changes) || (component_property && !follows),
+            _ => false,
+        };
         match filter {
             ResyncFilter::All => {}
             ResyncFilter::Once if once => {}
-            ResyncFilter::Refresh if (once && !changes) || (component_property && !follows) => {
+            _ if brushes_only => {
                 // Only a plain value can be a brush; an event or an element has no such query.
                 if name.starts_with("on_")
                     || name == "content"
@@ -23705,7 +23964,10 @@ fn emit_resync_with_receiver(
             continue;
         }
         match filter {
-            ResyncFilter::All | ResyncFilter::Once | ResyncFilter::Refresh => {}
+            ResyncFilter::All
+            | ResyncFilter::Once
+            | ResyncFilter::Refresh
+            | ResyncFilter::Brushes => {}
             ResyncFilter::Property(owner, property)
                 if !view_expr_depends_on(expr, ctx, owner, property) =>
             {

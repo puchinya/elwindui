@@ -1,0 +1,414 @@
+//! Issue #462 (from #461): a semantic brush follows the theme wherever its element is written: in
+//! an `if`/`match` branch, a `for` row, a template, or an `EnvironmentScope`. A theme change sets
+//! only brushes again.
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+
+use elwindui::component;
+use elwindui::core::environment::EnvironmentContext;
+use elwindui::core::graphics::{Brush, Color};
+use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment};
+use elwindui::core::ui::{
+    ControlExt as _, ControlTemplate, ControlTemplateContext, LayoutExt as _, UIElementExt,
+};
+use elwindui::ui::VerticalLayout;
+use std::rc::Rc;
+
+fn gray(level: u8) -> BrushStyle {
+    BrushStyle::Value(Brush::Solid(Color::rgb(level, level, level)))
+}
+
+/// The gray level of each child's background, 0 without one.
+fn levels(children: &[Rc<dyn UIElementExt>]) -> Vec<u8> {
+    children
+        .iter()
+        .map(|child| match layout(child).background() {
+            Some(Brush::Solid(color)) => color.r,
+            _ => 0,
+        })
+        .collect()
+}
+
+fn layout(element: &Rc<dyn UIElementExt>) -> &VerticalLayout {
+    element
+        .as_any()
+        .downcast_ref::<VerticalLayout>()
+        .expect("every element is a VerticalLayout")
+}
+
+fn environment(level: u8) -> EnvironmentContext {
+    let environment = EnvironmentContext::root();
+    environment.set::<PrimaryBrushEnvironment>(gray(level));
+    environment
+}
+
+#[component(inherits VerticalLayout)]
+struct View {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    #[prop(default = 1.0)]
+    extent: f32,
+    #[prop(default = BrushStyle::Primary)]
+    tint: BrushStyle,
+    body: view! {
+        VerticalLayout { background: BrushStyle::Primary }
+        VerticalLayout { background: tint }
+        if on {
+            VerticalLayout { background: BrushStyle::Primary, width: extent }
+            VerticalLayout { background: tint }
+            VerticalLayout { background: once!(BrushStyle::Primary) }
+        } else {
+            VerticalLayout {}
+        }
+        match on {
+            true => { VerticalLayout { background: BrushStyle::Primary } }
+            false => { VerticalLayout {} }
+        }
+        for item in items {
+            VerticalLayout { background: BrushStyle::Primary, width: extent }
+            VerticalLayout { background: tint }
+        }
+    },
+}
+
+#[component]
+impl View {}
+
+#[component(inherits Control)]
+struct Templated {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    #[prop(default = 1.0)]
+    extent: f32,
+    #[prop(default = BrushStyle::Primary)]
+    tint: BrushStyle,
+    template: template_view!(|control: Self| {
+        VerticalLayout {
+            VerticalLayout { background: BrushStyle::Primary, width: control.extent }
+            VerticalLayout { background: control.tint }
+            if control.on {
+                VerticalLayout { background: BrushStyle::Primary }
+                VerticalLayout { background: control.tint }
+            } else {
+                VerticalLayout {}
+            }
+            for item in control.items {
+                VerticalLayout { background: BrushStyle::Primary, width: control.extent }
+                VerticalLayout { background: control.tint }
+            }
+        }
+    }),
+}
+
+#[component]
+impl Templated {}
+
+fn template_children(control: &Templated) -> Vec<Rc<dyn UIElementExt>> {
+    let root = control.__template_root().expect("the template is applied");
+    layout(&root).children().to_vec()
+}
+
+#[test]
+fn a_branch_and_a_row_follow_the_theme() {
+    let environment = environment(7);
+    let view = View::__new_unmounted();
+    ViewExt::mount(&*view, environment.clone());
+    assert_eq!(levels(&view.children().to_vec()), [7; 8]);
+
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(&view.children().to_vec()), [8; 8]);
+
+    view.set_extent(2.0);
+    assert_eq!(levels(&view.children().to_vec()), [8; 8]);
+
+    view.set_tint(gray(3));
+    let mixed = [8, 3, 8, 3, 8, 8, 8, 3];
+    assert_eq!(levels(&view.children().to_vec()), mixed);
+    environment.set::<PrimaryBrushEnvironment>(gray(9));
+    assert_eq!(levels(&view.children().to_vec()), [9, 3, 9, 3, 9, 9, 9, 3]);
+}
+
+#[test]
+fn a_template_follows_the_theme_without_a_property_change() {
+    let environment = environment(7);
+    let control = Templated::__new_unmounted();
+    TemplatedExt::mount(&*control, environment.clone());
+    control.apply_template();
+    assert_eq!(levels(&template_children(&control)), [7; 6]);
+
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(&template_children(&control)), [8; 6]);
+
+    control.set_items(vec![1, 2]);
+    environment.set::<PrimaryBrushEnvironment>(gray(9));
+    assert_eq!(levels(&template_children(&control)), [9; 8]);
+}
+
+#[test]
+fn a_theme_change_sets_only_brushes() {
+    let environment = environment(7);
+    let view = View::__new_unmounted();
+    ViewExt::mount(&*view, environment.clone());
+    let control = Templated::__new_unmounted();
+    TemplatedExt::mount(&*control, environment.clone());
+    control.apply_template();
+
+    let branch = view.children().to_vec()[2].clone();
+    let row = view.children().to_vec()[6].clone();
+    let templated = template_children(&control);
+    for element in [&branch, &row, &templated[0], &templated[4]] {
+        layout(element).set_width(50.0);
+    }
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    for element in [&branch, &row, &templated[0], &templated[4]] {
+        assert_eq!(layout(element).width(), Some(50.0));
+    }
+}
+
+#[component(inherits VerticalLayout)]
+struct Scoped {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    #[prop(default = gray(20))]
+    local: BrushStyle,
+    body: view! {
+        EnvironmentScope { primary: local
+            VerticalLayout { background: BrushStyle::Primary }
+            if on {
+                VerticalLayout { background: BrushStyle::Primary }
+            } else {
+                VerticalLayout {}
+            }
+            for item in items {
+                VerticalLayout { background: BrushStyle::Primary }
+            }
+        }
+        if on {
+            EnvironmentScope { primary: local
+                VerticalLayout { background: BrushStyle::Primary }
+            }
+            EnvironmentScope { secondary: local
+                VerticalLayout { background: BrushStyle::Primary }
+            }
+        } else {
+            VerticalLayout {}
+        }
+    },
+}
+
+#[component]
+impl Scoped {}
+
+#[component(inherits Control)]
+struct ScopedTemplate {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    #[prop(default = gray(20))]
+    local: BrushStyle,
+    template: template_view!(|control: Self| {
+        VerticalLayout {
+            EnvironmentScope { primary: control.local
+                VerticalLayout { background: BrushStyle::Primary }
+                if control.on {
+                    VerticalLayout { background: BrushStyle::Primary }
+                } else {
+                    VerticalLayout {}
+                }
+                for item in control.items {
+                    VerticalLayout { background: BrushStyle::Primary }
+                }
+            }
+            if control.on {
+                EnvironmentScope { primary: control.local
+                    VerticalLayout { background: BrushStyle::Primary }
+                }
+                EnvironmentScope { secondary: control.local
+                    VerticalLayout { background: BrushStyle::Primary }
+                }
+            } else {
+                VerticalLayout {}
+            }
+        }
+    }),
+}
+
+#[component]
+impl ScopedTemplate {}
+
+#[test]
+fn elements_in_a_scope_follow_its_own_environment() {
+    let environment = environment(7);
+    let view = Scoped::__new_unmounted();
+    ScopedExt::mount(&*view, environment.clone());
+    assert_eq!(levels(&view.children().to_vec()), [20, 20, 20, 20, 7]);
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(&view.children().to_vec()), [20, 20, 20, 20, 8]);
+    view.set_local(gray(21));
+    assert_eq!(levels(&view.children().to_vec()), [21, 21, 21, 21, 8]);
+    // A branch entered again has a scope of its own.
+    view.set_on(false);
+    view.set_on(true);
+    view.set_local(gray(22));
+    environment.set::<PrimaryBrushEnvironment>(gray(9));
+    assert_eq!(levels(&view.children().to_vec()), [22, 22, 22, 22, 9]);
+
+    let control = ScopedTemplate::__new_unmounted();
+    ScopedTemplateExt::mount(&*control, environment.clone());
+    control.apply_template();
+    let children = || {
+        let root = control.__template_root().expect("the template is applied");
+        levels(&layout(&root).children().to_vec())
+    };
+    assert_eq!(children(), [20, 20, 20, 20, 9]);
+    environment.set::<PrimaryBrushEnvironment>(gray(10));
+    assert_eq!(children(), [20, 20, 20, 20, 10]);
+    control.set_local(gray(21));
+    assert_eq!(children(), [21, 21, 21, 21, 10]);
+    control.set_on(false);
+    control.set_on(true);
+    control.set_local(gray(22));
+    environment.set::<PrimaryBrushEnvironment>(gray(11));
+    assert_eq!(children(), [22, 22, 22, 22, 11]);
+}
+
+#[component(inherits VerticalLayout)]
+struct OnceTint {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = gray(20))]
+    tint: BrushStyle,
+    body: view! {
+        if on { VerticalLayout { background: once!(tint) } } else { VerticalLayout {} }
+    },
+}
+
+#[component]
+impl OnceTint {}
+
+#[test]
+fn once_keeps_the_first_value_of_a_property() {
+    let environment = environment(7);
+    let view = OnceTint::__new_unmounted();
+    OnceTintExt::mount(&*view, environment.clone());
+    view.set_tint(gray(30));
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(&view.children().to_vec()), [20]);
+}
+
+#[test]
+fn a_removed_row_and_a_dropped_control_are_released_and_stop_following() {
+    let environment = environment(7);
+    let view = View::__new_unmounted();
+    ViewExt::mount(&*view, environment.clone());
+    let row = view.children().to_vec()[6].clone();
+    view.set_items(Vec::new());
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(std::slice::from_ref(&row)), [7]);
+    let row = {
+        let weak = Rc::downgrade(&row);
+        drop(row);
+        weak
+    };
+    assert!(row.upgrade().is_none());
+
+    let control = Templated::__new_unmounted();
+    TemplatedExt::mount(&*control, environment.clone());
+    control.apply_template();
+    let (element, owner) = (
+        Rc::downgrade(&template_children(&control)[2]),
+        Rc::downgrade(&control),
+    );
+    drop(control);
+    environment.set::<PrimaryBrushEnvironment>(gray(9));
+    assert!(owner.upgrade().is_none());
+    assert!(element.upgrade().is_none());
+
+    let owner = Rc::downgrade(&view);
+    drop(view);
+    assert!(owner.upgrade().is_none());
+}
+
+/// Generated components inherit the property from a builtin, here or in another crate.
+#[component(inherits VerticalLayout)]
+struct Part {
+    body: view! { VerticalLayout {} },
+}
+
+#[component]
+impl Part {}
+
+#[component(inherits VerticalLayout)]
+struct Parts {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    body: view! {
+        if on {
+            Part { background: BrushStyle::Primary }
+            elwindui_external_component_fixture::ExternalInheritBase { background: BrushStyle::Primary }
+        } else {
+            Part {}
+        }
+        for item in items {
+            Part { background: BrushStyle::Primary }
+            elwindui_external_component_fixture::ExternalInheritBase { background: BrushStyle::Primary }
+        }
+    },
+}
+
+#[component]
+impl Parts {}
+
+fn level(element: &Rc<dyn UIElementExt>) -> u8 {
+    use elwindui_external_component_fixture::ExternalInheritBase;
+    let any = element.as_any();
+    let background = any
+        .downcast_ref::<Part>()
+        .map(|part| part.background())
+        .or_else(|| {
+            any.downcast_ref::<ExternalInheritBase>()
+                .map(|part| part.background())
+        })
+        .expect("every element is a generated component");
+    match background {
+        Some(Brush::Solid(color)) => color.r,
+        _ => 0,
+    }
+}
+
+#[test]
+fn generated_components_follow_the_theme_too() {
+    let environment = environment(7);
+    let view = Parts::__new_unmounted();
+    PartsExt::mount(&*view, environment.clone());
+    let levels = || -> Vec<u8> { view.children().to_vec().iter().map(level).collect() };
+    assert_eq!(levels(), [7; 4]);
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(), [8; 4]);
+}
+
+/// A template that reads nothing of its control has no refresh, only the theme.
+#[test]
+fn a_standalone_template_follows_the_theme() {
+    let environment = environment(7);
+    let template: ControlTemplate<Templated> = elwindui::template_view!(|control: Templated| {
+        VerticalLayout { VerticalLayout { background: BrushStyle::Primary } }
+    });
+    let control = Templated::new();
+    let root = template.__build(ControlTemplateContext {
+        control: control.clone(),
+        environment: environment.clone(),
+    });
+    let children = || levels(&layout(&root).children().to_vec());
+    assert_eq!(children(), [7]);
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(children(), [8]);
+}

@@ -309,7 +309,9 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 後から設定する値は、構築時と同じ規則で宣言型へ変換する(`Option<T>`のpropへの`T`、`String`のpropへの`&str`など)。
 
-`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。
+`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。テンプレートのinstanceはテーマの変更を購読しないので、解決し直すのは次の再同期のときである。
+
+固定`#[param]`へは、変化しない値と`once!`の値をどこでも渡せる。`None`や定数のように大文字で始まる名前は値であり、継承したpropertyの名前として扱わない。
 
 ### 3.5 コード生成
 

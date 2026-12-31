@@ -13,8 +13,9 @@ use elwindui::core::ui::{
 use elwindui::ui::VerticalLayout;
 use elwindui::{component, template_view};
 use elwindui_external_component_fixture::{
-    ExternalDefaultsBaseExt as _, ExternalProbeTabs, ExternalProbeTabsExt as _, ExternalShapeProbe,
-    ExternalShapeProbeExt as _, RequiredExternalCard, RequiredExternalCardExt as _,
+    ExternalDefaultsBaseExt as _, ExternalInheritBase, ExternalProbeTabs,
+    ExternalProbeTabsExt as _, ExternalShapeProbe, ExternalShapeProbeExt as _,
+    RequiredExternalCard, RequiredExternalCardExt as _,
 };
 use std::rc::Rc;
 
@@ -654,4 +655,128 @@ fn a_controls_own_settings_apply_once_values_only_once() {
     control.set_tint(brush(2));
     environment.set::<PrimaryBrushEnvironment>(brush(8));
     assert_eq!(state(), (Some(10.0), Some(solid(1))));
+}
+
+const FIXED_COUNT: usize = 4;
+
+/// An ordinary view: a value that never changes may initialise a fixed `#[param]`.
+#[component(inherits VerticalLayout)]
+struct ConstantParams {
+    #[prop(default = String::from("a"))]
+    label: String,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    body: view! {
+        elwindui_external_component_fixture::RequiredExternalCard {
+            title: once!(label),
+            count: FIXED_COUNT,
+            optional: None,
+            mutable_label: label,
+        }
+        ExternalDerived { title: once!(label), note: label }
+        for item in items {
+            elwindui_external_component_fixture::RequiredExternalCard {
+                title: "row",
+                count: 1,
+                optional: None,
+                mutable_label: label,
+            }
+        }
+    },
+}
+
+#[component]
+impl ConstantParams {}
+
+#[test]
+fn a_constant_initialises_a_fixed_param_in_an_ordinary_view() {
+    let view = ConstantParams::new();
+    view.set_label("b".to_string());
+    let children = view.children().to_vec();
+    let card = cast::<RequiredExternalCard>(&children[0]);
+    assert_eq!((card.title(), card.optional()), ("a".to_string(), None));
+    assert_eq!(card.mutable_label(), "b");
+    let derived = &cast::<ExternalDerived>(&children[1]).base;
+    assert_eq!(
+        (derived.title(), derived.note()),
+        ("a".to_string(), "b".to_string())
+    );
+    let row = cast::<RequiredExternalCard>(&children[2]);
+    assert_eq!(
+        (row.optional(), row.mutable_label()),
+        (None, "b".to_string())
+    );
+}
+
+/// Every kind of component element with a constant brush role.
+#[component(inherits VerticalLayout)]
+struct BrushRoles {
+    body: view! {
+        VerticalLayout { background: BrushStyle::Primary }
+        Part { background: BrushStyle::Primary }
+        Part { background: once!(BrushStyle::Primary) }
+        ExternalDerived { title: "t", background: BrushStyle::Primary }
+        elwindui_external_component_fixture::ExternalInheritBase { background: BrushStyle::Primary }
+        elwindui_external_component_fixture::ExternalInheritBase {
+            background: once!(BrushStyle::Primary),
+        }
+    },
+}
+
+#[component]
+impl BrushRoles {}
+
+/// The same elements in a default template.
+#[component(inherits Control)]
+struct RoleHost {
+    #[prop(default = 10.0)]
+    extent: f32,
+    template: template_view!(|parent: Self| {
+        VerticalLayout {
+            VerticalLayout { background: BrushStyle::Primary }
+            Part { background: BrushStyle::Primary }
+            Part { background: once!(BrushStyle::Primary) }
+            ExternalDerived { title: "t", background: BrushStyle::Primary }
+            elwindui_external_component_fixture::ExternalInheritBase {
+                background: BrushStyle::Primary,
+            }
+            elwindui_external_component_fixture::ExternalInheritBase {
+                background: once!(BrushStyle::Primary),
+            }
+            Part { width: parent.extent }
+        }
+    }),
+}
+
+#[component]
+impl RoleHost {}
+
+#[test]
+fn constant_brush_roles_follow_the_theme_on_every_element() {
+    let environment = elwindui::core::environment::application_environment();
+    environment.set::<PrimaryBrushEnvironment>(brush(7));
+    let view = BrushRoles::new();
+    let host = RoleHost::new();
+    let root = default_root(&*host);
+    let backgrounds = |children: Vec<Rc<dyn UIElementExt>>| -> Vec<Option<Brush>> {
+        vec![
+            cast::<VerticalLayout>(&children[0]).background(),
+            cast::<Part>(&children[1]).background(),
+            cast::<Part>(&children[2]).background(),
+            cast::<ExternalDerived>(&children[3]).background(),
+            cast::<ExternalInheritBase>(&children[4]).background(),
+            cast::<ExternalInheritBase>(&children[5]).background(),
+        ]
+    };
+    let states = || {
+        [
+            backgrounds(view.children().to_vec()),
+            backgrounds(children(&root)),
+        ]
+    };
+    assert_eq!(states(), [vec![Some(solid(7)); 6], vec![Some(solid(7)); 6]]);
+    environment.set::<PrimaryBrushEnvironment>(brush(8));
+    // A template instance does not observe the theme; its next re-sync resolves the roles again.
+    host.set_extent(20.0);
+    assert_eq!(states(), [vec![Some(solid(8)); 6], vec![Some(solid(8)); 6]]);
 }

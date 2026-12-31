@@ -106,7 +106,8 @@ traitをscopeに入れずに解決でき、inherent methodも同じなので、�
 - `#[fixed(name: Type, default)]`(既定値付きのコンストラクタ入力)は、隠しinitial setter
   `__set_initial_param_<name>`で設定する。値はconstructor ABIと同じく宣言型で変換する
   (`String`/`Vec`は`.to_string()`/`.to_vec()`、`Option<T>`は`Some(..)`で包み、`None`はそのまま)。
-- `#[fixed(name)]`(必須のコンストラクタ入力)は、構築時にコンストラクタへ渡し済みなので何もしない。
+- `#[fixed(name)]`(必須のコンストラクタ入力)は、`compile_error!`にする(#462)。そのclassを直接継承するcomponentの必須入力は
+  codegenがコンストラクタへ渡し、この経路には出さない。ここに届くのは、途中のclassがすでに渡した入力だけである。
 - 親を持たない終端まで宣言元がなければ`compile_error!`にする。
 
 `@required_params $cb, { .. }`(Issue #166)は、`#[constructor_inputs(a, b, ..)]`で宣言されたコンストラクタ
@@ -126,6 +127,12 @@ importしなくても設定できる。
 
 `@set_unless_fixed $recv, name, value, environment`(#458)は同じ連鎖をたどるが、コンストラクタ入力(`#[fixed]`)には何もしない。
 テンプレート本体と`for`の行で、値を設定し直すときに使う。
+
+`@update_chain_with_environment $recv, name, value, environment`(#462)も同じ連鎖をたどり、値が変わったときに設定し直す。
+コンストラクタ入力(`#[fixed]`)には`compile_error!`を出し、`once!(..)`と書くよう案内する。
+
+`@check_initial_name name`(#462)は、連鎖のどこかのclassが`name`を宣言しているかだけを調べる。constructor ABIの
+`@validate_new`が、自分で列挙しない名前に使う。必須のコンストラクタ入力と未宣言の名前は`compile_error!`になる。
 
 ### `#[component]`のclass-backed形（PR #312 contract v3）
 

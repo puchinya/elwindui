@@ -309,15 +309,29 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 後から設定する値は、構築時と同じ規則で宣言型へ変換する(`Option<T>`のpropへの`T`、`String`のpropへの`&str`など)。
 
-`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。テンプレートのinstanceはテーマの変更を購読しない。
+`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。
 
 固定`#[param]`へは、変化しない値(作者自身の`#[param]`を含む)と`once!`の値を、行の外の通常の`view!`でも渡せる。型の変換はconstructor ABIの規則に従う。別クレートの`Option<T>`の`#[param]`は、`T`型のリテラルと式(`Some(..)`は不可)、`None`、作者自身の`Option<T>`型のフィールドを受け取り、`Option<T>`型の定数や`T`型のフィールドは受け取らない。
 
-view rootの要素は、作者自身の既定値付き`#[param]`と`#[prop]`の値が決まる前に構築するので、`once!`の有無にかかわらず、これらを基底の固定`#[param]`へ渡せない。別クレートの基底ではコンパイルエラーになる。同じクレートの基底ではエラーにならず、既定値が渡る(未対応の制限)。
+view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[prop]`の値が決まる前に構築する。そのため、rootが基底へ渡す値は3つに分かれる(#462)。
+
+- 基底の必須入力は、構築に使う。まだ決まっていない値と変化する値は`fixed_root_input_errors`がコンパイルエラーにする。必須かどうかは、同じクレートの基底では`TypeInfo`で、別クレートの基底では`@required_params`で得た一覧で決まる。その名前は、どの再同期も設定しない(`ViewCtx::root_constructor_inputs`)。
+- 作者自身のフィールドを読まない値は、基底を構築した直後に設定する(`shape_root_initial_sets`)。
+- 作者自身のフィールドを読む値は、合成componentの`mount`が、environmentフィールドを解決した後、基底をmountする前に設定する(`root_values_before_base_mount`)。`mount`では作者自身のフィールドの値がすでに決まっている。設定済みの`once!`の値を、後の`ResyncFilter::Once`は繰り返さない。`#[id]`で子要素を読む値は、子要素がまだないので、これまでどおりmountの再同期で設定する。
+- 値を設定する経路は`@initial_with_environment`と`@initial_brush_with_environment`である。変化する値を固定の`#[param]`へ渡すと、再同期の経路`@update_chain_with_environment`がコンパイルエラーにする。
+
+テンプレートを持つcomponentの`body:`の設定は、`construct`の最後に適用する。設定が既定値付きのフィールドを読む場合は、使用箇所の値を受け取る`__set_initial_*`が`__elwindui_apply_settings_of_<field>`を呼び、そのフィールドを読む設定だけを適用し直す。
 
 `None`や定数のように大文字で始まる名前は値であり、継承したpropertyの名前として扱わない。
 
-通常の`view!`の`if`/`match`の分岐と`for`の行では、変化しないbrushの役割はテーマの変更に追従しない。テンプレートでは、`for`の行を除いて次の再同期で解決し直す。
+テーマの変更は、次の経路で要素のbrushへ届く(#462)。
+
+- 通常の`view!`の要素は、component自身の購読が全体の再同期で更新する。
+- `if`/`match`の分岐の要素は、同じ購読が`__elwindui_refresh_scoped_brushes`で更新する。このmethodは`ResyncFilter::Brushes`を使い、semantic brushのpropertyだけを設定する。`EnvironmentScope`の値を書いた後にも呼び、scopeの中の要素を更新する。
+- `for`の行とテンプレートのinstanceは、`emit_semantic_brush_observers`が自分の購読を作る。購読は要素が属する環境ごとに1組で、行の`__dynamic_item_subscriptions`、またはinstanceの`__subscriptions`が所有する。更新のclosureは要素と分岐のcacheを弱参照で持つので、要素を延命しない。
+- 分岐の中の`EnvironmentScope`は分岐と共に作り直すので、購読は分岐の外側の環境に対して行う。
+
+購読を作るのは、semantic brushのpropertyを持つ要素があるときだけである。どのpropertyがsemantic brushかは宣言元のclassに問い合わせる(`semantic_brush_query_for`)。リテラルと、変化する値を読む`once!`は対象にしない(`semantic_brush_attributes`)。
 
 ### 3.5 コード生成
 
@@ -461,7 +475,8 @@ accessorを呼ぶ。
   最派生componentが基底チェーンを1階層ずつ駆動する。各階層には最派生の`Rc`から射影した`EmbeddedHandle<Self>`
   (保持用には弱参照の`WeakEmbeddedHandle<Self>`)を渡す。
   - **mount**: 埋め込まれた基底は自分の`on_constructed`ではmountしない(最派生でないことを`__self_weak`で判定)。
-    埋め込む側の`mount`が先頭で`__elwindui_mount_as_base(弱ハンドル, environment)`を呼び、基底は弱ハンドルを
+    埋め込む側の`mount`は、rootが基底へ渡す値を設定してから(§3.4)、ほかの処理より前に
+    `__elwindui_mount_as_base(弱ハンドル, environment)`を呼び、基底は弱ハンドルを
     `__elwindui_embedded_self`へ記録してから自分をmountする。以後その階層は`__elwindui_self_handle()`で
     自分へのハンドルを得られるので、mount中に作る`for`要素の配線や遅延構築分岐の配線も埋め込み時に動く。
     `__new_unmounted`+明示`mount`の経路でも基底は同じ順でmountされる。

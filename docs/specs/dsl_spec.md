@@ -304,6 +304,16 @@ impl ContentWrapper {}
 - 派生の`view`のroot要素が基底の通常`#[prop]`や既定値付き`#[param]`に値を設定した場合(例:`flag: true`)、その値は基底を構築した直後に初期値として設定される。基底が同一クレートでも別クレートでも同じであり、その`#[prop]`/`#[param]`を宣言したのが中間の祖先より上の祖先(`Base -> Middle -> Derived`の`Base`で、`Middle`の`view`がそのフィールドを参照しない場合)でも同じである。値に派生自身のコンストラクタ引数を使っても(`payload: source`)、派生はその引数を保持したままである(値は複製して設定する)。同じroot要素に書いたbuiltinの属性(基底が合成する`VerticalLayout`の`spacing`、`UIElement`の`margin`など)も、何段上の基底であっても同じく構築直後に設定される。既定値付き`#[param]`への値はコンストラクタ引数と同じく宣言型に変換される(`Option<String>`へ`"x"`なら`Some("x".to_string())`)。semantic brushの値(`background: BrushStyle::Primary`など)は、派生componentがmountされた環境(`EnvironmentScope`を含む)で解決される。
 - 必須入力の型がcomponentより非公開でも、そのcomponentはコンパイルでき、同一クレート内の派生へは自動転送できる。別クレートの派生は、派生側から名前を参照できない型の入力を継承できない。
 
+`template`(既定テンプレート)を持つ派生componentも同じ規則に従う(Issue #462)。`body:`の設定が基底の必須入力に値を与えればその値で構築し、与えなければ派生のコンストラクタ引数になる。
+
+**rootから基底へ渡す値(Issue #462)。** `view`のrootと、テンプレートを持つcomponentの`body:`が基底のpropertyへ渡す値は、基底がmountされる前に届く。基底の`view`・`on_mount`・最初の`on_update`より前から、渡した値が読める。`#[id]`を付けた子要素を読む値だけは、子要素を作った後に届く。
+
+- 派生自身の既定値付き`#[param]`・`#[prop]`を読む値は、使用箇所や`elwindui::new!`で与えた値で計算する。与えなければ既定値で計算する。
+- `#[environment(..)]`のフィールドとsemantic brushの役割は、mount時のEnvironmentで解決した値になる。
+- 基底の既定値付き`#[param]`は固定なので、最初の値だけを受け取る。後から変わる値はコンパイルエラーになる。最初の値だけでよいときは`once!(..)`と書く。
+- 基底の**必須**の`#[param]`は基底の構築に使うので、まだ決まっていない値を渡せない。派生自身の既定値付き`#[param]`・`#[prop]`、`#[state]`、`#[environment(..)]`のフィールドを読む値と、後から変わる値は、`once!`の有無にかかわらずコンパイルエラーになる。基底が別クレートでも同じである。リテラル、定数、派生自身の必須`#[param]`は渡せる。
+- 途中のclassがすでに値を渡した必須入力を、さらに派生したcomponentや使用箇所が設定すると、コンパイルエラーになる。
+
 **祖先が宣言したフィールドへの派生`view`からのアクセス(Issue #166)。** 自前の`view`を持つ派生componentは、祖先(ユーザー定義component・builtinのいずれも、同一クレートでも別クレートでもよい)が宣言した公開フィールドを、`view`の属性値・`format!`等の式・イベントハンドラ本体・ライフサイクルフックの中から**裸の名前のまま**読み書きできる。
 
 - 読み取り(`TextBlock { text: heading }`、`format!("{heading}")`)は、そのフィールドを**宣言した祖先**のgetterで行われる。書き込み(`heading = value`、`count += 1`のような複合代入を含む)は宣言した祖先のsetterで行われ、値の格納先・型付き通知(`{Declarer}Property`)は宣言した祖先の1か所だけにある。派生componentはそのフィールドのgetter/setter・`{Derived}Property`のvariant・コンストラクタ引数・格納領域を生成しない(前段落のroot同名転送だけは従来どおりコンストラクタ引数になる)(継承フィールドのアクセサは常に宣言元の1経路で、`E0034`の曖昧さは生じない)。多段継承(`Base -> Middle -> Derived`)でも同じである。

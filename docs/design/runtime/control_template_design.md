@@ -26,7 +26,7 @@ body: view! { settings only } + template: template_view!(..)
        and its typed ControlTemplate<Self> default factory
 ```
 
-設定だけの `body:` は、runtimeも予約名も追加しない。フロントエンドは、通常のview本体のparserでそれを解析し、その設定を、templateの `ViewDef` のroot階層の属性として保存する。これは、合成する `body: view!` での位置と同じである。このため、合成componentの構築時にroot階層の設定をcomponent自身に適用する、合成rootの配線（`construct` での初期値、フィールドの再同期、`on_*` と `#[shortcut]` の配線）が、唯一の適用経路になる。templateのコンパイラは、visual tree（`template_visual_body`）だけを受け取る。template componentの `__build_view` は、template providerを設置した後に戻る。そのため、生成した基底の階層へ転送した後、合成root自身のノード（それだけ）をそこで配線し、自身と基底のプロパティの変化を購読する。埋め込まれたtemplateの階層は、同じノードを `__elwindui_wire_embedded` から配線する。その再同期methodは、そのノードだけに触れる。template本体のノードはtemplate instanceが所有するためである。フィールドを読む設定は、読む値がその時点で初めて存在するため、`construct` の最後に、その再同期methodを通じて初期値を得る。したがって、基底の設定は派生の設定より前に適用され、利用箇所の設定は両方の後に適用される。
+設定だけの `body:` は、runtimeも予約名も追加しない。フロントエンドは、通常のview本体のparserでそれを解析し、その設定を、templateの `ViewDef` のroot階層の属性として保存する。これは、合成する `body: view!` での位置と同じである。このため、合成componentの構築時にroot階層の設定をcomponent自身に適用する、合成rootの配線（`construct` での初期値、フィールドの再同期、`on_*` と `#[shortcut]` の配線）が、唯一の適用経路になる。templateのコンパイラは、visual tree（`template_visual_body`）だけを受け取る。template componentの `__build_view` は、template providerを設置した後に戻る。そのため、生成した基底の階層へ転送した後、合成root自身のノード（それだけ）をそこで配線し、自身と基底のプロパティの変化を購読する。埋め込まれたtemplateの階層は、同じノードを `__elwindui_wire_embedded` から配線する。その再同期methodは、そのノードだけに触れる。template本体のノードはtemplate instanceが所有するためである。フィールドを読む設定は、読む値がその時点で初めて存在するため、`construct` の最後に、その再同期methodを通じて初期値を得る。設定が自身の既定値付きフィールドを読む場合は、利用箇所や `elwindui::new!` がそのフィールドに初期値を与えたときに、そのフィールドを読む設定だけを適用し直す（#462）。基底の必須入力は、templateを持つcomponentでも自動でコンストラクタ引数になり、`body:` が値を与えればその値で基底を構築する（#462）。したがって、基底の設定は派生の設定より前に適用され、利用箇所の設定は両方の後に適用される。
 
 これらの設定は、合成のすべての階層で、通常のrootの仕組みで供給元を監視する。
 

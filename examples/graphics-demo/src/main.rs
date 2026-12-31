@@ -17,10 +17,10 @@
 //! The "Images" tab draws a real file (`assets/elwind_chan.png`, embedded via `include_bytes!`),
 //! not a synthetic pixel buffer — including a `Brush::Image` texture fill, which AppKit's
 //! `apply_fill` used to treat as a no-op for every command; `FillRect`/`FillRoundedRect`/
-//! `FillEllipse` now realize it via `try_add_image_fill_layer` (the same masked-`CALayer` strategy
+//! `FillEllipse`/`FillPath` now realize it via `try_add_image_fill_layer` (the same masked-`CALayer` strategy
 //! `try_add_gradient_fill_layer` already used for gradient brushes) — see that function's own doc
-//! comment. `FillPath`/`StrokePath` still fall back to `apply_fill`'s no-op arm for an `Image`
-//! brush, a real, already-documented gap, not an oversight here.
+//! comment. `StrokePath` has no image strokes: `apply_stroke` draws an `Image` brush black, a
+//! documented gap, not an oversight here.
 //!
 //! One `graphics` feature is still deliberately **not** demoed here: `PathBuilder::arc_to`/
 //! `arc_center` (AppKit's `path_to_cgpath` skips raw `PathCommand::ArcTo` entirely — see that

@@ -2848,6 +2848,33 @@ mod tests {
     }
 
     #[test]
+    fn updating_during_layout_invalidates_without_asking_the_host() {
+        struct CountingHost(Rc<Cell<usize>>);
+        impl RelayoutHost for CountingHost {
+            fn request_relayout(&self, _dirty_group_id: u64, _kind: InvalidationKind) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let leaf = native("a", size(10.0, 20.0));
+        let root = stack(Orientation::Vertical, 0.0, vec![Rc::clone(&leaf)]);
+        root.measure(size(100.0, 100.0));
+        let calls = Rc::new(Cell::new(0));
+        root.set_invalidate_host(Some(Rc::new(CountingHost(Rc::clone(&calls)))));
+
+        update_during_layout(|| {
+            update_during_layout(|| leaf.invalidate_measure());
+            leaf.invalidate_measure();
+        });
+        assert_eq!(calls.get(), 0, "an inner update does not end the outer one");
+        assert!(leaf.measured_size().is_none(), "still invalidated");
+
+        let panicked = std::panic::catch_unwind(|| update_during_layout(|| panic!("update")));
+        assert!(panicked.is_err());
+        leaf.invalidate_measure();
+        assert_eq!(calls.get(), 1, "requests resume after a panic");
+    }
+
+    #[test]
     fn coordinate_conversion_walks_to_the_host_registered_on_the_root() {
         struct OffsetCoordinateHost;
 

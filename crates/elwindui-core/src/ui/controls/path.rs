@@ -95,8 +95,9 @@ impl Path {
             };
             let fit = stretched(bounds, self.stretch.get(), thickness, target);
             // Space left over is shared; a contour larger than the element starts at its origin.
-            let left = (size.width - fit.size.width).max(0.0) * 0.5 + thickness * 0.5;
-            let top = (size.height - fit.size.height).max(0.0) * 0.5 + thickness * 0.5;
+            let centred = |target: f32, drawn: f32| (target - drawn).max(0.0) * 0.5;
+            let left = thickness * 0.5 + centred(target.width, bounds.width * fit.scale_x);
+            let top = thickness * 0.5 + centred(target.height, bounds.height * fit.scale_y);
             path = path.transformed(AffineTransform {
                 m11: fit.scale_x,
                 m12: 0.0,
@@ -341,21 +342,18 @@ mod tests {
         }
     }
 
-    /// The scales of WinUI's `ShapeLayoutCoverageIntegrationTests` for a stroke as thick as the
-    /// element: the 20 x 10 contour is still drawn.
+    /// WinUI's own cases for a stroke as thick as the element: the 20 x 10 contour is still drawn,
+    /// and centred in the space the stroke's thickness stands in for.
     #[test]
     fn a_stroke_as_thick_as_the_element_does_not_collapse_the_contour() {
-        for (stretch, width, height, scale) in [
-            (Stretch::Fill, 10.0, 10.0, (1.0, 2.0)),
-            (Stretch::Uniform, 10.0, 10.0, (1.0, 1.0)),
-            (Stretch::Uniform, 100.0, 10.0, (2.0, 2.0)),
+        for (stretch, width, height, expected) in [
+            (Stretch::Fill, 10.0, 10.0, rect(10.0, 10.0, 20.0, 20.0)),
+            (Stretch::Uniform, 10.0, 10.0, rect(10.0, 15.0, 20.0, 10.0)),
+            (Stretch::Uniform, 30.0, 12.0, rect(10.0, 17.5, 10.0, 5.0)),
+            (Stretch::Uniform, 100.0, 10.0, rect(30.0, 10.0, 40.0, 20.0)),
         ] {
-            let bounds = drawn(&path(stretch, 20.0), width, height).0;
-            assert_eq!(
-                (bounds.width, bounds.height),
-                (20.0 * scale.0, 10.0 * scale.1),
-                "{stretch:?} in {width} x {height}"
-            );
+            let drawn = drawn(&path(stretch, 20.0), width, height).0;
+            assert_eq!(drawn, expected, "{stretch:?} in {width} x {height}");
         }
     }
 

@@ -1265,6 +1265,10 @@ struct PropDecls {
     /// `@required_params` with this list, empty for a class that declares none (every builtin), so
     /// a derived Component in another crate asks any base the same way.
     constructor_inputs: Vec<Ident>,
+    /// Issue #464: `#[bindable_inputs(a, b, ..)]` — every `#[bindable]` a generated Component and
+    /// its ancestors declare, the second list of the `@required_params` answer. A class without the
+    /// attribute (a hand-written one) asks its parent.
+    bindable_inputs: Option<Vec<Ident>>,
     /// Whether `#[constructor_inputs(..)]` is present at all — including an explicit empty
     /// `#[constructor_inputs()]`. The marker alone makes a class-backed Component (see
     /// `component_class::is_class_shape_attr`), so it must also emit the property-shape macro a
@@ -1365,6 +1369,11 @@ fn take_prop_decls(attrs: &[syn::Attribute]) -> syn::Result<(PropDecls, Vec<syn:
                 )?
                 .into_iter()
                 .collect();
+        } else if attr.path().is_ident("bindable_inputs") {
+            let names = attr.parse_args_with(
+                syn::punctuated::Punctuated::<Ident, syn::Token![,]>::parse_terminated,
+            )?;
+            shape.bindable_inputs = Some(names.into_iter().collect());
         } else if attr.path().is_ident("text_style") {
             shape.text_style = true;
         } else {
@@ -1944,6 +1953,36 @@ fn build_props_macro(
                 ));
             };
         },
+    };
+    let required_params_arms = {
+        // The answer for `inputs`. A generated Component gives its own list; only a class without
+        // one passes the question on.
+        let answer = |inputs: TokenStream2| match (&shape.bindable_inputs, parent) {
+            (None, Some((parent_bare, parent_ty))) => {
+                let parent_macro = inherit_macro_self_ref_path(
+                    parent_bare,
+                    parent_ty,
+                    props_macro_ident(parent_bare),
+                );
+                quote! {
+                    #parent_macro!(@bindables_from $cb, { $($item)* }, [#inputs]);
+                }
+            }
+            (names, _) => {
+                let names = names.iter().flatten();
+                quote! { $cb! { { $($item)* } [#inputs] [#(#names),*] } }
+            }
+        };
+        let required = answer(quote! { #(#constructor_inputs),* });
+        let passed_on = answer(quote! { $($inputs)* });
+        quote! {
+            (@required_params $cb:path, { $($item:tt)* }) => {
+                #required
+            };
+            (@bindables_from $cb:path, { $($item:tt)* }, [$($inputs:tt)*]) => {
+                #passed_on
+            };
+        }
     };
     let inherited_access_fallback = match parent {
         Some((parent_bare, parent_ty)) => {
@@ -2996,9 +3035,7 @@ fn build_props_macro(
             #(#inherited_access_arms)*
             #(#inherited_fixed_arms)*
             #inherited_access_fallback
-            (@required_params $cb:path, { $($item:tt)* }) => {
-                $cb! { { $($item)* } [#(#constructor_inputs),*] }
-            };
+            #required_params_arms
             (@initial_with_environment $recv:expr, $name:ident, $($rest:tt)*) => {
                 $crate::#macro_ident!(@initial_with_environment_from $recv, $name, $($rest)*);
             };

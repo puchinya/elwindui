@@ -54,6 +54,9 @@ pub struct TypeInfo {
     /// another crate (`__component_with_base_params`). Same-crate code constructs or inherits it
     /// through that macro rather than from this table's `param_fields`.
     pub deferred_constructor: bool,
+    /// Issue #464: every `#[bindable]` this Component and its same-crate ancestors declare. A
+    /// derived view observes the ones it reads.
+    pub chain_bindables: Vec<String>,
     pub fields: HashMap<String, FieldKind>,
     /// Required fixed construction inputs (`#[param]`/`#[bindable]` without a default), in
     /// declaration order. Ordinary Props are intentionally absent: they are runtime-mutable
@@ -453,13 +456,34 @@ thread_local! {
     /// Issue #166 (A2): required constructor inputs of a generated base from another crate, keyed
     /// by the derived Component being generated in phase two
     /// (`generate_component_with_base_params`). Empty outside that phase.
-    static EXTERNAL_BASE_PARAMS: std::cell::RefCell<HashMap<String, Vec<String>>> =
+    static EXTERNAL_BASE_PARAMS: std::cell::RefCell<HashMap<String, ExternalBaseInputs>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+/// What a base's shape macro answers to `@required_params`.
+#[derive(Clone)]
+pub(crate) struct ExternalBaseInputs {
+    /// The required constructor inputs, in constructor order.
+    pub(crate) required: Vec<String>,
+    /// Issue #464: every `#[bindable]` the base and its ancestors declare.
+    pub(crate) bindables: Vec<String>,
 }
 
 /// The required constructor inputs of `component`'s cross-crate generated base, when known.
 pub(crate) fn external_base_params(component: &str) -> Option<Vec<String>> {
-    EXTERNAL_BASE_PARAMS.with(|params| params.borrow().get(component).cloned())
+    EXTERNAL_BASE_PARAMS.with(|params| Some(params.borrow().get(component)?.required.clone()))
+}
+
+/// Every `#[bindable]` the ancestors of `component` declare.
+fn ancestor_bindables(component: &ComponentDef, from: &Module, table: &SymbolTable) -> Vec<String> {
+    let external = EXTERNAL_BASE_PARAMS
+        .with(|params| Some(params.borrow().get(&component.name)?.bindables.clone()));
+    external.unwrap_or_else(|| {
+        let base = component.base.as_deref();
+        base.and_then(|base| table.resolve(from, base))
+            .map(|info| info.chain_bindables.clone())
+            .unwrap_or_default()
+    })
 }
 
 /// Scope guard publishing a derived Component's cross-crate base inputs for one generation.
@@ -468,9 +492,9 @@ pub(crate) struct ExternalBaseParamsScope {
 }
 
 impl ExternalBaseParamsScope {
-    pub(crate) fn enter(component: &str, names: Vec<String>) -> Self {
+    pub(crate) fn enter(component: &str, inputs: ExternalBaseInputs) -> Self {
         EXTERNAL_BASE_PARAMS.with(|params| {
-            params.borrow_mut().insert(component.to_string(), names);
+            params.borrow_mut().insert(component.to_string(), inputs);
         });
         Self {
             component: component.to_string(),
@@ -2563,6 +2587,7 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
                             // Finalized in the same later pass as `is_native`, for the same reason.
                             composed_shape: None,
                             deferred_constructor: false,
+                            chain_bindables: Vec::new(),
                             host_composition_base: None,
                             sealed: c.sealed,
                             is_abstract: c.is_abstract,
@@ -2639,6 +2664,7 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
                             own_on_unmount: None,
                             composed_shape: None,
                             deferred_constructor: false,
+                            chain_bindables: Vec::new(),
                             host_composition_base: None,
                             sealed: false,
                             is_abstract: false,
@@ -2717,6 +2743,7 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
                             own_on_unmount: None,
                             composed_shape: None,
                             deferred_constructor: false,
+                            chain_bindables: Vec::new(),
                             host_composition_base: None,
                             sealed: false,
                             is_abstract: false,
@@ -2767,9 +2794,14 @@ pub fn build_symbol_table(modules: &[Module]) -> SymbolTable {
     for key in &keys {
         resolve_deferred_constructor(key, modules, &table, &mut deferred_memo);
     }
+    let mut chain_bindables: HashMap<(Vec<String>, String), Vec<String>> = keys
+        .iter()
+        .map(|key| (key.clone(), resolve_chain_bindables(key, modules, &table)))
+        .collect();
     let mut types = table.types;
     for (key, info) in types.iter_mut() {
         info.deferred_constructor = deferred_memo.get(key).copied().unwrap_or(false);
+        info.chain_bindables = chain_bindables.remove(key).unwrap_or_default();
         info.is_native = memo.get(key).copied().unwrap_or(false);
         info.composed_shape = composed_shape_memo.get(key).cloned().flatten();
         info.host_composition_base = host_composition_memo
@@ -4142,6 +4174,47 @@ fn resolve_is_native(
 
     memo.insert(key.clone(), is_native);
     is_native
+}
+
+/// `TypeInfo::chain_bindables` of the component at `key`, nearest class first.
+fn resolve_chain_bindables(
+    key: &(Vec<String>, String),
+    modules: &[Module],
+    table: &SymbolTable,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut next = Some(key.clone());
+    while let Some(key) = next.take().filter(|key| visited.insert(key.clone())) {
+        let declared = modules
+            .iter()
+            .filter(|module| module.path == key.0)
+            .find_map(|module| {
+                module.items.iter().find_map(|item| match item {
+                    Item::Component(c) if c.name == key.1 => Some((module, c)),
+                    _ => None,
+                })
+            });
+        if let Some((module, component)) = declared {
+            names.extend(own_bindable_names(component));
+            let base = component.base.as_deref();
+            next = base.and_then(|base| table.resolve_key(module, base));
+        }
+    }
+    names
+}
+
+fn own_bindable_names(component: &ComponentDef) -> impl Iterator<Item = String> + '_ {
+    component
+        .fields
+        .iter()
+        .filter(|field| {
+            field
+                .attrs
+                .iter()
+                .any(|attr| matches!(attr, Attr::Bindable))
+        })
+        .map(|field| field.name.clone())
 }
 
 /// Recursively resolves the virtual-builtin shape (if any) the component at `key` composes over via
@@ -6520,6 +6593,7 @@ fn generate_view(
         fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
+        inherited_bindables: None,
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
@@ -6864,9 +6938,8 @@ fn generate_view(
         component
             .fields
             .iter()
-            // Issue #166 (A2): an inherited `#[bindable]` (auto-forwarded into the embedded base)
-            // is subscribed by the base itself (`EmbeddedViewSync::__elwindui_mount_embedded`) and
-            // has no storage on this Component.
+            // An inherited `#[bindable]` has no storage on this Component
+            // (`inherited_bind_owners`).
             .filter(|f| !inherited_shape_field_names.contains(&f.name))
             .filter(|f| {
                 f.attrs.iter().any(|a| matches!(a, Attr::Bindable)) || is_reserved_weak_owner(f)
@@ -6875,6 +6948,18 @@ fn generate_view(
             .collect()
     };
     ctx.bindable_owners = bind_owners.iter().map(ToString::to_string).collect();
+    if let Some(base) = component.base.as_deref().filter(|_| is_shape_composition) {
+        let names: HashSet<String> = ancestor_bindables(component, from, table)
+            .into_iter()
+            .filter(|name| !declared_own_field_names.contains(name.as_str()))
+            .collect();
+        if !names.is_empty() {
+            ctx.bindable_owners.extend(names.iter().cloned());
+            let base_path = component.base_path.as_deref().unwrap_or(base);
+            let props_macro = dsl_props_macro_path(base_path, table.resolve(from, base));
+            ctx.inherited_bindables = Some((names, props_macro));
+        }
+    }
     ctx.weak_bindable_owners = component
         .fields
         .iter()
@@ -9028,7 +9113,28 @@ fn generate_view(
     // not `this.#owner_ident.subscribe_property_changed`) since this component's own codegen has no
     // name for `#owner_ident`'s concrete type to resolve an inherent method against — only that it
     // implements `ObservableExt`, satisfied generically for any type that does.
-    let subscribe_stmts: TokenStream = bind_owners
+    // Issue #362: a component default template constructs only the Control itself; its `body:`
+    // settings are the only nodes an owner notification re-syncs here, and there are no dynamic
+    // regions of its own to refresh (the template instance owns the visual tree).
+    let own_resync_plan: &[PlannedNode] = if view.is_template {
+        &plan[root_index..]
+    } else {
+        &plan
+    };
+    // An inherited `#[bindable]` this view does not read costs it nothing.
+    let inherited_bind_owners: Vec<syn::Ident> = ctx
+        .inherited_bindables
+        .iter()
+        .flat_map(|(names, _)| names.iter().collect::<std::collections::BTreeSet<_>>())
+        .filter(|name| !owner_properties_read(name, own_resync_plan, &ctx).is_empty())
+        .map(|name| format_ident!("{}", name))
+        .collect();
+    let subscribed_owners: Vec<syn::Ident> = bind_owners
+        .iter()
+        .chain(&inherited_bind_owners)
+        .cloned()
+        .collect();
+    let subscribe_stmts: TokenStream = subscribed_owners
         .iter()
         .map(|owner_ident| {
             let method = format_ident!("__resync_{}", owner_ident);
@@ -9041,7 +9147,11 @@ fn generate_view(
                     let owner = this.#owner_ident.upgrade().expect(#upgrade_panic_message);
                 }
             } else {
-                quote! { let owner = std::rc::Rc::clone(&this.#owner_ident); }
+                let this = EmitMode::WithSelf(quote! { this });
+                match inherited_bindable_read(&ctx, &this, &owner_name) {
+                    Some(owner) => quote! { let owner = #owner; },
+                    None => quote! { let owner = std::rc::Rc::clone(&this.#owner_ident); },
+                }
             };
             quote! {
                 {
@@ -9103,10 +9213,12 @@ fn generate_view(
     } else {
         owner_graph_subscribe_stmts(&ctx.owner_graph, &ctx)
     };
-    let bindable_sources = bind_owners.iter().map(|owner_ident| {
-        let weak = ctx.weak_bindable_owners.contains(&owner_ident.to_string());
-        let owner = if weak {
+    let bindable_sources = subscribed_owners.iter().map(|owner_ident| {
+        let name = owner_ident.to_string();
+        let owner = if ctx.weak_bindable_owners.contains(&name) {
             quote! { self.#owner_ident.upgrade() }
+        } else if let Some(owner) = inherited_bindable_read(&ctx, &EmitMode::Construction, &name) {
+            quote! { Some(#owner) }
         } else {
             quote! { Some(std::rc::Rc::clone(&self.#owner_ident)) }
         };
@@ -10071,9 +10183,18 @@ fn generate_view(
     // Issue #166 (A2): the required constructor inputs in constructor order, answered by the
     // exported shape macro's `@required_params` to a derived Component in another crate (which asks
     // every base, generated or builtin, through the same shape macro).
-    let generated_class_constructor_inputs = (is_shape_composition
-        || is_inherited_view_composition)
-        .then(|| quote! { #[constructor_inputs(#(#ctor_param_names),*)] });
+    let generated_class_constructor_inputs =
+        (is_shape_composition || is_inherited_view_composition).then(|| {
+            // Issue #464: the `#[bindable]`s a derived view may observe.
+            let own = own_bindable_names(source_component);
+            let inherited = ancestor_bindables(source_component, from, table);
+            let bindables: std::collections::BTreeSet<String> = own.chain(inherited).collect();
+            let bindables = bindables.iter().map(|name| format_ident!("{}", name));
+            quote! {
+                #[constructor_inputs(#(#ctor_param_names),*)]
+                #[bindable_inputs(#(#bindables),*)]
+            }
+        });
     let generated_class_fixed_decls: Vec<TokenStream> =
         if is_shape_composition || is_inherited_view_composition {
             own_field_shape
@@ -10176,17 +10297,9 @@ fn generate_view(
     // `implicit_bind_owners` (`["vm"]`) already produces a correct `__resync_vm` method whose
     // per-property read expressions go through `emit_expr`/`path_owner_value_tokens` (already
     // fixed to bridge `vm.field` through `__view_owner`, A8) unmodified.
-    // Issue #362: a component default template constructs only the Control itself; its `body:`
-    // settings are the only nodes an owner notification re-syncs here, and there are no dynamic
-    // regions of its own to refresh (the template instance owns the visual tree).
-    let own_resync_plan: &[PlannedNode] = if view.is_template {
-        &plan[root_index..]
-    } else {
-        &plan
-    };
     let own_resync_refresh = !view.is_template;
     let property_resync_methods: TokenStream = mark_inherent(property_resync_methods_for(
-        &bind_owners,
+        &subscribed_owners,
         own_resync_plan,
         &ctx,
         from,
@@ -12106,6 +12219,10 @@ struct ViewCtx {
     /// the declaring ancestor's shape (same-crate and cross-crate alike) and leave any undeclared
     /// name untouched for rustc.
     inherited_props_macro: Option<TokenStream>,
+    /// Issue #464: the `#[bindable]`s the ancestors declare and this Component does not, with the
+    /// immediate base's shape macro, whose `@inherited_get` reads them. This view subscribes to the
+    /// ones it reads, in addition to the ancestor's own subscription.
+    inherited_bindables: Option<(HashSet<String>, TokenStream)>,
     /// Issue #166: the composition root's binding when this Component composes over a
     /// user-defined (generated) base, whose own view may already have placed children in the
     /// shared content collection. Root-direct dynamic regions then start after that base-owned
@@ -12260,6 +12377,9 @@ impl ViewCtx {
         ctx.inherited_fields.remove(name);
         ctx.forwarded_inherited_fields.remove(name);
         ctx.bindable_owners.remove(name);
+        if let Some((names, _)) = &mut ctx.inherited_bindables {
+            names.remove(name);
+        }
         ctx.weak_bindable_owners.remove(name);
         ctx.environment_fields.remove(name);
         ctx.template_base_fields.remove(name);
@@ -12781,6 +12901,7 @@ pub(crate) fn lower_template_body(
         fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
+        inherited_bindables: None,
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
@@ -23977,6 +24098,72 @@ fn root_resync_ident(name: &str) -> syn::Ident {
     format_ident!("__elwindui_resync_root_{}", name)
 }
 
+/// The properties of `owner_name` that `plan` reads.
+fn owner_properties_read(
+    owner_name: &str,
+    plan: &[PlannedNode],
+    ctx: &ViewCtx,
+) -> std::collections::BTreeSet<String> {
+    let lazy_leaves = collect_lazy_leaves(plan);
+    let unit_markers = receiver_unit_all_markers(plan);
+    let mut properties: std::collections::BTreeSet<String> = Default::default();
+    for node in plan
+        .iter()
+        .chain(unit_markers.iter().map(|(_, marker)| *marker))
+    {
+        for attribute in &node.attributes {
+            if attribute.kind != AssignmentKind::Once {
+                collect_view_expr_owner_properties(
+                    &attribute.value,
+                    ctx,
+                    owner_name,
+                    &mut properties,
+                );
+            }
+        }
+        // `plan` is already flat — `plan_dynamic_entry` plans every eager branch/arm's own
+        // content straight into the same `out` before pushing the region's own marker node,
+        // so this single pass also reaches nested dynamic regions without recursing. Only
+        // the condition/value/collection expression itself is missing from the attribute
+        // scan above; a bind owner referenced *only* there (never in a sibling attribute)
+        // must still get a `__resync_<owner>` arm, or its `PropertyChanged` notifications
+        // never reach `__refresh_dynamic_regions()` (issue #58).
+        match node.dynamic.as_ref() {
+            Some(DynamicPlan::If { condition, .. }) => {
+                collect_view_expr_owner_properties(condition, ctx, owner_name, &mut properties);
+            }
+            Some(DynamicPlan::Match { value, .. }) => {
+                collect_view_expr_owner_properties(value, ctx, owner_name, &mut properties);
+            }
+            Some(DynamicPlan::For { collection, .. }) => {
+                collect_view_expr_owner_properties(collection, ctx, owner_name, &mut properties);
+            }
+            None => {}
+        }
+    }
+    for (_, leaf) in &lazy_leaves {
+        for attribute in &leaf.attributes {
+            if attribute.kind != AssignmentKind::Once {
+                collect_view_expr_owner_properties(
+                    &attribute.value,
+                    ctx,
+                    owner_name,
+                    &mut properties,
+                );
+            }
+        }
+    }
+    for read in ctx.component_row_reads() {
+        collect_view_expr_owner_properties(
+            &read.expr,
+            &ctx.with_rows(&read.rows),
+            owner_name,
+            &mut properties,
+        );
+    }
+    properties
+}
+
 /// Builds one `fn __resync_<owner>(&self, property: &'static str)` per `bind_owners` entry — a
 /// `match` arm per distinct `<owner>.<property>` path this component's view body actually
 /// references (`collect_view_expr_owner_properties`), string-keyed rather than the per-viewmodel
@@ -24002,81 +24189,11 @@ fn property_resync_methods_for(
 ) -> TokenStream {
     let root_binding = plan.last().map(|r| r.binding.clone());
     let lazy_leaves = collect_lazy_leaves(plan);
-    let unit_markers = receiver_unit_all_markers(plan);
     bind_owners
         .iter()
         .map(|owner_ident| {
             let owner_name = owner_ident.to_string();
-            let mut properties: std::collections::BTreeSet<String> = Default::default();
-            for node in plan
-                .iter()
-                .chain(unit_markers.iter().map(|(_, marker)| *marker))
-            {
-                for attribute in &node.attributes {
-                    if attribute.kind != AssignmentKind::Once {
-                        collect_view_expr_owner_properties(
-                            &attribute.value,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                }
-                // `plan` is already flat — `plan_dynamic_entry` plans every eager branch/arm's own
-                // content straight into the same `out` before pushing the region's own marker node,
-                // so this single pass also reaches nested dynamic regions without recursing. Only
-                // the condition/value/collection expression itself is missing from the attribute
-                // scan above; a bind owner referenced *only* there (never in a sibling attribute)
-                // must still get a `__resync_<owner>` arm, or its `PropertyChanged` notifications
-                // never reach `__refresh_dynamic_regions()` (issue #58).
-                match node.dynamic.as_ref() {
-                    Some(DynamicPlan::If { condition, .. }) => {
-                        collect_view_expr_owner_properties(
-                            condition,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                    Some(DynamicPlan::Match { value, .. }) => {
-                        collect_view_expr_owner_properties(
-                            value,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                    Some(DynamicPlan::For { collection, .. }) => {
-                        collect_view_expr_owner_properties(
-                            collection,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                    None => {}
-                }
-            }
-            for (_, leaf) in &lazy_leaves {
-                for attribute in &leaf.attributes {
-                    if attribute.kind != AssignmentKind::Once {
-                        collect_view_expr_owner_properties(
-                            &attribute.value,
-                            ctx,
-                            &owner_name,
-                            &mut properties,
-                        );
-                    }
-                }
-            }
-            for read in ctx.component_row_reads() {
-                collect_view_expr_owner_properties(
-                    &read.expr,
-                    &ctx.with_rows(&read.rows),
-                    &owner_name,
-                    &mut properties,
-                );
-            }
+            let properties = owner_properties_read(&owner_name, plan, ctx);
             let method = format_ident!("__resync_{}", owner_ident);
             let root_method = root_resync_ident(&owner_ident.to_string());
             let mut root_branches = TokenStream::new();
@@ -25359,6 +25476,14 @@ fn inherited_field_read(ctx: &ViewCtx, mode: &EmitMode, name: &str) -> TokenStre
     }
 }
 
+/// Issue #464: a `#[bindable]` that only an ancestor declares, read through that ancestor's getter.
+fn inherited_bindable_read(ctx: &ViewCtx, mode: &EmitMode, name: &str) -> Option<TokenStream> {
+    let (names, props_macro) = ctx.inherited_bindables.as_ref()?;
+    let receiver = inherited_field_receiver(mode);
+    let getter = format_ident!("{}", names.get(name)?);
+    Some(quote! { #props_macro!(@inherited_get #receiver.base, #getter) })
+}
+
 /// A resolved `["vm", "content"]`-style path -> `vm.content()` (construction) /
 /// `self.vm.content()` (with self). A viewmodel action (`vm.save`) resolves through this exact
 /// same 2-segment shape — there is no separate `Command`-wrapper indirection to fold in.
@@ -25426,6 +25551,12 @@ fn path_owner_value_tokens(ctx: &ViewCtx, mode: &EmitMode, owner: &str) -> Token
     if ctx.is_item(owner) {
         let ident = format_ident!("{owner}");
         return quote! { #ident };
+    }
+    // While the base is being built, an input forwarded to it is still a constructor local.
+    let is_local =
+        matches!(mode, EmitMode::Construction) && ctx.forwarded_inherited_fields.contains(owner);
+    if let Some(value) = inherited_bindable_read(ctx, mode, owner).filter(|_| !is_local) {
+        return value;
     }
     if ctx.own_fields.contains_key(owner) {
         return owner_value_tokens(ctx, mode, owner);
@@ -27463,6 +27594,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         fixed_own_fields: HashSet::new(),
         inherited_fields: HashSet::new(),
         forwarded_inherited_fields: HashSet::new(),
+        inherited_bindables: None,
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),

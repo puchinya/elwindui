@@ -2487,14 +2487,18 @@ fn resolve_tokens_at(
 }
 
 /// Issue #166 (A2): phase two of a derived Component over a generated base from another crate —
-/// see `elwindui_macros::__component_with_base_params`. `input` is `{ <impl item> } [names..]`,
-/// where `names` are the base's required constructor inputs in its constructor order.
+/// see `elwindui_macros::__component_with_base_params`. `input` is
+/// `{ <impl item> } [names..] [bindables..]`: the base's required constructor inputs in its
+/// constructor order, and every `#[bindable]` the base and its ancestors declare.
 pub fn generate_component_with_base_params(
     input: proc_macro2::TokenStream,
 ) -> Result<proc_macro2::TokenStream, String> {
     let mut groups = input.into_iter();
-    let (Some(proc_macro2::TokenTree::Group(item)), Some(proc_macro2::TokenTree::Group(names))) =
-        (groups.next(), groups.next())
+    let (
+        Some(proc_macro2::TokenTree::Group(item)),
+        Some(proc_macro2::TokenTree::Group(required)),
+        Some(proc_macro2::TokenTree::Group(bindables)),
+    ) = (groups.next(), groups.next(), groups.next())
     else {
         return Err("internal: malformed base constructor parameter callback".to_string());
     };
@@ -2504,16 +2508,21 @@ pub fn generate_component_with_base_params(
     };
     let item_impl: syn::ItemImpl = syn::parse2(item_tokens.collect())
         .map_err(|e| format!("internal: base constructor parameter callback item: {e}"))?;
-    let names: Vec<String> = names
-        .stream()
-        .into_iter()
-        .filter_map(|token| match token {
-            proc_macro2::TokenTree::Ident(ident) => Some(ident.to_string()),
-            _ => None,
-        })
-        .collect();
+    let names = |group: proc_macro2::Group| -> Vec<String> {
+        let tokens = group.stream().into_iter();
+        tokens
+            .filter_map(|token| match token {
+                proc_macro2::TokenTree::Ident(ident) => Some(ident.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let inputs = codegen::ExternalBaseInputs {
+        required: names(required),
+        bindables: names(bindables),
+    };
     let (name, _) = component_frontend::methods_from_item_impl(&item_impl)?;
-    let _scope = codegen::ExternalBaseParamsScope::enter(&name, names);
+    let _scope = codegen::ExternalBaseParamsScope::enter(&name, inputs);
     // This macro is invoked from inside the base's constructor ABI macro, so tokens it creates
     // would otherwise resolve in that expansion's context (`$crate` in a generated `macro_rules!`
     // naming the base crate). Resolve everything at phase one's own attribute expansion.

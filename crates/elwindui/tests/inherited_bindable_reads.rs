@@ -1,0 +1,398 @@
+//! Issue #464: a view reads an inherited `#[bindable]` as it reads one of its own.
+#![cfg(feature = "backend-appkit")]
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+
+use std::rc::Rc;
+
+use elwindui::component;
+use elwindui::core::environment::application_environment;
+use elwindui::core::ui::UIElementExt;
+use elwindui::ui::TextBlock;
+use elwindui_external_component_fixture as external;
+use elwindui_external_component_fixture::ExternalEntry;
+
+#[elwindui::viewmodel]
+mod items {
+    pub struct Item {
+        #[observable(default = "item".to_string())]
+        name: String,
+    }
+}
+
+#[elwindui::viewmodel]
+mod models {
+    use super::Item;
+    use std::rc::Rc;
+    pub struct Model {
+        #[observable(default = "init".to_string())]
+        label: String,
+        #[observable(default = false)]
+        open: bool,
+        #[observable(default = vec![1])]
+        lines: Vec<i32>,
+        #[observable(default = Item::new())]
+        item: Rc<Item>,
+        #[observable(default = None)]
+        selected: Option<Rc<Item>>,
+    }
+}
+
+fn texts(element: &Rc<dyn UIElementExt>) -> Vec<String> {
+    if let Some(text) = element.as_any().downcast_ref::<TextBlock>() {
+        return vec![text.text.borrow().to_string()];
+    }
+    element.visual_children().iter().flat_map(texts).collect()
+}
+
+fn shown(view: &impl UIElementExt) -> Vec<String> {
+    view.visual_children().iter().flat_map(texts).collect()
+}
+
+#[component(inherits VerticalLayout)]
+struct Base {
+    #[bindable]
+    model: Rc<Model>,
+    #[prop(default = "-".to_string())]
+    note: String,
+    body: view! { TextBlock { text: format!("{note}/{}", model.label) } },
+}
+
+#[component]
+impl Base {}
+
+#[component(inherits crate::Base)]
+struct Reads {
+    #[prop(default = vec![1, 2])]
+    rows: Vec<i32>,
+    body: view! {
+        note: model.label
+        TextBlock { text: model.label }
+        TextBlock { text: format!("f-{}", model.label) }
+        TextBlock { text: once!(model.label) }
+        if model.open { TextBlock { text: format!("open-{}", model.label) } }
+        match model.lines.len() {
+            0 => { TextBlock { text: "empty" } }
+            _ => { TextBlock { text: "lines" } }
+        }
+        for line in model.lines { TextBlock { text: format!("{line}-{}", model.label) } }
+        TextBlock { text: model.item.name }
+        if let Some(item) = model.selected { TextBlock { text: format!("s-{}", item.name) } }
+    },
+}
+
+#[component]
+impl Reads {}
+
+#[test]
+fn every_read_of_an_inherited_bindable_follows_it() {
+    let model = Model::new();
+    let view = Reads::new(model.clone());
+    assert_eq!(
+        shown(&*view),
+        [
+            "init/init",
+            "init",
+            "f-init",
+            "init",
+            "lines",
+            "1-init",
+            "item"
+        ]
+    );
+    model.set_label("x".into());
+    model.set_open(true);
+    assert_eq!(
+        shown(&*view),
+        ["x/x", "x", "f-x", "init", "open-x", "lines", "1-x", "item"]
+    );
+    model.set_lines(vec![]);
+    model.item().set_name("renamed".into());
+    let item = Item::new();
+    model.set_selected(Some(item.clone()));
+    item.set_name("sel".into());
+    assert_eq!(
+        shown(&*view),
+        [
+            "x/x", "x", "f-x", "init", "open-x", "empty", "renamed", "s-sel"
+        ]
+    );
+    model.set_item(item);
+    model.set_open(false);
+    assert_eq!(
+        shown(&*view),
+        ["x/x", "x", "f-x", "init", "empty", "sel", "s-sel"]
+    );
+}
+
+/// A level without a view between the declaration and the read.
+#[component(inherits crate::Base)]
+struct Viewless {}
+
+#[component]
+impl Viewless {}
+
+#[component(inherits crate::Viewless)]
+struct AboveViewless {
+    body: view! { note: format!("v-{}", model.label) TextBlock { text: model.label } },
+}
+
+#[component]
+impl AboveViewless {}
+
+/// Two levels read it.
+#[component(inherits crate::Reads)]
+struct TwoLevels {
+    body: view! { TextBlock { text: format!("leaf-{}", model.label) } },
+}
+
+#[component]
+impl TwoLevels {}
+
+/// The middle level gives the base its model, so `model` is no input of what inherits it.
+#[component(inherits crate::Base)]
+struct SetsModel {
+    #[bindable]
+    source: Rc<Model>,
+    body: view! { model: source },
+}
+
+#[component]
+impl SetsModel {}
+
+#[component(inherits crate::SetsModel)]
+struct AboveSetsModel {
+    body: view! { TextBlock { text: format!("{}={}", model.label, source.label) } },
+}
+
+#[component]
+impl AboveSetsModel {}
+
+/// Hand-written storage between the declaration and the read.
+#[component(inherits crate::Base)]
+#[constructor_inputs(model)]
+pub struct HandWritten {}
+
+#[component]
+impl HandWritten {
+    fn construct(model: Rc<Model>) -> Self {
+        Self {
+            base: Base::construct(model),
+        }
+    }
+}
+
+#[component(inherits crate::HandWritten)]
+struct AboveHandWritten {
+    body: view! { TextBlock { text: format!("h-{}", model.label) } },
+}
+
+#[component]
+impl AboveHandWritten {}
+
+#[test]
+fn an_inherited_bindable_is_read_from_any_level() {
+    let model = Model::new();
+    let above = AboveViewless::new(model.clone());
+    let two = TwoLevels::new(model.clone());
+    let set = AboveSetsModel::new(model.clone());
+    let hand = AboveHandWritten::new(model.clone());
+    let last = |view: &TwoLevels| shown(view).pop();
+    assert_eq!(shown(&*above), ["v-init/init", "init"]);
+    assert_eq!(last(&two).as_deref(), Some("leaf-init"));
+    assert_eq!(shown(&*set), ["-/init", "init=init"]);
+    assert_eq!(shown(&*hand), ["-/init", "h-init"]);
+    model.set_label("x".into());
+    assert_eq!(shown(&*above), ["v-x/x", "x"]);
+    assert_eq!(last(&two).as_deref(), Some("leaf-x"));
+    assert_eq!(shown(&*set), ["-/x", "x=x"]);
+    assert_eq!(shown(&*hand), ["-/x", "h-x"]);
+}
+
+/// An own field and a `for` item of the same name come first.
+#[component(inherits crate::Base)]
+struct Shadows {
+    #[prop(default = vec![Item::new()])]
+    items: Vec<Rc<Item>>,
+    body: view! { for model in items { TextBlock { text: model.name } } },
+}
+
+#[component]
+impl Shadows {}
+
+#[test]
+fn a_row_item_of_the_same_name_comes_first() {
+    let model = Model::new();
+    let view = Shadows::new(model.clone());
+    view.items()[0].set_name("row".into());
+    model.set_label("x".into());
+    assert_eq!(shown(&*view), ["-/x", "row"]);
+}
+
+/// Handlers, hooks and settings use the inherited model too.
+#[component(inherits crate::Base)]
+struct Writes {
+    body: view! {
+        on_mount { model.set_label("mounted".to_string()); }
+        TextArea { text <=> model.label }
+        TextBlock { text: model.label }
+    },
+}
+
+#[component]
+impl Writes {}
+
+#[component(inherits Control)]
+struct TemplateBase {
+    #[bindable]
+    model: Rc<Model>,
+    #[prop(default = "-".to_string())]
+    title: String,
+    template: template_view!(|control: Self| {
+        TextBlock {
+            text: control.model.label,
+        }
+    }),
+}
+
+#[component]
+impl TemplateBase {}
+
+#[component(inherits crate::TemplateBase)]
+struct TemplateReads {
+    body: view! { title: model.label },
+    template: template_view!(|control: Self| {
+        VerticalLayout {
+            TextBlock { text: format!("t-{}", control.model.label) }
+            if control.model.open { TextBlock { text: "open" } }
+        }
+    }),
+}
+
+#[component]
+impl TemplateReads {}
+
+#[test]
+fn hooks_two_way_values_and_templates_use_it() {
+    let model = Model::new();
+    let view = Writes::new(model.clone());
+    assert_eq!(model.label(), "mounted");
+    assert_eq!(shown(&*view), ["-/mounted", "mounted"]);
+
+    let model = Model::new();
+    let view = TemplateReads::new(model.clone());
+    {
+        use elwindui::core::ui::ControlExt as _;
+        view.apply_template();
+    }
+    assert_eq!(shown(&*view), ["t-init"]);
+    model.set_label("x".into());
+    model.set_open(true);
+    assert_eq!(shown(&*view), ["t-x", "open"]);
+    assert_eq!(view.title(), "x");
+}
+
+/// A change made while the view is being built reaches what is already built.
+#[component(inherits VerticalLayout)]
+struct Changes {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! {
+        on_mount { model.set_label("late".to_string()); model.set_open(true); }
+        TextBlock { text: "changes" }
+    },
+}
+
+#[component]
+impl Changes {}
+
+#[component(inherits crate::Base)]
+struct BuildsChanges {
+    body: view! {
+        TextBlock { text: model.label }
+        if model.open { TextBlock { text: "open" } }
+        Changes { model: model }
+    },
+}
+
+#[component]
+impl BuildsChanges {}
+
+#[test]
+fn a_change_during_the_build_is_not_lost() {
+    let view = BuildsChanges::new(Model::new());
+    assert_eq!(shown(&*view), ["-/late", "late", "open", "changes"]);
+}
+
+#[test]
+fn no_subscription_outlives_the_view() {
+    let model = Model::new();
+    let view = Reads::__new_unmounted(model.clone());
+    ReadsExt::mount(&*view, application_environment());
+    UIElementExt::unmount(&*view);
+    let before = shown(&*view);
+    model.set_label("x".into());
+    model.set_open(true);
+    assert_eq!(shown(&*view), before);
+
+    drop(view);
+
+    let view = Reads::new(model.clone());
+    let weak = Rc::downgrade(&view);
+    drop(view);
+    assert!(weak.upgrade().is_none());
+    model.set_label("y".into());
+    let model_only = Rc::downgrade(&model);
+    drop(model);
+    assert!(model_only.upgrade().is_none());
+}
+
+#[component(inherits external::ExternalEntryCard)]
+struct ReadsExternal {
+    body: view! {
+        title: entry.label
+        TextBlock { text: format!("f-{}", entry.label) }
+        if entry.open { TextBlock { text: entry.label } }
+        for line in entry.lines { TextBlock { text: format!("{line}") } }
+    },
+}
+
+#[component]
+impl ReadsExternal {}
+
+#[component(inherits crate::ReadsExternal)]
+struct AboveReadsExternal {
+    body: view! { TextBlock { text: entry.label } },
+}
+
+#[component]
+impl AboveReadsExternal {}
+
+/// The other crate's component sets `entry` itself.
+#[component(inherits external::ExternalOwnEntryCard)]
+struct AboveExternalSetsEntry {
+    body: view! { TextBlock { text: format!("{}={}", entry.label, own_entry.label) } },
+}
+
+#[component]
+impl AboveExternalSetsEntry {}
+
+#[test]
+fn a_bindable_of_another_crate_is_read_the_same_way() {
+    let entry = ExternalEntry::new();
+    let view = AboveReadsExternal::new(entry.clone(), None);
+    assert_eq!(
+        shown(&*view),
+        ["init/None/1/init/None", "f-init", "1", "init"]
+    );
+    entry.set_label("x".into());
+    entry.set_open(true);
+    entry.set_lines(vec![2, 3]);
+    assert_eq!(
+        shown(&*view),
+        ["x/None/1/x/None", "f-x", "x", "2", "3", "x"]
+    );
+
+    let view = AboveExternalSetsEntry::new(entry.clone());
+    entry.set_label("y".into());
+    assert_eq!(shown(&*view), ["y/Some(\"own\")/1/-/None", "y=y"]);
+}

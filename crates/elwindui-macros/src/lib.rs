@@ -171,8 +171,9 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Issue #166 (A2): the second phase of `#[elwindui::component] impl Derived {}` when `Derived`
 /// inherits a generated Component from another crate. The base's constructor ABI macro answers
 /// `@required_params` by invoking this macro with the deferred `impl` item and the base's required
-/// constructor input names (`{ <impl item> } [title, count]`), so the derived Component is generated
-/// knowing which inputs to auto-forward. Generated code only.
+/// constructor input names and the `#[bindable]`s of its class chain
+/// (`{ <impl item> } [title, model] [model]`), so the derived Component is generated knowing which
+/// inputs to auto-forward and which it can observe. Generated code only.
 #[doc(hidden)]
 #[proc_macro]
 pub fn __component_with_base_params(input: TokenStream) -> TokenStream {

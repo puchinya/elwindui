@@ -6450,6 +6450,7 @@ fn generate_view(
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
         composition_base_prefix_root: None,
+        root_values_before_base_mount: HashSet::new(),
         // Issue #166 (A1): host composition (`inherits Window`) too — while shown, the application
         // window registry is the owner's strong lifetime authority (Issue #254), so stored callbacks
         // must not keep it alive after close.
@@ -8278,6 +8279,38 @@ fn generate_view(
     if is_shape_composition && base_is_generated_component {
         ctx.composition_base_prefix_root = Some(plan[root_index].binding.clone());
     }
+    // Issue #462: a generated base builds its view at the start of this Component's `mount`, from
+    // the values it has then. Its fixed inputs that are constructor arguments need theirs earlier
+    // still, which `fixed_root_input_errors` checks.
+    let mut root_input_errors = TokenStream::new();
+    let mut base_initial_stmts = TokenStream::new();
+    if is_shape_composition && base_is_generated_component {
+        let root = &plan[root_index];
+        let unsettled: HashSet<String> = own_default_names
+            .iter()
+            .chain(own_computed_names.iter())
+            .chain(own_environment_names.iter())
+            .map(|name| name.to_string())
+            .collect();
+        root_input_errors =
+            fixed_root_input_errors(root, &ctx, from, table, component, &unsettled);
+        if !view.is_template {
+            let descendant_ids: Vec<String> =
+                plan.iter().filter_map(|node| node.id.clone()).collect();
+            let (names, statements) =
+                root_values_before_base_mount(root, &ctx, from, table, component, &descendant_ids);
+            ctx.root_values_before_base_mount = names;
+            base_initial_stmts = statements;
+        }
+    }
+    // The values handed to the base may read an `#[environment(..)]` field, so those are resolved
+    // first in that case.
+    let (environment_before_base_mount, own_environment_resolve_stmts) =
+        if base_initial_stmts.is_empty() {
+            (TokenStream::new(), own_environment_resolve_stmts)
+        } else {
+            (own_environment_resolve_stmts, TokenStream::new())
+        };
     for node in &plan {
         if node.dynamic.is_none() {
             continue;
@@ -11037,6 +11070,7 @@ fn generate_view(
             }
 
             #generated_construct_helper
+            #root_input_errors
 
             #[elwindui::class]
             impl #target {
@@ -11089,10 +11123,12 @@ fn generate_view(
                     if self.__lifecycle_state.get() != elwindui::core::ui::ComponentLifecycleState::Created {
                         panic!("mount: component is already mounted or unmounted");
                     }
-                    #inherited_base_mount
                     self.__mount_environment
                         .set(environment.clone())
                         .expect("mount: component is already mounted");
+                    #environment_before_base_mount
+                    #base_initial_stmts
+                    #inherited_base_mount
                     self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Mounted);
                     #mount_set_env
                     #mount_override_call
@@ -11468,6 +11504,11 @@ struct ViewCtx {
     /// shared content collection. Root-direct dynamic regions then start after that base-owned
     /// prefix (`dynamic_region_start`). `None` for builtin bases, which start empty.
     composition_base_prefix_root: Option<syn::Ident>,
+    /// Issue #462: the composed root's attributes whose value reads one of this Component's own
+    /// fields and is handed to the generated base right before the base is mounted
+    /// (`root_values_before_base_mount`), so the base builds its own view from it. The mount's
+    /// own resync leaves out the ones that never change afterwards.
+    root_values_before_base_mount: HashSet<String>,
     /// Issue #166 (PR #311 A/P1-1): this Component is itself the tree node (shape / inherited-view
     /// composition), so whoever holds its tree holds it. Stored view callbacks (event handlers,
     /// two-way bindings, `for` item handlers) then capture only a weak owner and upgrade it when
@@ -12086,6 +12127,7 @@ pub(crate) fn lower_template_body(
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
         composition_base_prefix_root: None,
+        root_values_before_base_mount: HashSet::new(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),
@@ -19952,6 +19994,133 @@ fn shape_root_initial_sets(
     (construct, mount)
 }
 
+/// The composed base's constructor arguments (its required `#[param]`s and `#[bindable]`s) and its
+/// defaulted `#[param]`s, as far as this expansion can see them: another crate's defaulted ones are
+/// only known to its constructor ABI, which reports a changing value itself.
+fn base_fixed_inputs(
+    root: &PlannedNode,
+    from: &Module,
+    table: &SymbolTable,
+    component: &ComponentDef,
+) -> (Vec<String>, Vec<String>) {
+    let names = |fields: &[(String, String)]| fields.iter().map(|(name, _)| name.clone()).collect();
+    let info = table.resolve(from, &root.type_path);
+    let required = external_base_params(&component.name)
+        .or_else(|| info.map(|info| names(&info.param_fields)))
+        .unwrap_or_default();
+    let defaulted = info
+        .map(|info| names(&info.defaulted_param_fields))
+        .unwrap_or_default();
+    (required, defaulted)
+}
+
+/// Issue #462: a composed root's value for a fixed input of its base that the base could not
+/// receive as written. A constructor argument is needed while the base is constructed, before this
+/// Component's own defaulted fields (`unsettled`) have their values, and neither kind follows a
+/// value that changes later.
+fn fixed_root_input_errors(
+    root: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    component: &ComponentDef,
+    unsettled: &HashSet<String>,
+) -> TokenStream {
+    let (required, defaulted) = base_fixed_inputs(root, from, table, component);
+    let mut errors = TokenStream::new();
+    for attribute in &root.attributes {
+        let name = &attribute.name;
+        let is_required = required.contains(name);
+        if !is_required && !defaulted.contains(name) {
+            continue;
+        }
+        let base = &root.type_path;
+        let mut read: Vec<&String> = unsettled
+            .iter()
+            .filter(|field| view_expr_references_closure_parameter(&attribute.value, field))
+            .collect();
+        read.sort();
+        let message = match read.first() {
+            Some(field) if is_required => format!(
+                "`{name}` is a constructor input of `{base}`, which is constructed before `{field}` \
+                 has its value; declare `{field}` as a required `#[param]` (without a default), or \
+                 give `{name}` a default in `{base}`"
+            ),
+            _ if attribute.kind != AssignmentKind::Once
+                && view_expr_changes_after_mount(&attribute.value, ctx) =>
+            {
+                format!(
+                    "`{name}` is a fixed `#[param]` of `{base}` and cannot follow a value that \
+                     changes; write `once!(..)` to pass only its first value, or declare `{name}` \
+                     as a `#[prop]` in `{base}`"
+                )
+            }
+            _ => continue,
+        };
+        errors.extend(quote! { compile_error!(#message); });
+    }
+    errors
+}
+
+/// Issue #462: hands a generated base the root values that read this Component's own fields, once
+/// those are settled and before the base builds its view (`mount`). The class chain applies each
+/// name to the class that declares it, as `shape_root_initial_sets` does at construction for the
+/// values that read none. A value that reads a view element by its id cannot exist yet, and is
+/// left to the mount's resync.
+fn root_values_before_base_mount(
+    root: &PlannedNode,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    component: &ComponentDef,
+    descendant_ids: &[String],
+) -> (HashSet<String>, TokenStream) {
+    let props_macro = dsl_props_macro_path(
+        &root.type_path,
+        resolve_context_info(ctx, from, table, &root.type_path),
+    );
+    let (required, _) = base_fixed_inputs(root, from, table, component);
+    let self_mode = EmitMode::WithSelf(quote! { self });
+    let mut names = HashSet::new();
+    let mut statements = TokenStream::new();
+    for attribute in &root.attributes {
+        let name = &attribute.name;
+        if name.starts_with("on_")
+            || name == "content"
+            || required.contains(name)
+            || matches!(
+                attribute.value,
+                ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+            )
+            || !view_expr_has_reactive_dependency(&attribute.value, ctx)
+        {
+            continue;
+        }
+        let value = emit_expr(&attribute.value, ctx, &self_mode);
+        if descendant_ids.iter().any(|id| contains_ident(&value, id)) {
+            continue;
+        }
+        names.insert(name.clone());
+        let name_ident = format_ident!("{name}");
+        statements.extend(quote! {
+            #props_macro!(@initial_with_environment &self.base, #name_ident, #value, &environment);
+            #props_macro!(
+                @initial_brush_with_environment &self.base, #name_ident, #value, &environment
+            );
+        });
+    }
+    if !statements.is_empty() {
+        statements = quote! {
+            {
+                #[allow(unused_imports)]
+                use elwindui::core::ui::UIElementExt as _;
+                #statements
+            }
+        };
+    }
+    (names, statements)
+}
+
 /// Issue #166 (A2): the root initial values run inside `construct()` before `Self { .. }` takes
 /// ownership of the Component's own constructor locals, so a value that names one (`payload:
 /// source`) would move it out first. Every such local the statements mention is rebound to a clone
@@ -23327,6 +23496,13 @@ fn emit_resync_with_receiver(
         // Issue #458: a templated control's property is followed too.
         let follows = reactive || view_expr_reads_template_property(expr, ctx);
         let changes = view_expr_changes_after_mount(expr, ctx);
+        // Issue #462: the generated base of a composed root already has this value.
+        let before_base_mount = self_is_node
+            && ctx.composition_base_prefix_root.as_ref() == Some(&node.binding)
+            && ctx.root_values_before_base_mount.contains(name);
+        if before_base_mount && matches!(filter, ResyncFilter::Once) {
+            continue;
+        }
         // Set through the class chain or the constructor ABI of a generated component, so a value
         // that never changes is not pushed again below.
         let component_property = info.is_some_and(|i| !type_info_declares(i, name))
@@ -23400,11 +23576,11 @@ fn emit_resync_with_receiver(
         //
         // Issue #458: a template body and a `for` row may pass a changing value to a fixed Param,
         // which keeps the value its element was built with. Only the declaring class knows which
-        // property is one. A value that never changes may be passed to one anywhere; only a view
-        // root is constructed before the author's own defaulted Params and Props have their values.
+        // property is one. A value that never changes may be passed to one anywhere, except from a
+        // view root to a constructor argument (`fixed_root_input_errors`).
         let keeps_fixed = ctx.is_template_storage()
             || !ctx.rows.is_empty()
-            || ((once || !changes) && !self_is_node);
+            || ((once || !changes) && (!self_is_node || before_base_mount));
         let unresolved_inherited =
             name != "content" && info.is_some_and(|i| !type_info_declares(i, name)) && follows;
         if undeclared && !unresolved_inherited {
@@ -25864,6 +26040,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         forwarded_inherited_fields: HashSet::new(),
         inherited_props_macro: None,
         composition_base_prefix_root: None,
+        root_values_before_base_mount: HashSet::new(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),

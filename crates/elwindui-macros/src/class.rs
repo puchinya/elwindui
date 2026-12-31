@@ -1726,6 +1726,22 @@ fn build_props_macro(
         .iter()
         .map(|name| quote! { (@is_semantic_brush_from $origin:ident, #name) => { false }; })
         .collect();
+    // Issue #462: a later value has nowhere to go; say so rather than that the name is unknown.
+    let fixed_set_arms: Vec<TokenStream2> = shape
+        .fixed
+        .iter()
+        .map(|name| {
+            let message = format!(
+                "`{name}` is a fixed `#[param]` of `{bare_ident}` and cannot follow a value that \
+                 changes; write `once!(..)` to pass only its first value"
+            );
+            quote! {
+                (@set_with_environment_from $origin:ident, $recv:expr, #name, $value:expr, $environment:expr) => {
+                    compile_error!(#message);
+                };
+            }
+        })
+        .collect();
     // Issue #166 (A2): `@initial_with_environment` — a derived Component's view root setting a
     // pre-mount initial value on its embedded base (`$recv` is a reference to it), from the
     // derived Component's `construct()`. It walks the class chain the `#[class]` attributes declare,
@@ -1736,12 +1752,14 @@ fn build_props_macro(
     //   mount-time `@initial_brush_with_environment` below instead;
     // - a defaulted constructor input (`#[fixed(name: Type, default)]`) through its hidden initial
     //   setter, converting the value as the constructor ABI does;
-    // - a required constructor input (`#[fixed(name)]`) not at all: it was passed to the
-    //   constructor already.
+    // - a required constructor input (`#[fixed(name)]`) is an error: the constructor received it.
     // `@initial_brush_with_environment` is the same walk run once the derived Component is
     // mounted, with its mount environment: it applies only the semantic brushes.
     // `@set_unless_fixed` (Issue #458) is the same walk for a value re-applied inside a
     // template body or a `for` row: a constructor input keeps the value the element was built with.
+    // `@update_chain_with_environment` (Issue #462) is it for a value that changes anywhere else,
+    // where a constructor input is an error, and `@check_initial_name` only checks that the name
+    // can be given an initial value.
     let constructor_inputs = &shape.constructor_inputs;
     let initial_props: Vec<(Ident, bool)> = shape
         .props
@@ -1779,15 +1797,21 @@ fn build_props_macro(
                 (@initial_brush_with_environment_from $recv:expr, #name, $($rest:tt)*) => {{ #mount_set }};
                 (@set_chain_with_environment_from $recv:expr, #name, $($rest:tt)*) => {{ #chain_set }};
                 (@set_unless_fixed_from $recv:expr, #name, $($rest:tt)*) => {{ #chain_set }};
+                (@update_chain_with_environment_from $recv:expr, #name, $($rest:tt)*) => {{ #chain_set }};
+                (@check_initial_name_from $origin:ident, #name) => {};
             }
         })
         .chain(shape.fixed.iter().map(|name| {
+            let changing = format!(
+                "`{name}` is a fixed `#[param]` of `{bare_ident}` and cannot follow a value that \
+                 changes; write `once!(..)` to pass only its first value"
+            );
             let ignored = quote! {
+                (@update_chain_with_environment_from $recv:expr, #name, $($rest:tt)*) => {
+                    compile_error!(#changing);
+                };
                 (@initial_brush_with_environment_from $recv:expr, #name, $($rest:tt)*) => {};
                 (@set_unless_fixed_from $recv:expr, #name, $($rest:tt)*) => {};
-            };
-            let required_ignored = quote! {
-                (@set_chain_with_environment_from $recv:expr, #name, $($rest:tt)*) => {};
             };
             if shape.fixed_defaulted.contains(name) {
                 let setter = format_ident!("__set_initial_param_{}", name);
@@ -1804,6 +1828,7 @@ fn build_props_macro(
                     (@initial_with_environment_from $recv:expr, #name, $value:expr, $environment:expr) => {{
                         $recv.#setter(#converted);
                     }};
+                    (@check_initial_name_from $origin:ident, #name) => {};
                     (@set_chain_with_environment_from $recv:expr, #name, None, $environment:expr) => {{
                         $recv.#setter(None);
                     }};
@@ -1813,10 +1838,23 @@ fn build_props_macro(
                     #ignored
                 }
             } else {
+                // The caller passes the constructor's own inputs to the constructor; a name that
+                // still arrives here was given its value by a class in between (Issue #462).
+                let message = format!(
+                    "`{name}` is a constructor input of `{bare_ident}` that a derived component \
+                     already sets, so it cannot be set again here"
+                );
                 quote! {
-                    (@initial_with_environment_from $recv:expr, #name, $($rest:tt)*) => {};
+                    (@initial_with_environment_from $recv:expr, #name, $($rest:tt)*) => {
+                        compile_error!(#message);
+                    };
+                    (@set_chain_with_environment_from $recv:expr, #name, $($rest:tt)*) => {
+                        compile_error!(#message);
+                    };
+                    (@check_initial_name_from $origin:ident, #name) => {
+                        compile_error!(#message);
+                    };
                     #ignored
-                    #required_ignored
                 }
             }
         }))
@@ -1838,6 +1876,12 @@ fn build_props_macro(
                 (@set_unless_fixed_from $recv:expr, $name:ident, $($rest:tt)*) => {
                     #parent_macro!(@set_unless_fixed_from &$recv.base, $name, $($rest)*)
                 };
+                (@update_chain_with_environment_from $recv:expr, $name:ident, $($rest:tt)*) => {
+                    #parent_macro!(@update_chain_with_environment_from &$recv.base, $name, $($rest)*)
+                };
+                (@check_initial_name_from $origin:ident, $name:ident) => {
+                    #parent_macro!(@check_initial_name_from $origin, $name);
+                };
             }
         }
         // The construct-time walk reports an undeclared name; the mount-time one only looks for
@@ -1850,6 +1894,19 @@ fn build_props_macro(
             };
             (@initial_brush_with_environment_from $recv:expr, $name:ident, $($rest:tt)*) => {};
             (@set_chain_with_environment_from $recv:expr, $name:ident, $($rest:tt)*) => {
+                compile_error!(concat!(
+                    "`", stringify!($name), "` is not a property this class or an ancestor declares"
+                ));
+            };
+            (@check_initial_name_from $origin:ident, $name:ident) => {
+                compile_error!(concat!(
+                    "`",
+                    stringify!($origin),
+                    "` (or any of its ancestors) has no such property: ",
+                    stringify!($name)
+                ));
+            };
+            (@update_chain_with_environment_from $recv:expr, $name:ident, $($rest:tt)*) => {
                 compile_error!(concat!(
                     "`", stringify!($name), "` is not a property this class or an ancestor declares"
                 ));
@@ -2884,6 +2941,7 @@ fn build_props_macro(
             };
             #text_style_set_with_environment_arms
             #(#set_with_environment_arms)*
+            #(#fixed_set_arms)*
             #set_with_environment_fallback
             (@is_semantic_brush $name:ident) => {
                 $crate::#macro_ident!(@is_semantic_brush_from #bare_ident, $name)
@@ -2922,6 +2980,12 @@ fn build_props_macro(
             };
             (@set_chain_with_environment $recv:expr, $name:ident, $($rest:tt)*) => {
                 $crate::#macro_ident!(@set_chain_with_environment_from $recv, $name, $($rest)*);
+            };
+            (@update_chain_with_environment $recv:expr, $name:ident, $($rest:tt)*) => {
+                $crate::#macro_ident!(@update_chain_with_environment_from $recv, $name, $($rest)*);
+            };
+            (@check_initial_name $name:ident) => {
+                $crate::#macro_ident!(@check_initial_name_from #bare_ident, $name);
             };
             (@set_unless_fixed $recv:expr, $name:ident, $($rest:tt)*) => {
                 $crate::#macro_ident!(@set_unless_fixed_from $recv, $name, $($rest)*);

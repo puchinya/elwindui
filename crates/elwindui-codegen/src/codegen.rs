@@ -1449,11 +1449,11 @@ fn build_constructor_macro(
         Some(props_macro) => quote! {
             (@validate_new props = []) => {};
             (@validate_new props = [($name:ident => @typed $value:expr) $(, $($rest:tt)*)?]) => {
-                let _: ::core::option::Option<#props_macro!(@field_type $name)> = None;
+                #props_macro!(@check_initial_name $name);
                 $crate::#macro_ident!(@validate_new props = [$($($rest)*)?]);
             };
             (@validate_new props = [($name:ident => $value:expr) $(, $($rest:tt)*)?]) => {
-                let _: ::core::option::Option<#props_macro!(@field_type $name)> = None;
+                #props_macro!(@check_initial_name $name);
                 $crate::#macro_ident!(@validate_new props = [$($($rest)*)?]);
             };
         },
@@ -1863,11 +1863,11 @@ fn build_constructor_macro(
     let resync_fallback = match (&chain_props, &props_macro) {
         (Some(delegate), _) => quote! {
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
-                #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #delegate!(@update_chain_with_environment &$recv, $name, $value, $environment);
             };
             (@resync_named $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = true) => {
-                #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #delegate!(@update_chain_with_environment &$recv, $name, $value, $environment);
             };
             (@resync_set $recv:expr, $name:ident, $value:expr, $environment:expr, reactive = false) => {};
             (@resync_item_set $recv:expr, $name:ident, $value:expr, $environment:expr) => {
@@ -1877,7 +1877,7 @@ fn build_constructor_macro(
                 #delegate!(@set_unless_fixed &$recv, $name, $value, $environment);
             };
             (@resync_named_typed $recv:expr, $name:ident, $value:expr, $environment:expr) => {
-                #delegate!(@set_chain_with_environment &$recv, $name, $value, $environment);
+                #delegate!(@update_chain_with_environment &$recv, $name, $value, $environment);
             };
             (@refresh_brush $recv:expr, $name:ident, $value:expr, $environment:expr) => {
                 #delegate!(@initial_brush_with_environment &$recv, $name, $value, $environment);
@@ -6451,6 +6451,7 @@ fn generate_view(
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
+        root_constructor_inputs: HashSet::new(),
         // Issue #166 (A1): host composition (`inherits Window`) too — while shown, the application
         // window registry is the owner's strong lifetime authority (Issue #254), so stored callbacks
         // must not keep it alive after close.
@@ -8292,7 +8293,7 @@ fn generate_view(
             .chain(own_environment_names.iter())
             .map(|name| name.to_string())
             .collect();
-        root_input_errors =
+        (ctx.root_constructor_inputs, root_input_errors) =
             fixed_root_input_errors(root, &ctx, from, table, component, &unsettled);
         if !view.is_template {
             let descendant_ids: Vec<String> =
@@ -8417,6 +8418,7 @@ fn generate_view(
                         &ctx,
                         from,
                         table,
+                        component,
                         &required_own_names
                             .iter()
                             .chain(&own_default_construct_locals)
@@ -11509,6 +11511,9 @@ struct ViewCtx {
     /// (`root_values_before_base_mount`), so the base builds its own view from it. The mount's
     /// own resync leaves out the ones that never change afterwards.
     root_values_before_base_mount: HashSet<String>,
+    /// Issue #462: the composed root's attributes a later re-sync never touches: the base's
+    /// constructor arguments, and the values `fixed_root_input_errors` rejected.
+    root_constructor_inputs: HashSet<String>,
     /// Issue #166 (PR #311 A/P1-1): this Component is itself the tree node (shape / inherited-view
     /// composition), so whoever holds its tree holds it. Stored view callbacks (event handlers,
     /// two-way bindings, `for` item handlers) then capture only a weak owner and upgrade it when
@@ -12128,6 +12133,7 @@ pub(crate) fn lower_template_body(
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
+        root_constructor_inputs: HashSet::new(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),
@@ -19774,12 +19780,28 @@ fn build_component_optional_setters(
         .collect();
     if !unresolved.is_empty() {
         let props_macro = dsl_props_macro_path(&node.type_path, Some(info));
-        setters.push(emit_external_attribute_sets_from_values(
-            node,
-            ctx,
-            &props_macro,
-            &unresolved,
-        ));
+        // Issue #462: the class chain rather than a plain property set, because the name may be a
+        // defaulted `#[param]` of a base in another crate, which only its declaring class knows.
+        let environment = semantic_brush_construction_environment(node, ctx);
+        setters.extend(unresolved.iter().map(|attribute| {
+            let name = &attribute.name;
+            let value = &attribute.value;
+            let set = |value: TokenStream| {
+                quote! {
+                    #props_macro!(@set_chain_with_environment &#binding, #name, #value, #environment);
+                }
+            };
+            if attribute.synthesized {
+                let set = set(quote! { __v });
+                quote! {
+                    if let ::std::option::Option::Some(__v) = ::std::option::Option::from(#value) {
+                        #set
+                    }
+                }
+            } else {
+                set(value.clone())
+            }
+        }));
     }
     setters
 }
@@ -19918,26 +19940,30 @@ fn local_content_initial_setter_applies(node: &PlannedNode, info: &TypeInfo) -> 
 /// Every value goes through the base's exported property-shape macro (`@initial_with_environment`),
 /// the same way for a base in this crate or another one. The macro walks the class chain declared
 /// by `#[class]` attributes, so whichever class declares the name (a generated ancestor's Prop or
-/// defaulted Param, or a builtin's property) applies it; a required constructor input is ignored
-/// there, since `build_component_value` already passed it to the constructor.
+/// defaulted Param, or a builtin's property) applies it; a required constructor input is left out
+/// here, since `build_component_value` already passed it to the constructor.
 fn shape_root_initial_sets(
     node: &PlannedNode,
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
+    component: &ComponentDef,
     construct_locals: &[syn::Ident],
 ) -> (TokenStream, TokenStream) {
     let props_macro = dsl_props_macro_path(
         &node.type_path,
         resolve_context_info(ctx, from, table, &node.type_path),
     );
+    // The constructor already received these.
+    let (required, _) = base_fixed_inputs(node, from, table, component);
     let is_static = |name: &str| {
-        find_attr(node, name).is_some_and(|expr| {
-            !matches!(
-                expr,
-                ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
-            ) && !view_expr_has_reactive_dependency(expr, ctx)
-        })
+        !required.iter().any(|input| input == name)
+            && find_attr(node, name).is_some_and(|expr| {
+                !matches!(
+                    expr,
+                    ViewExpr::Element(_) | ViewExpr::Closure { .. } | ViewExpr::DeferredView(_)
+                ) && !view_expr_has_reactive_dependency(expr, ctx)
+            })
     };
     let environment = format_ident!("__elwindui_root_environment");
     let sets: Vec<TokenStream> = external_attribute_values(node, ctx, from, table)
@@ -20017,7 +20043,7 @@ fn base_fixed_inputs(
 /// Issue #462: a composed root's value for a fixed input of its base that the base could not
 /// receive as written. A constructor argument is needed while the base is constructed, before this
 /// Component's own defaulted fields (`unsettled`) have their values, and neither kind follows a
-/// value that changes later.
+/// value that changes later. Returns the names no re-sync may touch along with the errors.
 fn fixed_root_input_errors(
     root: &PlannedNode,
     ctx: &ViewCtx,
@@ -20025,9 +20051,10 @@ fn fixed_root_input_errors(
     table: &SymbolTable,
     component: &ComponentDef,
     unsettled: &HashSet<String>,
-) -> TokenStream {
+) -> (HashSet<String>, TokenStream) {
     let (required, defaulted) = base_fixed_inputs(root, from, table, component);
     let mut errors = TokenStream::new();
+    let mut settled: HashSet<String> = required.iter().cloned().collect();
     for attribute in &root.attributes {
         let name = &attribute.name;
         let is_required = required.contains(name);
@@ -20057,9 +20084,10 @@ fn fixed_root_input_errors(
             }
             _ => continue,
         };
+        settled.insert(name.clone());
         errors.extend(quote! { compile_error!(#message); });
     }
-    errors
+    (settled, errors)
 }
 
 /// Issue #462: hands a generated base the root values that read this Component's own fields, once
@@ -23497,10 +23525,13 @@ fn emit_resync_with_receiver(
         let follows = reactive || view_expr_reads_template_property(expr, ctx);
         let changes = view_expr_changes_after_mount(expr, ctx);
         // Issue #462: the generated base of a composed root already has this value.
-        let before_base_mount = self_is_node
-            && ctx.composition_base_prefix_root.as_ref() == Some(&node.binding)
-            && ctx.root_values_before_base_mount.contains(name);
-        if before_base_mount && matches!(filter, ResyncFilter::Once) {
+        let on_generated_base =
+            self_is_node && ctx.composition_base_prefix_root.as_ref() == Some(&node.binding);
+        let before_base_mount =
+            on_generated_base && ctx.root_values_before_base_mount.contains(name);
+        if (before_base_mount && matches!(filter, ResyncFilter::Once))
+            || (on_generated_base && ctx.root_constructor_inputs.contains(name))
+        {
             continue;
         }
         // Set through the class chain or the constructor ABI of a generated component, so a value
@@ -26041,6 +26072,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         inherited_props_macro: None,
         composition_base_prefix_root: None,
         root_values_before_base_mount: HashSet::new(),
+        root_constructor_inputs: HashSet::new(),
         weak_wiring: false,
         property_dependencies: HashMap::new(),
         bindable_owners: HashSet::new(),

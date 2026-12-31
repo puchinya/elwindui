@@ -142,6 +142,72 @@ struct External {
 #[component]
 impl External {}
 
+/// Declares nothing of the external base's inputs itself.
+#[component(inherits elwindui_external_component_fixture::ExternalDefaultsBase)]
+struct LocalOfExternal {
+    body: view! { TextBlock { text: "local" } },
+}
+
+#[component]
+impl LocalOfExternal {}
+
+#[component(inherits VerticalLayout)]
+struct UsesLocal {
+    #[prop(default = 6)]
+    changing: i32,
+    #[param(default = 7)]
+    settled: i32,
+    #[prop(default = vec![1, 2])]
+    items: Vec<i32>,
+    #[prop(default = true)]
+    on: bool,
+    body: view! {
+        LocalOfExternal { title: "constant", step: 4 }
+        LocalOfExternal { title: "settled", step: settled }
+        LocalOfExternal { title: "once", step: once!(changing) }
+        if on {
+            LocalOfExternal { title: "branch", step: 5 }
+        } else {
+            LocalOfExternal { title: "other", step: 6 }
+        }
+        for item in items {
+            LocalOfExternal { title: "row", step: item }
+        }
+    },
+}
+
+#[component]
+impl UsesLocal {}
+
+#[test]
+fn a_use_site_sets_a_defaulted_param_of_another_crates_ancestor() {
+    let view = elwindui::new!(UsesLocal(changing: 9, settled: 8));
+    let texts: Vec<String> = view
+        .children()
+        .to_vec()
+        .iter()
+        .map(|child| {
+            base_text(
+                child
+                    .as_any()
+                    .downcast_ref::<LocalOfExternal>()
+                    .expect("every child is a LocalOfExternal"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "constant:false:4",
+            "settled:false:8",
+            "once:false:9",
+            "branch:false:5",
+            "row:false:1",
+            "row:false:2",
+        ]
+    );
+}
+
 #[test]
 fn the_base_builds_its_view_from_the_values_it_is_given() {
     let view = Derived::new();

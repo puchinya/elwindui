@@ -1,0 +1,7 @@
+error: `step` is a fixed `#[param]` of `ExternalDefaultsBase` and cannot follow a value that changes; write `once!(..)` to pass only its first value
+  --> tests/ui/ancestor_fixed_param_changing_value.rs:20:1
+   |
+20 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `elwindui_external_component_fixture::__elwindui_macros_of_ExternalDefaultsBase::__elwindui_props_ExternalDefaultsBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

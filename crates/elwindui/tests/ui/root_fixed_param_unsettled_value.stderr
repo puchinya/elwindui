@@ -1,23 +1,48 @@
-error: ExternalDefaultsBase.title is a fixed constructor field and cannot be updated reactively
-  --> tests/ui/root_fixed_param_unsettled_value.rs:16:1
+error: `title` is a constructor input of `elwindui_external_component_fixture::ExternalDefaultsBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `elwindui_external_component_fixture::ExternalDefaultsBase`
+  --> tests/ui/root_fixed_param_unsettled_value.rs:17:1
    |
-16 | #[elwindui::component]
+17 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
-   = note: this error originates in the macro `elwindui_external_component_fixture::__elwindui_ctor_ExternalDefaultsBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: ExternalDefaultsBase.title is a fixed constructor field and cannot be updated reactively
-  --> tests/ui/root_fixed_param_unsettled_value.rs:29:1
+error: `title` is a constructor input of `elwindui_external_component_fixture::ExternalDefaultsBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `elwindui_external_component_fixture::ExternalDefaultsBase`
+  --> tests/ui/root_fixed_param_unsettled_value.rs:30:1
    |
-29 | #[elwindui::component]
+30 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
-   = note: this error originates in the macro `elwindui_external_component_fixture::__elwindui_ctor_ExternalDefaultsBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: ExternalDefaultsBase.title is a fixed constructor field and cannot be updated reactively
-  --> tests/ui/root_fixed_param_unsettled_value.rs:42:1
+error: `title` is a constructor input of `elwindui_external_component_fixture::ExternalDefaultsBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `elwindui_external_component_fixture::ExternalDefaultsBase`
+  --> tests/ui/root_fixed_param_unsettled_value.rs:43:1
    |
-42 | #[elwindui::component]
+43 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
-   = note: this error originates in the macro `elwindui_external_component_fixture::__elwindui_ctor_ExternalDefaultsBase` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `title` is a constructor input of `LocalBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `LocalBase`
+  --> tests/ui/root_fixed_param_unsettled_value.rs:68:1
+   |
+68 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `step` is a fixed `#[param]` of `LocalBase` and cannot follow a value that changes; write `once!(..)` to pass only its first value, or declare `step` as a `#[prop]` in `LocalBase`
+  --> tests/ui/root_fixed_param_unsettled_value.rs:82:1
+   |
+82 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `title` is a constructor input of `LocalBase` that a derived component already sets, so it cannot be set again here
+   --> tests/ui/root_fixed_param_unsettled_value.rs:55:1
+    |
+ 55 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+...
+105 | #[elwindui::component]
+    | ---------------------- in this attribute macro expansion

@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use elwindui::component;
-use elwindui::core::ui::UIElementExt;
+use elwindui::core::graphics::{Brush, Color};
+use elwindui::core::ui::{LayoutExt as _, UIElementExt};
 use elwindui::ui::TextBlock;
 use elwindui_external_component_fixture as external;
 use elwindui_external_component_fixture::ExternalEntry;
@@ -80,4 +81,44 @@ fn new_names_the_inputs_inherited_from_another_crate() {
 
     let view = elwindui::new!(external::ExternalEntryCard(entry: entry, mark: None, title: "t"));
     assert_eq!(shown(&*view), ["x/None/1/t/None"]);
+}
+
+#[component(inherits external::ExternalEntryCard)]
+struct PlainCard {
+    body: view! {},
+}
+
+#[component]
+impl PlainCard {}
+
+/// No value is dropped when the named component is itself of another crate and inherits the input.
+#[test]
+fn new_sets_every_inherited_input_of_a_component_of_another_crate() {
+    let entry = ExternalEntry::new;
+    let tail = Some("t".to_string());
+    let view = elwindui::new!(external::ExternalEntryCard(
+        entry: entry(), mark: Some("m".to_string()), size: 5, note: "note", tail: tail
+    ));
+    assert_eq!(shown(&*view), ["init/Some(\"m\")/5/note/Some(\"t\")"]);
+
+    let view = elwindui::new!(external::ExternalEntryCard(
+        entry: entry(), mark: None, tail: "text", title: "title"
+    ));
+    assert_eq!(shown(&*view), ["init/None/1/title/Some(\"text\")"]);
+
+    let fill = Brush::Solid(Color::rgb(1, 2, 3));
+    let view = elwindui::new!(external::ExternalEntryCard(
+        entry: entry(), mark: None, background: fill.clone()
+    ));
+    assert_eq!(view.background(), Some(fill));
+
+    let view = elwindui::new!(external::ExternalEntryBase(
+        entry: entry(), mark: "text", note: "note", tail: "tail"
+    ));
+    assert_eq!(shown(&*view), ["init/Some(\"text\")/1/note/Some(\"tail\")"]);
+
+    let view = elwindui::new!(PlainCard(
+        entry: entry(), mark: None, note: "note", tail: Some("t".to_string())
+    ));
+    assert_eq!(shown(&*view), ["init/None/1/note/Some(\"t\")"]);
 }

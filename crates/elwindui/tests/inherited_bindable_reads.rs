@@ -5,8 +5,8 @@
 use std::rc::Rc;
 
 use elwindui::component;
-use elwindui::core::environment::application_environment;
-use elwindui::core::ui::UIElementExt;
+use elwindui::core::environment::{EnvironmentContext, application_environment};
+use elwindui::core::ui::{UIElementExt, ViewBuildContext};
 use elwindui::ui::TextBlock;
 use elwindui_external_component_fixture as external;
 use elwindui_external_component_fixture::ExternalEntry;
@@ -465,4 +465,187 @@ fn a_bindable_of_another_crate_is_read_the_same_way() {
     let view = AboveExternalSetsEntry::new(entry.clone());
     entry.set_label("y".into());
     assert_eq!(shown(&*view), ["y/Some(\"own\")/1/-/None", "y=y"]);
+}
+
+fn tap(element: &Rc<dyn UIElementExt>) {
+    use elwindui::core::input::{KeyModifiers, RoutedEventArgs, TappedEventArgs};
+    let args = TappedEventArgs {
+        position: elwindui::core::base::Point { x: 0.0, y: 0.0 },
+        modifiers: KeyModifiers::default(),
+    };
+    let routed = RoutedEventArgs::default();
+    elwindui::core::ui::dispatch_routed(element, "on_tapped", &args, &routed);
+}
+
+#[component(inherits crate::Base)]
+struct RowHandlers {
+    body: view! {
+        for line in model.lines {
+            TextBlock {
+                text: format!("{line}"),
+                on_tapped: |_| { model.set_label(format!("tapped {line}")); }
+            }
+        }
+    },
+}
+
+#[component]
+impl RowHandlers {}
+
+/// The middle component sets `model`, so `model` is no input of the leaf.
+#[component(inherits crate::Base)]
+struct SetsRowModel {
+    #[bindable]
+    source: Rc<Model>,
+    body: view! { model: source },
+}
+
+#[component]
+impl SetsRowModel {}
+
+#[component(inherits crate::SetsRowModel)]
+struct RowHandlersAbove {
+    body: view! {
+        for line in model.lines {
+            TextBlock {
+                text: format!("{line}"),
+                on_tapped: |_| { model.set_label(format!("tapped {line}")); }
+            }
+        }
+    },
+}
+
+#[component]
+impl RowHandlersAbove {}
+
+#[component(inherits external::ExternalEntryCard)]
+struct ExternalRowHandlers {
+    body: view! {
+        for line in entry.lines {
+            TextBlock {
+                text: format!("{line}"),
+                on_tapped: |_| { entry.set_label(format!("tapped {line}")); }
+            }
+        }
+    },
+}
+
+#[component]
+impl ExternalRowHandlers {}
+
+#[test]
+fn a_row_handler_reads_an_inherited_bindable() {
+    let model = Model::new();
+    let view = RowHandlers::new(model.clone());
+    tap(&view.visual_children()[1]);
+    assert_eq!(model.label(), "tapped 1");
+
+    let model = Model::new();
+    let view = RowHandlersAbove::new(model.clone());
+    model.set_lines(vec![1, 2]);
+    tap(&view.visual_children()[2]);
+    assert_eq!(model.label(), "tapped 2");
+
+    let entry = ExternalEntry::new();
+    let view = ExternalRowHandlers::new(entry.clone(), None);
+    tap(&view.visual_children()[1]);
+    assert_eq!(entry.label(), "tapped 1");
+}
+
+fn first_text(element: &Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
+    if element.as_any().is::<TextBlock>() {
+        return element.clone();
+    }
+    first_text(&element.visual_children()[0])
+}
+
+fn open_popup(element: &Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
+    let popup = element.context_popup().expect("a declared popup");
+    let context = ViewBuildContext {
+        owner: Rc::downgrade(element),
+        environment: EnvironmentContext::root(),
+    };
+    popup.build(context).expect("the owner is alive")
+}
+
+#[component(inherits crate::RowHandlersAbove)]
+struct Popup {
+    body: view! {
+        TextBlock {
+            text: "target",
+            context_popup: view! {
+                VerticalLayout {
+                    TextBlock { text: model.label, on_tapped: |_| { model.set_open(true); } }
+                    TextBlock { text: format!("f-{}-{note}", model.label) }
+                    if model.open { TextBlock { text: "open" } }
+                }
+            }
+        }
+    },
+}
+
+#[component]
+impl Popup {}
+
+#[component(inherits external::ExternalEntryCard)]
+struct ExternalPopup {
+    body: view! {
+        TextBlock {
+            text: "target",
+            context_popup: view! {
+                VerticalLayout {
+                    TextBlock { text: entry.label, on_tapped: |_| { note = "set".to_string(); } }
+                    TextBlock { text: format!("f-{}", entry.label) }
+                    TextBlock { text: note }
+                    TextBlock { text: format!("{note}/{title}") }
+                }
+            }
+        }
+    },
+}
+
+#[component]
+impl ExternalPopup {}
+
+/// A popup follows what its component inherits, wherever that is declared.
+#[test]
+fn a_deferred_view_reads_what_its_component_inherits() {
+    let model = Model::new();
+    let view = Popup::new(model.clone());
+    let popup = open_popup(view.visual_children().last().unwrap());
+    assert_eq!(texts(&popup), ["init", "f-init--"]);
+    tap(&first_text(&popup));
+    model.set_label("x".into());
+    assert_eq!(texts(&popup), ["x", "f-x--", "open"]);
+
+    let entry = ExternalEntry::new();
+    let view = ExternalPopup::new(entry.clone(), None);
+    let popup = open_popup(view.visual_children().last().unwrap());
+    assert_eq!(texts(&popup), ["init", "f-init", "card", "card/card"]);
+    entry.set_label("x".into());
+    tap(&first_text(&popup));
+    assert_eq!(texts(&popup), ["x", "f-x", "set", "set/card"]);
+}
+
+/// The name of an inherited `#[bindable]` that the view neither reads nor passes on is free to use.
+#[component(inherits crate::SetsRowModel)]
+struct ReusesTheName {
+    #[bindable]
+    other: Rc<Model>,
+    body: view! {
+        if let Some(model) = other.selected { TextBlock { text: model.name } }
+        for model in other.lines { TextBlock { text: format!("{model}") } }
+    },
+}
+
+#[component]
+impl ReusesTheName {}
+
+#[test]
+fn a_binding_may_take_the_name_of_an_unread_inherited_bindable() {
+    let other = Model::new();
+    let view = ReusesTheName::new(Model::new(), other.clone());
+    assert_eq!(shown(&*view), ["-/init", "1"]);
+    other.set_selected(Some(Item::new()));
+    assert_eq!(shown(&*view), ["-/init", "item", "1"]);
 }

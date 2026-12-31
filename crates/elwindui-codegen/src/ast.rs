@@ -456,6 +456,18 @@ pub struct ViewDef {
     pub implicit_owner: Option<ImplicitOwnerDef>,
 }
 
+impl ViewDef {
+    pub(crate) fn parts(&self) -> crate::free_names::ViewParts<'_> {
+        crate::free_names::ViewParts {
+            body: &self.root,
+            lets: &self.lets,
+            on_mount: self.on_mount.as_ref(),
+            on_unmount: self.on_unmount.as_ref(),
+            on_update: self.on_update.as_ref(),
+        }
+    }
+}
+
 /// The exact schema a `ViewDef::implicit_owner` fallback is allowed to reach — computed once, from
 /// the *source* lexical-owner Component's own effective (`resolve_effective_fields`, inherited
 /// fields included) field list, by `codegen::implicit_owner_schema`, *before* `ViewExpr::
@@ -511,6 +523,10 @@ pub struct ImplicitOwnerDef {
     /// ordinary Component with its own physical `#[bindable]` field already gets — see
     /// `codegen::implicit_bind_owners`.
     pub bindable_fields: std::collections::HashSet<String>,
+    /// Issue #464: the names that the source Component does not declare and its symbol table does
+    /// not know as its own (an ancestor's `#[bindable]`, or a property from another crate), with the
+    /// shape macro of its base, which reaches the declaring ancestor (`@inherited_get`/`_set`).
+    pub inherited: Option<(std::collections::HashSet<String>, proc_macro2::TokenStream)>,
     /// The declared types of the source Component's fields, so that a `for` over one of them knows
     /// its items as it does in the source Component.
     pub field_types: std::collections::HashMap<String, String>,

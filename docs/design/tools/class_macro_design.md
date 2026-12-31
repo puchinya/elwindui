@@ -106,6 +106,9 @@ traitをscopeに入れずに解決でき、inherent methodも同じなので、�
 - `#[fixed(name: Type, default)]`(既定値付きのコンストラクタ入力)は、隠しinitial setter
   `__set_initial_param_<name>`で設定する。値はconstructor ABIと同じく宣言型で変換する
   (`String`/`Vec`は`.to_string()`/`.to_vec()`、`Option<T>`は`Some(..)`で包み、`None`はそのまま)。
+  `Option<String>`は、文字列と`Option<String>`のどちらも受け取る(#464)。生成側はどちらかを知らないので、
+  `Option<String>`にも`to_string`を与えるtrait `OptionalText`を取り込み、
+  `Option::<String>::from(value.to_string())`とする。method探索が、`Deref`と固有methodも通常どおり扱う。
 - `#[fixed(name)]`(必須のコンストラクタ入力)は、`compile_error!`にする(#462)。そのclassを直接継承するcomponentの必須入力は
   codegenがコンストラクタへ渡し、この経路には出さない。ここに届くのは、途中のclassがすでに渡した入力だけである。
 - 親を持たない終端まで宣言元がなければ`compile_error!`にする。

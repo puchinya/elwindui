@@ -149,8 +149,10 @@ required fieldの欠落、未知field、getter-only/computed/stateなど書き�
 `new!`には、componentが継承した入力も名前で渡せる(Issue #464)。渡せるのは、基底から自動転送される必須の
 `#[param]`/`#[bindable]`(「基底の必須入力の自動転送」参照)と、祖先が宣言した既定値付き`#[param]`・`#[prop]`
 (builtinの`background`などを含む)である。同一クレートでも別クレートでも、何段の継承でも同じである。
-途中のclassが設定した任意の入力に渡した値は、使用箇所の値として優先される。ウィンドウのように`UIElement`でない
-builtin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
+途中のclassが設定した任意の入力に渡した値は、使用箇所の値として優先される。
+component自身が宣言した入力の値は、宣言した型の式で書く(`x.into()`や`Default::default()`の型は、宣言した型で決まる)。
+`Option<T>`には`T`型のリテラルなども書け、`Option<String>`には文字列リテラル、`format!(..)`、`.to_string()`も書ける。
+ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
 
 外部生成componentが`#[content]`に具体的な`Vec<Rc<T>>`を公開する場合、`for`/`if`/`match`のdynamic contentを
 書ける。1回の更新による変更は、完了後に通常のproperty notificationを一度だけ発行する。ただし、このcontent
@@ -213,7 +215,7 @@ impl VolumeControl {}
 - `#[param]`も`#[param(default = expr)]`でデフォルト値を持てる。ただし静的評価式だけを許可し、リアクティブなフィールド参照は拒否する(§4参照)
 - 同じcomponentの`#[prop]`/`#[computed]`フィールドは`view`から裸の識別子で参照でき、依存値の変更時に該当する算出値とviewだけが再同期される。依存fieldは通常の式として直接参照するか、`format!("{volume}%")`のような`format!`/`format_args!`のインラインキャプチャ(Rustの`{field}`記法)として参照する——どちらも依存として追跡される。`volume.to_string() + "%"`のようにfield参照が通常の式として現れる形も引き続き使える。それ以外の(`format!`/`format_args!`ではない)任意のmacro token内だけに隠れた参照は、依然として依存として扱われない
 - フィールドの値は、何か所に、どの順序で渡してもよい(Issue #464)。渡すときは値を複製する(`Clone`)ので、`Card { vm: vm }`の後で`vm.label`を読むことも、もう一度`vm`を渡すこともできる。
-- `Option<String>`型の入力には、文字列も、自分の`Option<String>`型のフィールドも渡せる(Issue #464)。文字列は`Some(..)`になり、`Option<String>`はそのまま渡る。
+- `Option<String>`型の入力には、文字列も、自分の`Option<String>`型のフィールドも渡せる(Issue #464)。文字列は`Some(..)`になり、`Option<String>`はそのまま渡る。`to_string()`で文字列になる値(`LazyLock<String>`、自分で`to_string`を定義した型など)も文字列として渡せる。
 - `if`/`match`の条件式は裸のfield参照だけを受け付ける。`if orientation == Orientation::Horizontal`のような比較式は書けないため、enum分岐は`match`を使う
 
 **呼び出し側:**
@@ -332,7 +334,7 @@ impl ContentWrapper {}
 
 - 読み取り(`TextBlock { text: heading }`、`format!("{heading}")`)は、そのフィールドを**宣言した祖先**のgetterで行われる。書き込み(`heading = value`、`count += 1`のような複合代入を含む)は宣言した祖先のsetterで行われ、値の格納先・型付き通知(`{Declarer}Property`)は宣言した祖先の1か所だけにある。派生componentはそのフィールドのgetter/setter・`{Derived}Property`のvariant・コンストラクタ引数・格納領域を生成しない(前段落のroot同名転送だけは従来どおりコンストラクタ引数になる)(継承フィールドのアクセサは常に宣言元の1経路で、`E0034`の曖昧さは生じない)。多段継承(`Base -> Middle -> Derived`)でも同じである。
 - 祖先のフィールドが変更されると(派生側からの代入でも、祖先・外部からのsetter呼び出しでも)、派生`view`のそのフィールドに依存する箇所が再同期される。
-- 祖先の`#[bindable]`は、派生の`view`から自分の`#[bindable]`と同じように読める(Issue #464)。`vm.label`のようなowner path(§9)を、属性値、`format!`、`if`/`match`/`for`、TwoWayに書け、変更に追従する。`#[bindable]`を宣言した祖先が何段上でも、別クレートでも、途中のclassがその入力を設定していても同じである。派生componentの購読は、派生componentのunmountで終わる。派生が同じ名前のフィールドを宣言したとき、または`for`のitemが同じ名前のときは、そちらを読む。
+- 祖先の`#[bindable]`は、派生の`view`から自分の`#[bindable]`と同じように読める(Issue #464)。`vm.label`のようなowner path(§9)を、属性値、`format!`、`if`/`match`/`for`、TwoWayに書け、変更に追従する。`#[bindable]`を宣言した祖先が何段上でも、別クレートでも、途中のclassがその入力を設定していても同じである。イベントのclosure(`for`の行の中を含む)と、`view`に書いたdeferred view(`context_popup: view! { .. }`など)からも読める。deferred viewは、別クレートの祖先が宣言した`#[prop]`なども、`view`と同じく裸の名前で読み書きできる。派生componentの購読は、派生componentのunmountで終わる。派生が同じ名前のフィールドを宣言したとき、または`for`のitemが同じ名前のときは、そちらを読む。
 - 祖先の`#[state]`は§4のとおり宣言したcomponent専用であり、継承されない。派生側から裸の名前で参照しても祖先のフィールドとしては解決されず、通常のRustの未解決名としてコンパイルエラーになる。
 - 存在しない名前・書き込めないフィールドへの代入は、派生側の使用箇所でのコンパイルエラーになる。祖先のどれも宣言していない裸の名前は、ローカル変数・定数・関数など通常のRustの名前として扱われる。
 - DSL作者がUFCS・トレイトのimport・名前の変更などの回避策を書く必要はない。宣言元が別クレートでも、派生側で`use ..Ext as _`等の生成トレイトのimportは不要である。
@@ -793,6 +795,8 @@ headerの`alias`がtemplate parentの名前、`Target`がexact target typeであ
 
 単独の`template_view!`は、外側のRustの変数を裸の名前で参照できる(例: `Listing { items: items }`)。templateは何度でも
 構築されるので、構築のたびに変数の値を複製する(Issue #464)。`Clone`でない値はコンパイルエラーになる。
+変数が参照なら、複製するのは参照であり、参照先の値ではない。`for`のitemやclosureの引数が変数と同じ名前でも、その
+有効範囲の外では変数を指す。
 
 ```rust
 #[elwindui::component(inherits ContentControl)]
@@ -996,6 +1000,7 @@ body: view! {
 - 分岐内のclosure(`on_click`等)とTwoWayの書き戻しは、束縛を構築時の値で捕捉せず、**呼び出し時点の現在の束縛**に作用する。張り替え前の旧ownerのproperty変化はUIへ影響せず、旧ownerへ書き戻すこともない。
 - 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。受け手は分岐内のどの深さ(レイアウトの内側など)にあってもよく、受け手だけが作り直され、囲むレイアウト・兄弟要素はそのまま維持される(作り直される旧い受け手はunmountされる)。作り直された受け手自身が親の子要素として置かれる(包む要素は挟まらず、`Grid::row`等の付属プロパティ・modifierは受け手自身に付く)。受け手自身が子要素を持つ場合はその子要素ごと作り直され、子要素内の`if`/`match`/`for`は作り直した受け手の中で改めて構築される。子要素として置いた`let`要素は作り直されず、同じインスタンスが新しい受け手へ移る。`EnvironmentScope`の内側にある場合は作り直した受け手もscopeのEnvironmentでmountされ、単一の子要素しか持てない親(`ContentControl`の`content`等)の唯一の子である場合もその位置で置き換えられる。ControlTemplate内でも同じである。
 - 束縛名は同一`view!`内で一意でなければならない(`if let`/`match`ごとに別の名前を付ける)。
+- 同じ`view!`(または`template_view!`)が分岐の外で読む名前は、束縛名にできない(Issue #464)。自分のsubjectも分岐の外なので、`if let Some(vm) = vm.selected`はコンパイルエラーになる。祖先が宣言した`#[bindable]`や`#[prop]`、`template_view!`の外側の変数の名前にも当てはまる。分岐の中に置く`let`の要素は、その分岐の束縛を読める。
 
 ### 子要素の格納先フィールドによる制約
 

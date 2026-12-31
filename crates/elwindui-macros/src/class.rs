@@ -1532,8 +1532,7 @@ fn fixed_initial_value(ty: Option<&Type>, value: TokenStream2) -> TokenStream2 {
     };
     let value = match last_segment(target).map(|segment| segment.ident.to_string()) {
         Some(ident) if ident == "String" && is_option => {
-            let framework = exported_framework_path();
-            return quote! { #framework::ui::optional_text(&(#value)) };
+            return optional_text_value(value);
         }
         Some(ident) if ident == "String" => quote! { (#value).to_string() },
         Some(ident) if ident == "Vec" => quote! { (#value).to_vec() },
@@ -3639,6 +3638,16 @@ fn wrap_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
     value
 }
 
+/// The value of an `Option<String>` input, written as an `Option<String>` or as text.
+fn optional_text_value(value: TokenStream2) -> TokenStream2 {
+    let framework = exported_framework_path();
+    quote! {{
+        #[allow(unused_imports)]
+        use #framework::ui::OptionalText as _;
+        ::core::option::Option::<::std::string::String>::from((#value).to_string())
+    }}
+}
+
 /// Generated `#[component]` setters keep owned field types in their public class trait (for
 /// example, `set_title(&self, String)`), whereas hand-written builtin setters historically accept
 /// borrowed strings (`set_text(&self, &str)`). The internal `#[prop(owned, ..)]` declaration
@@ -3651,8 +3660,7 @@ fn wrap_owned_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
         return quote! { (#value).to_string() };
     }
     if option_inner(ty).is_some_and(is_string_type) {
-        let framework = exported_framework_path();
-        return quote! { #framework::ui::optional_text(&(#value)) };
+        return optional_text_value(value);
     }
     value
 }

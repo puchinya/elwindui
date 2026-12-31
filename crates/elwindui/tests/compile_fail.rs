@@ -109,3 +109,9 @@ fn new_names_the_wrong_input_of_a_derived_component() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/new_inherited_inputs.rs");
 }
+
+#[test]
+fn a_binding_of_an_inherited_name_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/binding_shadows_inherited.rs");
+}

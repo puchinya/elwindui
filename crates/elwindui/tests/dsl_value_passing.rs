@@ -554,3 +554,207 @@ fn an_inherited_optional_text_takes_text_and_optional_text() {
         ["Some(\"root\")", "Some(\"use\")", "Some(\"mine\")", "None"]
     );
 }
+
+static LAZY_TITLE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "lazy".to_string());
+
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Low,
+}
+
+impl Level {
+    #[allow(clippy::inherent_to_string)]
+    fn to_string(self) -> String {
+        "low".to_string()
+    }
+}
+
+#[component(inherits VerticalLayout)]
+struct TextLikeValues {
+    #[bindable]
+    model: Rc<Model>,
+    #[prop(default = Level::Low)]
+    level: Level,
+    body: view! {
+        Labeled { model: model, tail: LAZY_TITLE }
+        Labeled { model: model, tail: level }
+        OptionalTextRoot { tail: LAZY_TITLE }
+        OptionalTextRoot { tail: level }
+    },
+}
+
+#[component]
+impl TextLikeValues {}
+
+/// Anything whose `to_string` a method call finds is text, for an own and for an inherited input.
+#[test]
+fn an_optional_text_takes_what_dereferences_or_converts_to_text() {
+    let mut texts = shown(&*TextLikeValues::new(Model::new()));
+    texts.retain(|text| text != "Some(\"text\")/None");
+    assert_eq!(
+        texts,
+        [
+            "-/Some(\"lazy\")/init",
+            "-/Some(\"low\")/init",
+            "Some(\"lazy\")/Some(\"fixed\")",
+            "Some(\"low\")/Some(\"fixed\")"
+        ]
+    );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Info {
+    n: i32,
+}
+
+static INFO: Info = Info { n: 3 };
+
+#[component(inherits VerticalLayout)]
+struct ShowsInfo {
+    #[param]
+    info: Info,
+    #[prop(default = "-".to_string())]
+    note: String,
+    body: view! { TextBlock { text: format!("{}{note}", info.n) } },
+}
+
+#[component]
+impl ShowsInfo {}
+
+#[component(inherits crate::ShowsInfo)]
+struct ForwardsInfo {
+    body: view! { note: format!("/{}", info.n) },
+}
+
+#[component]
+impl ForwardsInfo {}
+
+#[component(inherits crate::ShowsInfo)]
+struct RenamesInfo {
+    #[param]
+    own: Info,
+    body: view! {
+        info: own note: format!("/{}", own.n)
+        ShowsInfo { info: own }
+        ForwardsInfo { info: own }
+    },
+}
+
+#[component]
+impl RenamesInfo {}
+
+/// A type is not taken for a `Copy` one because of its name.
+#[test]
+fn a_struct_is_passed_and_read_in_any_order() {
+    assert_eq!(
+        shown(&*RenamesInfo::new(Info { n: 1 })),
+        ["1/1", "1-", "1/1"]
+    );
+}
+
+/// A hand-written component, whose input is a reference to a type that is `Clone`.
+#[component(inherits elwindui::core::ui::VerticalLayout)]
+#[constructor_inputs(info)]
+pub struct KeepsReference {
+    info: &'static Info,
+}
+
+#[component]
+impl KeepsReference {
+    fn construct(info: &'static Info) -> Self {
+        Self {
+            base: VerticalLayout::construct(),
+            info,
+        }
+    }
+}
+
+#[component(inherits VerticalLayout)]
+struct Calls {
+    #[param]
+    function: fn(i32) -> i32,
+    #[computed(expr = function(2).to_string())]
+    result: String,
+    body: view! { TextBlock { text: result } },
+}
+
+#[component]
+impl Calls {}
+
+fn twice(value: i32) -> i32 {
+    value * 2
+}
+
+fn build(template: &ControlTemplate<Host>) -> (Rc<Host>, Rc<dyn UIElementExt>) {
+    let control = Host::new();
+    let root = template.__build(ControlTemplateContext {
+        control: control.clone(),
+        environment: EnvironmentContext::root(),
+    });
+    (control, root)
+}
+
+#[test]
+fn a_captured_value_keeps_its_type() {
+    let info: &'static Info = &INFO;
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            crate::KeepsReference { info: info }
+            Calls { function: twice }
+        }
+    });
+    for (_control, root) in [build(&template), build(&template)] {
+        assert_eq!(texts(&root), ["4"]);
+        let children = root.visual_children();
+        let kept = children[0].as_any().downcast_ref::<KeepsReference>();
+        assert!(std::ptr::eq(kept.unwrap().info, &INFO));
+    }
+}
+
+#[test]
+fn a_captured_value_may_share_its_name_with_a_binding_elsewhere() {
+    let model = Model::new();
+    let (item, items, doc) = (vec![1], vec![5, 6], "doc".to_string());
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            Listing { model: model, items: item }
+            for item in items { TextBlock { text: format!("{item}") } }
+            TextBlock {
+                text: doc,
+                on_tapped: |doc| { let _ = doc.position; }
+            }
+        }
+    });
+    for (_control, root) in [build(&template), build(&template)] {
+        assert_eq!(texts(&root), ["[1]", "5", "6", "doc"]);
+    }
+}
+
+#[test]
+fn new_takes_text_for_an_optional_text_of_its_own() {
+    let tail = |view: Rc<Labeled>| shown(&*view).remove(0);
+    let own = "own".to_string();
+    assert_eq!(
+        tail(elwindui::new!(Labeled(model: Model::new(), tail: "x"))),
+        "-/Some(\"x\")/init"
+    );
+    assert_eq!(
+        tail(elwindui::new!(
+            Labeled(model: Model::new(), tail: format!("f-{own}"))
+        )),
+        "-/Some(\"f-own\")/init"
+    );
+    // Any other value has the declared type, which may decide what it is.
+    assert_eq!(
+        tail(elwindui::new!(Labeled(model: Model::new(), tail: own.into()))),
+        "-/Some(\"own\")/init"
+    );
+    assert_eq!(
+        tail(elwindui::new!(
+            Labeled(model: Model::new(), tail: Default::default())
+        )),
+        "-/None/init"
+    );
+    let view = elwindui::new!(OptionalInputs(text: "text", number: None));
+    assert_eq!(shown(&*view), ["Some(\"text\")/None"]);
+}

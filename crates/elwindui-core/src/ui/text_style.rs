@@ -241,34 +241,17 @@ pub fn inherited_text_style(base: &UIElement) -> crate::graphics::ComputedTextSt
         .materialize(&crate::graphics::text_backend().default_text_style())
 }
 
-/// The value of an `Option<String>` property written as either an `Option<String>` or plain text.
-/// Generated code calls this where it cannot see which one the author wrote.
+/// Lets generated code write `Option::<String>::from(value.to_string())` for an `Option<String>`
+/// input where it cannot see whether the author wrote an `Option<String>` or text: the method
+/// lookup finds this for an `Option<String>`, and the value's own `to_string` for anything else.
 #[doc(hidden)]
-pub fn optional_text<Kind>(value: &(impl OptionalText<Kind> + ?Sized)) -> Option<String> {
-    value.to_optional_text()
+pub trait OptionalText {
+    fn to_string(&self) -> Option<String>;
 }
 
-/// `Kind` keeps the two implementations apart: no type is both an `Option` and text.
-#[doc(hidden)]
-pub trait OptionalText<Kind> {
-    fn to_optional_text(&self) -> Option<String>;
-}
-
-#[doc(hidden)]
-pub struct AsOption;
-
-#[doc(hidden)]
-pub struct AsText;
-
-impl OptionalText<AsOption> for Option<String> {
-    fn to_optional_text(&self) -> Option<String> {
+impl OptionalText for Option<String> {
+    fn to_string(&self) -> Option<String> {
         self.clone()
-    }
-}
-
-impl<T: std::fmt::Display + ?Sized> OptionalText<AsText> for T {
-    fn to_optional_text(&self) -> Option<String> {
-        Some(self.to_string())
     }
 }
 

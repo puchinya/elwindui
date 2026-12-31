@@ -175,6 +175,11 @@ constructor ABI macroで構築する（`new_local_expression`の`derived`、#464
 初期値に優先する。`Window`のように`UIElement`でないhostに合成したcomponentは、class連鎖のproperty shapeを持たないので、
 従来の経路で構築し、mountしない。
 
+別クレートのgenerated componentでは、どの名前がそのcomponent自身のものかを、定義側のconstructor ABIだけが知っている。
+そのため、`@new`の後に使う`@new_initial_params`/`@new_initial_props`は、自分の入力を設定するほか、残りの名前を
+`@new_inherited`から`@initial_named`へ渡し、宣言した祖先に設定させる(#464)。式の見た目で分かることは、使用箇所が値に
+付けて渡す。文字列は`@text`(自分の`Option<String>`が`Some(..)`にできる)、`Option`型の値は`@typed`である。
+
 この境界はmacro processが外部crateの型metadataをregistryへ再構成するものではなく、pathと公開shape macroを
 rustcへ渡すものである。したがって、外部componentのunqualified imported shorthandを自動的に定義crateへ
 解決する機能は含まれない。
@@ -364,6 +369,8 @@ mountの最後とテーマの変更で走る再同期は、generated component�
 - 分岐の中の`EnvironmentScope`は分岐と共に作り直すので、購読は分岐の外側の環境に対して行う。
 
 `for`の行の購読は、行が取り除かれたときのほか、componentがunmountしたときにも解放する(`DynamicRegionSlot::release_subscriptions`)。
+
+view本体が外側から読む名前は、`free_names`が有効範囲をたどって求める(#464)。`for`のitem、`if let`/`match`の束縛、`let`、closureの引数、Rustの`let`は、それぞれの範囲の中だけで名前を隠す。`template_view!`が捕捉する値、deferred viewが継承したプロパティとして読む候補、分岐の外で読まれる束縛名のエラー(`binding_read_outside_its_arm`)が、この結果を使う。束縛は名前で引くので、分岐の外の読み取りを許すと、別の値を読むか、subjectの展開が終わらなくなる。
 
 単独の`template_view!`が外側の関数の値を読むとき、更新のclosureは複製を持つ。要素の構築が元の値を消費することがあるので、複製は構築より前に作る(`with_own_captures`)。
 
@@ -557,6 +564,9 @@ accessorを呼ぶ。
   `TypeInfo::chain_bindables`、別クレートなどで生成を延期した基底では`@required_params`の応答から得る。途中のclassが
   設定した入力は派生のコンストラクタ引数にも実効フィールドにもならないので、実効フィールドからは求めない。
   `view`が読まない名前は購読しない(`owner_properties_read`)。
+  deferred viewの隠しComponentは、祖先の`#[bindable]`と、sourceのcomponentもその`TypeInfo`も知らない名前を
+  `ImplicitOwnerDef::inherited`で受け取り、source componentの`base`へ`@inherited_get`/`@inherited_set`で問い合わせる。
+  どの祖先も宣言していない名前は、書かれたまま残る。
 - **別クレートの基底の必須入力**: 派生のproc-macro展開時には別クレートの基底の必須入力が見えないため、
   2段階で生成する。
   - 1段目(`generate_component_impl_real`)は、基底が別クレートのclass(`is_external_base`。修飾pathで

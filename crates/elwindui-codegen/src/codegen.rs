@@ -23567,10 +23567,9 @@ fn semantic_brush_attributes<'a>(
             && attribute.name != "content"
             && match &attribute.value {
                 ViewExpr::Path(_) => true,
-                ViewExpr::Expr(expr) => !matches!(
-                    expr,
-                    syn::Expr::Lit(_) | syn::Expr::Unary(_) | syn::Expr::Macro(_)
-                ),
+                ViewExpr::Expr(syn::Expr::Lit(_)) => false,
+                ViewExpr::Expr(syn::Expr::Macro(node)) => !is_format_macro(&node.mac),
+                ViewExpr::Expr(_) => true,
                 ViewExpr::TFluent(..)
                 | ViewExpr::Element(_)
                 | ViewExpr::Closure { .. }

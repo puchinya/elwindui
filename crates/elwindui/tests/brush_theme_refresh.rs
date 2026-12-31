@@ -412,3 +412,130 @@ fn a_standalone_template_follows_the_theme() {
     environment.set::<PrimaryBrushEnvironment>(gray(8));
     assert_eq!(children(), [8]);
 }
+
+/// The only brush is in a branch.
+#[component(inherits VerticalLayout)]
+struct OnlyBranch {
+    #[prop(default = true)]
+    on: bool,
+    body: view! {
+        if on { VerticalLayout { background: BrushStyle::Primary } } else { VerticalLayout {} }
+    },
+}
+
+#[component]
+impl OnlyBranch {}
+
+/// A row's children, its own branch, its own rows and its own scope.
+#[component(inherits VerticalLayout)]
+struct Nested {
+    #[prop(default = vec![1, 2])]
+    items: Vec<i32>,
+    #[prop(default = vec![1])]
+    inner: Vec<i32>,
+    body: view! {
+        for item in items {
+            VerticalLayout { background: BrushStyle::Primary
+                VerticalLayout { background: BrushStyle::Primary }
+                for other in inner {
+                    VerticalLayout { background: BrushStyle::Primary }
+                }
+                EnvironmentScope {
+                    secondary: BrushStyle::Primary,
+                    VerticalLayout { background: BrushStyle::Primary }
+                }
+            }
+        }
+    },
+}
+
+#[component]
+impl Nested {}
+
+#[component(inherits VerticalLayout)]
+struct LetElement {
+    #[prop(default = true)]
+    on: bool,
+    body: view! {
+        let part = VerticalLayout { background: BrushStyle::Primary };
+        if on { part } else { VerticalLayout {} }
+    },
+}
+
+#[component]
+impl LetElement {}
+
+#[test]
+fn nested_places_follow_the_theme() {
+    let environment = environment(7);
+    let branch = OnlyBranch::__new_unmounted();
+    OnlyBranchExt::mount(&*branch, environment.clone());
+    let nested = Nested::__new_unmounted();
+    NestedExt::mount(&*nested, environment.clone());
+    let part = LetElement::__new_unmounted();
+    LetElementExt::mount(&*part, environment.clone());
+    let nested_levels = || -> Vec<Vec<u8>> {
+        let rows = nested.children().to_vec();
+        std::iter::once(levels(&rows))
+            .chain(
+                rows.iter()
+                    .map(|row| levels(&layout(row).children().to_vec())),
+            )
+            .collect()
+    };
+    for level in [7, 8] {
+        environment.set::<PrimaryBrushEnvironment>(gray(level));
+        assert_eq!(levels(&branch.children().to_vec()), [level]);
+        assert_eq!(
+            nested_levels(),
+            [vec![level; 2], vec![level; 3], vec![level; 3]]
+        );
+        assert_eq!(levels(&part.children().to_vec()), [level]);
+    }
+}
+
+#[elwindui::viewmodel]
+mod palettes {
+    use elwindui::core::theme::BrushStyle;
+
+    struct Palette {
+        #[observable(default = BrushStyle::Primary)]
+        tint: BrushStyle,
+    }
+}
+
+/// A role read through a view model.
+#[component(inherits VerticalLayout)]
+struct FromModel {
+    #[bindable]
+    palette: Rc<Palette>,
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = vec![1])]
+    items: Vec<i32>,
+    body: view! {
+        VerticalLayout { background: palette.tint }
+        if on { VerticalLayout { background: palette.tint } } else { VerticalLayout {} }
+        for item in items {
+            VerticalLayout { background: palette.tint }
+        }
+    },
+}
+
+#[component]
+impl FromModel {}
+
+#[test]
+fn a_role_from_a_view_model_follows_the_theme() {
+    let environment = environment(7);
+    let palette = Palette::new();
+    let view = FromModel::__new_unmounted(palette.clone());
+    FromModelExt::mount(&*view, environment.clone());
+    let levels = || levels(&view.children().to_vec());
+    assert_eq!(levels(), [7; 3]);
+    environment.set::<PrimaryBrushEnvironment>(gray(8));
+    assert_eq!(levels(), [8; 3]);
+    palette.set_tint(gray(3));
+    environment.set::<PrimaryBrushEnvironment>(gray(9));
+    assert_eq!(levels(), [3; 3]);
+}

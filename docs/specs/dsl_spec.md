@@ -1576,7 +1576,7 @@ impl VolumeControl {}
 
 `component`宣言の直前に、`inherits`の有無に関わらず0個以上任意の順序で書ける4つの属性(`enum`/`viewmodel`/`view`には付けられない)。
 
-- **`#[sealed]`** — このコンポーネントを`component X inherits Y`の`Y`(継承元)として指定できないようにする。具象的な末端形状(`Rectangle`/`Ellipse` — 継承したければ合成可能な`Shape`を使う)や、そもそも継承先を持たないネイティブ末端要素(`Button`/`TextArea`/`TabView`/`TabViewItem`)に付与する。
+- **`#[sealed]`** — このコンポーネントを`component X inherits Y`の`Y`(継承元)として指定できないようにする。具象的な末端形状(`Rectangle`/`Ellipse`/`Path` — 継承したければ合成可能な`Shape`を使う)や、そもそも継承先を持たないネイティブ末端要素(`Button`/`TextArea`/`TabView`/`TabViewItem`)に付与する。
 - **`#[abstract]`(Rust形式:`#[abstract_]`)** — componentを`view`内で直接instantiateできなくする。`inherits`先には指定できる。唯一の例外として、descendant自身が名指ししたabstract baseを、そのdescendantの`view`ルートとして構築する形を許可する。abstract componentには公開constructorを生成しない。
 - **`#[text_style]`**([`text_style_spec.md`](text_style_spec.md)) — 共通text-style propertyをcomponentへ追加する。同名fieldを自前で宣言したcomponentへの付与は静的エラーとなる。共有基底で宣言したpropertyはdescendantから利用できる。
 - **`#[content(field_name)]`** — WinUI3の`ContentPropertyAttribute`相当。ある要素の`view`本体に「属性名を書かない裸のネスト子要素」(`Type { .. }`を`name: value`形式でなく直接`{}`内に書く)を渡した際、それがどのフィールドに束縛されるかを明示する。scalar fieldはちょうど一つのchildを受け取り、collection fieldは記述順にchildを受け取る。例:`MenuBarItem`は`#[content(submenu)]`を宣言しており、`MenuBarItem { text: "File", Menu { .. } }`の`Menu { .. }`は`submenu`フィールドに束縛される(`Window`/`ContentControl`/`TabViewItem`の`content`フィールドも同様に`#[content(content)]`を宣言している)。派生component自身の`#[content(...)]`は、継承した指定を置き換える。`field_name`は実在するフィールド名でなければならず(静的検証)、componentにつき最大1個。裸のネスト子要素があるのに実効`#[content(..)]`(または専用の children/items surface)が無いcomponentにそれを渡すのは静的診断になる。この属性はビルトイン限定ではなく、ユーザー定義コンポーネントでも使える。`#[content(field_name, lazy)]`と書くと、直下の`for`を遅延させる(§5「遅延`for`」)。`Vec<Rc<dyn UIElementExt>>`のcollection fieldにだけ指定でき、fieldには`for`1つにつき1つの代理要素が入る。

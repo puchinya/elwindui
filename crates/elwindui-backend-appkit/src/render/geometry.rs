@@ -86,6 +86,15 @@ pub(crate) fn geometry_bounds(
     }
 }
 
+pub(crate) fn ca_fill_rule(
+    rule: elwindui_core::graphics::FillRule,
+) -> &'static objc2_quartz_core::CAShapeLayerFillRule {
+    match rule {
+        elwindui_core::graphics::FillRule::NonZero => unsafe { kCAFillRuleNonZero },
+        elwindui_core::graphics::FillRule::EvenOdd => unsafe { kCAFillRuleEvenOdd },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,10 +156,7 @@ pub(crate) fn clip_mask_layer(
         elwindui_core::graphics::Clip::Path { path, rule } => (path_to_cgpath(world, path), *rule),
     };
     mask_layer.setPath(Some(&path));
-    mask_layer.setFillRule(match rule {
-        elwindui_core::graphics::FillRule::NonZero => unsafe { kCAFillRuleNonZero },
-        elwindui_core::graphics::FillRule::EvenOdd => unsafe { kCAFillRuleEvenOdd },
-    });
+    mask_layer.setFillRule(ca_fill_rule(rule));
     mask_layer.setFillColor(Some(&color_to_cgcolor(
         elwindui_core::graphics::Color::black(),
     )));

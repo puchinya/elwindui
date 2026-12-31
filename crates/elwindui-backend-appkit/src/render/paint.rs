@@ -6,18 +6,22 @@ use super::geometry::*;
 use super::image::*;
 use super::layer::{add_sublayer_scaled, paint_layer_name, set_mask_scaled};
 use super::path::*;
+use elwindui_core::base::AffineTransform;
 use objc2::rc::Retained;
 use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
+use objc2_core_graphics::{CGColor, CGImage, CGMutablePath, CGPath};
 use objc2_foundation::{NSArray, NSNumber, NSRect};
 use objc2_quartz_core::{
     CAGradientLayer, CALayer, CAShapeLayer, kCAGradientLayerAxial, kCAGradientLayerRadial,
 };
 use std::collections::HashMap;
 
+/// Adds `path` (already transformed by `world`) as a shape layer. `world` is also what the stroke
+/// is drawn under, so its width and dashes follow the same transform as the path.
 pub(crate) fn add_shape_layer(
     layer: &Retained<CALayer>,
     path: &CFRetained<CGMutablePath>,
+    world: &AffineTransform,
     fill: Option<&elwindui_core::graphics::Brush>,
     stroke: Option<(
         &elwindui_core::graphics::Brush,
@@ -26,6 +30,19 @@ pub(crate) fn add_shape_layer(
     opacity: f32,
     bounds: elwindui_core::base::Rect,
 ) {
+    if let (Some(fill), Some(stroke)) = (fill, stroke)
+        && uniform_scale(world).is_none()
+    {
+        // The stroke becomes an outline of its own, so the pair is composited in a group.
+        let group = CALayer::new();
+        group.setName(Some(&paint_layer_name()));
+        group.setFrame(layer.bounds());
+        group.setOpacity(opacity);
+        add_sublayer_scaled(layer, &group);
+        add_shape_layer(&group, path, world, Some(fill), None, 1.0, bounds);
+        add_shape_layer(&group, path, world, None, Some(stroke), 1.0, bounds);
+        return;
+    }
     super::stats::bump(|s| s.layers_created += 1);
     let shape_layer = CAShapeLayer::new();
     shape_layer.setName(Some(&paint_layer_name()));
@@ -35,20 +52,72 @@ pub(crate) fn add_shape_layer(
     // as if solid-black-filled underneath its stroke.
     apply_fill(&shape_layer, fill, bounds);
     if let Some((brush, style)) = stroke {
-        apply_stroke(&shape_layer, brush, style, bounds);
+        apply_stroke(&shape_layer, path, world, brush, style);
     }
     shape_layer.setOpacity(opacity);
     let shape_layer: Retained<CALayer> = Retained::into_super(shape_layer);
     add_sublayer_scaled(layer, &shape_layer);
 }
 
+/// The one length factor of `world` when it scales every direction alike (translation, rotation,
+/// reflection and uniform scale), otherwise `None`. The 1 % tolerance covers a vector image
+/// rasterized into a whole number of pixels.
+pub(crate) fn uniform_scale(world: &AffineTransform) -> Option<f32> {
+    let x = world.m11.hypot(world.m12);
+    let y = world.m21.hypot(world.m22);
+    let skew = world.m11 * world.m21 + world.m12 * world.m22;
+    let largest = x.max(y);
+    ((x - y).abs() <= 0.01 * largest && skew.abs() <= 0.01 * largest * largest)
+        .then(|| (x * y).sqrt())
+}
+
+/// The outline of `path` (already in `world` space) stroked with `style` before `world` applies,
+/// which is what a transform that does not scale evenly does to a stroke. `None` when `world`
+/// collapses the plane and nothing is visible.
+fn stroke_outline(
+    path: &CGMutablePath,
+    world: &AffineTransform,
+    style: &elwindui_core::graphics::StrokeStyle,
+) -> Option<CFRetained<CGPath>> {
+    let to_local = cg_affine_transform(&world.invert()?);
+    let to_world = cg_affine_transform(world);
+    let dashes: Vec<f64> = style.dash_pattern.iter().map(|&d| d as f64).collect();
+    // SAFETY: every pointer refers to a local that outlives its call, and `dashes.len()` is the
+    // number of readable lengths.
+    unsafe {
+        let mut local = CGPath::new_copy_by_transforming_path(Some(path), &to_local)?;
+        if !dashes.is_empty() {
+            local = CGPath::new_copy_by_dashing_path(
+                Some(&local),
+                std::ptr::null(),
+                style.dash_offset as f64,
+                dashes.as_ptr(),
+                dashes.len(),
+            )?;
+        }
+        let outline = CGPath::new_copy_by_stroking_path(
+            Some(&local),
+            std::ptr::null(),
+            style.width as f64,
+            cg_line_cap(style.end_cap),
+            cg_line_join(style.line_join),
+            style.miter_limit as f64,
+        )?;
+        CGPath::new_copy_by_transforming_path(Some(&outline), &to_world)
+    }
+}
+
 /// Which built-in shape a gradient's clip mask should take — mirrors `replay_paint_command`'s own
 /// `FillRect`/`FillRoundedRect`/`FillEllipse` distinction, since a gradient fill needs a *local*
 /// (mask-space, not canvas-absolute) path rebuilt for the mask layer (see
 /// `try_add_gradient_fill_layer`'s own doc comment).
-pub(crate) enum GradientMaskShape {
+pub(crate) enum GradientMaskShape<'a> {
     RoundedRect(elwindui_core::base::CornerRadius),
     Ellipse,
+    Path(
+        &'a elwindui_core::graphics::Path,
+        elwindui_core::graphics::FillRule,
+    ),
 }
 
 /// Realizes a `LinearGradient`/`RadialGradient` fill as a real `CAGradientLayer` (rather than
@@ -75,7 +144,7 @@ pub(crate) fn try_add_gradient_fill_layer(
     layer: &Retained<CALayer>,
     brush: &elwindui_core::graphics::Brush,
     bounds: elwindui_core::base::Rect,
-    mask_shape: GradientMaskShape,
+    mask_shape: GradientMaskShape<'_>,
     world: &elwindui_core::base::AffineTransform,
     opacity: f32,
 ) -> bool {
@@ -173,6 +242,11 @@ pub(crate) fn try_add_gradient_fill_layer(
             rounded_rect_cgpath(&identity, local_bounds, radii)
         }
         GradientMaskShape::Ellipse => ellipse_cgpath(&identity, local_bounds),
+        GradientMaskShape::Path(path, rule) => {
+            mask_layer.setFillRule(ca_fill_rule(rule));
+            let to_local = elwindui_core::base::AffineTransform::translation(-bounds.x, -bounds.y);
+            path_to_cgpath(&to_local, path)
+        }
     };
     mask_layer.setPath(Some(&mask_path));
     mask_layer.setFillColor(Some(&color_to_cgcolor(
@@ -209,7 +283,7 @@ pub(crate) fn try_add_image_fill_layer(
     layer: &Retained<CALayer>,
     brush: &elwindui_core::graphics::Brush,
     bounds: elwindui_core::base::Rect,
-    mask_shape: GradientMaskShape,
+    mask_shape: GradientMaskShape<'_>,
     world: &elwindui_core::base::AffineTransform,
     opacity: f32,
     image_cache: &mut HashMap<elwindui_core::graphics::ImageId, CFRetained<CGImage>>,
@@ -403,6 +477,11 @@ pub(crate) fn try_add_image_fill_layer(
             rounded_rect_cgpath(&identity, local_bounds, radii)
         }
         GradientMaskShape::Ellipse => ellipse_cgpath(&identity, local_bounds),
+        GradientMaskShape::Path(path, rule) => {
+            mask_layer.setFillRule(ca_fill_rule(rule));
+            let to_local = elwindui_core::base::AffineTransform::translation(-bounds.x, -bounds.y);
+            path_to_cgpath(&to_local, path)
+        }
     };
     mask_layer.setPath(Some(&mask_path));
     mask_layer.setFillColor(Some(&color_to_cgcolor(
@@ -514,21 +593,23 @@ pub(crate) fn apply_fill(
             }
         }
         Some(elwindui_core::graphics::Brush::Image(_)) => {
-            // `FillRect`/`FillRoundedRect`/`FillEllipse` never reach this arm for an `Image`
-            // brush — their call sites try `try_add_image_fill_layer` first and only fall back
-            // to `add_shape_layer` (hence here) when that returns `false` (a non-translation
-            // `world`). `FillPath`/`StrokePath` have no such upstream attempt, so an `Image`
-            // brush there still degrades to no fill at all, same as the gradient case above.
+            // Reached only when `try_add_image_fill_layer` declined (a non-translation `world` or
+            // an unreadable image). `fillColor` defaults to opaque black, so no fill must be
+            // explicit.
+            shape_layer.setFillColor(None);
         }
     }
     let _ = bounds;
 }
 
+/// Strokes `shape_layer`'s `path`, which is already transformed by `world`. `style` is in the units
+/// before that transform, as in Win2D and SVG, so its lengths take the same scale as the path.
 pub(crate) fn apply_stroke(
     shape_layer: &CAShapeLayer,
+    path: &CGMutablePath,
+    world: &AffineTransform,
     brush: &elwindui_core::graphics::Brush,
     style: &elwindui_core::graphics::StrokeStyle,
-    _bounds: elwindui_core::base::Rect,
 ) {
     let color = match brush {
         elwindui_core::graphics::Brush::Solid(color) => *color,
@@ -536,8 +617,15 @@ pub(crate) fn apply_stroke(
             first_gradient_stop_color(other).unwrap_or(elwindui_core::graphics::Color::black())
         }
     };
+    let Some(scale) = uniform_scale(world) else {
+        // A `CAShapeLayer` strokes with one width, so fill the transformed outline instead.
+        shape_layer.setPath(stroke_outline(path, world, style).as_deref());
+        shape_layer.setFillColor(Some(&color_to_cgcolor(color)));
+        return;
+    };
+    let scale = scale as f64;
     shape_layer.setStrokeColor(Some(&color_to_cgcolor(color)));
-    shape_layer.setLineWidth(style.width as f64);
+    shape_layer.setLineWidth(style.width as f64 * scale);
     shape_layer.setMiterLimit(style.miter_limit as f64);
     shape_layer.setLineCap(ca_line_cap(style.end_cap));
     shape_layer.setLineJoin(ca_line_join(style.line_join));
@@ -545,12 +633,12 @@ pub(crate) fn apply_stroke(
         let numbers: Vec<Retained<NSNumber>> = style
             .dash_pattern
             .iter()
-            .map(|&d| NSNumber::new_f64(d as f64))
+            .map(|&d| NSNumber::new_f64(d as f64 * scale))
             .collect();
         let refs: Vec<&NSNumber> = numbers.iter().map(|n| n.as_ref()).collect();
         let array = NSArray::from_slice(&refs);
         shape_layer.setLineDashPattern(Some(&array));
-        shape_layer.setLineDashPhase(style.dash_offset as f64);
+        shape_layer.setLineDashPhase(style.dash_offset as f64 * scale);
     } else {
         shape_layer.setLineDashPattern(None);
     }

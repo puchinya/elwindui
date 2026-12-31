@@ -35,6 +35,7 @@ use filter::*;
 use paint::*;
 use raster::*;
 
+pub(crate) use paint::add_gradient_shape_layer;
 pub(crate) use raster::{
     pixels_to_cgimage, rasterize_calayer_to_pixels, rasterize_vector_image_to_cgimage,
 };

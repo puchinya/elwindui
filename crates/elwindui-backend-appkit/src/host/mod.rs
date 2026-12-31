@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod accessibility;
 mod event;
-mod replay;
+pub(crate) mod replay;
 
 use accessibility::AppKitAccessibilityHost;
 use event::*;

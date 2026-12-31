@@ -57,10 +57,51 @@ fn header_columns(leading: f32, trailing: f32) -> Vec<core::layout::GridLength> 
     ]
 }
 
-fn outline_tracks(connected: bool) -> Vec<core::layout::GridLength> {
-    use core::layout::GridLength::{Fixed, Star};
-    let edge = if connected { 8.0 } else { 12.0 };
-    vec![Fixed(edge), Star(1.0), Fixed(edge)]
+/// The selected header's outline, one contour each for fill and line so no seam can show inside it.
+/// The fill reaches the content while the line's feet end on the baseline rule.
+///
+/// Like the `Canvas` around WinUI TabView's selected `Path`, it takes no space: the outline follows
+/// the header's width and must not feed back into it.
+#[elwindui::component(inherits Grid)]
+struct SelectedTabOutline {
+    #[prop(default = 0.0)]
+    contour_width: f32,
+    #[prop(default = false)]
+    connected: bool,
+    #[prop(default = TabStripPosition::Top)]
+    strip_position: TabStripPosition,
+    #[prop(default = BrushStyle::Background)]
+    page_fill: BrushStyle,
+    #[prop(default = BrushStyle::Separator)]
+    line: BrushStyle,
+    #[computed(expr = super::support::selected_tab_contour(contour_width, strip_position == TabStripPosition::Bottom, connected, true))]
+    fill_geometry: Option<core::graphics::Path>,
+    #[computed(expr = super::support::selected_tab_contour(contour_width, strip_position == TabStripPosition::Bottom, connected, false))]
+    line_geometry: Option<core::graphics::Path>,
+    body: view! {
+        rows: [elwindui::core::layout::GridLength::Star(1.0)]
+        columns: [elwindui::core::layout::GridLength::Star(1.0)]
+        Path {
+            data: fill_geometry
+            fill: page_fill
+            hit_test_visible: false
+        }
+        Path {
+            data: line_geometry
+            stroke: line
+            stroke_width: 1.0
+            hit_test_visible: false
+        }
+    },
+}
+
+#[elwindui::component]
+impl SelectedTabOutline {
+    #[overrides]
+    fn measure_override(&self, available: core::base::Size) -> core::base::Size {
+        base::measure_override(available);
+        core::base::Size::default()
+    }
 }
 
 #[cfg(test)]
@@ -161,8 +202,6 @@ pub struct CustomTabViewItem {
     baseline_alignment: core::layout::VerticalAlignment,
     #[computed(expr = if is_selected { Visibility::Visible } else { Visibility::Collapsed })]
     native_outline_visibility: Visibility,
-    #[computed(expr = outline_tracks(connected_chrome))]
-    outline_columns: Vec<core::layout::GridLength>,
     #[computed(expr = { let overhang = header_overhang(connected_chrome); vec![core::layout::GridLength::Fixed(overhang), core::layout::GridLength::Star(1.0), core::layout::GridLength::Fixed(overhang)] })]
     background_columns: Vec<core::layout::GridLength>,
     #[computed(expr = if !is_selected && is_pointer_over { Visibility::Visible } else { Visibility::Collapsed })]
@@ -179,12 +218,12 @@ pub struct CustomTabViewItem {
     transparent_brush: elwindui::core::theme::BrushStyle,
     #[computed(expr = super::support::selected_tab_stroke(is_selected, connected_chrome, active_document_marker, palette_dark))]
     chrome_stroke: elwindui::core::theme::BrushStyle,
-    #[computed(expr = super::support::selected_tab_edge(false, tab_strip_position == TabStripPosition::Bottom, connected_chrome, palette_dark, super::support::selected_tab_stroke(is_selected, connected_chrome, active_document_marker, palette_dark)))]
-    native_left_edge: Option<core::graphics::ImageSource>,
-    #[computed(expr = super::support::selected_tab_edge(true, tab_strip_position == TabStripPosition::Bottom, connected_chrome, palette_dark, super::support::selected_tab_stroke(is_selected, connected_chrome, active_document_marker, palette_dark)))]
-    native_right_edge: Option<core::graphics::ImageSource>,
     #[computed(expr = if is_selected { 1.0 } else { 0.0 })]
     chrome_stroke_width: f32,
+    // The full width the strip gives this header, overhangs included. The selected outline follows
+    // it like WinUI TabView's `TabGeometry`: `Path.stretch` would distort the corners and feet.
+    #[state(default = 0.0)]
+    outline_width: f32,
 
     #[computed(expr = if is_selected { Visibility::Collapsed } else { Visibility::Visible })]
     separator_visibility: Visibility,
@@ -233,14 +272,18 @@ pub struct CustomTabViewItem {
                     }
                 }
                 Grid {
-                    columns: outline_columns
+                    columns: [elwindui::core::layout::GridLength::Star(1.0)]
                     rows: [elwindui::core::layout::GridLength::Star(1.0)]
                     visibility: native_outline_visibility
                     hit_test_visible: false
-                    Image { source: native_left_edge hit_test_visible: false }
-                    Rectangle { Grid::column: 1 fill: chrome_background hit_test_visible: false }
-                    Rectangle { Grid::column: 1 height: 1.0 vertical_alignment: baseline_alignment fill: chrome_stroke hit_test_visible: false }
-                    Image { Grid::column: 2 source: native_right_edge hit_test_visible: false }
+                    SelectedTabOutline {
+                        contour_width: outline_width
+                        connected: connected_chrome
+                        strip_position: tab_strip_position
+                        page_fill: chrome_background
+                        line: chrome_stroke
+                        hit_test_visible: false
+                    }
                 }
             }
             Grid {
@@ -431,8 +474,20 @@ impl CustomTabViewItem {
             return Some(width.clamp(0.0, maximum));
         }
         let width = self.measured_size()?.width;
-        // The overhang is arranged outside the logical width (`header_overhang`).
-        Some((width - 2.0 * self.header_overhang()).clamp(0.0, maximum))
+        // The overhang is arranged outside the logical width (`header_overhang`). Whole pixels keep
+        // every header edge, and the outline and baseline rule that meet there, crisp.
+        Some(
+            (width - 2.0 * self.header_overhang())
+                .ceil()
+                .clamp(0.0, maximum),
+        )
+    }
+
+    /// Fits the outline, drawn only while selected, to a header `width` wide, overhangs included.
+    pub(crate) fn fit_outline(&self, width: f32) {
+        if self.is_selected() && self.outline_width() != width {
+            self.set_outline_width(width);
+        }
     }
 
     /// Extra width the strip arranges on each side of this header beyond its logical width.
@@ -555,8 +610,9 @@ impl CustomTabViewItem {
     }
 
     pub(crate) fn refresh_theme(&self) {
-        // The tab edge images bake the current Background/stroke brushes; replay the palette so
-        // a runtime theme change rebuilds them even when the light/dark classification is equal.
+        // The template's shapes hold the brushes its semantic styles resolved to; replay the
+        // palette so a runtime theme change resolves them again even when the light/dark
+        // classification is equal.
         let dark = super::support::native_tab_dark(self.palette_foreground());
         self.set_palette_dark(!dark);
         self.set_palette_dark(dark);
@@ -856,7 +912,6 @@ impl CustomTabViewItem {
 #[cfg(test)]
 mod tests {
     use super::core::base::Size;
-    use super::core::graphics::{ImageSource, VectorNode, VectorPaint};
     use super::core::theme::ResolvedValue;
     use super::*;
 
@@ -883,18 +938,13 @@ mod tests {
         else {
             panic!("active outline must resolve to an accent brush");
         };
-        for edge in [item.native_left_edge(), item.native_right_edge()] {
-            let Some(ImageSource::Vector(image)) = edge else {
-                panic!("selected outline must retain its curved vector edge");
-            };
-            let VectorNode::Path(path) = &image.root().children[1] else {
-                panic!("edge must have a stroked contour");
-            };
-            let VectorPaint::Brush(stroke) = &path.stroke.as_ref().unwrap().paint else {
-                panic!("active outline must paint with a brush");
-            };
-            assert_eq!(*stroke, accent);
-        }
+        let outlines = core::visual_tree::find_all::<core::ui::Path>(item.as_ref());
+        let strokes = outlines
+            .iter()
+            .filter_map(|outline| outline.as_any().downcast_ref::<core::ui::Path>())
+            .filter_map(|outline| outline.base.stroke.borrow().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(strokes, [accent], "one contour carries the accent");
 
         item.set_active_document_marker_visible(false);
         assert_eq!(item.chrome_stroke(), BrushStyle::Separator);

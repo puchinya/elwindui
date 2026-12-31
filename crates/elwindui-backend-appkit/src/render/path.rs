@@ -2,12 +2,41 @@
 //! Pure geometry translation: nothing here touches a layer tree or a `RenderCommand`.
 
 use super::geometry::*;
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGMutablePath;
+use objc2_core_foundation::{CFRetained, CGAffineTransform};
+use objc2_core_graphics::{CGLineCap, CGLineJoin, CGMutablePath};
 use objc2_quartz_core::{
     CAShapeLayerLineCap, CAShapeLayerLineJoin, kCALineCapButt, kCALineCapRound, kCALineCapSquare,
     kCALineJoinBevel, kCALineJoinMiter, kCALineJoinRound,
 };
+
+pub(crate) fn cg_affine_transform(
+    transform: &elwindui_core::base::AffineTransform,
+) -> CGAffineTransform {
+    CGAffineTransform {
+        a: transform.m11 as f64,
+        b: transform.m12 as f64,
+        c: transform.m21 as f64,
+        d: transform.m22 as f64,
+        tx: transform.dx as f64,
+        ty: transform.dy as f64,
+    }
+}
+
+pub(crate) fn cg_line_cap(cap: elwindui_core::graphics::LineCap) -> CGLineCap {
+    match cap {
+        elwindui_core::graphics::LineCap::Butt => CGLineCap::Butt,
+        elwindui_core::graphics::LineCap::Round => CGLineCap::Round,
+        elwindui_core::graphics::LineCap::Square => CGLineCap::Square,
+    }
+}
+
+pub(crate) fn cg_line_join(join: elwindui_core::graphics::LineJoin) -> CGLineJoin {
+    match join {
+        elwindui_core::graphics::LineJoin::Miter => CGLineJoin::Miter,
+        elwindui_core::graphics::LineJoin::Round => CGLineJoin::Round,
+        elwindui_core::graphics::LineJoin::Bevel => CGLineJoin::Bevel,
+    }
+}
 
 pub(crate) fn ca_line_cap(cap: elwindui_core::graphics::LineCap) -> &'static CAShapeLayerLineCap {
     unsafe {

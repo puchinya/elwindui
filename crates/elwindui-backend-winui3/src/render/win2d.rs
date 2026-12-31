@@ -455,8 +455,11 @@ pub(crate) fn win2d_stroke_style(
     native.SetStartCap(cap(stroke.start_cap))?;
     native.SetEndCap(cap(stroke.end_cap))?;
     native.SetDashCap(cap(stroke.dash_cap))?;
-    native.SetDashOffset(stroke.dash_offset)?;
-    native.SetCustomDashStyle(&stroke.dash_pattern)?;
+    // Win2D measures dashes in stroke widths; `StrokeStyle` measures them in logical units.
+    let unit = stroke.width.max(f32::EPSILON);
+    let dashes: Vec<f32> = stroke.dash_pattern.iter().map(|dash| dash / unit).collect();
+    native.SetDashOffset(stroke.dash_offset / unit)?;
+    native.SetCustomDashStyle(&dashes)?;
     native.SetLineJoin(match stroke.line_join {
         elwindui_core::graphics::LineJoin::Miter => {
             crate::bindings::Microsoft::Graphics::Canvas::Geometry::CanvasLineJoin::Miter

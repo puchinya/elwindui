@@ -1,5 +1,6 @@
 use super::core::base::{Point, Rect, Size};
 use super::core::layout::Visibility;
+use super::core::theme::BrushStyle;
 use super::core::ui::{LayoutExt, UIElementExt};
 use super::{
     ChromeIcon, CloseButtonPresentation, CustomTabCloseButton, CustomTabCloseButtonExt,
@@ -9,7 +10,7 @@ use std::cell::Cell;
 
 use std::rc::{Rc, Weak};
 
-const TAB_STRIP_HEIGHT: f32 = 32.0;
+pub(crate) const TAB_STRIP_HEIGHT: f32 = 32.0;
 const TAB_STRIP_FRAME_INSET: f32 = 0.0;
 const TAB_HEADER_MAX_WIDTH: f32 = 200.0;
 /// Natural-width ceiling of a generic compact header.
@@ -78,6 +79,29 @@ impl TabStripViewport {
     }
 }
 
+/// One stretch of the strip's baseline rule, or its page joint. A component so its brush style
+/// keeps resolving against the element's own environment.
+#[elwindui::component(inherits Grid)]
+struct TabStripRule {
+    #[prop(default = BrushStyle::Separator)]
+    line: BrushStyle,
+    body: view! {
+        rows: [super::core::layout::GridLength::Star(1.0)]
+        columns: [super::core::layout::GridLength::Star(1.0)]
+        hit_test_visible: false
+        Rectangle {
+            fill: line
+            hit_test_visible: false
+        }
+    },
+}
+
+#[elwindui::component]
+impl TabStripRule {}
+
+/// Width of each of the selected outline's feet, up to the inner edge of its side line.
+const FOOT_WIDTH: f32 = 5.0;
+
 /// Minimum equal-mode width of a generic header: the native WinUI 3 TabView style's
 /// `TabViewItemMinWidth` (the spec's 100–240 range).
 const GENERIC_MIN_WIDTH: f32 = 100.0;
@@ -110,6 +134,14 @@ pub(crate) struct CustomTabStripPresenter {
     // Accessible name of the add button (the owning CustomTabView's `add_button_label`).
     #[prop(default = String::from("Add tab"))]
     add_button_label: String,
+    // The strip's baseline rule: its colour and how far it starts before the first header.
+    #[prop(default = BrushStyle::Separator)]
+    baseline_fill: BrushStyle,
+    #[prop(default = 0.0)]
+    leading_rule_width: f32,
+    // The page background the selected header opens onto (transparent in connected chrome).
+    #[prop(default = BrushStyle::Value(super::core::graphics::Color::TRANSPARENT.into()))]
+    page_fill: BrushStyle,
     // The CustomTabView the add button is exposed under: its logical parent, so accessibility
     // traversal treats it as public content of that control rather than private template chrome.
     #[state(default = None)]
@@ -122,6 +154,12 @@ pub(crate) struct CustomTabStripPresenter {
     bound_items: Vec<std::rc::Weak<CustomTabViewItem>>,
     #[state(default = None)]
     viewport: Option<Rc<TabStripViewport>>,
+    // The baseline rule before and after the selected header, whose outline continues it.
+    #[state(default = None)]
+    baseline_rules: Option<[Rc<TabStripRule>; 2]>,
+    // Fills the seam between the selected header and the page.
+    #[state(default = None)]
+    page_joint: Option<Rc<TabStripRule>>,
     #[state(default = None)]
     scroll_backward_button: Option<Rc<CustomTabCloseButton>>,
     #[state(default = None)]
@@ -140,9 +178,10 @@ pub(crate) struct CustomTabStripPresenter {
         on_mount {
             this.reconcile_items();
         }
-        on_update(items, selected_index, tab_strip_position, tab_width_mode, close_button_presentation, show_add_button, add_button_label) {
+        on_update(items, selected_index, tab_strip_position, tab_width_mode, close_button_presentation, show_add_button, add_button_label, baseline_fill, page_fill, leading_rule_width) {
             this.sync_property_update();
             this.sync_add_button();
+            this.sync_baseline_rules();
         }
     },
 }
@@ -371,9 +410,9 @@ impl CustomTabStripPresenter {
 
     /// The shared width of equal-mode headers in a tab area `tabs_width` wide. Connected headers
     /// take an equal share capped at 200. Generic headers follow the native TabView `Equal` mode:
-    /// an equal share in whole pixels (native TabView rounds down too, which keeps the selected
-    /// outline's edge pieces off fractional pixels) clamped to `TabViewItemMinWidth` /
-    /// `TabViewItemMaxWidth` (100–240).
+    /// an equal share clamped to `TabViewItemMinWidth` /
+    /// `TabViewItemMaxWidth` (100–240). Both round down to whole pixels, as the native TabView does,
+    /// which keeps the header edges off fractional pixels.
     fn equal_width(&self, tabs_width: f32, count: usize) -> f32 {
         if count == 0 {
             return 0.0;
@@ -384,7 +423,7 @@ impl CustomTabStripPresenter {
             } else {
                 TAB_HEADER_MAX_WIDTH * count as f32
             };
-            (inner / count as f32).min(TAB_HEADER_MAX_WIDTH)
+            (inner / count as f32).floor().min(TAB_HEADER_MAX_WIDTH)
         } else if tabs_width.is_finite() {
             (tabs_width / count as f32)
                 .floor()
@@ -572,6 +611,7 @@ impl CustomTabStripPresenter {
             );
             item.set_title_collapsed(self.title_collapsed(index));
         }
+        self.fit_outline_to_last_layout(items, selected);
         self.set_last_presented_selected_index(Some(selected));
         self.set_last_presented_tab_strip_position(Some(position));
         self.set_last_presented_compact_tabs(Some(compact));
@@ -596,12 +636,25 @@ impl CustomTabStripPresenter {
                 item.set_title_collapsed(self.title_collapsed(index));
             }
         }
+        self.fit_outline_to_last_layout(items, selected);
         self.set_last_presented_selected_index(Some(selected));
         self.set_last_presented_compact_tabs(Some(self.tab_width_mode()));
         // WinUI TabView brings the newly selected tab fully into view.
         if self.scroll().overflowing.get() {
             self.scroll().bring_selected_into_view.set(true);
-            self.invalidate_arrange();
+        }
+        // The baseline rule opens at the new selection.
+        self.invalidate_arrange();
+    }
+
+    /// Fits a newly selected header's outline to the width it already has. A selection that changes
+    /// no header's size keeps the viewport's Measure, which fits the outline otherwise.
+    fn fit_outline_to_last_layout(&self, items: &[Rc<CustomTabViewItem>], selected: usize) {
+        let widths = self.header_widths(items, self.scroll().last_tabs_width.get());
+        if let (Some(item), Some(width)) = (items.get(selected), widths.get(selected))
+            && *width > 0.0
+        {
+            item.fit_outline(width + 2.0 * item.header_overhang());
         }
     }
 
@@ -621,6 +674,11 @@ impl CustomTabStripPresenter {
             return;
         }
         let weak_self = super::weak_self_from_visual_owner::<Self>(self);
+        // The leading rule and the first header's foot start before the strip. The viewport clips
+        // scrolled headers and the owning CustomTabView everything else.
+        self.set_clip_to_bounds(Some(false));
+        let rules = [TabStripRule::new(), TabStripRule::new()];
+        let joint = TabStripRule::new();
         let viewport = TabStripViewport::new();
         viewport.set_clip_to_bounds(Some(true));
         viewport.set_owner(Some(weak_self.clone()));
@@ -640,7 +698,10 @@ impl CustomTabStripPresenter {
         let existing = children.to_vec();
         children.clear();
         for chrome in [
-            viewport.clone() as Rc<dyn UIElementExt>,
+            rules[0].clone() as Rc<dyn UIElementExt>,
+            rules[1].clone(),
+            joint.clone(),
+            viewport.clone(),
             backward.clone(),
             forward.clone(),
         ] {
@@ -649,6 +710,9 @@ impl CustomTabStripPresenter {
         for child in existing {
             children.add(child);
         }
+        self.set_baseline_rules(Some(rules));
+        self.set_page_joint(Some(joint));
+        self.sync_baseline_rules();
         self.set_viewport(Some(viewport));
         self.set_scroll_backward_button(Some(backward));
         self.set_scroll_forward_button(Some(forward));
@@ -675,6 +739,76 @@ impl CustomTabStripPresenter {
                 }
             }),
         );
+    }
+
+    fn sync_baseline_rules(&self) {
+        for rule in self.baseline_rules().iter().flatten() {
+            rule.set_line(self.baseline_fill());
+        }
+        if let Some(joint) = self.page_joint() {
+            joint.set_line(self.page_fill());
+        }
+        self.invalidate_arrange();
+    }
+
+    /// Lays the baseline rule on both sides of the selected header's `span`, or all along the strip
+    /// when no selected header is in view. The two never overlap the outline: the lines are
+    /// translucent, so an overlap would show as a darker or doubled line.
+    fn arrange_baseline_rules(&self, span: Option<(f32, f32)>, final_size: Size) {
+        let Some([before, after]) = self.baseline_rules() else {
+            return;
+        };
+        let start = -self.leading_rule_width();
+        let end = final_size.width.max(start);
+        let (open, close) = span.map_or((end, end), |(open, close)| {
+            (open.clamp(start, end), close.clamp(start, end))
+        });
+        let y = if self.tab_strip_position() == TabStripPosition::Top {
+            final_size.height - 1.0
+        } else {
+            0.0
+        };
+        for (rule, from, to) in [(before, start, open), (after, close, end)] {
+            rule.arrange(Rect {
+                x: from,
+                y,
+                width: to - from,
+                height: 1.0,
+            });
+        }
+    }
+
+    /// Lays the page background across the boundary between the selected header and the page.
+    /// Without it both fills end on that boundary, and between two pixels their antialiased edges
+    /// let the backdrop through as a thin line. `span` is the visible part between the outline's
+    /// feet: their line is translucent and would look lighter over the joint. The page is drawn
+    /// over the joint.
+    fn arrange_page_joint(&self, span: Option<(f32, f32)>, height: f32) {
+        let Some(joint) = self.page_joint() else {
+            return;
+        };
+        let (left, right) = span.unwrap_or_default();
+        let boundary = if self.tab_strip_position() == TabStripPosition::Top {
+            height
+        } else {
+            0.0
+        };
+        joint.arrange(Rect {
+            x: left,
+            y: boundary - 1.0,
+            width: (right - left).max(0.0),
+            height: 2.0,
+        });
+    }
+
+    /// Room kept after the last generic header for its outline's foot. The add button's gap
+    /// already leaves it, and connected feet stay inside their header.
+    fn trailing_foot_reserve(&self) -> f32 {
+        if self.connected_chrome() || self.show_add_button() {
+            0.0
+        } else {
+            crate::custom_tab_view_item::GENERIC_HEADER_OVERHANG
+        }
     }
 
     fn scroll_button(
@@ -749,6 +883,12 @@ impl CustomTabStripPresenter {
         self.scroll().offset.get()
     }
 
+    /// The style laid across the boundary between the selected header and the page.
+    #[cfg(test)]
+    pub(crate) fn joint_fill_for_test(&self) -> BrushStyle {
+        self.page_joint().expect("a laid out strip").line()
+    }
+
     /// Whether the generic strip currently overflows and shows its scroll buttons.
     #[cfg(test)]
     pub(crate) fn is_overflowing(&self) -> bool {
@@ -784,23 +924,29 @@ impl CustomTabStripPresenter {
     fn measure_headers(&self, available: Size) -> Size {
         let items = self.items();
         let constraint = self.header_constraint(available.width, visible_count(&items));
+        let header_size = |item: &CustomTabViewItem| Size {
+            width: constraint + 2.0 * item.header_overhang(),
+            height: available.height,
+        };
         for item in &items {
             if item.visibility() != Visibility::Visible {
                 continue;
             }
             #[cfg(test)]
             ITEM_MEASURE_CALLS.with(|calls| calls.set(calls.get() + 1));
-            item.measure(Size {
-                width: constraint + 2.0 * item.header_overhang(),
-                height: available.height,
-            });
+            item.measure(header_size(item));
+        }
+        let widths = self.header_widths(&items, self.scroll().last_tabs_width.get());
+        for (item, width) in items.iter().zip(&widths) {
+            if *width > 0.0 {
+                let outline = width + 2.0 * item.header_overhang();
+                super::core::ui::update_during_layout(|| item.fit_outline(outline));
+                // Settles the outline here; it has no size, so the header's stays.
+                item.measure(header_size(item));
+            }
         }
         Size {
-            width: self
-                .header_widths(&items, self.scroll().last_tabs_width.get())
-                .iter()
-                .sum::<f32>()
-                + 2.0 * VIEWPORT_PAD,
+            width: widths.iter().sum::<f32>() + 2.0 * VIEWPORT_PAD,
             height: TAB_STRIP_HEIGHT,
         }
     }
@@ -859,7 +1005,18 @@ impl CustomTabStripPresenter {
             });
         }
         self.ensure_strip_chrome();
-        let tabs_width = (available.width - reserve).max(0.0);
+        let tabs_width = (available.width - reserve - self.trailing_foot_reserve()).max(0.0);
+        for rule in self
+            .baseline_rules()
+            .iter()
+            .flatten()
+            .chain(self.page_joint().iter())
+        {
+            rule.measure(Size {
+                width: available.width,
+                height: 1.0,
+            });
+        }
         let scroll = self.scroll();
         if scroll.last_tabs_width.get() != tabs_width {
             scroll.last_tabs_width.set(tabs_width);
@@ -896,7 +1053,10 @@ impl CustomTabStripPresenter {
             content_width
         };
         Size {
-            width: tabs_extent + TAB_STRIP_FRAME_INSET * 2.0 + reserve,
+            width: tabs_extent
+                + TAB_STRIP_FRAME_INSET * 2.0
+                + reserve
+                + self.trailing_foot_reserve(),
             height: TAB_STRIP_HEIGHT,
         }
     }
@@ -920,7 +1080,7 @@ impl CustomTabStripPresenter {
         let overflowing = !items.is_empty()
             && !self.connected_chrome()
             && tabs_width.is_finite()
-            && content_width > tabs_width + 0.5;
+            && content_width > tabs_width - self.trailing_foot_reserve() + 0.5;
         scroll.overflowing.set(overflowing);
         self.show_scroll_buttons(overflowing);
         let (viewport_x, viewport_width) = if overflowing {
@@ -985,6 +1145,39 @@ impl CustomTabStripPresenter {
             backward.set_action_enabled_state(offset >= 0.1);
             forward.set_action_enabled_state((max_offset - offset).abs() >= 0.1);
         }
+        let widths = self.header_widths(&items, scroll.last_tabs_width.get());
+        let selected = self.selected_index();
+        let header = widths
+            .get(selected)
+            .filter(|width| **width > 0.0)
+            .map(|width| {
+                let overhang = items[selected].header_overhang();
+                let start = viewport_x - offset + widths[..selected].iter().sum::<f32>();
+                (start - overhang, start + width + overhang)
+            })
+            // Without an outline to meet, the rule stays closed.
+            .filter(|(open, close)| super::support::selected_tab_has_contour(close - open));
+        // Only the part of the header the viewport shows opens the rule.
+        let span = if overflowing {
+            let (first, last) = (
+                viewport_x - VIEWPORT_PAD,
+                viewport_x + viewport_width + VIEWPORT_PAD,
+            );
+            header
+                .map(|(open, close)| (open.max(first), close.min(last)))
+                .filter(|(open, close)| open < close)
+        } else {
+            header
+        };
+        self.arrange_baseline_rules(span, final_size);
+        // The joint leaves out the outline's own feet, then what the viewport hides.
+        let joint = header.zip(span).map(|((open, close), (first, last))| {
+            (
+                (open + FOOT_WIDTH).max(first),
+                (close - FOOT_WIDTH).min(last),
+            )
+        });
+        self.arrange_page_joint(joint, final_size.height);
         let tabs_end = if overflowing {
             viewport_x + viewport_width + SCROLL_BUTTON_WIDTH
         } else {
@@ -1173,7 +1366,7 @@ mod tests {
         presenter.set_items(items.clone());
         presenter.reconcile_items();
         let size = Size {
-            width: 452.0,
+            width: 456.0,
             height: TAB_STRIP_HEIGHT,
         };
         presenter.measure(size);
@@ -1185,7 +1378,8 @@ mod tests {
         });
         let overhang = crate::custom_tab_view_item::GENERIC_HEADER_OVERHANG;
         for (index, item) in items.iter().enumerate() {
-            // 452 / 3 rounds down to the native 150 px; edges stay on whole pixels.
+            // (456 - 4) / 3 rounds down to the native 150 px: the last header's foot has its room
+            // inside the strip, and edges stay on whole pixels.
             assert_eq!(strip_x(&presenter, item), index as f32 * 150.0 - overhang);
             assert_eq!(item.arranged_width(), Some(150.0 + 2.0 * overhang));
         }
@@ -1495,6 +1689,279 @@ mod tests {
         presenter.measure(strip(width));
         arrange_strip(&presenter, width);
         (presenter, items)
+    }
+
+    /// The baseline rule's stretches in strip coordinates, empty ones left out.
+    fn baseline(presenter: &CustomTabStripPresenter) -> Vec<(f32, f32)> {
+        presenter
+            .baseline_rules()
+            .unwrap()
+            .iter()
+            .map(|rule| {
+                let start = rule.arranged_offset().unwrap().x;
+                (start, start + rule.arranged_width().unwrap())
+            })
+            .filter(|(start, end)| end > start)
+            .collect()
+    }
+
+    fn select(presenter: &CustomTabStripPresenter, index: usize, width: f32) {
+        presenter.set_selected_index(index);
+        presenter.sync_property_update();
+        presenter.measure(strip(width));
+        arrange_strip(presenter, width);
+    }
+
+    /// The extent of every contour drawn for `item`: (width, bottom, filled). Backends skip what a
+    /// clipped group draws outside its own size, so each contour must also lie inside its group.
+    fn drawn_outline(item: &Rc<CustomTabViewItem>) -> Vec<(f32, f32, bool)> {
+        use crate::core::graphics::{RenderCommand, RenderGroup, RenderTree};
+        fn walk(group: &RenderGroup, out: &mut Vec<(f32, f32, bool)>) {
+            for command in &group.commands {
+                let (path, filled) = match command {
+                    RenderCommand::FillPath { path, .. } => (path, true),
+                    RenderCommand::StrokePath { path, .. } => (path, false),
+                    _ => continue,
+                };
+                let bounds = path.bounds();
+                let (right, bottom) = (bounds.x + bounds.width, bounds.y + bounds.height);
+                assert!(
+                    right <= group.size.width && bottom <= group.size.height,
+                    "{bounds:?} outside {:?}",
+                    group.size
+                );
+                out.push((bounds.width, bottom, filled));
+            }
+            group.children.iter().for_each(|child| walk(child, out));
+        }
+        let mut out = Vec::new();
+        let item: Rc<dyn UIElementExt> = item.clone();
+        walk(&RenderTree::new::<()>(&item).root, &mut out);
+        out
+    }
+
+    #[test]
+    fn the_selected_header_draws_one_outline_that_follows_its_width() {
+        let (presenter, items) = generic_strip(3, 456.0);
+        for (strip_width, outline) in [(456.0, 158.0), (606.0, 208.0), (456.0, 158.0)] {
+            select(&presenter, 1, strip_width);
+            assert_eq!(
+                drawn_outline(&items[1]),
+                [(outline, 32.0, true), (outline, 31.5, false)]
+            );
+            assert_eq!(drawn_outline(&items[0]), [], "only the selected header");
+        }
+    }
+
+    #[test]
+    fn a_fractional_content_width_rounds_up_to_whole_pixels() {
+        let (presenter, items) = generic_strip(2, 900.0);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
+        for item in &items {
+            item.set_min_width(131.4);
+        }
+        presenter.measure(strip(900.0));
+        arrange_strip(&presenter, 900.0);
+        assert_eq!(items[0].arranged_width(), Some(132.0));
+        assert_eq!(strip_x(&presenter, &items[1]).fract(), 0.0);
+    }
+
+    #[test]
+    fn the_outline_does_not_keep_a_header_wide() {
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) = generic_strip(1, 900.0);
+        presenter.set_tab_width_mode(TabWidthMode::SizeToContent);
+        items[0].set_header("A long document title".to_owned());
+        presenter.measure(strip(900.0));
+        arrange_strip(&presenter, 900.0);
+        let long = items[0].arranged_width().unwrap();
+        assert_eq!(
+            drawn_outline(&items[0])[0].0,
+            long,
+            "drawn at the header's width"
+        );
+        items[0].set_header("Short".to_owned());
+        presenter.measure(strip(900.0));
+        arrange_strip(&presenter, 900.0);
+        let short = items[0].arranged_width().unwrap();
+        assert!(short < long, "{short} {long}");
+        assert_eq!(drawn_outline(&items[0])[0].0, short);
+    }
+
+    /// The outline is refitted inside Measure, so asking the host for a layout there would run a
+    /// second pass for every step of a live resize.
+    #[test]
+    fn refitting_the_outline_asks_for_no_second_layout_pass() {
+        use crate::core::ui::{InvalidationKind, RelayoutHost};
+        struct CountingHost(Rc<std::cell::Cell<usize>>);
+        impl RelayoutHost for CountingHost {
+            fn request_relayout(&self, _group: u64, _kind: InvalidationKind) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let requests = Rc::new(std::cell::Cell::new(0));
+        let (presenter, items) = generic_strip(4, 900.0);
+        select(&presenter, 1, 900.0);
+        presenter
+            .as_ui_element()
+            .set_invalidate_host(Some(Rc::new(CountingHost(Rc::clone(&requests)))));
+        for width in [700.0, 698.0, 640.0, 900.0] {
+            presenter.measure(strip(width));
+            arrange_strip(&presenter, width);
+            assert_eq!(
+                Some(drawn_outline(&items[1])[0].0),
+                items[1].arranged_width()
+            );
+        }
+        assert_eq!(requests.get(), 0);
+        items[1].set_header("Renamed".to_owned());
+        assert_ne!(requests.get(), 0, "changes outside layout still ask");
+        presenter.as_ui_element().set_invalidate_host(None);
+    }
+
+    /// A connected strip whose equal headers are `width` wide.
+    fn connected_strip(
+        count: usize,
+        width: f32,
+    ) -> (Rc<CustomTabStripPresenter>, Vec<Rc<CustomTabViewItem>>) {
+        use crate::core::graphics::Color;
+        use crate::core::theme::{BackgroundBrushEnvironment, SeparatorBrushEnvironment};
+        // Connected chrome draws in the theme's own brushes.
+        let environment = crate::core::environment::application_environment();
+        environment.set::<BackgroundBrushEnvironment>(BrushStyle::Value(Color::WHITE.into()));
+        environment.set::<SeparatorBrushEnvironment>(BrushStyle::Value(Color::BLACK.into()));
+        let (presenter, items) = generic_strip(count, width);
+        presenter.apply_connected_chrome(true);
+        for item in &items {
+            item.apply_connected_chrome(true);
+        }
+        select(&presenter, 1, width);
+        (presenter, items)
+    }
+
+    /// Selecting a narrow connected header changes no size, so the viewport keeps its Measure.
+    #[test]
+    fn a_newly_selected_connected_header_draws_its_outline_at_its_own_width() {
+        for width in [600.0, 144.0] {
+            let (presenter, items) = connected_strip(3, width);
+            for selected in [2, 0, 1] {
+                select(&presenter, selected, width);
+                assert_eq!(
+                    drawn_outline(&items[selected]).first().map(|line| line.0),
+                    items[selected].arranged_width(),
+                    "{selected} in {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_squeezed_connected_header_never_leaves_a_hole_in_the_baseline() {
+        // 12 px each: narrower than two full corners, but still outlined.
+        let (presenter, items) = connected_strip(12, 144.0);
+        let width = items[1].arranged_width().unwrap();
+        assert!(width < 16.0, "{width}");
+        assert_eq!(drawn_outline(&items[1])[0].0, width);
+        let start = strip_x(&presenter, &items[1]);
+        assert_eq!(baseline(&presenter), [(0.0, start), (start + width, 144.0)]);
+        // No room for an outline: the rule stays closed.
+        let (presenter, items) = connected_strip(24, 144.0);
+        assert!(items[1].arranged_width().unwrap() < 9.0);
+        assert_eq!(drawn_outline(&items[1]), []);
+        assert_eq!(baseline(&presenter), [(0.0, 144.0)]);
+        assert_eq!(presenter.page_joint().unwrap().arranged_width(), Some(0.0));
+    }
+
+    #[test]
+    fn the_page_joint_reaches_a_scrolled_headers_cut_edge() {
+        // The viewport shows 28..272. The first header, 28..136 with its feet, moves 50 px left.
+        let (presenter, _) = generic_strip(6, 300.0);
+        let joint = |presenter: &CustomTabStripPresenter| {
+            let joint = presenter.page_joint().unwrap();
+            let start = joint.arranged_offset().unwrap().x;
+            (start, start + joint.arranged_width().unwrap())
+        };
+        assert_eq!(joint(&presenter), (33.0, 131.0), "between the feet");
+        presenter.scroll_by(SCROLL_STEP);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(joint(&presenter), (28.0, 81.0), "up to the cut edge");
+    }
+
+    #[test]
+    fn the_baseline_opens_exactly_at_the_selected_outline() {
+        // Three 150 px headers whose outlines reach 4 px past them.
+        let (presenter, _) = generic_strip(3, 456.0);
+        presenter.set_leading_rule_width(8.0);
+        for (selected, expected) in [
+            (0, vec![(-8.0, -4.0), (154.0, 456.0)]),
+            (1, vec![(-8.0, 146.0), (304.0, 456.0)]),
+            // The last foot ends inside the strip, 2 px before its end.
+            (2, vec![(-8.0, 296.0), (454.0, 456.0)]),
+            // No selected header: one unbroken rule.
+            (9, vec![(-8.0, 456.0)]),
+        ] {
+            select(&presenter, selected, 456.0);
+            assert_eq!(baseline(&presenter), expected, "selected {selected}");
+        }
+    }
+
+    #[test]
+    fn the_baseline_follows_the_scrolled_selection_within_the_viewport() {
+        // The viewport shows 32..268 of the strip; its feet may reach 4 px further.
+        let (presenter, _) = generic_strip(6, 300.0);
+        assert_eq!(baseline(&presenter), [(0.0, 28.0), (136.0, 300.0)]);
+        presenter.scroll_by(SCROLL_STEP);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(baseline(&presenter), [(0.0, 28.0), (86.0, 300.0)]);
+        presenter.scroll_by(SCROLL_STEP * 2.0);
+        arrange_strip(&presenter, 300.0);
+        assert_eq!(baseline(&presenter), [(0.0, 300.0)], "scrolled out of view");
+    }
+
+    #[test]
+    fn the_baseline_and_the_page_joint_follow_the_strip_position() {
+        let (presenter, _) = generic_strip(3, 456.0);
+        for (position, rule_y, joint_y) in [
+            (
+                TabStripPosition::Top,
+                TAB_STRIP_HEIGHT - 1.0,
+                TAB_STRIP_HEIGHT - 1.0,
+            ),
+            (TabStripPosition::Bottom, 0.0, -1.0),
+        ] {
+            presenter.set_tab_strip_position(position);
+            presenter.sync_property_update();
+            presenter.measure(strip(456.0));
+            arrange_strip(&presenter, 456.0);
+            for rule in presenter.baseline_rules().unwrap() {
+                assert_eq!(rule.arranged_offset().unwrap().y, rule_y);
+                assert_eq!(rule.arranged_height(), Some(1.0));
+            }
+            // The joint covers the header's opening onto the page, one pixel into each.
+            let joint = presenter.page_joint().unwrap();
+            assert_eq!(joint.arranged_offset(), Some(Point { x: 1.0, y: joint_y }));
+            assert_eq!(joint.arranged_width(), Some(148.0));
+            assert_eq!(joint.arranged_height(), Some(2.0));
+        }
+    }
+
+    #[test]
+    fn strip_chrome_is_not_clipped_hit_or_counted_as_an_item() {
+        let (presenter, items) = generic_strip(3, 456.0);
+        assert!(
+            !presenter.clip_to_bounds(),
+            "the first foot reaches outside"
+        );
+        for chrome in presenter
+            .baseline_rules()
+            .unwrap()
+            .into_iter()
+            .chain(presenter.page_joint())
+        {
+            assert!(!chrome.hit_test_visible());
+        }
+        assert_eq!(presenter.items().len(), items.len());
+        assert_eq!(presenter.tab_insertion_boundary(0).unwrap().x, 0.0);
     }
 
     #[test]

@@ -320,6 +320,38 @@ fn to_cubic_subpaths(commands: &[PathCommand]) -> Vec<(Point, Vec<(Point, Point,
     subpaths
 }
 
+/// `commands` with every arc replaced by its cubic approximation.
+fn arcs_as_cubics(commands: &[PathCommand]) -> Vec<PathCommand> {
+    let mut out = Vec::with_capacity(commands.len());
+    let mut start = Point { x: 0.0, y: 0.0 };
+    let mut current = start;
+    for command in commands {
+        match *command {
+            PathCommand::MoveTo(to) => {
+                start = to;
+                current = to;
+            }
+            PathCommand::LineTo(to)
+            | PathCommand::QuadTo { to, .. }
+            | PathCommand::CubicTo { to, .. } => current = to,
+            PathCommand::ArcTo(arc) => {
+                out.extend(arc_to_cubics(current, &arc).into_iter().map(
+                    |(control1, control2, to)| PathCommand::CubicTo {
+                        control1,
+                        control2,
+                        to,
+                    },
+                ));
+                current = arc.to;
+                continue;
+            }
+            PathCommand::Close => current = start,
+        }
+        out.push(command.clone());
+    }
+    out
+}
+
 fn cubic_extrema_1d(p0: f32, p1: f32, p2: f32, p3: f32, out: &mut Vec<f32>) {
     // Derivative of a cubic Bézier is a quadratic in t; solve for its roots.
     let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3;
@@ -463,10 +495,22 @@ impl Path {
         false
     }
 
+    /// The same contour with every point mapped through `transform`. An arc keeps its radii only
+    /// under a pure translation; any other transform turns it into the equivalent cubics, since a
+    /// scaled, rotated or skewed arc has different radii and axis rotation.
     pub fn transformed(&self, transform: AffineTransform) -> Path {
-        let commands = self
-            .data
-            .commands
+        let translation_only = transform.m11 == 1.0
+            && transform.m12 == 0.0
+            && transform.m21 == 0.0
+            && transform.m22 == 1.0;
+        let expanded;
+        let source = if translation_only {
+            &self.data.commands
+        } else {
+            expanded = arcs_as_cubics(&self.data.commands);
+            &expanded
+        };
+        let commands = source
             .iter()
             .map(|cmd| match *cmd {
                 PathCommand::MoveTo(p) => PathCommand::MoveTo(transform.transform_point(p)),
@@ -496,6 +540,58 @@ impl Path {
                 bounds: compute_bounds(&commands),
                 commands,
             }),
+        }
+    }
+
+    /// The bounds of the contour itself. Unlike [`Path::bounds`], a curve's control points do not
+    /// widen it, so layout can size and stretch an element to what is drawn.
+    pub(crate) fn contour_bounds(&self) -> Rect {
+        let (mut min, mut max) = (
+            Point {
+                x: f32::INFINITY,
+                y: f32::INFINITY,
+            },
+            Point {
+                x: f32::NEG_INFINITY,
+                y: f32::NEG_INFINITY,
+            },
+        );
+        let mut include = |p: Point| {
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        };
+        for (start, segments, _) in self.subpaths() {
+            include(start);
+            let mut current = start;
+            for (c1, c2, to) in segments {
+                include(to);
+                let mut ts = Vec::new();
+                cubic_extrema_1d(current.x, c1.x, c2.x, to.x, &mut ts);
+                cubic_extrema_1d(current.y, c1.y, c2.y, to.y, &mut ts);
+                for t in ts {
+                    include(Point {
+                        x: cubic_at(current.x, c1.x, c2.x, to.x, t),
+                        y: cubic_at(current.y, c1.y, c2.y, to.y, t),
+                    });
+                }
+                current = to;
+            }
+        }
+        if min.x > max.x {
+            return Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            };
+        }
+        Rect {
+            x: min.x,
+            y: min.y,
+            width: max.x - min.x,
+            height: max.y - min.y,
         }
     }
 
@@ -922,6 +1018,27 @@ mod tests {
         // but PathData must still tolerate a hand-built empty command list gracefully.
         let empty = to_cubic_subpaths(&[]);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_scaled_arc_keeps_its_shape() {
+        let mut b = PathBuilder::new();
+        b.add_circle(pt(10.0, 10.0), 10.0);
+        let circle = b.build().unwrap();
+        let ellipse = circle.transformed(AffineTransform::scale(3.0, 1.0));
+        let bounds = ellipse.contour_bounds();
+        assert!((bounds.width - 60.0).abs() < 0.05, "{bounds:?}");
+        assert!((bounds.height - 20.0).abs() < 0.05, "{bounds:?}");
+    }
+
+    #[test]
+    fn contour_bounds_ignore_curve_control_points() {
+        let mut b = PathBuilder::new();
+        b.move_to(pt(0.0, 0.0))
+            .cubic_to(pt(0.0, 40.0), pt(100.0, 40.0), pt(100.0, 0.0));
+        let path = b.build().unwrap();
+        assert_eq!(path.bounds().height, 40.0);
+        assert!((path.contour_bounds().height - 30.0).abs() < 0.01);
     }
 
     #[test]

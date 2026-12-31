@@ -1,4 +1,4 @@
-//! The abstract base for the self-drawn shape primitives (`Rectangle`/`Ellipse`).
+//! The abstract base for the self-drawn shape primitives (`Rectangle`/`Ellipse`/`Path`).
 
 use super::*;
 
@@ -59,8 +59,15 @@ impl Shape {
         self.set_fill(None);
     }
     fn set_stroke(&self, stroke: Option<Brush>) {
+        // A shape's natural size may include its stroke (`Path`), so gaining or losing one is a
+        // measure change; a new colour is not.
+        let resized = self.stroke.borrow().is_some() != stroke.is_some();
         *self.stroke.borrow_mut() = stroke;
-        self.invalidate();
+        if resized {
+            self.invalidate_measure();
+        } else {
+            self.invalidate();
+        }
     }
     /// Removes the explicit stroke.
     fn clear_stroke(&self) {
@@ -68,7 +75,7 @@ impl Shape {
     }
     fn set_stroke_width(&self, stroke_width: f32) {
         self.stroke_width.set(stroke_width);
-        self.invalidate();
+        self.invalidate_measure();
     }
     /// Restores zero stroke width.
     fn clear_stroke_width(&self) {

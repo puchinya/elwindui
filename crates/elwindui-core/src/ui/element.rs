@@ -1864,6 +1864,27 @@ impl UIElement {
     }
 }
 
+thread_local! {
+    static UPDATING_DURING_LAYOUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `update`, which changes elements while an ancestor of theirs is in its Measure, without
+/// asking the host for another layout pass. The changed elements are still invalidated.
+///
+/// The caller must measure every element `update` changes before its own Measure returns, and each
+/// one whose drawing changes must also change its arranged size, which re-records it.
+#[doc(hidden)]
+pub fn update_during_layout(update: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UPDATING_DURING_LAYOUT.with(|updating| updating.set(self.0));
+        }
+    }
+    let _restore = Restore(UPDATING_DURING_LAYOUT.with(|updating| updating.replace(true)));
+    update();
+}
+
 /// Shared implementation for `UIElement::invalidate`/`invalidate_arrange`/`invalidate_measure` —
 /// walks from `base`'s own element up to the root of whatever tree it's currently part of
 /// (`UIElement::parent`, repeated until `None`) and, if that root has a `RelayoutHost` registered
@@ -1872,6 +1893,9 @@ impl UIElement {
 /// `Sized`. A no-op if the Visual root has no registered host (e.g. a standalone test tree).
 #[track_caller]
 pub(crate) fn request_relayout(base: &UIElement, kind: InvalidationKind) {
+    if UPDATING_DURING_LAYOUT.with(Cell::get) {
+        return;
+    }
     if std::env::var_os("ELWINDUI_PERF_TRACE").is_some() {
         eprintln!("{}", format_invalidation_trace(kind, base.render_group_id));
     }
@@ -2821,6 +2845,33 @@ mod tests {
             3,
             "un-registering the host should make invalidate a no-op again"
         );
+    }
+
+    #[test]
+    fn updating_during_layout_invalidates_without_asking_the_host() {
+        struct CountingHost(Rc<Cell<usize>>);
+        impl RelayoutHost for CountingHost {
+            fn request_relayout(&self, _dirty_group_id: u64, _kind: InvalidationKind) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let leaf = native("a", size(10.0, 20.0));
+        let root = stack(Orientation::Vertical, 0.0, vec![Rc::clone(&leaf)]);
+        root.measure(size(100.0, 100.0));
+        let calls = Rc::new(Cell::new(0));
+        root.set_invalidate_host(Some(Rc::new(CountingHost(Rc::clone(&calls)))));
+
+        update_during_layout(|| {
+            update_during_layout(|| leaf.invalidate_measure());
+            leaf.invalidate_measure();
+        });
+        assert_eq!(calls.get(), 0, "an inner update does not end the outer one");
+        assert!(leaf.measured_size().is_none(), "still invalidated");
+
+        let panicked = std::panic::catch_unwind(|| update_during_layout(|| panic!("update")));
+        assert!(panicked.is_err());
+        leaf.invalidate_measure();
+        assert_eq!(calls.get(), 1, "requests resume after a panic");
     }
 
     #[test]

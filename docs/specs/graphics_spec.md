@@ -135,7 +135,7 @@ pub enum Brush {
 
 | プロパティ | 型 | 説明 |
 |---|---|---|
-| `width` | `f32` | 線幅 |
+| `width` | `f32` | 線幅（論理座標単位） |
 | `start_cap` | `LineCap` | 始点の端点形状（`Butt`, `Round`, `Square`） |
 | `end_cap` | `LineCap` | 終点の端点形状（`Butt`, `Round`, `Square`） |
 | `dash_cap` | `LineCap` | 破線節の端点形状（`Butt`, `Round`, `Square`） |
@@ -143,6 +143,8 @@ pub enum Brush {
 | `miter_limit` | `f32` | マイター結合の限界値 |
 | `dash_pattern` | `Arc<[f32]>` | 破線のパターン配列（論理座標単位） |
 | `dash_offset` | `f32` | 破線パターンの開始オフセット |
+
+線幅・`dash_pattern`・`dash_offset` は、輪郭と同じ変換を受ける。変換行列やベクター画像の表示倍率で拡大した輪郭は、同じ倍率で太い線になる。
 
 ---
 

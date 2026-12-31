@@ -17,6 +17,12 @@ const TAB_STRIP_HEIGHT: f32 = 40.0;
 const TAB_DRAG_THRESHOLD: f32 = 4.0;
 const CONNECTED_LEADING_RULE: f32 = 9.0;
 
+// Children of the template's root grid.
+const CLOSED_FRAME: usize = 1;
+const OPEN_BACKGROUND: usize = 2;
+const CONTENT_AREA: usize = 3;
+const OPEN_OUTLINE: usize = 4;
+
 fn strip_tracks(
     position: TabStripPosition,
     height: f32,
@@ -82,33 +88,41 @@ pub enum TabItemPointerEvent {
 
 /// Inputs and image of the last drawn open frame.
 type FrameImageKey = (
-    (Size, TabStripPosition, elwindui::core::graphics::Brush),
+    (
+        Size,
+        TabStripPosition,
+        elwindui::core::graphics::Brush,
+        Option<elwindui::core::graphics::Brush>,
+    ),
     elwindui::core::graphics::VectorImage,
 );
 
-/// Connected content frame drawn open on the strip side: the strip's baseline rule is its edge
-/// there, so its corners on that side are square and the far corners keep the 4 px radius.
+/// Content frame drawn open on the strip side: the strip's baseline rule is its edge there, so its
+/// corners on that side are square and the far corners keep the 4 px radius.
 /// The contour is built from the arranged size while recording paint, so layout never changes.
 #[elwindui::component(inherits Image)]
-struct ConnectedContentFrame {
+struct OpenContentFrame {
+    #[prop(default = elwindui::core::theme::BrushStyle::Separator)]
+    line: elwindui::core::theme::BrushStyle,
+    // The page background the generic frame encloses; the connected frame only draws its line.
+    #[prop(default = None)]
+    fill: Option<elwindui::core::theme::BrushStyle>,
     #[state(default = TabStripPosition::Top)]
     open_side: TabStripPosition,
     // Tracked so a theme switch re-records the frame with the new separator colour.
     #[environment(separator)]
     separator: elwindui::core::theme::BrushStyle,
-    #[state(default = false)]
-    active: bool,
     #[state(default = Rc::new(std::cell::RefCell::new(None)))]
     image_cache: Rc<std::cell::RefCell<Option<FrameImageKey>>>,
     body: view! {
-        on_update(separator) {
+        on_update(separator, line, fill) {
             this.invalidate_render();
         }
     },
 }
 
 #[elwindui::component]
-impl ConnectedContentFrame {
+impl OpenContentFrame {
     #[overrides]
     fn measure_override(&self, _available: Size) -> Size {
         Size {
@@ -130,21 +144,23 @@ impl ConnectedContentFrame {
             height: self.arranged_height().unwrap_or(0.0),
         };
         // Resolve against this element's environment so a window-level theme applies too.
-        let style = if self.active() {
-            super::support::accent_style()
-        } else {
-            self.separator()
-        };
-        let ResolvedValue::Value(brush) = style.resolve(&self.effective_environment()) else {
+        let environment = self.effective_environment();
+        let ResolvedValue::Value(line) = self.line().resolve(&environment) else {
             return;
         };
+        let fill = self
+            .fill()
+            .and_then(|fill| match fill.resolve(&environment) {
+                ResolvedValue::Value(brush) => Some(brush),
+                ResolvedValue::PlatformDefault => None,
+            });
         // A vector image (rebuilt only when its inputs change) keeps the backend's retained
         // surface in step with theme changes, which a reused stroke shape does not.
-        let key = (size, self.open_side(), brush.clone());
+        let key = (size, self.open_side(), line.clone(), fill.clone());
         let cache = self.image_cache();
         let mut cache = cache.borrow_mut();
         if cache.as_ref().map(|(cached, _)| cached) != Some(&key) {
-            *cache = open_frame_image(size, self.open_side(), brush).map(|image| (key, image));
+            *cache = open_frame_image(size, self.open_side(), line, fill).map(|image| (key, image));
         }
         if let Some((_, image)) = cache.as_ref() {
             context.draw_vector_image(
@@ -158,6 +174,8 @@ impl ConnectedContentFrame {
                 None,
                 elwindui::core::graphics::VectorImageDrawOptions {
                     fit: elwindui::core::graphics::ImageFit::Contain,
+                    // As large as the page: keep shapes instead of a page-sized bitmap.
+                    rasterize: elwindui::core::graphics::VectorRasterizeMode::Vector,
                     ..Default::default()
                 },
             );
@@ -165,33 +183,53 @@ impl ConnectedContentFrame {
     }
 }
 
-/// The open frame contour as a vector image of `size`.
+/// The open frame contour, and its interior when `fill` is given, as a vector image of `size`.
 fn open_frame_image(
     size: Size,
     open_side: TabStripPosition,
-    brush: elwindui::core::graphics::Brush,
+    line: elwindui::core::graphics::Brush,
+    fill: Option<elwindui::core::graphics::Brush>,
 ) -> Option<elwindui::core::graphics::VectorImage> {
     use elwindui::core::base::AffineTransform;
     use elwindui::core::graphics::{
-        StrokeStyle, VectorGroup, VectorImageBuilder, VectorNode, VectorPaint, VectorPaintOrder,
-        VectorPathNode, VectorShapeRendering, VectorStroke,
+        FillRule, StrokeStyle, VectorFill, VectorGroup, VectorImageBuilder, VectorNode,
+        VectorPaint, VectorPaintOrder, VectorPathNode, VectorShapeRendering, VectorStroke,
     };
-    let node = VectorNode::Path(VectorPathNode {
-        path: open_frame_path(size, open_side)?,
-        transform: AffineTransform::IDENTITY,
-        fill: None,
-        stroke: Some(VectorStroke {
-            paint: VectorPaint::Brush(brush),
+    let node = |path, fill, stroke| {
+        VectorNode::Path(VectorPathNode {
+            path,
+            transform: AffineTransform::IDENTITY,
+            fill,
+            stroke,
+            paint_order: VectorPaintOrder::default(),
+            rendering: VectorShapeRendering::GeometricPrecision,
+            visibility: true,
+        })
+    };
+    let mut nodes = Vec::new();
+    if let Some(fill) = fill {
+        nodes.push(node(
+            open_frame_path(size, open_side, 0.0)?,
+            Some(VectorFill {
+                paint: VectorPaint::Brush(fill),
+                opacity: 1.0,
+                rule: FillRule::NonZero,
+            }),
+            None,
+        ));
+    }
+    nodes.push(node(
+        open_frame_path(size, open_side, 0.5)?,
+        None,
+        Some(VectorStroke {
+            paint: VectorPaint::Brush(line),
             opacity: 1.0,
             style: StrokeStyle {
                 width: 1.0,
                 ..StrokeStyle::default()
             },
         }),
-        paint_order: VectorPaintOrder::default(),
-        rendering: VectorShapeRendering::GeometricPrecision,
-        visibility: true,
-    });
+    ));
     VectorImageBuilder::new(
         size,
         Rect {
@@ -203,16 +241,19 @@ fn open_frame_image(
     )
     .ok()?
     .root(VectorGroup {
-        children: std::sync::Arc::from([node]),
+        children: std::sync::Arc::from(nodes),
         ..VectorGroup::default()
     })
     .finish()
     .ok()
 }
-/// Left, far and right edges of a content frame whose strip-side edge is drawn by the strip.
+
+/// Left, far and right edges, `inset` inside `size`, of a content frame whose strip-side edge is
+/// drawn by the strip. It always starts and ends on that edge.
 fn open_frame_path(
     size: Size,
     open_side: TabStripPosition,
+    inset: f32,
 ) -> Option<elwindui::core::graphics::Path> {
     use elwindui::core::graphics::PathBuilder;
     if !size.width.is_finite()
@@ -222,8 +263,11 @@ fn open_frame_path(
     {
         return None;
     }
-    let radius = 4.0_f32.min((size.width - 1.0) * 0.5).min(size.height - 1.0);
-    let (left, right, far) = (0.5, size.width - 0.5, size.height - 0.5);
+    // The line's centre keeps the 4 px radius; the outer edge follows it at a distance.
+    let radius = (4.5 - inset)
+        .min((size.width - 1.0) * 0.5)
+        .min(size.height - 1.0);
+    let (left, right, far) = (inset, size.width - inset, size.height - inset);
     let map = |x: f32, y: f32| Point {
         x,
         y: if open_side == TabStripPosition::Bottom {
@@ -322,12 +366,6 @@ pub struct CustomTabView {
     // so a re-applied binding keeps it.
     #[computed(expr = strip_tracks(tab_strip_position, if tab_strip_position == TabStripPosition::Bottom && template_items.len() == 1 && !show_add_button { 0.0 } else if connected_chrome_internal { 32.0 } else { TAB_STRIP_HEIGHT }))]
     grid_rows: Vec<elwindui::core::layout::GridLength>,
-    #[computed(expr = if tab_strip_position == TabStripPosition::Top {
-        elwindui::core::layout::VerticalAlignment::Bottom
-    } else {
-        elwindui::core::layout::VerticalAlignment::Top
-    })]
-    baseline_alignment: elwindui::core::layout::VerticalAlignment,
     #[state(default = None)]
     last_presented_selected_index: Option<usize>,
     // The item that received a forwarded press keeps the rest of that gesture, even if the
@@ -350,6 +388,9 @@ pub struct CustomTabView {
     transparent_brush: elwindui::core::theme::BrushStyle,
     #[computed(expr = if connected_chrome_internal { transparent_brush.clone() } else { super::support::native_tab_background(true, palette_dark) })]
     content_background: elwindui::core::theme::BrushStyle,
+    // The selected header's fill, also laid under the page's edge to close the boundary.
+    #[computed(expr = if connected_chrome_internal { elwindui::core::theme::BrushStyle::Background } else { super::support::native_tab_background(true, palette_dark) })]
+    header_fill: elwindui::core::theme::BrushStyle,
     #[computed(expr = if !connected_chrome_internal { super::support::native_tab_stroke(palette_dark) } else if active_chrome_internal { super::support::accent_style() } else { elwindui::core::theme::BrushStyle::Separator })]
     frame_stroke: elwindui::core::theme::BrushStyle,
     template: template_view!(|this: Self| {
@@ -367,22 +408,6 @@ pub struct CustomTabView {
                 elwindui::core::layout::GridLength::Fixed(leading_rule_width),
                 elwindui::core::layout::GridLength::Star(1.0),
             ]
-            Rectangle {
-                Grid::row: strip_item_row
-                Grid::column: 0
-                height: 1.0
-                fill: frame_stroke
-                vertical_alignment: baseline_alignment
-                hit_test_visible: false
-            }
-            Rectangle {
-                Grid::row: strip_item_row
-                Grid::column: 1
-                height: 1.0
-                fill: frame_stroke
-                vertical_alignment: baseline_alignment
-                hit_test_visible: false
-            }
             CustomTabStripPresenter {
                 Grid::row: strip_item_row
                 items: tab_items
@@ -392,6 +417,9 @@ pub struct CustomTabView {
                 close_button_presentation: close_button_presentation
                 show_add_button: show_add_button
                 add_button_label: add_button_label
+                baseline_fill: frame_stroke
+                page_fill: header_fill
+                leading_rule_width: leading_rule_width
                 Grid::column: 1
             }
         };
@@ -427,9 +455,17 @@ pub struct CustomTabView {
             columns: [elwindui::core::layout::GridLength::Star(1.0)]
             tab_strip_host
             content_frame
+            // The generic page background and its edges, open on the strip side.
+            OpenContentFrame {
+                line: frame_stroke
+                fill: content_background
+                hit_test_visible: false
+            }
             content_area
-            // Drawn above the page like a WinUI Border, so an opaque page cannot cover its edges.
-            ConnectedContentFrame {
+            // Docking's edges, drawn above the page like a WinUI Border, so an opaque page cannot
+            // cover them.
+            OpenContentFrame {
+                line: frame_stroke
                 hit_test_visible: false
             }
         }
@@ -472,13 +508,6 @@ impl CustomTabView {
             return;
         }
         self.set_active_chrome_internal(active);
-        if let Some(root) = self.__template_root()
-            && let Some(frame) = root.visual_children().get(3)
-            && let Some(painter) = frame.as_any().downcast_ref::<ConnectedContentFrame>()
-        {
-            painter.set_active(active);
-            frame.invalidate_render();
-        }
     }
 
     /// Whether Docking presents this view as its active group.
@@ -506,7 +535,7 @@ impl CustomTabView {
         let Some(root) = self.__template_root() else {
             return;
         };
-        let Some(area) = root.visual_children().get(2).cloned() else {
+        let Some(area) = root.visual_children().get(CONTENT_AREA).cloned() else {
             return;
         };
         let Some(host) = area.visual_children().first().cloned() else {
@@ -544,16 +573,16 @@ impl CustomTabView {
     fn on_apply_template(&self) {
         self.sync_palette();
         self.set_clip_to_bounds(Some(true));
+        // The strip's page joint reaches one pixel into the content row.
+        if let Some(host) = self
+            .__template_root()
+            .and_then(|root| root.visual_children().first().cloned())
+        {
+            host.set_clip_to_bounds(Some(false));
+        }
         self.cache_presenters();
         self.reconcile_children();
         self.place_content_header();
-        if self.active_chrome_internal()
-            && let Some(root) = self.__template_root()
-            && let Some(frame) = root.visual_children().get(3)
-            && let Some(painter) = frame.as_any().downcast_ref::<ConnectedContentFrame>()
-        {
-            painter.set_active(true);
-        }
     }
 }
 
@@ -844,7 +873,7 @@ impl CustomTabView {
             presenter.refresh_presentation();
         }
         if let Some(root) = self.__template_root()
-            && let Some(frame) = root.visual_children().get(3)
+            && let Some(frame) = root.visual_children().get(OPEN_OUTLINE)
         {
             frame.invalidate_render();
         }
@@ -1192,42 +1221,44 @@ impl CustomTabView {
         }
     }
 
-    /// A connected strip supplies the frame's strip-side edge, like WinUI.Dock's
+    /// A visible strip supplies the frame's strip-side edge, like WinUI.Dock's
     /// `BorderThickness="1,0,1,1"` content border: its baseline rule continues into square frame
-    /// corners and only the selected tab opens it. Without a visible strip, and for the generic
-    /// TabView, the content keeps its closed rounded frame.
+    /// corners and only the selected tab opens it. The generic frame also paints the page
+    /// background behind the page. Without a visible strip the content keeps its closed rounded
+    /// frame.
     fn sync_content_frame(&self, strip_visible: bool, grid: &Grid) {
         let children = grid.visual_children();
-        let (Some(closed), Some(open)) = (children.get(1), children.get(3)) else {
-            return;
-        };
-        let open_frame = self.connected_chrome_internal() && strip_visible;
-        closed.set_visibility(if open_frame {
-            elwindui::core::layout::Visibility::Collapsed
-        } else {
-            elwindui::core::layout::Visibility::Visible
-        });
-        open.set_visibility(if open_frame {
-            elwindui::core::layout::Visibility::Visible
-        } else {
-            elwindui::core::layout::Visibility::Collapsed
-        });
+        let connected = self.connected_chrome_internal();
         let content_row = if self.tab_strip_position() == TabStripPosition::Top {
             1
         } else {
             0
         };
-        open.as_ui_element()
-            .set_attached_if_changed("Grid", "row", content_row);
-        if let Some(area) = children.get(2) {
+        for (index, shown) in [
+            (CLOSED_FRAME, !strip_visible),
+            (OPEN_BACKGROUND, strip_visible && !connected),
+            (OPEN_OUTLINE, strip_visible && connected),
+        ] {
+            let Some(frame) = children.get(index) else {
+                return;
+            };
+            frame.set_visibility(if shown {
+                elwindui::core::layout::Visibility::Visible
+            } else {
+                elwindui::core::layout::Visibility::Collapsed
+            });
+            if let Some(open) = frame.as_any().downcast_ref::<OpenContentFrame>() {
+                open.as_ui_element()
+                    .set_attached_if_changed("Grid", "row", content_row);
+                if open.open_side() != self.tab_strip_position() {
+                    open.set_open_side(self.tab_strip_position());
+                    frame.invalidate_render();
+                }
+            }
+        }
+        if let Some(area) = children.get(CONTENT_AREA) {
             area.as_ui_element()
                 .set_attached_if_changed("Grid", "row", content_row);
-        }
-        if let Some(frame) = open.as_any().downcast_ref::<ConnectedContentFrame>()
-            && frame.open_side() != self.tab_strip_position()
-        {
-            frame.set_open_side(self.tab_strip_position());
-            open.invalidate_render();
         }
     }
 
@@ -1792,6 +1823,106 @@ mod tests {
         set_platform_appearance_provider(None);
     }
 
+    /// Every solid shape brush drawn below `element`.
+    fn drawn_brushes(element: &Rc<dyn UIElementExt>) -> Vec<crate::core::graphics::Brush> {
+        use crate::core::graphics::{RenderCommand, RenderGroup, RenderTree};
+        fn walk(group: &RenderGroup, out: &mut Vec<crate::core::graphics::Brush>) {
+            for command in &group.commands {
+                match command {
+                    RenderCommand::FillPath { brush, .. }
+                    | RenderCommand::StrokePath { brush, .. }
+                    | RenderCommand::FillRect { brush, .. } => out.push(brush.clone()),
+                    _ => {}
+                }
+            }
+            group.children.iter().for_each(|child| walk(child, out));
+        }
+        let mut out = Vec::new();
+        walk(&RenderTree::new::<()>(element).root, &mut out);
+        out
+    }
+
+    /// Docking calls `refresh_theme` when only the accent changes. The active frame resolves its
+    /// line while painting, so its own group has to be re-recorded.
+    #[test]
+    fn refresh_theme_repaints_the_active_frame_and_outline_in_the_new_accent() {
+        use crate::core::graphics::{Brush, Color};
+        use crate::core::theme::{BrushStyle, PrimaryBrushEnvironment};
+        use crate::core::ui::{InvalidationKind, RelayoutHost};
+        type Requests = Rc<RefCell<Vec<(u64, InvalidationKind)>>>;
+        struct RecordingHost(Requests);
+        impl RelayoutHost for RecordingHost {
+            fn request_relayout(&self, group: u64, kind: InvalidationKind) {
+                self.0.borrow_mut().push((group, kind));
+            }
+        }
+        let accent = |color: Color| {
+            crate::core::environment::application_environment()
+                .set::<PrimaryBrushEnvironment>(BrushStyle::Value(color.into()));
+        };
+        let (blue, red) = (Color::rgb(0, 0, 255), Color::rgb(255, 0, 0));
+        accent(blue);
+        let first = CustomTabViewItem::new_item();
+        let view = CustomTabView::new_view();
+        view.set_children(vec![first.clone(), CustomTabViewItem::new_item()]);
+        view.set_connected_chrome(true);
+        view.set_active_chrome(true);
+        first.set_active_document_marker_visible(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        let size = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        layout_root(&root, size);
+        assert!(drawn_brushes(&root).contains(&Brush::Solid(blue)));
+
+        let requests = Requests::default();
+        view.as_ui_element()
+            .set_invalidate_host(Some(Rc::new(RecordingHost(Rc::clone(&requests)))));
+        accent(red);
+        view.refresh_theme();
+        view.as_ui_element().set_invalidate_host(None);
+        let frame = view.__template_root().unwrap().visual_children()[OPEN_OUTLINE].clone();
+        assert!(
+            requests
+                .borrow()
+                .contains(&(frame.render_group_id(), InvalidationKind::Render)),
+            "the frame is re-recorded"
+        );
+        layout_root(&root, size);
+        let brushes = drawn_brushes(&root);
+        assert!(brushes.contains(&Brush::Solid(red)));
+        assert!(!brushes.contains(&Brush::Solid(blue)), "{brushes:?}");
+        crate::core::environment::application_environment().clear::<PrimaryBrushEnvironment>();
+    }
+
+    /// The page joint lies under the page, in the selected header's own fill.
+    #[test]
+    fn a_connected_view_closes_the_boundary_under_the_page() {
+        let view = CustomTabView::new_view();
+        view.set_children(vec![CustomTabViewItem::new_item()]);
+        view.set_connected_chrome(true);
+        let root: Rc<dyn UIElementExt> = view.clone();
+        layout_root(
+            &root,
+            Size {
+                width: 300.0,
+                height: 200.0,
+            },
+        );
+        assert_eq!(
+            view.header_fill(),
+            view.children_values()[0].chrome_background()
+        );
+        assert_eq!(
+            view.header_fill(),
+            elwindui::core::theme::BrushStyle::Background
+        );
+        let strip: Option<Rc<CustomTabStripPresenter>> =
+            view.strip_presenter().and_then(|strip| strip.upgrade());
+        assert_eq!(strip.unwrap().joint_fill_for_test(), view.header_fill());
+    }
+
     #[test]
     fn connected_strip_draws_the_content_frame_open_on_its_side() {
         use crate::core::graphics::PathCommand;
@@ -1808,13 +1939,22 @@ mod tests {
         };
         layout_root(&root, size);
         let frames = view.__template_root().unwrap().visual_children();
-        let (closed, open) = (frames[1].clone(), frames[3].clone());
-        assert_eq!(closed.visibility(), Visibility::Visible);
+        let (closed, background, open) = (
+            frames[CLOSED_FRAME].clone(),
+            frames[OPEN_BACKGROUND].clone(),
+            frames[OPEN_OUTLINE].clone(),
+        );
+        // A generic page is open onto its strip too: a closed frame would draw a second line
+        // along the baseline and keep it under the selected tab.
+        assert_eq!(closed.visibility(), Visibility::Collapsed);
+        assert_eq!(background.visibility(), Visibility::Visible);
+        assert_eq!(background.arranged_height(), Some(160.0));
         assert_eq!(open.visibility(), Visibility::Collapsed);
 
         view.set_connected_chrome(true);
         layout_root(&root, size);
         assert_eq!(closed.visibility(), Visibility::Collapsed);
+        assert_eq!(background.visibility(), Visibility::Collapsed);
         assert_eq!(open.visibility(), Visibility::Visible);
         assert_eq!(open.arranged_height(), Some(168.0));
         assert_eq!(open.arranged_width(), Some(300.0));
@@ -1831,6 +1971,7 @@ mod tests {
                     height: 168.0,
                 },
                 side,
+                0.5,
             )
             .unwrap();
             let commands = path.commands();

@@ -2,7 +2,7 @@
 //! (solid, gradient, pattern) and the mask layers a `clip-path`/`mask` needs.
 
 use crate::render::{
-    add_shape_layer, add_sublayer_scaled, apply_stroke, build_image_container_layer,
+    add_shape_layer, add_sublayer_scaled, apply_stroke, build_image_container_layer, ca_fill_rule,
     color_to_cgcolor, gradient_unit_point, paint_layer_name, path_to_cgpath, resolve_cgimage,
     set_mask_scaled,
 };
@@ -18,8 +18,7 @@ use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint, CGRect, CGSi
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSNumber;
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAShapeLayer, kCAFillRuleEvenOdd, kCAFillRuleNonZero,
-    kCAGradientLayerAxial, kCAGradientLayerRadial,
+    CAGradientLayer, CALayer, CAShapeLayer, kCAGradientLayerAxial, kCAGradientLayerRadial,
 };
 use std::collections::HashMap;
 
@@ -146,6 +145,7 @@ pub(crate) fn render_path_node(
         add_shape_layer(
             layer,
             &cg_path,
+            &world,
             solid_fill_brush(node.fill.as_ref()).as_ref(),
             solid_stroke(node.stroke.as_ref())
                 .as_ref()
@@ -168,15 +168,7 @@ pub(crate) fn render_path_node(
         );
     }
     if let Some(stroke) = &node.stroke {
-        render_stroke(
-            layer,
-            &node.path,
-            &world,
-            local_bounds,
-            stroke,
-            opacity,
-            image_cache,
-        );
+        render_stroke(layer, &node.path, &world, stroke, opacity, image_cache);
     }
 }
 
@@ -227,6 +219,7 @@ pub(crate) fn render_fill(
             add_shape_layer(
                 layer,
                 &cg_path,
+                world,
                 Some(&Brush::Solid(with_opacity(*color, fill.opacity))),
                 None,
                 opacity,
@@ -269,7 +262,6 @@ pub(crate) fn render_stroke(
     layer: &Retained<CALayer>,
     path: &Path,
     world: &AffineTransform,
-    local_bounds: Rect,
     stroke: &VectorStroke,
     opacity: f32,
     image_cache: &mut HashMap<elwindui_core::graphics::ImageId, CFRetained<CGImage>>,
@@ -291,7 +283,7 @@ pub(crate) fn render_stroke(
     shape_layer.setName(Some(&paint_layer_name()));
     shape_layer.setPath(Some(&cg_path));
     shape_layer.setFillColor(None);
-    apply_stroke(&shape_layer, &brush, &stroke.style, local_bounds);
+    apply_stroke(&shape_layer, &cg_path, world, &brush, &stroke.style);
     shape_layer.setOpacity(opacity * stroke.opacity);
     let shape_layer: Retained<CALayer> = Retained::into_super(shape_layer);
     add_sublayer_scaled(layer, &shape_layer);
@@ -395,10 +387,7 @@ pub(crate) fn add_gradient_shape_layer(
     let mask_path = path_to_cgpath(&mask_translate, path);
     let mask_layer = CAShapeLayer::new();
     mask_layer.setPath(Some(&mask_path));
-    mask_layer.setFillRule(match fill_rule {
-        FillRule::NonZero => unsafe { kCAFillRuleNonZero },
-        FillRule::EvenOdd => unsafe { kCAFillRuleEvenOdd },
-    });
+    mask_layer.setFillRule(ca_fill_rule(fill_rule));
     mask_layer.setFillColor(Some(&color_to_cgcolor(Color::BLACK)));
     let mask_layer: Retained<CALayer> = Retained::into_super(mask_layer);
     set_mask_scaled(ca_layer, &mask_layer);
@@ -520,10 +509,7 @@ pub(crate) fn add_pattern_shape_layer(
     let mask_path = path_to_cgpath(world, path);
     let mask_layer = CAShapeLayer::new();
     mask_layer.setPath(Some(&mask_path));
-    mask_layer.setFillRule(match fill_rule {
-        FillRule::NonZero => unsafe { kCAFillRuleNonZero },
-        FillRule::EvenOdd => unsafe { kCAFillRuleEvenOdd },
-    });
+    mask_layer.setFillRule(ca_fill_rule(fill_rule));
     mask_layer.setFillColor(Some(&color_to_cgcolor(Color::BLACK)));
     let mask_layer: Retained<CALayer> = Retained::into_super(mask_layer);
     set_mask_scaled(&wrapper, &mask_layer);

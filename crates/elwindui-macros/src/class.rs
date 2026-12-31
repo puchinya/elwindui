@@ -1522,6 +1522,10 @@ fn fixed_initial_value(ty: Option<&Type>, value: TokenStream2) -> TokenStream2 {
         None => (ty, false),
     };
     let value = match last_segment(target).map(|segment| segment.ident.to_string()) {
+        Some(ident) if ident == "String" && is_option => {
+            let framework = exported_framework_path();
+            return quote! { #framework::ui::optional_text(&(#value)) };
+        }
         Some(ident) if ident == "String" => quote! { (#value).to_string() },
         Some(ident) if ident == "Vec" => quote! { (#value).to_vec() },
         _ => value,

@@ -1139,6 +1139,13 @@ fn constructor_option_inner(ty: &syn::Type) -> Option<&syn::Type> {
     })
 }
 
+/// Converts a value for an `Option<String>` input: an `Option<String>` is taken as it is, and any
+/// other text becomes `Some` (Issue #464). Which one it is depends on the value's type, which only
+/// rustc knows.
+fn optional_text_value(value: TokenStream) -> TokenStream {
+    quote! { elwindui::core::ui::optional_text(&(#value)) }
+}
+
 /// Converts one DSL-side constructor value using the same generated-component conventions as the
 /// in-crate argument builder: owned `String`, `Vec` array literals, and inner values for
 /// `Option<T>`.  The exported macro has a separate literal `None` arm, so an explicit `None` stays
@@ -1149,6 +1156,9 @@ fn generated_constructor_value(ty: &syn::Type, value: TokenStream) -> TokenStrea
         None => (ty, false),
     };
     let value = if constructor_type_last_ident(target).is_some_and(|ident| ident == "String") {
+        if is_option {
+            return optional_text_value(value);
+        }
         quote! { (#value).to_string() }
     } else if constructor_type_last_ident(target).is_some_and(|ident| ident == "Vec") {
         quote! { (#value).to_vec() }
@@ -17741,7 +17751,7 @@ fn emit_dynamic_node_refresh(
             let refresh_else = refresh_nested(&else_nested);
             let drop_else = emit_drop_lazy_caches(else_lazy.as_deref(), ctx);
             let drop_then = emit_drop_lazy_caches(then_lazy.as_deref(), ctx);
-            quote! {
+            guard_binding_reads(quote! {
                 if #condition {
                     #clear_else
                     #slot.replace_dynamic_children(#host_ref, #start, vec![#(#then_children),*]);
@@ -17753,7 +17763,7 @@ fn emit_dynamic_node_refresh(
                     #drop_then
                     #refresh_else
                 }
-            }
+            })
         }
         DynamicPlan::Match { value, arms } => {
             let receiver = ctx.semantic_receiver();
@@ -17819,9 +17829,9 @@ fn emit_dynamic_node_refresh(
                         }
                     }
                 });
-            quote! {
+            guard_binding_reads(quote! {
                 match #value { #(#arm_stmts)* }
-            }
+            })
         }
     }
 }
@@ -17907,9 +17917,9 @@ fn emit_scalar_dynamic_node_refresh(
             // when it is selected again.
             let drop_else = emit_drop_branch_caches(plan, else_bindings, else_lazy.as_deref(), ctx);
             let drop_then = emit_drop_branch_caches(plan, then_bindings, then_lazy.as_deref(), ctx);
-            quote! {
+            guard_binding_reads(quote! {
                 if #condition { #then_value #drop_else } else { #else_value #drop_then }
-            }
+            })
         }
         DynamicPlan::Match { value, arms } => {
             let receiver = ctx.semantic_receiver();
@@ -17947,9 +17957,9 @@ fn emit_scalar_dynamic_node_refresh(
                     .collect();
                 quote! { #[allow(unused_variables)] #pattern => { #arm_value #drop_other_arms } }
             });
-            quote! {
+            guard_binding_reads(quote! {
                 match #value { #(#arm_stmts)* }
-            }
+            })
         }
     }
 }
@@ -19387,22 +19397,9 @@ fn external_attribute_values(
                 }
             }
             other => {
-                let value = emit_expr(other, ctx, &ctx.construction_mode());
-                // A bare-forwarded own field (`content: fills_canvas`, `ViewExpr::Path`) — mirrors
-                // `build_component_args`/`build_virtual_value`'s identically-named branch
-                // (`bare_own_field_type`'s own doc comment): the referenced field is *also* kept on
-                // `Self` (`generate_view`'s own `field_inits`), so this needs `.clone()` (an `Rc`
-                // refcount bump, not a bare move) the same way any other reused planned binding
-                // does — see this fn's own `element_attr_bindings` branch above. Unlike that known-
-                // `TypeInfo` branch, this one can't check whether the *target* field wants `dyn
-                // UIElement` specifically (no shape table here at all) — `.clone()` is correct
-                // either way, since the target's real setter's own unsized coercion (or an identical
-                // concrete type) accepts it regardless.
-                if bare_own_field_type(other, ctx).is_some() {
-                    quote! { (#value).clone() }
-                } else {
-                    value
-                }
+                // A bare-forwarded own field arrives as a clone, so the target's own unsizing
+                // coercion (or an identical type) accepts it.
+                emit_expr(other, ctx, &ctx.construction_mode())
             }
         };
         // Same `synthesize_external_base_fields`-synthesized-field unwrap as `emit_resync`'s own
@@ -20496,11 +20493,10 @@ fn build_component_optional_setters(
                     // type, e.g. `String` — not `&str` the way a hand-written builtin's setter does
                     // (`build_component_setters`) — matching `build_component_args`'s own
                     // `has_view`-conditional `.to_string()` convention.
-                    if inner_ty == "String" && !is_own_option_field(other, ctx) {
+                    if inner_ty == "String" && is_option {
+                        value
+                    } else if inner_ty == "String" {
                         quote! { (#value).to_string() }
-                    } else if is_own_option_field(other, ctx) {
-                        // The field also stays on `self` and may be passed again.
-                        quote! { (#value).clone() }
                     } else {
                         value
                     }
@@ -20512,7 +20508,11 @@ fn build_component_optional_setters(
             && !matches!(find_attr(node, name), Some(ViewExpr::Path(path)) if path.len() == 1 && path[0] == "None")
             && !find_attr(node, name).is_some_and(|expr| is_own_option_field(expr, ctx))
         {
-            quote! { Some(#value) }
+            if inner_ty == "String" {
+                optional_text_value(value)
+            } else {
+                quote! { Some(#value) }
+            }
         } else {
             value
         };
@@ -21723,11 +21723,7 @@ fn build_virtual_value(
             if is_option && is_brush_type(inner_ty) {
                 quote! { Some(#value) }
             } else if is_option && inner_ty == "String" {
-                if is_own_option_field(expr) {
-                    value
-                } else {
-                    quote! { Some((#value).to_string()) }
-                }
+                optional_text_value(value)
             } else if is_option && is_own_option_field(expr) {
                 quote! { (#value).unwrap_or_default() }
             } else if inner_ty == "String" {
@@ -25030,7 +25026,12 @@ fn emit_attributes_resync(
             continue;
         }
         let is_copy = field_ty.is_some_and(|ty| is_copy_type(strip_option(ty).0));
-        if is_copy {
+        // An own `Option` field, or `None`, already is the value an `Option` property takes.
+        let is_forwarded_option = field_ty.is_some_and(|ty| strip_option(ty).1)
+            && node_uses_owned_setters
+            && (is_own_option_field(expr, ctx)
+                || matches!(expr, ViewExpr::Path(path) if path.len() == 1 && path[0] == "None"));
+        if is_copy || is_forwarded_option {
             out.extend(emit_field_setter_call(
                 name,
                 &node.type_path,
@@ -25113,8 +25114,8 @@ fn emit_attributes_resync(
 /// conversions (a `Vec<T>`-typed field is handled earlier, by the caller's own type-agnostic
 /// `.to_vec()` branch — see that call site's doc comment):
 /// - `Option<String>` (`Shape::fill`/`stroke`, `TextBlock::color`) — the real setter takes an owned
-///   `Option<String>`, so a supplied (non-absent, since this is only reached when the attribute was
-///   actually given) value is `Some`-wrapped and `.to_string()`-coerced.
+///   `Option<String>`, so text is `Some`-wrapped and `.to_string()`-coerced, and a value that is
+///   already an `Option<String>` is taken as it is (`optional_text_value`).
 /// - bare `String` (`TextBlock::text`) — the real setter takes an owned `String`.
 ///
 /// Every other non-Copy shape that can appear in `field_types` (a `fn(..)` callback, an `Element`/
@@ -25127,7 +25128,7 @@ fn virtual_builtin_resync_value(ty: &str, value: TokenStream) -> TokenStream {
     let ty = ty.trim();
     if let Some(inner) = ty.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
         if inner.trim() == "String" {
-            quote! { Some((#value).to_string()) }
+            optional_text_value(value)
         } else {
             quote! { Some(#value) }
         }
@@ -25150,6 +25151,13 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
             if let [only] = path {
                 if ctx.bindings.contains_key(only) && !ctx.is_item(only) {
                     return emit_binding_read(only, ctx, mode);
+                }
+                if ctx.template_captures.iter().any(|name| name == only)
+                    && !ctx.own_fields.contains_key(only)
+                {
+                    // The factory is an `Fn`: each build takes its own copy of a captured value.
+                    let ident = format_ident!("{}", only);
+                    return quote! { #ident.clone() };
                 }
                 if ctx.is_item(only) {
                     // The closure parameter itself is always a reference (`&Rc<T>`, `&_` —
@@ -25189,13 +25197,19 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
                     // Fixed Params and other readable own fields are stored directly on the
                     // component. In a post-construction expression, read them through the generated
                     // value getter so non-Copy values (notably `Rc<dyn UIElementExt>`) are cloned
-                    // instead of being moved out of `&self`. Construction mode still returns the
-                    // bare local above, where moving the constructor input is intentional.
+                    // instead of being moved out of `&self`. Construction mode clones its local for
+                    // the same reason: any other value of the view may read the field too (Issue
+                    // #464). Every field's getter already requires `Clone`.
                     if let EmitMode::WithSelf(self_tok) = mode {
                         let ident = format_ident!("{}", only);
                         return quote! { #self_tok.#ident() };
                     }
-                    return mode.owner_tokens(only);
+                    let local = mode.owner_tokens(only);
+                    return if ctx.own_fields.get(only).is_some_and(|ty| is_copy_type(ty)) {
+                        local
+                    } else {
+                        quote! { #local.clone() }
+                    };
                 }
                 if ctx.inherited_fields.contains(only) {
                     return inherited_field_read(ctx, mode, only);

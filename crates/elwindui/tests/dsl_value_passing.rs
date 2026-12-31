@@ -1,0 +1,306 @@
+//! Issue #464: a value can be passed and read any number of times, in any order, and an `Option`,
+//! a captured value and an arm binding can be passed on wherever the language allows them.
+#![cfg(feature = "backend-appkit")]
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+
+use std::rc::Rc;
+
+use elwindui::component;
+use elwindui::core::environment::EnvironmentContext;
+use elwindui::core::graphics::Brush;
+use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment};
+use elwindui::core::ui::{ControlTemplate, ControlTemplateContext, LayoutExt as _, UIElementExt};
+use elwindui::ui::{TextBlock, VerticalLayout};
+
+#[elwindui::viewmodel]
+mod docs {
+    pub struct Doc {
+        #[observable(default = "title".to_string())]
+        title: String,
+        #[observable(default = false)]
+        open: bool,
+        #[observable(default = vec![1, 2])]
+        lines: Vec<i32>,
+    }
+}
+
+#[elwindui::viewmodel]
+mod models {
+    use super::Doc;
+    use std::rc::Rc;
+    pub struct Model {
+        #[observable(default = "init".to_string())]
+        label: String,
+        #[observable(default = None)]
+        selected: Option<Rc<Doc>>,
+    }
+}
+
+/// The text of every `TextBlock` below `element`, in order.
+fn texts(element: &Rc<dyn UIElementExt>) -> Vec<String> {
+    if let Some(text) = element.as_any().downcast_ref::<TextBlock>() {
+        return vec![text.text.borrow().to_string()];
+    }
+    element.visual_children().iter().flat_map(texts).collect()
+}
+
+fn shown(view: &impl UIElementExt) -> Vec<String> {
+    view.visual_children().iter().flat_map(texts).collect()
+}
+
+#[component(inherits VerticalLayout)]
+struct Labeled {
+    #[bindable]
+    model: Rc<Model>,
+    #[prop(default = "-".to_string())]
+    note: String,
+    #[prop(default = None)]
+    tail: Option<String>,
+    body: view! {
+        TextBlock { text: format!("{note}/{tail:?}/{}", model.label) }
+    },
+}
+
+#[component]
+impl Labeled {}
+
+#[component(inherits VerticalLayout)]
+struct PassThenRead {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! {
+        Labeled { model: model, note: format!("n-{}", model.label) }
+        Labeled { model: model }
+        TextBlock { text: model.label }
+    },
+}
+
+#[component]
+impl PassThenRead {}
+
+/// The composed base takes the value that the view goes on reading.
+#[component(inherits crate::Labeled)]
+struct RootPassThenRead {
+    #[bindable]
+    own: Rc<Model>,
+    body: view! { model: own note: format!("n-{}", own.label) },
+}
+
+#[component]
+impl RootPassThenRead {}
+
+#[test]
+fn an_input_is_passed_and_read_in_any_order() {
+    let model = Model::new();
+    let view = PassThenRead::new(model.clone());
+    assert_eq!(shown(&*view), ["n-init/None/init", "-/None/init", "init"]);
+    model.set_label("x".into());
+    assert_eq!(shown(&*view), ["n-x/None/x", "-/None/x", "x"]);
+
+    let model = Model::new();
+    let view = RootPassThenRead::new(model.clone());
+    assert_eq!(shown(&*view), ["n-init/None/init"]);
+    model.set_label("x".into());
+    assert_eq!(shown(&*view), ["n-x/None/x"]);
+}
+
+#[component(inherits VerticalLayout)]
+struct Forwards {
+    #[bindable]
+    model: Rc<Model>,
+    #[prop(default = Some("first".to_string()))]
+    mine: Option<String>,
+    #[prop(default = vec![1])]
+    rows: Vec<i32>,
+    body: view! {
+        Labeled { model: model, tail: mine }
+        for row in rows { Labeled { model: model, tail: mine } }
+        Labeled { model: model, tail: "literal" }
+        Labeled { model: model, tail: format!("f-{}", model.label) }
+        Labeled { model: model, tail: None }
+    },
+}
+
+#[component]
+impl Forwards {}
+
+#[component(inherits crate::Labeled)]
+struct RootForwards {
+    #[prop(default = Some("first".to_string()))]
+    mine: Option<String>,
+    body: view! { tail: mine },
+}
+
+#[component]
+impl RootForwards {}
+
+#[component(inherits Control)]
+struct TemplateForwards {
+    #[bindable]
+    model: Rc<Model>,
+    #[prop(default = Some("first".to_string()))]
+    mine: Option<String>,
+    template: template_view!(|control: Self| {
+        VerticalLayout { Labeled { model: control.model, tail: control.mine } }
+    }),
+}
+
+#[component]
+impl TemplateForwards {}
+
+#[test]
+fn an_own_optional_string_is_passed_to_an_optional_string_property() {
+    let view = Forwards::new(Model::new());
+    let rest = [
+        "-/Some(\"literal\")/init",
+        "-/Some(\"f-init\")/init",
+        "-/None/init",
+    ];
+    let expect = |tail: &str| {
+        let mut all = vec![format!("-/{tail}/init"), format!("-/{tail}/init")];
+        all.extend(rest.map(str::to_string));
+        all
+    };
+    assert_eq!(shown(&*view), expect("Some(\"first\")"));
+    view.set_mine(Some("second".into()));
+    assert_eq!(shown(&*view), expect("Some(\"second\")"));
+    view.set_mine(None);
+    assert_eq!(shown(&*view), expect("None"));
+
+    let view = RootForwards::new(Model::new());
+    assert_eq!(shown(&*view), ["-/Some(\"first\")/init"]);
+    view.set_mine(None);
+    assert_eq!(shown(&*view), ["-/None/init"]);
+
+    let view = TemplateForwards::new(Model::new());
+    view.apply_template();
+    assert_eq!(shown(&*view), ["-/Some(\"first\")/init"]);
+    view.set_mine(None);
+    assert_eq!(shown(&*view), ["-/None/init"]);
+}
+
+#[component(inherits VerticalLayout)]
+struct Listing {
+    #[param]
+    model: Rc<Model>,
+    #[prop(default = vec![])]
+    items: Vec<i32>,
+    body: view! { TextBlock { text: format!("{items:?}") } },
+}
+
+#[component]
+impl Listing {}
+
+#[component(inherits Control)]
+struct Host {
+    template: template_view!(|control: Self| { VerticalLayout {} }),
+}
+
+#[component]
+impl Host {}
+
+#[test]
+fn a_template_is_built_repeatedly_from_the_values_it_captures() {
+    let items = vec![1, 2];
+    let model = Model::new();
+    let brush = BrushStyle::Primary;
+    let text = String::from("text");
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            background: brush
+            Listing { model: model, items: items }
+            Listing { model: model, items: items }
+            TextBlock { text: text }
+        }
+    });
+    let environment = EnvironmentContext::root();
+    let fill = |level: u8| Brush::Solid(elwindui::core::graphics::Color::rgb(level, level, level));
+    environment.set::<PrimaryBrushEnvironment>(BrushStyle::Value(fill(1)));
+    let build = || {
+        let control = Host::new();
+        let root = template.__build(ControlTemplateContext {
+            control: control.clone(),
+            environment: environment.clone(),
+        });
+        (control, root)
+    };
+    let background = |root: &Rc<dyn UIElementExt>| {
+        let layout = root.as_any().downcast_ref::<VerticalLayout>();
+        layout.expect("a VerticalLayout").background()
+    };
+    // A template follows the theme for as long as its control lives.
+    let ((_first, first), (_second, second)) = (build(), build());
+    for root in [&first, &second] {
+        assert_eq!(texts(root), ["[1, 2]", "[1, 2]", "text"]);
+        assert_eq!(background(root), Some(fill(1)));
+    }
+    environment.set::<PrimaryBrushEnvironment>(BrushStyle::Value(fill(2)));
+    for root in [&first, &second] {
+        assert_eq!(background(root), Some(fill(2)));
+    }
+}
+
+#[component(inherits Control)]
+struct BindingRegions {
+    #[bindable]
+    model: Rc<Model>,
+    template: template_view!(|control: Self| {
+        VerticalLayout {
+            if let Some(doc) = control.model.selected {
+                if doc.open { TextBlock { text: format!("if-{}", doc.title) } }
+                VerticalLayout {
+                    match doc.open {
+                        true => { TextBlock { text: "match" } }
+                        false => {}
+                    }
+                }
+                ContentControl {
+                    if doc.open { TextBlock { text: "open" } } else { TextBlock { text: "closed" } }
+                }
+                for line in doc.lines { TextBlock { text: format!("{line}") } }
+            }
+            match control.model.selected {
+                Some(arm) => { if arm.open { TextBlock { text: "arm" } } }
+                None => { TextBlock { text: "none" } }
+            }
+            TextBlock { text: control.model.label }
+        }
+    }),
+}
+
+#[component]
+impl BindingRegions {}
+
+#[test]
+fn a_region_of_a_template_reads_the_binding_of_the_arm_around_it() {
+    let model = Model::new();
+    let view = BindingRegions::new(model.clone());
+    view.apply_template();
+    assert_eq!(shown(&*view), ["none", "init"]);
+    let first = Doc::new();
+    model.set_selected(Some(first.clone()));
+    assert_eq!(shown(&*view), ["closed", "1", "2", "init"]);
+    first.set_open(true);
+    let open = |title: &str| {
+        ["if-", "match", "open", "1", "2", "arm", "init"].map(|text| {
+            if text == "if-" {
+                format!("if-{title}")
+            } else {
+                text.into()
+            }
+        })
+    };
+    assert_eq!(shown(&*view), open("title"));
+
+    let second = Doc::new();
+    second.set_title("other".into());
+    second.set_open(true);
+    model.set_selected(Some(second.clone()));
+    assert_eq!(shown(&*view), open("other"));
+    first.set_open(false);
+    assert_eq!(shown(&*view), open("other"));
+    second.set_open(false);
+    assert_eq!(shown(&*view), ["closed", "1", "2", "init"]);
+    model.set_selected(None);
+    assert_eq!(shown(&*view), ["none", "init"]);
+}

@@ -314,15 +314,21 @@ impl TabViewPeer for AppKitTabViewPeer {
             self.state.inner.set_title(&native_item, header);
         }
     }
-    fn tab_header_bounds(&self, index: usize) -> Option<Rect> {
-        let position = self.state.displayed_position(index)?;
-        let area = self.state.inner.header_area(position)?;
-        Some(Rect {
-            x: area.origin.x as f32,
-            y: area.origin.y as f32,
-            width: area.size.width as f32,
-            height: area.size.height as f32,
-        })
+    fn tab_header_bounds(&self) -> Vec<Option<Rect>> {
+        let areas = self.state.inner.header_areas();
+        let count = self.state.items.borrow().len();
+        (0..count)
+            .map(|index| {
+                let position = self.state.displayed_position(index)?;
+                let area = areas.get(position).copied().flatten()?;
+                Some(Rect {
+                    x: area.origin.x as f32,
+                    y: area.origin.y as f32,
+                    width: area.size.width as f32,
+                    height: area.size.height as f32,
+                })
+            })
+            .collect()
     }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         *self.state.on_select.borrow_mut() = callback.map(Rc::from);

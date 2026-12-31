@@ -120,6 +120,8 @@ struct MockTabView {
     queue_nested: Cell<bool>,
     rebuilding: Cell<bool>,
     headers_moved: RefCell<Option<Box<dyn Fn()>>>,
+    /// Runs inside the next `set_selected_index`, like a focus handler of the page it hides.
+    reenter_select: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 mock_native_peer!(MockTabView);
 
@@ -150,20 +152,25 @@ impl TabViewPeer for MockTabView {
     }
     fn set_selected_index(&self, index: usize) {
         self.log.borrow_mut().push(format!("selected:{index}"));
+        let reenter = self.reenter_select.borrow_mut().take();
+        if let Some(reenter) = reenter {
+            reenter();
+        }
     }
     fn set_tab_header(&self, index: usize, header: &str) {
         self.log
             .borrow_mut()
             .push(format!("header:{index}:{header}"));
     }
-    fn tab_header_bounds(&self, index: usize) -> Option<crate::base::Rect> {
+    fn tab_header_bounds(&self) -> Vec<Option<crate::base::Rect>> {
         // The third tab does not fit.
-        (index < 2).then_some(crate::base::Rect {
-            x: 10.0 + 50.0 * index as f32,
+        let area = |x| crate::base::Rect {
+            x,
             y: 5.0,
             width: 50.0,
             height: 20.0,
-        })
+        };
+        vec![Some(area(10.0)), Some(area(60.0)), None]
     }
     fn set_on_tab_headers_moved(&self, callback: Option<Box<dyn Fn()>>) {
         *self.headers_moved.borrow_mut() = callback;
@@ -313,6 +320,7 @@ impl NativePeerFactory for MockFactory {
             queue_nested: Cell::new(false),
             rebuilding: Cell::new(false),
             headers_moved: RefCell::new(None),
+            reenter_select: RefCell::new(None),
         });
         self.tab_views.borrow_mut().push(peer.clone());
         peer
@@ -528,6 +536,56 @@ fn tab_view_owns_the_selection_policy_and_reports_each_change_once() {
     e.set_header("E");
     e.set_header("E");
     assert_eq!(factory.take_log(), ["header:1:E"]);
+    clear_native_peer_factory();
+}
+
+/// Issue #449: showing a clicked or accessibility-selected tab runs focus handlers of the page it
+/// hides. A tab they select wins and nothing is reported for the superseded one; a tab they add
+/// leaves the selection standing, and it is reported once.
+#[test]
+fn a_selection_made_while_showing_the_selected_tab_wins() {
+    let factory = install_mock();
+    for through_accessibility in [false, true] {
+        for (chosen, expected, reports) in [
+            (Some(2), 2, vec![]),
+            (Some(0), 0, vec![]),
+            (None, 1, vec![1]),
+        ] {
+            let tab_view = TabView::new();
+            for header in ["a", "b", "c"] {
+                tab_view.add(tab(header));
+            }
+            let (seen, sink) = recorder();
+            tab_view.set_on_select(sink);
+            realize(tab_view.as_ref());
+            let peer = factory.tab_views.borrow().last().unwrap().clone();
+            factory.take_log();
+            let weak = Rc::downgrade(&tab_view);
+            *peer.reenter_select.borrow_mut() = Some(Box::new(move || {
+                let tab_view = weak.upgrade().unwrap();
+                assert_eq!(tab_view.selected_index(), 1, "stored before it is shown");
+                match chosen {
+                    Some(index) => tab_view.set_selected_index(index),
+                    None => tab_view.add(tab("d")),
+                }
+            }));
+            if through_accessibility {
+                let id = tab_view.__accessibility_owned_nodes()[1].id;
+                tab_view.__perform_owned_accessibility_action(
+                    id,
+                    crate::accessibility::AccessibilityAction::Select,
+                );
+            } else {
+                fire(&peer.on_select, 1);
+            }
+            assert_eq!(tab_view.selected_index(), expected);
+            assert_eq!(
+                factory.take_log().last().unwrap(),
+                &format!("selected:{expected}")
+            );
+            assert_eq!(*seen.borrow(), reports);
+        }
+    }
     clear_native_peer_factory();
 }
 

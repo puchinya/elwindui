@@ -19,8 +19,8 @@ use std::cell::OnceCell;
 ///
 /// The lazily realized [`TabViewPeer`] owns each tab's nested content host and shows only the
 /// selected one. Every list change pushes the full ordered list, then the stored selection. A
-/// user selection is shown by the peer, then reported here: an echo of the stored index is
-/// dropped, a new index is stored and notified once. Native TabView offers no add/close
+/// user selection is reported here first: an echo of the stored index is dropped, a new index is
+/// stored, shown through the peer and then notified once. Native TabView offers no add/close
 /// affordance (Issue #334); `CustomTabView` owns those requests.
 ///
 /// In the semantic tree it is a `TabList`. Its tabs are no `UIElement`s, so it exposes them itself
@@ -60,7 +60,8 @@ impl TabView {
 
     #[overrides]
     fn __accessibility_owned_nodes(&self) -> Vec<AccessibilityOwnedNode> {
-        let peer = self.peer.get();
+        let bounds = self.peer.get().map(|peer| peer.tab_header_bounds());
+        let bounds = bounds.unwrap_or_default();
         let selected = self.selected_index.get();
         self.children
             .to_vec()
@@ -80,7 +81,7 @@ impl TabView {
                 AccessibilityOwnedNode {
                     id: item.accessibility_id(),
                     semantics,
-                    bounds: peer.and_then(|peer| peer.tab_header_bounds(index)),
+                    bounds: bounds.get(index).copied().flatten(),
                 }
             })
             .collect()

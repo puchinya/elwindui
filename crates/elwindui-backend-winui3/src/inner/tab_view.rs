@@ -98,10 +98,7 @@ impl InnerTabView {
             let xaml = this.xaml.clone();
             let last: RefCell<Vec<Option<Rect>>> = RefCell::new(Vec::new());
             let callback_id = this.callback_owner.register_event(Rc::new(move || {
-                let count = xaml.TabItems().and_then(|items| items.Size()).unwrap_or(0);
-                let areas: Vec<_> = (0..count as usize)
-                    .map(|index| header_area(&xaml, index))
-                    .collect();
+                let areas = header_areas(&xaml);
                 if *last.borrow() != areas {
                     *last.borrow_mut() = areas;
                     invoke_slot(&on_headers_moved, ());
@@ -149,9 +146,9 @@ impl InnerTabView {
         *self.on_headers_moved.borrow_mut() = callback;
     }
 
-    /// The header area of the tab at display `position`, in the control's coordinates.
-    pub(crate) fn header_area(&self, position: usize) -> Option<Rect> {
-        header_area(&self.xaml, position)
+    /// The header area of every tab in display order, in the control's coordinates.
+    pub(crate) fn header_areas(&self) -> Vec<Option<Rect>> {
+        header_areas(&self.xaml)
     }
 
     /// The native `SelectedIndex` (-1 when nothing is selected).
@@ -339,15 +336,32 @@ fn area_in(element: &UIElement, root: &UIElement) -> Option<Rect> {
 }
 
 /// A `TabViewItem` is its own container in the tab strip: its element is the header. The strip
-/// scrolls when the headers do not fit, so only the part inside its viewport (every
-/// `ScrollContentPresenter` around the header) counts; a header scrolled out of it has no area.
-fn header_area(xaml: &XamlTabView, position: usize) -> Option<Rect> {
-    let item = xaml.TabItems().ok()?.GetAt(position as u32).ok()?;
-    let root = xaml.cast::<UIElement>().ok()?;
-    let mut area = area_in(&item.cast::<UIElement>().ok()?, &root)?;
-    let mut node = item.cast::<DependencyObject>().ok()?;
+/// scrolls when the headers do not fit, so only the part inside its viewport counts; a header
+/// scrolled out of it has no area.
+fn header_areas(xaml: &XamlTabView) -> Vec<Option<Rect>> {
+    let (Ok(root), Ok(items)) = (xaml.cast::<UIElement>(), xaml.TabItems()) else {
+        return Vec::new();
+    };
+    // The headers share their ancestors, so the first placed one finds the viewport for all.
+    let mut viewport = None;
+    (0..items.Size().unwrap_or(0))
+        .map(|position| {
+            let header = items.GetAt(position).ok()?.cast::<UIElement>().ok()?;
+            let area = area_in(&header, &root)?;
+            let viewport = *viewport.get_or_insert_with(|| strip_viewport(&header, &root));
+            area.intersect(viewport?)
+        })
+        .collect()
+}
+
+/// The part of `root` in which `header` can be seen: inside every `ScrollContentPresenter` around
+/// it.
+fn strip_viewport(header: &UIElement, root: &UIElement) -> Option<Rect> {
+    let end = root.cast::<DependencyObject>().ok()?;
+    let mut viewport = area_in(root, root)?;
+    let mut node = header.cast::<DependencyObject>().ok()?;
     while let Ok(parent) = VisualTreeHelper::GetParent(&node) {
-        if parent.as_raw() == root.cast::<DependencyObject>().ok()?.as_raw() {
+        if parent == end {
             break;
         }
         let class = parent
@@ -355,11 +369,12 @@ fn header_area(xaml: &XamlTabView, position: usize) -> Option<Rect> {
             .and_then(|parent| parent.GetRuntimeClassName())
             .unwrap_or_default();
         if class == "Microsoft.UI.Xaml.Controls.ScrollContentPresenter" {
-            area = area.intersect(area_in(&parent.cast::<UIElement>().ok()?, &root)?)?;
+            let presenter = parent.cast::<UIElement>().ok()?;
+            viewport = viewport.intersect(area_in(&presenter, root)?)?;
         }
         node = parent;
     }
-    Some(area)
+    Some(viewport)
 }
 
 fn content_size(xaml: &XamlTabView) -> (f64, f64) {

@@ -4380,8 +4380,9 @@ fn hiding_the_focused_page_moves_focus_to_the_tab_view() {
 }
 
 /// A click hides the page that has focus, and its `on_lost_focus` selects another tab, or the old
-/// one again: that choice wins. A handler that adds or removes another tab keeps the clicked one. The shown tab, the shown page, Core and the
-/// accessibility tree agree, whether the tab is clicked or selected through accessibility.
+/// one again: that choice wins. A handler that adds or removes another tab keeps the clicked one.
+/// The shown tab, the shown page, Core and the accessibility tree agree, whether the tab is clicked
+/// or selected through accessibility.
 fn selection_made_by_a_lost_handler_wins() {
     for by_click in [false, true] {
         for (change, shown, index) in [

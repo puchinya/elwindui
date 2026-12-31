@@ -286,29 +286,28 @@ impl InnerTabView {
         }
     }
 
-    /// The header area of the tab at display `position`, in the control's coordinates; `None`
-    /// for a header that is not shown.
-    pub(crate) fn header_area(&self, position: usize) -> Option<NSRect> {
+    /// The header area of every tab in display order, in the control's coordinates; `None` for a
+    /// header that is not shown.
+    pub(crate) fn header_areas(&self) -> Vec<Option<NSRect>> {
         let tab_view = self.tab_view();
         let size = tab_view.bounds().size;
         if let Some((found, areas)) = self.header_areas.borrow().as_ref() {
             if *found == size {
-                return areas.get(position).copied().flatten();
+                return areas.clone();
             }
         }
-        tab_view.window()?;
+        if tab_view.window().is_none() {
+            return Vec::new();
+        }
         // No borrow is held while AppKit runs its layout. Only a complete answer from the drawing
         // control is kept; anything else may be a state it has not settled yet.
-        let drawn = segment_areas(tab_view);
-        let complete = drawn
-            .as_ref()
-            .is_some_and(|areas| areas.iter().all(Option::is_some));
-        let areas = drawn.unwrap_or_else(|| find_header_areas(tab_view));
-        let area = areas.get(position).copied().flatten();
-        if complete {
-            *self.header_areas.borrow_mut() = Some((size, areas));
+        let Some(areas) = segment_areas(tab_view) else {
+            return find_header_areas(tab_view);
+        };
+        if areas.iter().all(Option::is_some) {
+            *self.header_areas.borrow_mut() = Some((size, areas.clone()));
         }
-        area
+        areas
     }
 
     pub(crate) fn handle(&self) -> AnyView {

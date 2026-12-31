@@ -241,8 +241,8 @@ pub trait ScrollViewPeer: NativePeer {
 /// peer owns each tab's nested content host, keyed by item
 /// identity (`Rc::as_ptr`), and shows/hides them.
 ///
-/// A user selection is shown by the peer itself (it activates the selected tab's content) before
-/// it reports the index through the select callback. `set_items` and `set_selected_index` are
+/// A user selection is only reported through the select callback; Core has the peer show the page.
+/// `set_items` and `set_selected_index` are
 /// programmatic; a native selection event they raise reaches Core only as an echo of the stored
 /// index, which Core drops.
 pub trait TabViewPeer: NativePeer {
@@ -258,9 +258,9 @@ pub trait TabViewPeer: NativePeer {
     fn set_selected_index(&self, index: usize);
     /// Updates the header of the tab at `index`.
     fn set_tab_header(&self, index: usize, header: &str);
-    /// The displayed header area of the tab at `index`, in the control's own coordinates. `None`
-    /// while the native control has not placed it.
-    fn tab_header_bounds(&self, index: usize) -> Option<Rect>;
+    /// The displayed header area of every tab, in Core's order and the control's own coordinates.
+    /// `None` for a tab the native control has not placed or does not show.
+    fn tab_header_bounds(&self) -> Vec<Option<Rect>>;
     /// Installs, or with `None` removes, a callback for header areas that changed without a Core
     /// layout or list change. A backend that places headers synchronously needs none.
     fn set_on_tab_headers_moved(&self, _callback: Option<Box<dyn Fn()>>) {}

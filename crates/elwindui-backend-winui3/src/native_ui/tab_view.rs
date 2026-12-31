@@ -80,9 +80,9 @@ impl WinUi3TabViewPeer {
                 }
             })));
         // A native (user) selection goes to Core, which stores it, has this peer activate the tab's
-        // content host through `set_selected_index`, then notifies. XAML raises transient selection changes synchronously while
-        // `rebuild` edits `TabItems`; those are suppressed, and Core pushes the final selection
-        // after the list change.
+        // content host through `set_selected_index`, then notifies. XAML raises transient
+        // selection changes synchronously while `rebuild` edits `TabItems`; those are suppressed,
+        // and Core pushes the final selection after the list change.
         let weak = Rc::downgrade(&state);
         state.inner.set_on_select(Some(Rc::new(move |index| {
             let state: Option<Rc<TabViewState>> = weak.upgrade();
@@ -324,9 +324,15 @@ impl TabViewPeer for WinUi3TabViewPeer {
             self.state.inner.set_tab_title(position, header);
         }
     }
-    fn tab_header_bounds(&self, index: usize) -> Option<elwindui_core::base::Rect> {
-        let position = self.state.displayed_position(index)?;
-        self.state.inner.header_area(position)
+    fn tab_header_bounds(&self) -> Vec<Option<elwindui_core::base::Rect>> {
+        let areas = self.state.inner.header_areas();
+        let count = self.state.items.borrow().len();
+        (0..count)
+            .map(|index| {
+                let position = self.state.displayed_position(index)?;
+                areas.get(position).copied().flatten()
+            })
+            .collect()
     }
     fn set_on_tab_headers_moved(&self, callback: Option<Box<dyn Fn()>>) {
         self.state

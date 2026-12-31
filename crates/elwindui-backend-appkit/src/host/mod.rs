@@ -406,6 +406,21 @@ impl FocusHost for AppKitFocusHost {
         }
     }
 
+    /// A native control that accepts first responder had it itself; the press ended that, and its
+    /// loss is reported on a later turn. One that refuses gets its keys through this host.
+    fn reclaim_keys(&self, target: &Rc<dyn UIElementExt>) {
+        let Some(view) = self.0.load() else {
+            return;
+        };
+        let native = view.native_view_for_owner(target.render_group_id());
+        if native.is_some_and(|native| native.acceptsFirstResponder()) {
+            return;
+        }
+        if let Some(window) = view.window() {
+            let _ = window.makeFirstResponder(Some(&view));
+        }
+    }
+
     fn clear_focus_in_subtree(&self, subtree: &Rc<dyn UIElementExt>) -> bool {
         let Some(view) = self.0.load() else {
             return false;
@@ -771,12 +786,14 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let keys_from = self.take_first_responder_for_press();
+            if let Some(window) = self.window() {
+                let _ = window.makeFirstResponder(Some(self));
+            }
             if let Some(prev) = self.ivars().active_popup.borrow_mut().take() {
                 prev.close();
             }
             self.dispatch_pointer(event, RawPointerEventKind::Pressed(MouseButton::Left));
-            self.return_keys_after_press(keys_from);
+            self.return_keys_after_press();
         }
 
         #[unsafe(method(mouseUp:))]
@@ -786,9 +803,11 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            let keys_from = self.take_first_responder_for_press();
+            if let Some(window) = self.window() {
+                let _ = window.makeFirstResponder(Some(self));
+            }
             self.dispatch_pointer(event, RawPointerEventKind::Pressed(MouseButton::Right));
-            self.return_keys_after_press(keys_from);
+            self.return_keys_after_press();
             let menu = self.menu_for_event_inner(event);
             if !menu.is_null() {
                 let m = unsafe { Retained::retain(menu).unwrap() };
@@ -2426,35 +2445,18 @@ impl TreeHost {
         identity.is_none_or(|identity| self.clear_native_focus_if_needed(identity))
     }
 
-    /// Makes this host first responder for a mouse press. Returns the host that was, if it was one:
-    /// that host takes the keys of the self-drawn element focused in it.
-    fn take_first_responder_for_press(&self) -> Option<Retained<TreeHost>> {
-        let window = self.window()?;
-        let previous = window
-            .firstResponder()
-            .and_then(|responder| responder.downcast::<TreeHost>().ok());
-        let _ = window.makeFirstResponder(Some(self));
-        previous
-    }
-
-    /// If a press left Core focus where it was, in another host (a press on nothing focusable),
-    /// hands first responder back there, so the element keeps receiving keys as it does after such
-    /// a press in its own host (Issue #454). A native control that had first responder itself is
-    /// not restored: the press ended its editing, and AppKit reports its loss on a later turn.
-    fn return_keys_after_press(&self, keys_from: Option<Retained<TreeHost>>) {
+    /// A press made this host first responder (AppKit does so before `mouseDown:`). If it left Core
+    /// focus on an element of another host, that host takes first responder back, so the element
+    /// keeps receiving keys as it does after such a press in its own host (Issue #454).
+    fn return_keys_after_press(&self) {
         let still_first_responder = self
             .window()
             .and_then(|window| window.firstResponder())
             .and_then(|responder| responder.downcast::<TreeHost>().ok())
             .is_some_and(|host| std::ptr::eq(&*host, self));
         let tree = self.ivars().tree.borrow().clone();
-        if keys_from.is_none() || !still_first_responder {
-            return;
-        }
-        if let Some(focused) =
-            tree.and_then(|tree| elwindui_core::focus::focus_in_another_host(&tree))
-        {
-            focused.focus();
+        if let Some(tree) = tree.filter(|_| still_first_responder) {
+            elwindui_core::focus::reclaim_keys_after_press(&tree);
         }
     }
 

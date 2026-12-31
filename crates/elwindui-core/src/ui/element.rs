@@ -121,6 +121,12 @@ pub trait FocusHost {
     /// Called after `Tab`/`Shift+Tab` moved Core focus to `target`, an element of this host: make
     /// the platform's keyboard focus follow it, then scroll it into view.
     fn follow_keyboard_focus(&self, _target: &Rc<dyn UIElementExt>) {}
+
+    /// Called after a pointer press in another host of the window took platform keyboard focus and
+    /// left Core focus on `target`, an element of this host. Takes platform focus back if `target`
+    /// gets its keys through this host. A native control with keyboard focus of its own is left
+    /// alone: the press ended its focus, and the platform may report that later.
+    fn reclaim_keys(&self, _target: &Rc<dyn UIElementExt>) {}
 }
 
 /// The fields every `UIElement` carries (WinUI3's `FrameworkElement` base class, via composition

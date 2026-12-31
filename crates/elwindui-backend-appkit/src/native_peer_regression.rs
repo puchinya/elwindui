@@ -4274,18 +4274,17 @@ fn press_on_blank_space_keeps_keys_with_nested_focus() {
             let tabs: Retained<objc2_app_kit::NSView> = native(&n.tabs);
             let outer = enclosing_host(&tabs);
             let press = |y: f64| {
-                let point = outer.convertPoint_toView(objc2_foundation::NSPoint::new(5.0, y), None);
+                let point =
+                    outer.convertPoint_toView(objc2_foundation::NSPoint::new(100.0, y), None);
                 let event = objc2_app_kit::NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
                     button, point, Flags::empty(), 0.0, n.ns_window.windowNumber(), None, 0, 1, 1.0,
                 )
                 .expect("synthetic mouse event");
-                if button == objc2_app_kit::NSEventType::LeftMouseDown {
-                    outer.mouseDown(&event);
-                } else {
-                    outer.rightMouseDown(&event);
-                }
+                // Through the window: it makes the pressed view first responder before `mouseDown:`.
+                n.ns_window.sendEvent(&event);
             };
-            press(outer.bounds().size.height - 2.0);
+            // Below the 300pt of content, clear of the window's resize edge.
+            press(outer.bounds().size.height - 30.0);
             if from == "text" {
                 // AppKit reports a loss through the window on the next main-queue turn.
                 objc2_core_foundation::CFRunLoop::run_in_mode(

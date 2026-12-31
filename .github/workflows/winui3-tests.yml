@@ -10,6 +10,10 @@ on:
       - ".github/workflows/winui3-tests.yml"
       - "crates/elwindui-backend-winui3/**"
       - "crates/elwindui-core/**"
+      - "crates/elwindui-macros/**"
+      - "crates/elwindui-codegen/**"
+      - "tools/restore-winui3.ps1"
+      - "Cargo.toml"
       - "Cargo.lock"
 
 permissions:

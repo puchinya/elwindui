@@ -224,6 +224,33 @@ fn is_below_nested_host(
     false
 }
 
+/// After a pointer press that Core handled: gives XAML focus to `canvas` when Core focus is on a
+/// self-drawn element of its host and XAML focus is elsewhere, such as in a `TextBox` of another
+/// host. The press is marked handled, so XAML does not move focus itself, and keys and text would
+/// keep going to that control (Issue #342).
+fn focus_canvas_for_self_drawn_focus(
+    canvas: &Canvas,
+    keyboard: &Weak<KeyboardDispatcher>,
+    native_children: &Weak<RefCell<NativeChildMap>>,
+) {
+    let keyboard: Option<Rc<KeyboardDispatcher>> = keyboard.upgrade();
+    let native_children: Option<Rc<RefCell<NativeChildMap>>> = native_children.upgrade();
+    let (Some(keyboard), Some(native_children)) = (keyboard, native_children) else {
+        return;
+    };
+    let focused: Option<Rc<dyn UIElementExt>> = keyboard.as_ref().focus.focused();
+    let is_self_drawn = focused.is_some_and(|focused| {
+        native_focus_element(&native_children, focused.render_group_id()).is_none()
+    });
+    let Ok(canvas) = canvas.cast::<UIElement>() else {
+        return;
+    };
+    let unfocused = Microsoft::UI::Xaml::FocusState::Unfocused;
+    if is_self_drawn && canvas.FocusState().is_ok_and(|state| state == unfocused) {
+        let _ = canvas.Focus(Microsoft::UI::Xaml::FocusState::Pointer);
+    }
+}
+
 /// Scrolls every `ScrollViewer` around `canvas`, innermost first, by the least amount that shows
 /// `bounds` (in `canvas` coordinates). An axis whose scrolling is disabled stays where it is.
 fn scroll_into_view(canvas: &Canvas, bounds: Rect) {
@@ -1660,6 +1687,7 @@ impl TreeHost {
             }));
         }
         {
+            let native_children = Rc::downgrade(&this.native_children);
             let tree = Rc::downgrade(&this.tree);
             let pointer = Rc::downgrade(&this.pointer);
             let keyboard = Rc::downgrade(&this.keyboard);
@@ -1687,6 +1715,11 @@ impl TreeHost {
                         &pointer_trace,
                         "PointerPressed",
                     ) {
+                        focus_canvas_for_self_drawn_focus(
+                            &canvas_for_callback,
+                            &keyboard,
+                            &native_children,
+                        );
                         if let Ok(native_pointer) = args.Pointer() {
                             let capture_success =
                                 canvas_for_callback.CapturePointer(&native_pointer).is_ok();

@@ -48,13 +48,14 @@ nativeの `TabView` のページとnativeの `ScrollView` のcontentは、自身
 
 **非活性化:** 非活性化されるhost、またはその中にさらに入れ子になったhost（ページ内の `ScrollView` など）がfocusを持つ場合、Coreのfocusはownerへ移る（ownerがfocusを受け取れなければ解除する）。first responderまたはXAMLのfocusも、非表示になるhostに残さず、ownerまたはownerを含むhostへ移す。残すと、次のキーがどのhostにも届かないためである。退役で所有側も外れる場合は、解除だけを行う。部分木のunmountと退場によるfocusの解除も、その部分木の要素が所有する入れ子のhostまで対象にする。
 
-**AppKit:** nativeのcontrolがfirst responderになることを拒否した場合（キーボードナビゲーションがOFFのときの `NSSlider` や `NSTabView`）は、対象のhostをfirst responderにする。移動元のhostに残すと、次のキーが移動元へ届くためである。Coreのfocusは対象のままである。クリックは、クリックされたhostをfirst responderにする。その結果Coreのfocusが別のhostの要素に残った場合（focusを受け取らない場所のクリック）は、first responderをその要素のhostへ戻す。同じhostの中のクリックと同じく、focusを保ったままキーを届けるためである。クリックの前にnativeのcontrolがfirst responderだった場合は戻さない。クリックで編集が終わり、喪失が後のターンで届くためである（[#454](https://github.com/puchinya/elwindui/issues/454)）。
+**AppKit:** nativeのcontrolがfirst responderになることを拒否した場合（キーボードナビゲーションがOFFのときの `NSSlider` や `NSTabView`）は、対象のhostをfirst responderにする。移動元のhostに残すと、次のキーが移動元へ届くためである。Coreのfocusは対象のままである。クリックは、クリックされたhostをfirst responderにする。その結果Coreのfocusが別のhostの要素に残った場合（focusを受け取らない場所のクリック）は、first responderをその要素のhostへ戻す。同じhostの中のクリックと同じく、focusを保ったままキーを届けるためである。自身がfirst responderになるnativeのcontrolには戻さない。クリックで編集が終わり、喪失が後のターンで届くためである（[#454](https://github.com/puchinya/elwindui/issues/454)）。
 
 **WinUI 3:** `KeyDown`、`GettingFocus`、`GotFocus`、`LostFocus` は、入れ子のhostの中から外側のhostの要素へbubbleする。
 
 - 修飾キーなし、またはShiftだけのTabの `KeyDown` は、最も内側のhostがCoreへ渡した後に必ず `Handled` にする。外側のhostのCoreとXAML自身のTab移動が、同じキーで再び動くことを防ぐためである。他のキーは `Handled` にしない。
 - nativeのfocusの橋渡しは、`OriginalSource` からXAMLの木をさかのぼり、自身の要素より先に別の `TreeHost` のCanvasへ達した場合、その通知を無視し、記録した獲得方法も捨てる。無視しないと、ページ内のcontrolの獲得や喪失が、外側の `TabView` のものとして扱われる。
 - XAMLは `GotFocus` と `LostFocus` をfocusの移動より後に発生させる。通知元が現在focusを持つかを確かめ、持たない要素の獲得と、持つ要素の喪失は、過ぎた状態の通知として無視する。
+- Coreが処理した押下は `Handled` にするので、XAMLはfocusを動かさない。押下の後にCoreのfocusがそのhostの自前描画の要素にあり、CanvasがXAMLのfocusを持たない場合は、Canvasへ移す。
 - 自前描画の対象へのfocusでは、対象のhostのCanvasにXAMLのfocusを移す。キーボード移動では `FocusState.Keyboard` を使う。
 
 採用しなかった案は次のとおり。

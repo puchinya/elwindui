@@ -149,10 +149,20 @@ fn window_focus(elem: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
         .find_map(|tracker| tracker.focused())
 }
 
-/// The focused element of the window `root` is in, when it is in another host than the one
-/// presenting the tree rooted at `root`.
-pub fn focus_in_another_host(root: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
-    window_focus(root).filter(|focused| !Rc::ptr_eq(&visual_root(focused), root))
+/// Lets the host holding the window's Core focus take platform focus back after a pointer press in
+/// the host presenting the tree rooted at `root` took it without moving Core focus (a press on
+/// nothing focusable). Does nothing when focus is in the pressed host itself, or nowhere.
+pub fn reclaim_keys_after_press(root: &Rc<dyn UIElementExt>) {
+    let Some(focused) = window_focus(root) else {
+        return;
+    };
+    let focused_root = visual_root(&focused);
+    if Rc::ptr_eq(&focused_root, root) {
+        return;
+    }
+    if let Some(host) = focus_host(&focused_root) {
+        host.reclaim_keys(&focused);
+    }
 }
 
 /// Notices focus given to an element of a window while a host moves platform focus, during which
@@ -770,6 +780,7 @@ mod tests {
         tracker: Rc<FocusTracker>,
         active: std::cell::Cell<bool>,
         followed: RefCell<Vec<Rc<dyn UIElementExt>>>,
+        reclaimed: RefCell<Vec<Rc<dyn UIElementExt>>>,
     }
 
     impl FocusHost for TestHost {
@@ -788,6 +799,9 @@ mod tests {
         fn follow_keyboard_focus(&self, target: &Rc<dyn UIElementExt>) {
             self.followed.borrow_mut().push(Rc::clone(target));
         }
+        fn reclaim_keys(&self, target: &Rc<dyn UIElementExt>) {
+            self.reclaimed.borrow_mut().push(Rc::clone(target));
+        }
     }
 
     type Element = Rc<VerticalLayout>;
@@ -801,6 +815,7 @@ mod tests {
             tracker: Rc::new(FocusTracker::new()),
             active: std::cell::Cell::new(true),
             followed: RefCell::new(Vec::new()),
+            reclaimed: RefCell::new(Vec::new()),
         });
         root.set_focus_host(Some(host.clone()));
         host
@@ -1142,16 +1157,19 @@ mod tests {
     }
 
     #[test]
-    fn focus_in_another_host_is_relative_to_the_asking_host() {
+    fn a_press_in_another_host_lets_the_focused_host_reclaim_keys() {
         let n = nested();
         let (root, page) = (as_dyn(&n.root), as_dyn(&n.page));
-        assert!(focus_in_another_host(&root).is_none());
+        reclaim_keys_after_press(&root);
         assert!(n.p1.focus());
+        reclaim_keys_after_press(&page);
+        assert!(n.page_host.reclaimed.borrow().is_empty());
+        reclaim_keys_after_press(&root);
         assert!(Rc::ptr_eq(
-            &focus_in_another_host(&root).unwrap(),
+            &n.page_host.reclaimed.borrow()[0],
             &as_dyn(&n.p1)
         ));
-        assert!(focus_in_another_host(&page).is_none());
+        assert!(n.root_host.reclaimed.borrow().is_empty());
     }
 
     #[test]

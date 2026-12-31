@@ -2903,7 +2903,7 @@ pub(crate) fn resolve_effective_fields<'m>(
             // composed root leaves unset is auto-forwarded as a constructor input of this
             // Component (see `generate_view`'s synthesized `name: name` root forward), so it stays
             // in the effective field set even when the view never mentions it.
-            let auto_forwards_required = !view.is_template && view.implicit_owner.is_none();
+            let auto_forwards_required = view.implicit_owner.is_none();
             base_fields
                 .into_iter()
                 .filter(|f| {
@@ -3001,8 +3001,13 @@ fn synthesize_external_base_fields(
     // composed base's constructor surface.  Those paths are not bare references to the external
     // ContentControl base and must never be synthesized as ad-hoc base properties (for example,
     // `parent.label` must not create a `label: ()` constructor slot on the base instance).
-    if view.implicit_owner.is_some() || view.template_header.is_some() {
+    if view.implicit_owner.is_some() {
         return c.fields.clone();
+    }
+    if view.template_header.is_some() {
+        let mut result = external_required;
+        result.extend(c.fields.iter().cloned());
+        return result;
     }
     let own_names: HashSet<&str> = c.fields.iter().map(|f| f.name.as_str()).collect();
     let bound_names = collect_locally_bound_names(view);
@@ -6194,21 +6199,18 @@ fn generate_view(
     // derived view sets itself (`title: "fixed"`) wins and adds no parameter; an authored
     // `title: title` is the same forward, never a duplicate.
     let auto_forwarded_view;
-    let view: &ViewDef = if has_own_view
-        && composed_shape.is_some()
-        && !view.is_template
-        && view.implicit_owner.is_none()
-    {
-        let declared: HashSet<&str> = source_component
-            .fields
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect();
-        let missing: Vec<String> = component
-            .fields
-            .iter()
-            .filter(|f| {
-                !declared.contains(f.name.as_str())
+    let view: &ViewDef =
+        if has_own_view && composed_shape.is_some() && view.implicit_owner.is_none() {
+            let declared: HashSet<&str> = source_component
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
+            let missing: Vec<String> = component
+                .fields
+                .iter()
+                .filter(|f| {
+                    !declared.contains(f.name.as_str())
                     // A cross-crate base field synthesized only from a bare reference
                     // (`synthesize_external_base_fields`) is not known to be required.
                     && !f.ty.contains("@field_type")
@@ -6216,33 +6218,33 @@ fn generate_view(
                     && f.kind == FieldKind::Param
                     && !crate::attr_frontend::is_event_schema_field(f)
                     && !view.root.attributes.iter().any(|a| a.name == f.name)
-            })
-            .map(|f| f.name.clone())
-            .collect();
-        if missing.is_empty() {
-            view
-        } else {
-            let mut owned = view.clone();
-            let span = crate::ast::SourceSpan {
-                start: 0,
-                end: 0,
-                line: 1,
-                column: 1,
-            };
-            for name in missing {
-                owned.root.attributes.push(ViewAttribute {
-                    value: ViewExpr::Path(vec![name.clone()]),
-                    name,
-                    kind: AssignmentKind::Normal,
-                    span,
-                });
+                })
+                .map(|f| f.name.clone())
+                .collect();
+            if missing.is_empty() {
+                view
+            } else {
+                let mut owned = view.clone();
+                let span = crate::ast::SourceSpan {
+                    start: 0,
+                    end: 0,
+                    line: 1,
+                    column: 1,
+                };
+                for name in missing {
+                    owned.root.attributes.push(ViewAttribute {
+                        value: ViewExpr::Path(vec![name.clone()]),
+                        name,
+                        kind: AssignmentKind::Normal,
+                        span,
+                    });
+                }
+                auto_forwarded_view = owned;
+                &auto_forwarded_view
             }
-            auto_forwarded_view = owned;
-            &auto_forwarded_view
-        }
-    } else {
-        view
-    };
+        } else {
+            view
+        };
     // `#[class]` derives an `XExt` trait from the component struct `X`.
     let struct_ident = target.clone();
 
@@ -7980,6 +7982,10 @@ fn generate_view(
         } else {
             format_ident!("__set_initial_prop_{}", field.name)
         };
+        let apply_settings = (is_composed && view.is_template).then(|| {
+            let method = format_ident!("__elwindui_apply_settings_of_{}", field.name);
+            quote! { self.#method(); }
+        });
         named_accessors.extend(quote! {
             #[doc(hidden)]
             pub fn #setter_name(&self, value: #ty) {
@@ -7990,6 +7996,7 @@ fn generate_view(
                 }
                 #set_body
                 #initial_recompute_calls
+                #apply_settings
             }
         });
     }
@@ -8285,6 +8292,7 @@ fn generate_view(
     // still, which `fixed_root_input_errors` checks.
     let mut root_input_errors = TokenStream::new();
     let mut base_initial_stmts = TokenStream::new();
+    let mut template_base_sets: Vec<RootValueSet> = Vec::new();
     if is_shape_composition && base_is_generated_component {
         let root = &plan[root_index];
         let unsettled: HashSet<String> = own_default_names
@@ -8295,13 +8303,24 @@ fn generate_view(
             .collect();
         (ctx.root_constructor_inputs, root_input_errors) =
             fixed_root_input_errors(root, &ctx, from, table, component, &unsettled);
-        if !view.is_template {
-            let descendant_ids: Vec<String> =
-                plan.iter().filter_map(|node| node.id.clone()).collect();
-            let (names, statements) =
-                root_values_before_base_mount(root, &ctx, from, table, component, &descendant_ids);
-            ctx.root_values_before_base_mount = names;
-            base_initial_stmts = statements;
+        let descendant_ids: Vec<String> = plan.iter().filter_map(|node| node.id.clone()).collect();
+        let sets =
+            root_values_before_base_mount(root, &ctx, from, table, component, &descendant_ids);
+        ctx.root_values_before_base_mount = sets.iter().map(|set| set.name.clone()).collect();
+        if view.is_template {
+            // A use-site value wins over a setting, so a template component applies its settings
+            // when their sources get a value (`__elwindui_apply_settings_of_*`), not here.
+            template_base_sets = sets;
+        } else if !sets.is_empty() {
+            let values = sets.iter().map(|set| &set.value);
+            let brushes = sets.iter().map(|set| &set.brush);
+            base_initial_stmts = quote! {
+                {
+                    #[allow(unused_imports)]
+                    use elwindui::core::ui::UIElementExt as _;
+                    #(#values #brushes)*
+                }
+            };
         }
     }
     // The values handed to the base may read an `#[environment(..)]` field, so those are resolved
@@ -9950,6 +9969,12 @@ fn generate_view(
     // mount (with the static ones from `root_mount_initial_stmts`), the ordinary root timing.
     let mut template_control_initial_statements = TokenStream::new();
     let mut template_control_brush_statements = TokenStream::new();
+    // Issue #462: the settings that read each own defaulted field, applied again when a use site
+    // gives that field its initial value.
+    let mut template_settings_of: Vec<(String, TokenStream)> = own_default_names
+        .iter()
+        .map(|name| (name.to_string(), TokenStream::new()))
+        .collect();
     if view.is_template {
         let root = &plan[root_index];
         for attribute in &root.attributes {
@@ -9969,9 +9994,25 @@ fn generate_view(
                 continue;
             }
             let is_brush = semantic_brush_query_for(root, &attribute.name, &ctx, from, table);
-            template_control_initial_statements.extend(quote! {
-                if !(#is_brush) { #statements }
-            });
+            let base_set = template_base_sets
+                .iter()
+                .find(|set| set.name == attribute.name);
+            let initial = match base_set {
+                Some(RootValueSet { value, .. }) => quote! {
+                    {
+                        #[allow(unused_variables)]
+                        let environment = elwindui::core::environment::application_environment();
+                        #value
+                    }
+                },
+                None => quote! { if !(#is_brush) { #statements } },
+            };
+            for (source, applied) in &mut template_settings_of {
+                if view_expr_reads_own_field(&attribute.value, source, &ctx) {
+                    applied.extend(initial.clone());
+                }
+            }
+            template_control_initial_statements.extend(initial);
             // A `once!` value is applied at mount only; a brush role still follows the theme.
             let mount_only = attribute.kind == AssignmentKind::Once
                 && view_expr_changes_after_mount(&attribute.value, &ctx);
@@ -9985,8 +10026,26 @@ fn generate_view(
             });
         }
     }
+    let template_settings_methods: TokenStream = if view.is_template {
+        template_settings_of
+            .iter()
+            .map(|(source, statements)| {
+                let method = format_ident!("__elwindui_apply_settings_of_{source}");
+                quote! {
+                    #[doc(hidden)]
+                    fn #method(&self) {
+                        #statements
+                    }
+                }
+            })
+            .collect()
+    } else {
+        TokenStream::new()
+    };
     let template_control_initial_method = view.is_template.then(|| {
         quote! {
+            #template_settings_methods
+
             #[doc(hidden)]
             fn __elwindui_apply_control_settings(&self) {
                 #template_control_initial_statements
@@ -20020,6 +20079,20 @@ fn shape_root_initial_sets(
     (construct, mount)
 }
 
+/// Whether `expr` reads this Component's own field `source`, directly or through a `#[computed]`
+/// field that depends on it.
+fn view_expr_reads_own_field(expr: &ViewExpr, source: &str, ctx: &ViewCtx) -> bool {
+    view_expr_references_closure_parameter(expr, source)
+        || ctx
+            .property_dependencies
+            .get(source)
+            .is_some_and(|computed| {
+                computed
+                    .iter()
+                    .any(|name| view_expr_references_closure_parameter(expr, name))
+            })
+}
+
 /// The composed base's constructor arguments (its required `#[param]`s and `#[bindable]`s) and its
 /// defaulted `#[param]`s, as far as this expansion can see them: another crate's defaulted ones are
 /// only known to its constructor ABI, which reports a changing value itself.
@@ -20090,6 +20163,15 @@ fn fixed_root_input_errors(
     (settled, errors)
 }
 
+/// One root value handed to the generated base before it is mounted
+/// (`root_values_before_base_mount`): `value` applies it unless it is a semantic brush, `brush`
+/// only if it is one, resolved in the environment bound to `environment`.
+struct RootValueSet {
+    name: String,
+    value: TokenStream,
+    brush: TokenStream,
+}
+
 /// Issue #462: hands a generated base the root values that read this Component's own fields, once
 /// those are settled and before the base builds its view (`mount`). The class chain applies each
 /// name to the class that declares it, as `shape_root_initial_sets` does at construction for the
@@ -20102,15 +20184,14 @@ fn root_values_before_base_mount(
     table: &SymbolTable,
     component: &ComponentDef,
     descendant_ids: &[String],
-) -> (HashSet<String>, TokenStream) {
+) -> Vec<RootValueSet> {
     let props_macro = dsl_props_macro_path(
         &root.type_path,
         resolve_context_info(ctx, from, table, &root.type_path),
     );
     let (required, _) = base_fixed_inputs(root, from, table, component);
     let self_mode = EmitMode::WithSelf(quote! { self });
-    let mut names = HashSet::new();
-    let mut statements = TokenStream::new();
+    let mut sets = Vec::new();
     for attribute in &root.attributes {
         let name = &attribute.name;
         if name.starts_with("on_")
@@ -20128,25 +20209,22 @@ fn root_values_before_base_mount(
         if descendant_ids.iter().any(|id| contains_ident(&value, id)) {
             continue;
         }
-        names.insert(name.clone());
         let name_ident = format_ident!("{name}");
-        statements.extend(quote! {
-            #props_macro!(@initial_with_environment &self.base, #name_ident, #value, &environment);
-            #props_macro!(
-                @initial_brush_with_environment &self.base, #name_ident, #value, &environment
-            );
+        sets.push(RootValueSet {
+            name: name.clone(),
+            value: quote! {
+                #props_macro!(
+                    @initial_with_environment &self.base, #name_ident, #value, &environment
+                );
+            },
+            brush: quote! {
+                #props_macro!(
+                    @initial_brush_with_environment &self.base, #name_ident, #value, &environment
+                );
+            },
         });
     }
-    if !statements.is_empty() {
-        statements = quote! {
-            {
-                #[allow(unused_imports)]
-                use elwindui::core::ui::UIElementExt as _;
-                #statements
-            }
-        };
-    }
-    (names, statements)
+    sets
 }
 
 /// Issue #166 (A2): the root initial values run inside `construct()` before `Self { .. }` takes

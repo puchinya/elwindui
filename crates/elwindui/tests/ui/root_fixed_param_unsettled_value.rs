@@ -105,4 +105,26 @@ struct Retitled {
 #[elwindui::component]
 impl Retitled {}
 
+#[elwindui::component(inherits Control)]
+struct TemplateBase {
+    #[param]
+    shell: String,
+    template: template_view!(|base: Self| { TextBlock { text: base.shell } }),
+}
+
+#[elwindui::component]
+impl TemplateBase {}
+
+/// A template component's settings follow the same rule.
+#[elwindui::component(inherits crate::TemplateBase)]
+struct TemplateUnsettled {
+    #[prop(default = String::from("default"))]
+    heading: String,
+    body: view! { shell: heading },
+    template: template_view!(|derived: Self| { TextBlock { text: "derived" } }),
+}
+
+#[elwindui::component]
+impl TemplateUnsettled {}
+
 fn main() {}

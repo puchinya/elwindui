@@ -46,3 +46,11 @@ error: `title` is a constructor input of `LocalBase` that a derived component al
 ...
 105 | #[elwindui::component]
     | ---------------------- in this attribute macro expansion
+
+error: `shell` is a constructor input of `TemplateBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `shell` a default in `TemplateBase`
+   --> tests/ui/root_fixed_param_unsettled_value.rs:127:1
+    |
+127 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

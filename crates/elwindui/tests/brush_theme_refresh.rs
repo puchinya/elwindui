@@ -10,7 +10,7 @@ use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment};
 use elwindui::core::ui::{
     ControlExt as _, ControlTemplate, ControlTemplateContext, LayoutExt as _, UIElementExt,
 };
-use elwindui::ui::VerticalLayout;
+use elwindui::ui::{RectangleExt as _, VerticalLayout};
 use std::rc::Rc;
 
 fn gray(level: u8) -> BrushStyle {
@@ -646,4 +646,42 @@ fn an_unmounted_view_stops_following() {
     view.unmount();
     environment.set::<PrimaryBrushEnvironment>(gray(8));
     assert_eq!(levels(&children), [7; 8]);
+}
+
+#[component(inherits VerticalLayout)]
+struct Literals {
+    #[prop(default = true)]
+    on: bool,
+    body: view! {
+        VerticalLayout { background: "#0a0a0a" }
+        elwindui::ui::Rectangle { fill: "#141414" }
+        if on {
+            VerticalLayout { background: "#1e1e1e" }
+        }
+    },
+}
+
+#[component]
+impl Literals {}
+
+/// A concrete color is set when the element is built, and nothing sets it again.
+#[test]
+fn a_literal_color_arrives_and_stays() {
+    let environment = environment(1);
+    let view = Literals::__new_unmounted();
+    LiteralsExt::mount(&*view, environment.clone());
+    let colors = || {
+        let children = view.children().to_vec();
+        let rectangle = children[1]
+            .as_any()
+            .downcast_ref::<elwindui::ui::Rectangle>();
+        let fill = match rectangle.expect("a rectangle").fill() {
+            Some(Brush::Solid(color)) => color.r,
+            _ => 0,
+        };
+        (levels(&children[..1]), fill, levels(&children[2..]))
+    };
+    assert_eq!(colors(), (vec![10], 20, vec![30]));
+    environment.set::<PrimaryBrushEnvironment>(gray(2));
+    assert_eq!(colors(), (vec![10], 20, vec![30]));
 }

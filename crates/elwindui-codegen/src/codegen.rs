@@ -30942,13 +30942,9 @@ struct NotepadWindow {
         let generated_str = generated.to_string();
         assert!(
             generated_str.contains(
-                "Into :: < elwindui :: core :: theme :: BrushStyle > :: into (\"#3a3a3c\")"
+                "(@ set_chain_with_environment & __rectangle_0 , fill , \"#3a3a3c\" , self . __mount_environment"
             ),
-            "the semantic brush path must preserve the authored concrete value: {generated_str}"
-        );
-        assert!(
-            generated_str.contains("ResolvedValue :: Value"),
-            "the resolved brush must be assigned only after environment resolution: {generated_str}"
+            "the authored value must reach the class chain, which converts it: {generated_str}"
         );
     }
 
@@ -30971,7 +30967,11 @@ struct NotepadWindow {
         let generated = generate_module(&module, &table);
         assert_valid_rust("malformed_rectangle_fill_literal", &generated);
         let generated_str = generated.to_string();
-        assert!(generated_str.contains("BrushStyle") && generated_str.contains("#zzzzzz"));
+        assert!(
+            generated_str
+                .contains("(@ set_chain_with_environment & __rectangle_0 , fill , \"#zzzzzz\" ,"),
+            "{generated_str}"
+        );
     }
 
     /// `ContentControl inherits Control` (docs/specs/ui_spec.md#contentcontrol) — the

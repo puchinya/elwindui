@@ -301,6 +301,7 @@ impl NativePeer for WinUi3TabViewPeer {
     }
     fn dispose(&self) {
         *self.state.on_select.borrow_mut() = None;
+        self.state.inner.set_on_headers_moved(None);
     }
 }
 
@@ -324,6 +325,18 @@ impl TabViewPeer for WinUi3TabViewPeer {
         if let Some(position) = self.state.displayed_position(index) {
             self.state.inner.set_tab_title(position, header);
         }
+    }
+    fn tab_header_bounds(&self, index: usize) -> Option<elwindui_core::base::Rect> {
+        let position = self.state.displayed_position(index)?;
+        self.state.inner.header_area(position)
+    }
+    fn set_on_tab_headers_moved(&self, callback: Option<Box<dyn Fn()>>) {
+        self.state
+            .inner
+            .set_on_headers_moved(callback.map(|callback| {
+                let callback: Rc<dyn Fn(())> = Rc::new(move |()| callback());
+                callback
+            }));
     }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         *self.state.on_select.borrow_mut() = callback.map(Rc::from);
@@ -578,12 +591,16 @@ pub(crate) mod hosted_lifecycle_tests {
                 host.rebuild_accessibility_for_test();
             }
         };
+        // The TabView is a node of its own (Issue #449): every tab, then the selected page.
+        let list = tab_view.accessibility_id().raw();
         let expected = |host: &TreeHost| {
-            vec![
-                Semantic(before.accessibility_id().raw()),
-                Nested(host.accessibility_identity_for_test()),
-                Semantic(after.accessibility_id().raw()),
-            ]
+            let mut entries: Vec<_> = tab_view
+                .__accessibility_owned_nodes()
+                .iter()
+                .map(|tab| Semantic(tab.id.raw()))
+                .collect();
+            entries.push(Nested(host.accessibility_identity_for_test()));
+            entries
         };
 
         emit_select(&tab_view, 0);
@@ -591,8 +608,17 @@ pub(crate) mod hosted_lifecycle_tests {
         let hosts = hosts_of(&tab_view);
         assert_eq!(
             outer.accessibility_entries_for_test(0),
+            [
+                Semantic(before.accessibility_id().raw()),
+                Semantic(list),
+                Semantic(after.accessibility_id().raw()),
+            ]
+        );
+        assert_eq!(expected(&hosts[0]).len(), 3);
+        assert_eq!(
+            outer.accessibility_entries_for_test(list),
             expected(&hosts[0]),
-            "only the selected page, at the TabView's position"
+            "both tabs, then only the selected page"
         );
         assert_eq!(
             hosts[0].accessibility_entries_for_test(0),
@@ -602,7 +628,7 @@ pub(crate) mod hosted_lifecycle_tests {
         emit_select(&tab_view, 1);
         rebuild_all();
         assert_eq!(
-            outer.accessibility_entries_for_test(0),
+            outer.accessibility_entries_for_test(list),
             expected(&hosts[1]),
             "switching tabs swaps the spliced host"
         );
@@ -624,13 +650,13 @@ pub(crate) mod hosted_lifecycle_tests {
         let remaining = hosts_of(&tab_view);
         assert_eq!(remaining.len(), 1);
         assert_eq!(
-            outer.accessibility_entries_for_test(0),
+            outer.accessibility_entries_for_test(list),
             expected(&remaining[0]),
             "a removed tab's host is gone and the replacement selection is spliced"
         );
         assert!(
             !outer
-                .accessibility_entries_for_test(0)
+                .accessibility_entries_for_test(list)
                 .contains(&Nested(hosts[1].accessibility_identity_for_test()))
         );
     }

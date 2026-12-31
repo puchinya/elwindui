@@ -258,6 +258,12 @@ pub trait TabViewPeer: NativePeer {
     fn set_selected_index(&self, index: usize);
     /// Updates the header of the tab at `index`.
     fn set_tab_header(&self, index: usize, header: &str);
+    /// The displayed header area of the tab at `index`, in the control's own coordinates. `None`
+    /// while the native control has not placed it.
+    fn tab_header_bounds(&self, index: usize) -> Option<Rect>;
+    /// Installs, or with `None` removes, a callback for header areas that changed without a Core
+    /// layout or list change. A backend that places headers synchronously needs none.
+    fn set_on_tab_headers_moved(&self, _callback: Option<Box<dyn Fn()>>) {}
     /// Installs, or with `None` removes, the user-selection callback.
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>);
     /// Retires every tab's hosted content. Called when the TabView unmounts.

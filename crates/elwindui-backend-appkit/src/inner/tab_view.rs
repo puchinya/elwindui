@@ -20,7 +20,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_app_kit::{
     NSTabView, NSTabViewBorderType, NSTabViewDelegate, NSTabViewItem, NSTabViewType, NSView,
 };
-use objc2_foundation::{NSObjectProtocol, NSRect, NSSize, NSString};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -175,6 +175,65 @@ pub(crate) struct InnerTabView {
     gate: Rc<SelectionGate>,
     /// The only owner of the delegate: `NSTabView.delegate` does not retain it.
     _delegate: Retained<TabViewDelegate>,
+    /// The header areas found for a tab view of that size (Issue #449). Dropped by every change
+    /// of the tabs or their titles.
+    header_areas: RefCell<Option<(NSSize, Vec<Option<NSRect>>)>>,
+}
+
+/// The areas `NSTabView` gives each of its headers, in its own (flipped) coordinates. It has no
+/// API for them, so its public hit test is sampled. The headers sit together around the middle, so
+/// the search runs outwards from there and ends with the last tab. A header is wider than the
+/// step; its ends are found to half a point.
+fn find_header_areas(tab_view: &NSTabView) -> Vec<Option<NSRect>> {
+    const STEP: f64 = 8.0;
+    const PRECISION: f64 = 0.5;
+    let count = tab_view.numberOfTabViewItems().max(0) as usize;
+    let mut areas: Vec<Option<NSRect>> = vec![None; count];
+    let width = tab_view.bounds().size.width;
+    let row = tab_view.contentRect().origin.y;
+    let at = |x: f64, y: f64| {
+        let item = tab_view.tabViewItemAtPoint(NSPoint::new(x, y))?;
+        usize::try_from(tab_view.indexOfTabViewItem(&item)).ok()
+    };
+    // The last position where `hit` holds, going from `inside` by `step` at a time.
+    let edge = |mut inside: f64, mut step: f64, hit: &dyn Fn(f64) -> bool| {
+        while hit(inside + step) {
+            inside += step;
+        }
+        while step.abs() > PRECISION {
+            step /= 2.0;
+            if hit(inside + step) {
+                inside += step;
+            }
+        }
+        inside
+    };
+    let (middle, y) = (width / 2.0, row / 2.0);
+    let samples = (0..=(middle / STEP) as usize).flat_map(|n| {
+        let offset = n as f64 * STEP;
+        [middle + offset, middle - offset]
+    });
+    for x in samples {
+        if areas.iter().all(Option::is_some) {
+            break;
+        }
+        let covered = |area: &NSRect| x >= area.origin.x && x <= area.origin.x + area.size.width;
+        if areas.iter().flatten().any(covered) {
+            continue;
+        }
+        let Some(index) = at(x, y).filter(|index| areas.get(*index) == Some(&None)) else {
+            continue;
+        };
+        let across = |x: f64| at(x, y) == Some(index);
+        let (left, right) = (edge(x, -STEP, &across), edge(x, STEP, &across));
+        let down = |y: f64| at(x, y) == Some(index);
+        let (top, bottom) = (edge(y, -STEP, &down), edge(y, STEP, &down));
+        areas[index] = Some(NSRect::new(
+            NSPoint::new(left, top),
+            NSSize::new(right - left, bottom - top),
+        ));
+    }
+    areas
 }
 
 impl InnerTabView {
@@ -194,7 +253,20 @@ impl InnerTabView {
             root,
             gate,
             _delegate: delegate,
+            header_areas: RefCell::new(None),
         }
+    }
+
+    /// The header area of the tab at display `position`, in the control's coordinates; `None`
+    /// for a header that is not shown.
+    pub(crate) fn header_area(&self, position: usize) -> Option<NSRect> {
+        let tab_view = self.tab_view();
+        let size = tab_view.bounds().size;
+        let mut cached = self.header_areas.borrow_mut();
+        if cached.as_ref().is_none_or(|(found, _)| *found != size) {
+            *cached = Some((size, find_header_areas(tab_view)));
+        }
+        cached.as_ref()?.1.get(position).copied().flatten()
     }
 
     pub(crate) fn handle(&self) -> AnyView {
@@ -265,6 +337,7 @@ impl InnerTabView {
         let result = change();
         self.gate.suppress.set(self.gate.suppress.get() - 1);
         *self.gate.permitted.borrow_mut() = previous;
+        self.header_areas.take();
         result
     }
 
@@ -329,6 +402,7 @@ impl InnerTabView {
     pub(crate) fn set_title(&self, item: &NSTabViewItem, title: &str) {
         if item.label().to_string() != title {
             item.setLabel(&NSString::from_str(title));
+            self.header_areas.take();
         }
     }
 

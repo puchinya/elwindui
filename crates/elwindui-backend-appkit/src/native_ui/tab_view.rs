@@ -12,7 +12,7 @@
 use super::control::HandlePeer;
 use crate::host::TreeHost;
 use crate::inner::InnerTabView;
-use elwindui_core::base::Size;
+use elwindui_core::base::{Rect, Size};
 use elwindui_core::graphics::{Brush, CascadedTextStyle};
 use elwindui_core::ui::native::{NativePeer, TabViewPeer};
 use elwindui_core::ui::{TabViewItemExt, UIElementExt};
@@ -314,6 +314,16 @@ impl TabViewPeer for AppKitTabViewPeer {
             let native_item = self.state.tabs.borrow()[position].0.clone();
             self.state.inner.set_title(&native_item, header);
         }
+    }
+    fn tab_header_bounds(&self, index: usize) -> Option<Rect> {
+        let position = self.state.displayed_position(index)?;
+        let area = self.state.inner.header_area(position)?;
+        Some(Rect {
+            x: area.origin.x as f32,
+            y: area.origin.y as f32,
+            width: area.size.width as f32,
+            height: area.size.height as f32,
+        })
     }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         *self.state.on_select.borrow_mut() = callback.map(Rc::from);

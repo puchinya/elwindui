@@ -599,6 +599,12 @@ impl UIElementExt for PaintingContainer {
     fn __dyn_x_for_accessibility_intrinsic_semantics(&self) -> &dyn UIElementExt {
         self.base.__dyn_x_for_accessibility_intrinsic_semantics()
     }
+    fn __dyn_x_for___accessibility_owned_nodes(&self) -> &dyn UIElementExt {
+        self.base.__dyn_x_for___accessibility_owned_nodes()
+    }
+    fn __dyn_x_for___perform_owned_accessibility_action(&self) -> &dyn UIElementExt {
+        self.base.__dyn_x_for___perform_owned_accessibility_action()
+    }
     fn __dyn_x_for_perform_accessibility_action(&self) -> &dyn UIElementExt {
         self.base.__dyn_x_for_perform_accessibility_action()
     }

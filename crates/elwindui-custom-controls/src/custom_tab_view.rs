@@ -533,6 +533,14 @@ impl CustomTabView {
 #[elwindui::component]
 impl CustomTabView {
     #[overrides]
+    fn accessibility_intrinsic_semantics(
+        &self,
+    ) -> Option<super::core::accessibility::AccessibilitySemantics> {
+        use super::core::accessibility::{AccessibilityRole, AccessibilitySemantics};
+        Some(AccessibilitySemantics::new(AccessibilityRole::TabList))
+    }
+
+    #[overrides]
     fn on_apply_template(&self) {
         self.sync_palette();
         self.set_clip_to_bounds(Some(true));

@@ -20,6 +20,8 @@ pub struct TabViewItem {
     on_changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// The `TabView` this tab belongs to (Issue #323 single-parent lease).
     owner: crate::ui::collections::ParentLease<dyn UIElementExt>,
+    /// Identity of this tab in the semantic tree, where the owning `TabView` exposes it.
+    accessibility_id: crate::accessibility::AccessibilityId,
 }
 
 #[elwindui_macros::component]
@@ -43,6 +45,7 @@ impl TabViewItem {
             content: RefCell::new(None),
             on_changed: RefCell::new(None),
             owner: crate::ui::collections::ParentLease::new(),
+            accessibility_id: crate::accessibility::AccessibilityId::new(),
         }
     }
 }
@@ -61,6 +64,10 @@ impl TabViewItem {
     /// The single-parent lease the owning `TabView` checks, claims and releases.
     pub(crate) fn tab_view_lease(&self) -> &crate::ui::collections::ParentLease<dyn UIElementExt> {
         &self.owner
+    }
+
+    pub(crate) fn accessibility_id(&self) -> crate::accessibility::AccessibilityId {
+        self.accessibility_id
     }
 
     pub(crate) fn set_change_listener(&self, listener: Option<Rc<dyn Fn()>>) {

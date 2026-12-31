@@ -137,7 +137,9 @@ controlが、自身の入れ子のhost木に載せるcontent（nativeの `TabVie
 | `Slider` | `Slider` | 現在値・最小・最大・step。`SetValue`/`Increment`/`Decrement` は通常の値の経路を使う |
 | `Dropdown` | `ComboBox` | ラベルと選択中の値。既存のCore APIで実行できるactionだけ |
 
-`Tab` は、tab listの1つのtabである（`CustomTabViewItem`、[`custom_controls_spec.md`](custom_controls_spec.md) 参照）。ラベルはtabのheaderであり、`selected` は表示中のtabかどうかを示し、`Activate`/`Select` はそのtabを選択する。
+`TabList` は、切り替えられるtabの一覧である（nativeの `TabView` と `CustomTabView`）。子は、表示順の各 `Tab`、続いて選択中のページのcontentの順に並ぶ（`CustomTabView` の追加ボタンなどは、その間に自身の位置で現れる）。選択していないページのcontentは公開しない。nativeの `TabView` は `Focus` に対応し、`TabView` がfocusを持つ間、`TabList` がfocus中になる。
+
+`Tab` は、tab listの1つのtabである（`TabViewItem`、`CustomTabViewItem`。[`custom_controls_spec.md`](custom_controls_spec.md) 参照）。ラベルはtabのheaderであり、`selected` は表示中のtabかどうかを示し、`Activate`/`Select` はそのtabを選択する。選択は利用者のクリックと同じ通知経路を通り、選択中のtabを選んでも通知しない。`TabViewItem` は `UIElement` ではないため、その意味は所有する `TabView` が公開する。並べ替えやheaderの変更でidentityは変わらない。`TabView` が無効なら、そのtabも無効である。
 
 `List` は行のリスト、`ListItem` はその1行である（`CustomListView`）。行のラベルは、そのcontentが公開するテキストである。`Activate` はタップと同じ動作をする。選択が有効なら、`selected` は選択中の行かどうかを示し、`Select` はその行を選択する。treeに含まれるのは、実在する行（表示中の行とその前後の数行）だけである。
 
@@ -158,6 +160,8 @@ actionが届くのは、対象が現在もhostに属し、意味treeに参加し
 `PasswordBox` の平文は、意味的な値、代替のラベル・説明、snapshot、debug表示、診断、ログ、E2Eの証跡、AXの値、UIAの値のいずれにも現れてはならない。
 
 AppKitとWinUI 3は、同等の意味的role、名前、値、状態、識別子、子、boundsの意味、focusの挙動、対応するactionを公開しなければならない。プラットフォームのpattern名やroleの定数は異なってよいが、backendがpatternを公開してよいのは、Coreのノードが対応するactionを公開し、実行できる場合だけである。adapterが失敗しても、Coreの意味を変えたり、nativeの生のaccessibilityへfallbackしたりしてはならない。
+
+AppKitは、`TabList` を `AXTabGroup` として公開し、`AXTabs` はそのtabを、`AXValue` は選択中のtabを返す。WinUI 3は、`TabList` をUIAのcontrol type `Tab` で公開する。UIAの選択コンテナ（`ISelectionProvider`）は提供しない。
 
 AppKitは、`Tab` をsubrole `AXTabButton` の `AXRadioButton` として公開し、`AXValue` は選択中のtabで1、それ以外で0とする。WinUI 3は、`Tab` をUIAのcontrol type `TabItem` とSelectionItem patternで公開する（`IsSelected` は `state.selected` に従い、`Select` はCoreの `Select` actionを実行する）。
 

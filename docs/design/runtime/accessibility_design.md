@@ -53,11 +53,19 @@ hostは、イベントループの1回の中で繰り返された要求をまと
 
 `VisualParticipation::Exiting` は、描画の走査がtransitionの完了まで保持していても除外する。これにより、意味は直ちに取り除き、視覚の後始末は先送りする。通常のcollectionからの削除とhostの非活性化は、次または現在のruntimeの状態からownerを消す。古いadapterオブジェクトは安全なままだが、問い合わせはできない。
 
+## 要素ではない項目の意味
+
+nativeの `TabView` のtab（`TabViewItem`）は `UIElement` ではなく、visual treeに現れない。このような項目の意味ノードは、所有する要素がCore内部のhook `__accessibility_owned_nodes` で提供する。各ノードは、項目が保持する安定した `AccessibilityId`、意味、ownerのローカル座標での矩形を持つ。runtimeは、それらをownerの意味的な子の先頭に置き、ownerと同じtransformでroot座標へ変換する。ownerの子の挙動が `Ignore` なら出力せず、ownerが無効ならノードも無効にする。
+
+actionは、ownerの参加状態と、ownerが今もそのノードを提供し、そのactionを公開していることを確かめてから、`__perform_owned_accessibility_action` へ渡す。利用者のcallbackへのfallbackはない。
+
+`TabView` は、見出しの矩形を `TabViewPeer::tab_header_bounds` から得る。AppKitは、公開APIの `tabViewItemAtPoint:` で範囲を探し、大きさ・見出し・リストが変わるまで結果を保持する。WinUI 3は、XAMLの `TabViewItem` の配置から求める。XAMLはCoreのlayoutより後に見出しを配置することがあるため、`LayoutUpdated` で矩形が変わったときだけpeerがCoreへ知らせ、Coreが意味の更新を要求する。矩形が得られないtabは、空のboundsで公開する。
+
 ## 入れ子のhostの木
 
 nativeの `TabView` のページやnativeの `ScrollView` のcontentは、自身の `AccessibilityRuntime` を持つ入れ子の `TreeHost` にある。所有するcontrolは、そのcontentの論理的な親であってvisualの親ではないため、所有側のhostの走査はそのcontrolで止まる。このため投影では、runtimeを統合せず、backendでの合成によって入れ子のhostを差し込む（各hostは自身のID、root相対のbounds、actionの配送を保つ）。
 
-共通の固定位置の規則はCoreにある。再構築のたびに、訪問した各要素の行きがけ順の位置を記録する。`AccessibilityRuntime::hosted_anchor(owner)` は、ownerとそのvisualの祖先のうち最も近いsnapshotのノード（`None` = host root）と、そのノードの意味的な子のうちownerより前にあるものの数を返す。直前の再構築がownerを訪問していない場合、ownerが別のhostに属する場合、owner自身が `Ignore` のノードである場合は `None` を返す。
+共通の固定位置の規則はCoreにある。再構築のたびに、訪問した各要素の行きがけ順の位置を記録する。`AccessibilityRuntime::hosted_anchor(owner)` は、ownerとそのvisualの祖先のうち最も近いsnapshotのノード（`None` = host root）と、そのノードの意味的な子のうちownerより前にあるものの数を返す。要素が提供したノードは、常に前にあるものとして数える。直前の再構築がownerを訪問していない場合、ownerが別のhostに属する場合、owner自身が `Ignore` のノードである場合は `None` を返す。
 
 backendは、投影したノードの子を、意味的な子と入れ子のhostの順序付きの列として列挙する。activeで、公開済みの木を持ち、ownerがこのhostに固定位置を持つ入れ子のhostを、すべてその位置に差し込む。入れ子のrootは透過なので、代わりに自身の子（入れ子の中の入れ子のhostを含む）を列挙する。入れ子のhostの活性状態の変化、接続・退役、構造の更新は、ownerが固定位置を持つhostに構造変更の通知を要求する。入れ子のrootのpeer自体は、公開の木の一部ではないためである。popupのcontentのhostは、入れ子のhostの木ではない。
 

@@ -5,13 +5,15 @@ use crate::bindings;
 use crate::bindings::Microsoft::UI::Xaml::Controls::SelectionChangedEventHandler;
 use crate::bindings::Microsoft::UI::Xaml::Controls::{TabView as XamlTabView, TabViewItem};
 use crate::bindings::Microsoft::UI::Xaml::Input::KeyboardAcceleratorPlacementMode;
-use crate::bindings::Microsoft::UI::Xaml::SizeChangedEventHandler;
+use crate::bindings::Microsoft::UI::Xaml::{SizeChangedEventHandler, UIElement};
 use crate::ffi::{
     AnyView, UiCallbackRegistryOwner, invoke_ui_event_callback, invoke_ui_index_event_callback,
 };
 use crate::host::{TreeHost, TreeHostViewport};
+use elwindui_core::base::Rect;
+use std::cell::RefCell;
 use std::rc::Rc;
-use windows::Foundation::PropertyValue;
+use windows::Foundation::{EventHandler, PropertyValue};
 use windows::core::{HSTRING, Interface};
 
 /// See docs/specs/ui_spec.md#tabs. This wraps the native `Microsoft.UI.Xaml.Controls.TabView`
@@ -31,6 +33,8 @@ pub(crate) struct InnerTabView {
     /// collection and can therefore resize only its active host. Keeping that ownership above this
     /// raw-toolkit layer is what lets close remove the matching host deterministically.
     on_content_size_changed: CallbackSlot<(f64, f64)>,
+    /// Reports that XAML placed the tab headers elsewhere, which it does after Core's own layout.
+    on_headers_moved: CallbackSlot<()>,
     /// Owns every TLS callback id installed by this native TabView. Several callbacks capture the
     /// XAML control strongly; releasing the final `InnerTabView` now removes those entries instead
     /// of leaving the whole control reachable from the registry.
@@ -66,6 +70,7 @@ impl InnerTabView {
             xaml,
             on_select: new_callback_slot(),
             on_content_size_changed: new_callback_slot(),
+            on_headers_moved: new_callback_slot(),
             callback_owner: UiCallbackRegistryOwner::default(),
         };
 
@@ -81,6 +86,28 @@ impl InnerTabView {
                     invoke_ui_event_callback(callback_id);
                     Ok(())
                 }));
+        }
+
+        {
+            // `LayoutUpdated` follows every layout pass of the window, so only a real move is
+            // reported.
+            let on_headers_moved = this.on_headers_moved.clone();
+            let xaml = this.xaml.clone();
+            let last: RefCell<Vec<Option<Rect>>> = RefCell::new(Vec::new());
+            let callback_id = this.callback_owner.register_event(Rc::new(move || {
+                let count = xaml.TabItems().and_then(|items| items.Size()).unwrap_or(0);
+                let areas: Vec<_> = (0..count as usize)
+                    .map(|index| header_area(&xaml, index))
+                    .collect();
+                if *last.borrow() != areas {
+                    *last.borrow_mut() = areas;
+                    invoke_slot(&on_headers_moved, ());
+                }
+            }));
+            let _ = this.xaml.LayoutUpdated(&EventHandler::new(move |_, _| {
+                invoke_ui_event_callback(callback_id);
+                Ok(())
+            }));
         }
 
         {
@@ -113,6 +140,15 @@ impl InnerTabView {
 
     pub(crate) fn set_on_select(&self, callback: Option<Rc<dyn Fn(usize)>>) {
         *self.on_select.borrow_mut() = callback;
+    }
+
+    pub(crate) fn set_on_headers_moved(&self, callback: Option<Rc<dyn Fn(())>>) {
+        *self.on_headers_moved.borrow_mut() = callback;
+    }
+
+    /// The header area of the tab at display `position`, in the control's coordinates.
+    pub(crate) fn header_area(&self, position: usize) -> Option<Rect> {
+        header_area(&self.xaml, position)
     }
 
     /// The native `SelectedIndex` (-1 when nothing is selected).
@@ -271,6 +307,35 @@ impl InnerTabView {
     pub(crate) fn set_selected_index(&self, index: usize) {
         let _ = self.xaml.SetSelectedIndex(index as i32);
     }
+}
+
+/// A `TabViewItem` is its own container in the tab strip: its element is the header.
+fn header_area(xaml: &XamlTabView, position: usize) -> Option<Rect> {
+    let item = xaml.TabItems().ok()?.GetAt(position as u32).ok()?;
+    let item = item.cast::<TabViewItem>().ok()?;
+    let (width, height) = (item.ActualWidth().ok()?, item.ActualHeight().ok()?);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let element = item.cast::<UIElement>().ok()?;
+    let root = xaml.cast::<UIElement>().ok()?;
+    let area = element
+        .TransformToVisual(&root)
+        .and_then(|transform| {
+            transform.TransformBounds(windows::Foundation::Rect {
+                X: 0.0,
+                Y: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+            })
+        })
+        .ok()?;
+    Some(Rect {
+        x: area.X,
+        y: area.Y,
+        width: area.Width,
+        height: area.Height,
+    })
 }
 
 fn content_size(xaml: &XamlTabView) -> (f64, f64) {

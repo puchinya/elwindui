@@ -155,6 +155,15 @@ impl TabViewPeer for MockTabView {
             .borrow_mut()
             .push(format!("header:{index}:{header}"));
     }
+    fn tab_header_bounds(&self, index: usize) -> Option<crate::base::Rect> {
+        // The third tab does not fit.
+        (index < 2).then_some(crate::base::Rect {
+            x: 10.0 + 50.0 * index as f32,
+            y: 5.0,
+            width: 50.0,
+            height: 20.0,
+        })
+    }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         store(&self.on_select, callback);
     }
@@ -513,6 +522,132 @@ fn tab_view_owns_the_selection_policy_and_reports_each_change_once() {
     e.set_header("E");
     e.set_header("E");
     assert_eq!(factory.take_log(), ["header:1:E"]);
+    clear_native_peer_factory();
+}
+
+/// Issue #449: a native TabView is a TabList whose tabs carry their header, selection and place;
+/// the selected page's nested host follows them. Selecting a tab through accessibility takes the
+/// path of a click.
+#[test]
+fn tab_view_exposes_its_tabs_and_selects_them_like_a_click() {
+    use crate::accessibility::{
+        AccessibilityAction, AccessibilityChildBehavior, AccessibilityHostedAnchor,
+        AccessibilityRole, AccessibilityRuntime,
+    };
+    use crate::base::Rect;
+    use crate::layout::Visibility;
+    let factory = install_mock();
+    let tab_view = TabView::new();
+    for header in ["a", "b", "c"] {
+        tab_view.add(tab(header));
+    }
+    let (seen, sink) = recorder();
+    tab_view.set_on_select(sink);
+    realize(tab_view.as_ref());
+    let root = VerticalLayout::new();
+    root.children()
+        .add(tab_view.clone() as Rc<dyn UIElementExt>);
+    let root: Rc<dyn UIElementExt> = root;
+    let owner: Rc<dyn UIElementExt> = tab_view.clone();
+    let runtime = AccessibilityRuntime::new();
+    let tabs = |runtime: &AccessibilityRuntime| {
+        let snapshot = runtime.rebuild(&root);
+        assert_eq!(snapshot.roots[0].semantics.role, AccessibilityRole::TabList);
+        let tabs = snapshot.roots[0].children.clone();
+        assert!(
+            tabs.iter()
+                .all(|tab| tab.semantics.role == AccessibilityRole::Tab)
+        );
+        tabs
+    };
+    let state = |runtime: &AccessibilityRuntime| {
+        tabs(runtime)
+            .iter()
+            .map(|tab| {
+                (
+                    tab.semantics.label.clone().unwrap(),
+                    tab.semantics.state.selected == Some(true),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let row = |entries: &[(&str, bool)]| {
+        entries
+            .iter()
+            .map(|(label, selected)| (label.to_string(), *selected))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        state(&runtime),
+        row(&[("a", true), ("b", false), ("c", false)])
+    );
+    let before = tabs(&runtime);
+    assert_eq!(
+        before[1].bounds_in_root,
+        Rect {
+            x: 60.0,
+            y: 5.0,
+            width: 50.0,
+            height: 20.0
+        }
+    );
+    assert_eq!(before[2].bounds_in_root.width, 0.0, "not placed");
+    assert_eq!(
+        runtime.hosted_anchor(&owner),
+        Some(AccessibilityHostedAnchor {
+            parent: Some(owner.accessibility_id()),
+            index: 3
+        }),
+        "the page follows every tab"
+    );
+
+    // Selecting shows the tab, then reports it once; the selected tab is not reported again.
+    factory.take_log();
+    assert!(runtime.dispatch_action(before[1].id, AccessibilityAction::Select));
+    assert!(runtime.dispatch_action(before[1].id, AccessibilityAction::Activate));
+    assert!(!runtime.dispatch_action(before[1].id, AccessibilityAction::Focus));
+    assert_eq!(factory.take_log(), ["selected:1"]);
+    assert_eq!(*seen.borrow(), [1]);
+
+    // Identity survives a rename and a reorder.
+    let items = tab_view.to_vec();
+    items[0].set_header("A");
+    let first = ListExt::remove_at(&*tab_view, 0);
+    tab_view.add(first);
+    assert_eq!(
+        state(&runtime),
+        row(&[("b", true), ("c", false), ("A", false)])
+    );
+    assert_eq!(tabs(&runtime)[2].id, before[0].id);
+
+    // A disabled TabView disables its tabs.
+    let mut semantics = tab_view.intrinsic_accessibility_semantics().unwrap();
+    semantics.state.disabled = true;
+    tab_view.set_intrinsic_accessibility_semantics(semantics.clone());
+    assert!(tabs(&runtime)[1].semantics.state.disabled);
+    assert!(!runtime.dispatch_action(before[2].id, AccessibilityAction::Select));
+    semantics.state.disabled = false;
+    tab_view.set_intrinsic_accessibility_semantics(semantics);
+
+    // A handler that removes the tab while it is being selected; late actions are refused.
+    let weak = Rc::downgrade(&tab_view);
+    tab_view.set_on_select(Box::new(move |index| {
+        if let Some(tab_view) = weak.upgrade() {
+            ListExt::remove_at(&*tab_view, index);
+        }
+    }));
+    assert!(runtime.dispatch_action(before[2].id, AccessibilityAction::Select));
+    assert!(!runtime.dispatch_action(before[2].id, AccessibilityAction::Select));
+
+    // Hidden, collapsed and `Ignore` expose neither the tabs nor the page.
+    tab_view.set_accessibility_children(AccessibilityChildBehavior::Ignore);
+    assert!(tabs(&runtime).is_empty());
+    assert_eq!(runtime.hosted_anchor(&owner), None);
+    tab_view.set_accessibility_children(AccessibilityChildBehavior::Automatic);
+    tab_view.set_visibility(Visibility::Collapsed);
+    assert!(runtime.rebuild(&root).roots.is_empty());
+    assert!(!runtime.dispatch_action(before[0].id, AccessibilityAction::Select));
     clear_native_peer_factory();
 }
 

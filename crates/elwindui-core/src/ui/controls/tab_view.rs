@@ -1,6 +1,10 @@
 //! `elwindui::ui::TabView` — multi-document tab container.
 
 use super::*;
+use crate::accessibility::{
+    AccessibilityAction, AccessibilityActionKind, AccessibilityId, AccessibilityOwnedNode,
+    AccessibilityRole,
+};
 use crate::ui::native::{NativePeer, TabViewPeer, create_native_peer};
 use std::cell::OnceCell;
 
@@ -18,6 +22,9 @@ use std::cell::OnceCell;
 /// user selection is shown by the peer, then reported here: an echo of the stored index is
 /// dropped, a new index is stored and notified once. Native TabView offers no add/close
 /// affordance (Issue #334); `CustomTabView` owns those requests.
+///
+/// In the semantic tree it is a `TabList`. Its tabs are no `UIElement`s, so it exposes them itself
+/// (Issue #449); the selected page's nested host follows them.
 #[elwindui_macros::component(inherits crate::ui::NativeControl, sealed)]
 #[content(children)]
 #[prop(children: Vec<std::rc::Rc<dyn crate::ui::TabViewItemExt>>)]
@@ -43,6 +50,73 @@ pub struct TabView {
 
 #[elwindui_macros::component]
 impl TabView {
+    #[overrides]
+    fn perform_accessibility_action(&self, action: AccessibilityAction) -> bool {
+        match action {
+            AccessibilityAction::Focus => self.focus(),
+            _ => false,
+        }
+    }
+
+    #[overrides]
+    fn __accessibility_owned_nodes(&self) -> Vec<AccessibilityOwnedNode> {
+        let peer = self.peer.get();
+        let selected = self.selected_index.get();
+        self.children
+            .to_vec()
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let item = item.as_ui_element();
+                let mut semantics = native_semantics(
+                    AccessibilityRole::Tab,
+                    &[
+                        AccessibilityActionKind::Activate,
+                        AccessibilityActionKind::Select,
+                    ],
+                );
+                semantics.label = Some(item.header());
+                semantics.state.selected = Some(index == selected);
+                AccessibilityOwnedNode {
+                    id: item.accessibility_id(),
+                    semantics,
+                    bounds: peer.and_then(|peer| peer.tab_header_bounds(index)),
+                }
+            })
+            .collect()
+    }
+
+    /// Selects a tab as a click does: show it, then report it once.
+    #[overrides]
+    fn __perform_owned_accessibility_action(
+        &self,
+        id: AccessibilityId,
+        action: AccessibilityAction,
+    ) -> bool {
+        if !matches!(
+            action,
+            AccessibilityAction::Activate | AccessibilityAction::Select
+        ) {
+            return false;
+        }
+        let index = self
+            .children
+            .to_vec()
+            .iter()
+            .position(|item| item.as_ui_element().accessibility_id() == id);
+        let Some(index) = index else { return false };
+        if self.selected_index.replace(index) != index {
+            // Stored first: hiding the old page runs focus handlers, and a selection or list
+            // change one of them makes must win.
+            if let Some(peer) = self.peer.get().cloned() {
+                peer.set_selected_index(index);
+            }
+            self.request_accessibility_update();
+            self.report_selection();
+        }
+        true
+    }
+
     /// Realization phase 1: create only (see [`NativeControl`]).
     #[overrides]
     fn __create_native_peer(&self) -> Option<Rc<dyn NativePeer>> {
@@ -62,6 +136,14 @@ impl TabView {
             self.as_ui_element(),
             |this: &TabView, index: usize| this.on_native_select(index),
         )));
+        let owner = self.as_ui_element().visual_collection.owner_rc();
+        let owner = owner.as_ref().map(Rc::downgrade);
+        peer.set_on_tab_headers_moved(Some(Box::new(move || {
+            let owner: Option<Rc<dyn UIElementExt>> = owner.as_ref().and_then(Weak::upgrade);
+            if let Some(owner) = owner {
+                owner.request_accessibility_update();
+            }
+        })));
     }
 
     fn children(&self) -> &dyn ListExt<dyn TabViewItemExt> {
@@ -100,6 +182,10 @@ impl TabView {
             }));
         }
         self.set_tab_stop(true);
+        self.set_intrinsic_accessibility_semantics(native_semantics(
+            AccessibilityRole::TabList,
+            &[AccessibilityActionKind::Focus],
+        ));
     }
 
     /// Selects `selected_index` programmatically (no notification).
@@ -110,6 +196,7 @@ impl TabView {
         if let Some(peer) = self.peer.get().cloned() {
             peer.set_selected_index(selected_index);
         }
+        self.request_accessibility_update();
     }
 
     /// The selected index.
@@ -258,11 +345,10 @@ impl TabView {
         let Some(index) = children.iter().position(|item| item_key(item) == key) else {
             return;
         };
-        let Some(peer) = self.peer.get().cloned() else {
-            return;
-        };
-        let item = children[index].as_ui_element();
-        peer.set_tab_header(index, &item.header());
+        if let Some(peer) = self.peer.get().cloned() {
+            peer.set_tab_header(index, &children[index].as_ui_element().header());
+        }
+        self.request_accessibility_update();
     }
 
     /// Applies the selection policy after a list change, pushes the list and the selection, and
@@ -283,6 +369,7 @@ impl TabView {
         }
         self.push_items();
         if self.push_depth.get() == 0 {
+            self.request_accessibility_update();
             self.report_selection();
         }
     }
@@ -318,6 +405,7 @@ impl TabView {
             return;
         }
         self.selected_index.set(index);
+        self.request_accessibility_update();
         self.report_selection();
     }
 }

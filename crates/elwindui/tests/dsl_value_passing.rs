@@ -199,6 +199,47 @@ struct Host {
 #[component]
 impl Host {}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    First,
+    Second,
+}
+
+#[component(inherits VerticalLayout)]
+struct Settings {
+    #[prop(default = Some(1))]
+    limit: Option<i32>,
+    #[prop(default = 0)]
+    count: i32,
+    #[prop(default = Mode::First)]
+    mode: Mode,
+    body: view! { TextBlock { text: format!("{limit:?}/{count}/{mode:?}") } },
+}
+
+#[component]
+impl Settings {}
+
+const COUNT: i32 = 7;
+static NAME: &str = "name";
+
+/// A constant, a static, an enum value and `None` are not captured values.
+#[test]
+fn a_template_uses_the_names_that_it_does_not_capture() {
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            background: BrushStyle::Primary
+            Settings { limit: None, count: COUNT, mode: Mode::Second }
+            TextBlock { text: NAME }
+        }
+    });
+    let control = Host::new();
+    let root = template.__build(ControlTemplateContext {
+        control: control.clone(),
+        environment: EnvironmentContext::root(),
+    });
+    assert_eq!(texts(&root), ["None/7/Second", "name"]);
+}
+
 #[test]
 fn a_template_is_built_repeatedly_from_the_values_it_captures() {
     let items = vec![1, 2];

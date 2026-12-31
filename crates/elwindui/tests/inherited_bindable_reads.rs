@@ -291,6 +291,76 @@ fn hooks_two_way_values_and_templates_use_it() {
     assert_eq!(view.title(), "x");
 }
 
+/// Reports each update of its text.
+#[component(inherits VerticalLayout)]
+struct Reports {
+    #[param]
+    tag: String,
+    #[prop(default = String::new())]
+    value: String,
+    body: view! {
+        on_update(value): { report(format!("{tag}={value}")); }
+        TextBlock { text: value }
+    },
+}
+
+#[component]
+impl Reports {}
+
+thread_local! {
+    static REPORTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+fn report(text: String) {
+    REPORTS.with_borrow_mut(|reports| reports.push(text));
+}
+
+#[component(inherits VerticalLayout)]
+struct ReportsBase {
+    #[bindable]
+    model: Rc<Model>,
+    #[prop(default = "-".to_string())]
+    outer: String,
+    body: view! {
+        Reports { tag: "base", value: model.label }
+        TextBlock { text: outer }
+    },
+}
+
+#[component]
+impl ReportsBase {}
+
+#[component(inherits crate::ReportsBase)]
+struct ReportsLeaf {
+    body: view! { outer: "inner" Reports { tag: "leaf", value: model.label } },
+}
+
+#[component]
+impl ReportsLeaf {}
+
+#[component(inherits VerticalLayout)]
+struct UsesReportsLeaf {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! { ReportsLeaf { model: model, outer: "use" } },
+}
+
+#[component]
+impl UsesReportsLeaf {}
+
+#[test]
+fn each_level_updates_once_and_leaves_an_outer_value() {
+    let model = Model::new();
+    let view = UsesReportsLeaf::new(model.clone());
+    assert_eq!(shown(&*view), ["init", "use", "init"]);
+    REPORTS.take();
+    model.set_label("x".into());
+    let mut reports = REPORTS.take();
+    reports.sort();
+    assert_eq!(reports, ["base=x", "leaf=x"]);
+    assert_eq!(shown(&*view), ["x", "use", "x"]);
+}
+
 /// A change made while the view is being built reaches what is already built.
 #[component(inherits VerticalLayout)]
 struct Changes {

@@ -4019,6 +4019,32 @@ mod component_impl_tests {
         assert!(!generated.contains("fn set_value"), "{generated}");
     }
 
+    /// Issue #464: a derived view subscribes to an inherited `#[bindable]` only when it reads it.
+    #[test]
+    fn an_inherited_bindable_is_subscribed_only_where_it_is_read() {
+        let component = |base: Option<&str>, source: &str| {
+            let item: syn::ItemStruct = syn::parse_str(source).expect("struct should parse");
+            let base = base.map(str::to_string);
+            generate_component_from_item_struct(base, &item).expect("struct half");
+            let methods_of = format!("impl {} {{}}", item.ident);
+            methods(&methods_of).expect("impl half").to_string()
+        };
+        component(
+            Some("VerticalLayout"),
+            "struct T464Base { #[bindable] model: Rc<Model>, body: view! { TextBlock { text: model.label } } }",
+        );
+        let reads = component(
+            Some("crate::T464Base"),
+            "struct T464Reads { body: view! { TextBlock { text: model.label } } }",
+        );
+        assert!(reads.contains("__resync_model"), "{reads}");
+        let silent = component(
+            Some("crate::T464Base"),
+            "struct T464Silent { body: view! { TextBlock { text: \"-\" } } }",
+        );
+        assert!(!silent.contains("__resync_model"), "{silent}");
+    }
+
     /// An ordinary `Option<T>` Prop's setter parameter type comes from the writable shape entry and
     /// preserves the full declared type, not an inferred inner `T`.
     #[test]

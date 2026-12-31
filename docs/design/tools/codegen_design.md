@@ -178,7 +178,8 @@ constructor ABI macroで構築する（`new_local_expression`の`derived`、#464
 別クレートのgenerated componentでは、どの名前がそのcomponent自身のものかを、定義側のconstructor ABIだけが知っている。
 そのため、`@new`の後に使う`@new_initial_params`/`@new_initial_props`は、自分の入力を設定するほか、残りの名前を
 `@new_inherited`から`@initial_named`へ渡し、宣言した祖先に設定させる(#464)。式の見た目で分かることは、使用箇所が値に
-付けて渡す。文字列は`@text`(自分の`Option<String>`が`Some(..)`にできる)、`Option`型の値は`@typed`である。
+付けて渡す。文字列は`@text`(自分の`Option<String>`が`Some(..)`にできる)、`Option`かもしれない値は`@typed`である。
+`@typed`の値は、宣言側が`T`と`Option<T>`を型で見分ける(`optional_value`)。closureを含む値は、引数の型を宣言から得るので`@typed`を付けない。
 
 この境界はmacro processが外部crateの型metadataをregistryへ再構成するものではなく、pathと公開shape macroを
 rustcへ渡すものである。したがって、外部componentのunqualified imported shorthandを自動的に定義crateへ
@@ -370,7 +371,7 @@ mountの最後とテーマの変更で走る再同期は、generated component�
 
 `for`の行の購読は、行が取り除かれたときのほか、componentがunmountしたときにも解放する(`DynamicRegionSlot::release_subscriptions`)。
 
-view本体が外側から読む名前は、`free_names`が有効範囲をたどって求める(#464)。`for`のitem、`if let`/`match`の束縛、`let`、closureの引数、Rustの`let`は、それぞれの範囲の中だけで名前を隠す。`template_view!`が捕捉する値、deferred viewが継承したプロパティとして読む候補、分岐の外で読まれる束縛名のエラー(`binding_read_outside_its_arm`)が、この結果を使う。束縛は名前で引くので、分岐の外の読み取りを許すと、別の値を読むか、subjectの展開が終わらなくなる。
+view本体が外側から読む名前は、`free_names`が有効範囲をたどって求める(#464)。`for`のitem、`if let`/`match`の束縛、`let`、closureの引数、Rustの`let`は、それぞれの範囲の中だけで名前を隠す。`template_view!`が捕捉する値、deferred viewが継承したプロパティとして読む候補、分岐の外で読まれる束縛名のエラー(`binding_read_outside_its_arm`)が、この結果を使う。束縛は名前で引くので、分岐の外の読み取りを許すと、別の値を読むか、subjectの展開が終わらなくなる。このエラーは、codegenが実際に読み替える名前だけを数える。文法を知らないマクロの中では、式の位置にあるowner path(`doc.title`)の起点だけである。大文字で始まるpatternの名前(`None`、取り込んだvariant)は束縛ではない。
 
 単独の`template_view!`が外側の関数の値を読むとき、更新のclosureは複製を持つ。要素の構築が元の値を消費することがあるので、複製は構築より前に作る(`with_own_captures`)。
 

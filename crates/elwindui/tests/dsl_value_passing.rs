@@ -758,3 +758,150 @@ fn new_takes_text_for_an_optional_text_of_its_own() {
     let view = elwindui::new!(OptionalInputs(text: "text", number: None));
     assert_eq!(shown(&*view), ["Some(\"text\")/None"]);
 }
+
+pub trait Named {
+    fn name(&self) -> String;
+}
+
+impl Named for Info {
+    fn name(&self) -> String {
+        format!("info {}", self.n)
+    }
+}
+
+fn name_of(named: Option<Rc<dyn Named>>) -> String {
+    format!("{:?}", named.map(|named| named.name()))
+}
+
+#[component(inherits VerticalLayout)]
+struct OptionalKinds {
+    #[param]
+    id: String,
+    #[param(default = None)]
+    text: Option<String>,
+    #[param(default = None)]
+    list: Option<Vec<i32>>,
+    #[param(default = None)]
+    named: Option<Rc<dyn Named>>,
+    #[param(default = None)]
+    number: Option<i64>,
+    #[computed(expr = name_of(named.clone()))]
+    name: String,
+    body: view! {
+        TextBlock {
+            text: format!("{id} {text:?} {list:?} {name} {number:?}")
+        }
+    },
+}
+
+#[component]
+impl OptionalKinds {}
+
+/// Hand-written, so `new!` sets what it inherits through the class chain.
+#[component(inherits crate::OptionalKinds)]
+#[constructor_inputs(id)]
+pub struct HandWrittenKinds {}
+
+#[component]
+impl HandWrittenKinds {
+    fn construct(id: String) -> Self {
+        Self {
+            base: OptionalKinds::construct(id),
+        }
+    }
+}
+
+#[component(inherits crate::OptionalKinds)]
+struct GeneratedKinds {
+    body: view! {},
+}
+
+#[component]
+impl GeneratedKinds {}
+
+#[test]
+fn an_inherited_optional_input_takes_a_plain_value_and_an_option() {
+    let (text, list, number) = ("s", [1, 2], 4);
+    let named = Rc::new(Info { n: 7 });
+    // What is hand-written builds its own content, so the values are read directly.
+    let inputs = |view: &HandWrittenKinds| {
+        let (text, list) = (view.text(), view.list());
+        format!(
+            "{text:?} {list:?} {} {:?}",
+            name_of(view.named()),
+            view.number()
+        )
+    };
+    let plain = "Some(\"s\") Some([1, 2]) Some(\"info 7\") Some(4)";
+    let view = elwindui::new!(HandWrittenKinds(
+        id: "i", text: text, list: list, named: named, number: number
+    ));
+    assert_eq!(inputs(&view), plain);
+
+    let text = Some("s".to_string());
+    let list = Some(vec![1, 2]);
+    let named: Option<Rc<dyn Named>> = Some(Rc::new(Info { n: 7 }));
+    let number = Some(4);
+    let view = elwindui::new!(HandWrittenKinds(
+        id: "i", text: text.clone(), list: list.clone(), named: named, number: number
+    ));
+    assert_eq!(inputs(&view), plain);
+
+    let view = elwindui::new!(HandWrittenKinds(id: "i", text: LAZY_TITLE, number: None));
+    assert_eq!(inputs(&view), "Some(\"lazy\") None None None");
+
+    let (as_str, items) = ("s", [1, 2]);
+    let view = elwindui::new!(GeneratedKinds(id: "i", text: as_str, list: items, number: 4));
+    assert_eq!(shown(&*view), ["i Some(\"s\") Some([1, 2]) None Some(4)"]);
+    let view = elwindui::new!(GeneratedKinds(id: "i", text: text, list: list, number: number));
+    assert_eq!(shown(&*view), ["i Some(\"s\") Some([1, 2]) None Some(4)"]);
+}
+
+#[component(inherits VerticalLayout)]
+struct VariantArms {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! {
+        TextBlock {
+            text: format!("{shown}", shown = model.label),
+            on_tapped: |_| {
+                model.set_selected(None);
+                let names = ["a", "b"];
+                assert!(names.iter().all(|shown| !shown.is_empty()));
+            }
+        }
+        Labeled { model: model, tail: None }
+        match model.selected {
+            Some(shown) => { TextBlock { text: shown.title } }
+            None => { TextBlock { text: "none" } }
+        }
+    },
+}
+
+#[component]
+impl VariantArms {}
+
+/// `None` is no binding, and neither is a name that belongs to a macro's own argument.
+#[test]
+fn a_name_that_is_no_read_of_the_binding_is_accepted_beside_the_arm() {
+    let model = Model::new();
+    let view = VariantArms::new(model.clone());
+    assert_eq!(shown(&*view), ["init", "-/None/init", "none"]);
+    model.set_selected(Some(Doc::new()));
+    assert_eq!(shown(&*view), ["init", "-/None/init", "title"]);
+}
+
+#[test]
+fn a_row_and_a_condition_of_a_template_read_a_captured_value() {
+    let (items, label) = (vec![1, 2], "L".to_string());
+    let given = Some("given".to_string());
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            for item in items { TextBlock { text: format!("{item}{label}") } }
+            if matches!(given, Some(_)) { TextBlock { text: label } }
+        }
+    });
+    for (_control, root) in [build(&template), build(&template)] {
+        assert_eq!(texts(&root), ["1L", "2L", "L"]);
+    }
+}

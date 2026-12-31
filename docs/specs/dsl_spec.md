@@ -797,6 +797,8 @@ headerの`alias`がtemplate parentの名前、`Target`がexact target typeであ
 構築されるので、構築のたびに変数の値を複製する(Issue #464)。`Clone`でない値はコンパイルエラーになる。
 変数が参照なら、複製するのは参照であり、参照先の値ではない。`for`のitemやclosureの引数が変数と同じ名前でも、その
 有効範囲の外では変数を指す。
+イベント処理は何度でも呼ばれるので、通常のRustの`Fn`のclosureと同じく、`Copy`でない変数を読めるが、所有権は移せない
+(`label.clone()`と書く)。変数に入れたclosureをイベント処理から呼ぶことはできない。
 
 ```rust
 #[elwindui::component(inherits ContentControl)]

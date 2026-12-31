@@ -1495,12 +1495,6 @@ fn build_dyn_default_methods(
     out
 }
 
-/// Whether `ty` is written `Option<..>`.
-fn is_option_type(ty: &Type) -> bool {
-    matches!(ty, Type::Path(path) if path.qself.is_none()
-        && path.path.segments.last().is_some_and(|segment| segment.ident == "Option"))
-}
-
 /// Issue #166 (A2): converts a derived root's initial value for a defaulted constructor input
 /// (`#[fixed(name: Type, default)]`) the way the constructor ABI converts a constructor value
 /// (`elwindui-codegen`'s `generated_constructor_value`): `String`/`Vec` targets accept a literal
@@ -1840,14 +1834,15 @@ fn build_props_macro(
                     .map(|(_, ty)| ty);
                 let converted = fixed_initial_value(ty, quote! { $value });
                 // `@typed`: a field of the author's, whose value may be the `Option` itself.
-                let option_arms = ty.is_some_and(is_option_type).then(|| {
+                let option_arms = ty.and_then(option_inner).map(|inner| {
+                    let given = optional_value(inner, quote! { $value });
                     quote! {
                         (@if_option_param_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
                         (@initial_with_environment_from $recv:expr, #name, @typed $value:expr, $environment:expr) => {{
-                            $recv.#setter(::core::convert::Into::into($value));
+                            $recv.#setter(#given);
                         }};
                         (@set_chain_with_environment_from $recv:expr, #name, @typed $value:expr, $environment:expr) => {{
-                            $recv.#setter(::core::convert::Into::into($value));
+                            $recv.#setter(#given);
                         }};
                     }
                 });
@@ -3646,6 +3641,33 @@ fn optional_text_value(value: TokenStream2) -> TokenStream2 {
         use #framework::ui::OptionalText as _;
         ::core::option::Option::<::std::string::String>::from((#value).to_string())
     }}
+}
+
+/// The value of an `Option<T>` input whose author may have written a `T` or an `Option<T>`, told
+/// apart by its type (Issue #464).
+fn optional_value(inner: &Type, value: TokenStream2) -> TokenStream2 {
+    let framework = exported_framework_path();
+    match last_type_segment(inner).map(|segment| segment.ident.to_string()) {
+        Some(ident) if ident == "String" => optional_text_value(value),
+        Some(ident) if ident == "Vec" => quote! {{
+            #[allow(unused_imports)]
+            use #framework::ui::OptionalItems as _;
+            ::core::option::Option::<::std::vec::Vec<_>>::from((#value).to_vec())
+        }},
+        // Only `From` can tell the levels of a nested `Option` apart.
+        Some(ident) if ident == "Option" => quote! { ::core::convert::From::from(#value) },
+        _ => quote! {
+            match #value {
+                __elwindui_value => {
+                    #[allow(unused_imports)]
+                    use #framework::ui::AnyOptionalValue as _;
+                    #framework::ui::OptionalValue(&__elwindui_value)
+                        .given()
+                        .into_option(__elwindui_value)
+                }
+            }
+        },
+    }
 }
 
 /// Generated `#[component]` setters keep owned field types in their public class trait (for

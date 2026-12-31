@@ -109,6 +109,8 @@ traitをscopeに入れずに解決でき、inherent methodも同じなので、�
   `Option<String>`は、文字列と`Option<String>`のどちらも受け取る(#464)。生成側はどちらかを知らないので、
   `Option<String>`にも`to_string`を与えるtrait `OptionalText`を取り込み、
   `Option::<String>::from(value.to_string())`とする。method探索が、`Deref`と固有methodも通常どおり扱う。
+  `@typed`は、作者の値が`T`か`Option<T>`かを使用箇所が知らないことを表す。`Vec`は`OptionalItems`、その他の型は
+  `OptionalValue`のmethod探索で見分け、`T`なら`Some(..)`と同じく宣言型への型強制が働く位置で渡す(`optional_value`)。
 - `#[fixed(name)]`(必須のコンストラクタ入力)は、`compile_error!`にする(#462)。そのclassを直接継承するcomponentの必須入力は
   codegenがコンストラクタへ渡し、この経路には出さない。ここに届くのは、途中のclassがすでに渡した入力だけである。
 - 親を持たない終端まで宣言元がなければ`compile_error!`にする。

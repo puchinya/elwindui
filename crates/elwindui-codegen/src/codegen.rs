@@ -688,6 +688,85 @@ fn new_expr_is_typed_option_value(expr: &syn::Expr) -> bool {
         )
 }
 
+/// Whether the value's type has to tell if it is an `Option`. A closure takes its parameter types
+/// from the input, so a value with one goes to the input as it is.
+fn new_expr_may_be_option(expr: &syn::Expr) -> bool {
+    struct Closure(bool);
+    impl<'ast> Visit<'ast> for Closure {
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
+            self.0 = true;
+        }
+    }
+    let mut closure = Closure(false);
+    closure.visit_expr(expr);
+    new_expr_is_typed_option_value(expr)
+        && !new_expr_is_none(expr)
+        && (new_expr_is_some(expr) || !closure.0)
+}
+
+/// Whether `expr` holds a value whose type arguments only its destination decides.
+fn new_expr_needs_destination(expr: &syn::Expr) -> bool {
+    const COLLECTIONS: [&str; 7] = [
+        "Vec", "VecDeque", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "Default",
+    ];
+    const METHODS: [&str; 5] = ["into", "try_into", "collect", "parse", "unwrap_or_default"];
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            self.0 |= path.path.is_ident("None");
+        }
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(function) = &*call.func
+                && let Some(owner) = function.path.segments.iter().rev().nth(1)
+            {
+                self.0 |= owner.arguments.is_none()
+                    && call.args.is_empty()
+                    && COLLECTIONS.iter().any(|name| owner.ident == name);
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.0 |= call.turbofish.is_none() && METHODS.iter().any(|name| call.method == name);
+            syn::visit::visit_expr_method_call(self, call);
+        }
+        fn visit_macro(&mut self, call: &'ast syn::Macro) {
+            self.0 |= call.path.is_ident("vec") && call.tokens.is_empty();
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_expr(expr);
+    finder.0
+}
+
+/// Whether `ty` is spelled with nothing but names that every module knows.
+fn type_names_only_the_prelude(ty: &syn::Type) -> bool {
+    const NAMES: [&str; 21] = [
+        "Option", "Vec", "String", "Box", "bool", "char", "str", "u8", "u16", "u32", "u64", "u128",
+        "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+    ];
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            self.0 &= path
+                .get_ident()
+                .or_else(|| {
+                    Some(
+                        &path
+                            .segments
+                            .first()
+                            .filter(|_| path.segments.len() == 1)?
+                            .ident,
+                    )
+                })
+                .is_some_and(|ident| NAMES.iter().any(|name| ident == name));
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut finder = Finder(true);
+    finder.visit_type(ty);
+    finder.0
+}
+
 /// Text by its spelling alone. `new!` takes a value of the declared type, so only such a value is
 /// made `Some` for an own `Option<String>`; anything else keeps the type it is declared with.
 fn new_expr_is_text(expr: &syn::Expr) -> bool {
@@ -914,8 +993,8 @@ fn new_local_expression(
         .map(|(name, expr)| {
             // A converted value, or one the author typed as an `Option`, is taken as it is.
             let converted = inherited_value(name, expr);
-            let typed = converted.is_some() || new_expr_is_typed_option_value(expr);
-            let rule = if typed && !new_expr_is_none(expr) {
+            let typed = converted.is_some() && !new_expr_is_none(expr);
+            let rule = if typed || new_expr_may_be_option(expr) {
                 quote! { @initial_named_typed }
             } else {
                 quote! { @initial_named }
@@ -984,19 +1063,23 @@ fn new_local_expression(
                 expr,
                 syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Macro(_)
             );
+        let as_written = Some(quote! { let _ = &(#expr); });
         if !destined || new_expr_is_text(expr) {
-            return Some(quote! { let _ = &(#expr); });
+            return as_written;
         }
         let field = info
             .effective_fields
             .iter()
             .find(|field| name == &field.name);
         let ty: Option<syn::Type> = field.and_then(|field| syn::parse_str(&field.ty).ok());
-        let ty = ty.filter(|ty| !matches!(ty, syn::Type::Macro(_)));
         match ty {
+            // The declaring module may know a type by a name that means nothing here.
+            Some(ty) if !type_names_only_the_prelude(&ty) => {
+                as_written.filter(|_| !new_expr_needs_destination(expr))
+            }
             // Several types of value are accepted here, so the destination decides nothing.
             Some(ty) if constructor_type_last_ident(&ty).is_some_and(|ty| ty == "String") => {
-                Some(quote! { let _ = &(#expr); })
+                as_written
             }
             Some(ty) if constructor_option_inner(&ty).is_some() || !new_expr_is_some(expr) => {
                 Some(quote! { let _: #ty = #expr; })
@@ -1061,7 +1144,7 @@ fn new_expression_through_ctor(
         .map(|(name, value)| {
             let mark = if new_expr_is_text(value) {
                 quote! { @text }
-            } else if new_expr_is_typed_option_value(value) && !new_expr_is_none(value) {
+            } else if new_expr_may_be_option(value) {
                 quote! { @typed }
             } else {
                 TokenStream::new()
@@ -1281,6 +1364,32 @@ fn optional_text_value(value: TokenStream) -> TokenStream {
     }}
 }
 
+/// The value of an `Option<T>` input whose author may have written a `T` or an `Option<T>`, told
+/// apart by its type (Issue #464).
+fn optional_value(inner: &syn::Type, value: TokenStream) -> TokenStream {
+    match constructor_type_last_ident(inner) {
+        Some(ident) if ident == "String" => optional_text_value(value),
+        Some(ident) if ident == "Vec" => quote! {{
+            #[allow(unused_imports)]
+            use elwindui::core::ui::OptionalItems as _;
+            ::core::option::Option::<::std::vec::Vec<_>>::from((#value).to_vec())
+        }},
+        // Only `From` can tell the levels of a nested `Option` apart.
+        Some(ident) if ident == "Option" => quote! { ::core::convert::From::from(#value) },
+        _ => quote! {
+            match #value {
+                __elwindui_value => {
+                    #[allow(unused_imports)]
+                    use elwindui::core::ui::AnyOptionalValue as _;
+                    elwindui::core::ui::OptionalValue(&__elwindui_value)
+                        .given()
+                        .into_option(__elwindui_value)
+                }
+            }
+        },
+    }
+}
+
 /// Converts one DSL-side constructor value using the same generated-component conventions as the
 /// in-crate argument builder: owned `String`, `Vec` array literals, and inner values for
 /// `Option<T>`.  The exported macro has a separate literal `None` arm, so an explicit `None` stays
@@ -1328,12 +1437,9 @@ fn generated_declared_prop_value(ty: &syn::Type, value: TokenStream) -> TokenStr
 /// a Prop: an `Option<T>` Prop takes both `T` and `Option<T>`, `String` included, since the type is
 /// concrete. A trait-object target keeps its unsizing coercion.
 fn generated_typed_prop_value(ty: &syn::Type, value: TokenStream) -> TokenStream {
-    let converts = constructor_option_inner(ty)
-        .is_some_and(|inner| !contains_ident(&quote! { #inner }, "dyn"));
-    if converts {
-        quote! { ::core::convert::From::from(#value) }
-    } else {
-        value
+    match constructor_option_inner(ty) {
+        Some(inner) if !contains_ident(&quote! { #inner }, "dyn") => optional_value(inner, value),
+        _ => value,
     }
 }
 
@@ -15579,8 +15685,21 @@ fn emit_for_renderer(
             },
         )
     };
+    // The renderer runs once per row, and a row may keep what it reads.
+    let row = quote! {
+        #construct #renderer_local_dynamic_refreshes #wiring #renderer_local_dynamic_subscriptions
+        #subscriptions #outside_subscriptions #brush_subscriptions #dynamic_item
+    };
+    let own_captures = ctx
+        .template_captures
+        .iter()
+        .filter(|name| **name != binding && contains_ident(&row, &name.to_string()));
+    let own_captures: TokenStream = own_captures
+        .map(|name| quote! { let #name = ::core::clone::Clone::clone(&#name); })
+        .collect();
     quote! {
         |#parameter| {
+            #own_captures
             #item
             #scope_setup
             #renderer_local_dynamic_slot_declarations

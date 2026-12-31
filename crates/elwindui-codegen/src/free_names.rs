@@ -7,7 +7,7 @@ use crate::ast::{
     ChildEntry, ClosureBody, DeferredViewExpr, ElementNode, LetBinding, OnUpdateHook, ViewBody,
     ViewExpr,
 };
-use proc_macro2::{TokenStream, TokenTree};
+use crate::owner_path::{OwnerPath, owner_paths_in_tokens};
 use std::collections::HashSet;
 use syn::visit::Visit;
 
@@ -42,22 +42,6 @@ pub(crate) struct FreeName {
 /// The macros whose arguments are ordinary expressions.
 const EXPRESSION_MACROS: [&str; 3] = ["format", "format_args", "vec"];
 
-/// The other macros that read names inside their format string.
-const FORMATTING_MACROS: [&str; 12] = [
-    "print",
-    "println",
-    "eprint",
-    "eprintln",
-    "write",
-    "writeln",
-    "panic",
-    "assert",
-    "assert_eq",
-    "assert_ne",
-    "debug_assert",
-    "unreachable",
-];
-
 /// Every free name of `view`, once per way it is read, in source order. The arguments of a macro
 /// that is not known to take expressions are left out.
 pub(crate) fn free_names(view: ViewParts<'_>) -> Vec<FreeName> {
@@ -71,7 +55,7 @@ pub(crate) fn free_names(view: ViewParts<'_>) -> Vec<FreeName> {
 pub(crate) fn binding_read_outside_its_arm(view: ViewParts<'_>) -> Option<String> {
     let bound = arm_bindings(view);
     let mut collector = Collector {
-        any_macro: true,
+        owner_paths: true,
         ..Collector::default()
     };
     if !bound.is_empty() {
@@ -187,7 +171,12 @@ fn rust_pattern_names(pattern: &syn::Pat) -> Vec<String> {
     struct Names(Vec<String>);
     impl<'ast> Visit<'ast> for Names {
         fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
-            self.0.push(pattern.ident.to_string());
+            // `None` or an imported variant parses as a binding; case tells them apart, as it does
+            // for the captures of a template.
+            let name = pattern.ident.to_string();
+            if !name.starts_with(char::is_uppercase) {
+                self.0.push(name);
+            }
             syn::visit::visit_pat_ident(self, pattern);
         }
         fn visit_expr(&mut self, _: &'ast syn::Expr) {}
@@ -202,7 +191,9 @@ struct Collector {
     names: Vec<FreeName>,
     seen: HashSet<(String, bool)>,
     scope: Vec<String>,
-    any_macro: bool,
+    /// Whether to read the owner paths (`doc.title`) in a macro whose grammar is unknown. Codegen
+    /// resolves those and leaves every other token as written.
+    owner_paths: bool,
 }
 
 impl Collector {
@@ -331,13 +322,24 @@ impl Collector {
             let Ok(arguments) = arguments else {
                 return;
             };
+            // `format!("{x}", x = value)` reads no `x`.
+            let named: Vec<String> = arguments
+                .iter()
+                .filter_map(|argument| match argument {
+                    syn::Expr::Assign(assign) => match &*assign.left {
+                        syn::Expr::Path(name) => Some(name.path.get_ident()?.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
             if name != "vec"
                 && let Some(syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(format),
                     ..
                 })) = arguments.first()
             {
-                self.format_string(&format.value());
+                self.scoped(named, |this| this.format_string(&format.value()));
             }
             for argument in &arguments {
                 match argument {
@@ -345,43 +347,33 @@ impl Collector {
                     argument => self.visit_expr(argument),
                 }
             }
-        } else if self.any_macro {
-            let formats = FORMATTING_MACROS.contains(&name.as_str());
-            self.macro_tokens(call.tokens.clone(), formats);
+        } else if name == "matches" {
+            let matched = syn::parse::Parser::parse2(
+                |input: syn::parse::ParseStream<'_>| {
+                    let value: syn::Expr = input.parse()?;
+                    input.parse::<syn::Token![,]>()?;
+                    let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
+                    let guard = match input.parse::<Option<syn::Token![if]>>()? {
+                        Some(_) => Some(input.parse::<syn::Expr>()?),
+                        None => None,
+                    };
+                    input.parse::<Option<syn::Token![,]>>()?;
+                    Ok((value, pattern, guard))
+                },
+                call.tokens.clone(),
+            );
+            if let Ok((value, pattern, guard)) = matched {
+                self.visit_expr(&value);
+                if let Some(guard) = guard {
+                    self.scoped(rust_pattern_names(&pattern), |this| this.visit_expr(&guard));
+                }
+            }
         }
     }
 
-    /// The names among the tokens of a macro whose grammar is unknown: not a member (`.name`), a
-    /// path segment, a field label (`name:`) or a call.
-    fn macro_tokens(&mut self, tokens: TokenStream, formats: bool) {
-        let mut tokens = tokens.into_iter().peekable();
-        let mut after_member_access = false;
-        let mut after_joint_colon = false;
-        while let Some(token) = tokens.next() {
-            let punct = |token: &TokenTree, wanted: char| matches!(token, TokenTree::Punct(punct) if punct.as_char() == wanted);
-            match &token {
-                TokenTree::Group(group) => self.macro_tokens(group.stream(), formats),
-                TokenTree::Ident(ident) if !after_member_access => {
-                    let labels = tokens.peek().is_some_and(|next| {
-                        punct(next, ':')
-                            || matches!(next, TokenTree::Group(group)
-                            if group.delimiter() == proc_macro2::Delimiter::Parenthesis)
-                    });
-                    if !labels {
-                        self.read(&ident.to_string(), true);
-                    }
-                }
-                TokenTree::Literal(literal) if formats => {
-                    if let Ok(text) = syn::parse_str::<syn::LitStr>(&literal.to_string()) {
-                        self.format_string(&text.value());
-                    }
-                }
-                _ => {}
-            }
-            // The second `:` of a `::` follows a joint one; a label's `:` stands alone.
-            after_member_access = punct(&token, '.') || (after_joint_colon && punct(&token, ':'));
-            after_joint_colon = matches!(&token, TokenTree::Punct(colon)
-                if colon.as_char() == ':' && colon.spacing() == proc_macro2::Spacing::Joint);
+    fn owner_path(&mut self, path: &OwnerPath) {
+        if let Some(root) = path.root_name() {
+            self.read(root, true);
         }
     }
 
@@ -434,6 +426,20 @@ impl<'ast> Visit<'ast> for Collector {
 
     fn visit_macro(&mut self, call: &'ast syn::Macro) {
         self.macro_call(call);
+    }
+
+    fn visit_expr_macro(&mut self, expression: &'ast syn::ExprMacro) {
+        let call = &expression.mac;
+        let known = |name: &syn::PathSegment| EXPRESSION_MACROS.iter().any(|m| name.ident == m);
+        if !self.owner_paths || call.path.segments.last().is_some_and(known) {
+            self.macro_call(call);
+        } else if let Some(path) = OwnerPath::from_marker(expression) {
+            self.owner_path(&path);
+        } else {
+            for path in owner_paths_in_tokens(&call.tokens) {
+                self.owner_path(&path);
+            }
+        }
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
@@ -535,13 +541,15 @@ mod tests {
         // Its grammar is unknown, so a capture is not guessed.
         assert!(free("custom!(a)").is_empty());
         let mut collector = Collector {
-            any_macro: true,
+            owner_paths: true,
             ..Collector::default()
         };
-        let expr = r#"println!("{a}", b.c, D { e: f }, g(h), i::j)"#;
+        let expr = r#"custom!("{a}", b, c = d, e.f, |g| g.h(), i::j)"#;
         collector.visit_expr(&syn::parse_str(expr).unwrap());
         let names: Vec<_> = collector.names.iter().map(|free| &free.name).collect();
-        assert_eq!(names, ["a", "b", "D", "f", "h"]);
+        assert_eq!(names, ["e"]);
+        assert_eq!(free(r#"format!("{x} {y}", x = z)"#), ["y", "z"]);
+        assert_eq!(free("matches!(a, Some(b) if b > c)"), ["a", "c"]);
     }
 
     fn misread(view: &str) -> Option<String> {
@@ -569,5 +577,15 @@ mod tests {
         let own_arm = "let list = VerticalLayout { if let Some(doc) = doc.next { Text {} } };
                        VerticalLayout { list }";
         assert_eq!(misread(own_arm).as_deref(), Some("doc"));
+    }
+
+    #[test]
+    fn a_variant_pattern_binds_nothing() {
+        let arms = "match model.selected { Some(s) => { Text { t: s } } None => { Text {} } }";
+        assert_eq!(misread(&format!("Text {{ limit: None }} {arms}")), None);
+        assert_eq!(
+            misread(&format!("Text {{ limit: s }} {arms}")).as_deref(),
+            Some("s")
+        );
     }
 }

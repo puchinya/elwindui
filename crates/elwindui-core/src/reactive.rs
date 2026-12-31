@@ -510,6 +510,38 @@ impl<T: ?Sized + 'static> std::ops::Deref for EmbeddedHandle<T> {
     }
 }
 
+thread_local! {
+    static INITIAL_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Issue #462: while this guard lives, values are given to components again because they may have
+/// changed while the view was built. What a component derives from them is still its initial value,
+/// so it yields to the values given further out (`__elwindui_claim_initial_values`).
+#[doc(hidden)]
+#[must_use]
+pub struct InitialPass(bool);
+
+impl InitialPass {
+    pub fn enter() -> Self {
+        Self(INITIAL_PASS.replace(true))
+    }
+
+    /// A component mounted meanwhile runs its own hooks, whose writes are ordinary changes.
+    pub fn suspend() -> Self {
+        Self(INITIAL_PASS.replace(false))
+    }
+
+    pub fn is_active() -> bool {
+        INITIAL_PASS.get()
+    }
+}
+
+impl Drop for InitialPass {
+    fn drop(&mut self) {
+        INITIAL_PASS.set(self.0);
+    }
+}
+
 /// Autoref dispatch for [`EmbeddedViewSync`], mirroring [`ItemObservation`]:
 /// `(&EmbeddedNotify(base)).notify_embedded(..)` relays to a generated base and is a no-op for a
 /// hand-written/builtin base.

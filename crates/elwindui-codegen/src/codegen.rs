@@ -10668,8 +10668,19 @@ fn generate_view(
         #unmount_hook_attach
         #embedded_wire_forward
     };
+    // This level built its view before the derived levels built theirs, and observed nothing since.
+    let embedded_catch_up = (is_shape_composition && !view.is_template).then(|| {
+        quote! {
+            <Self as #target_ext>::__refresh_dynamic_regions(self);
+            {
+                let __elwindui_pass = elwindui::core::reactive::InitialPass::enter();
+                self.resync();
+            }
+        }
+    });
     let embedded_mount_body = quote! {
         #embedded_trait_uses
+        #embedded_catch_up
         #embedded_mount_forward
         #embedded_own_mount
     };
@@ -11132,7 +11143,10 @@ fn generate_view(
                 // appears immediately rather than waiting for the first unrelated user
                 // interaction.
                 #mount_once_stmts
-                self.resync();
+                {
+                    let __elwindui_pass = elwindui::core::reactive::InitialPass::enter();
+                    self.resync();
+                }
                 if let Some(this) = __most_derived {
                     #component_self_subscription
                     #inherited_base_subscription
@@ -11343,6 +11357,7 @@ fn generate_view(
                     if self.__lifecycle_state.get() != elwindui::core::ui::ComponentLifecycleState::Created {
                         panic!("mount: component is already mounted or unmounted");
                     }
+                    let __elwindui_pass = elwindui::core::reactive::InitialPass::suspend();
                     self.__mount_environment
                         .set(environment.clone())
                         .expect("mount: component is already mounted");
@@ -11455,6 +11470,7 @@ fn generate_view(
                     if self.__lifecycle_state.get() != elwindui::core::ui::ComponentLifecycleState::Created {
                         panic!("mount: component is already mounted or unmounted");
                     }
+                    let __elwindui_pass = elwindui::core::reactive::InitialPass::suspend();
                     self.__mount_environment
                         .set(environment.clone())
                         .expect("mount: component is already mounted");
@@ -11503,7 +11519,10 @@ fn generate_view(
                     }
                     #wiring_stmts
                     #mount_once_stmts
-                    self.resync();
+                    {
+                        let __elwindui_pass = elwindui::core::reactive::InitialPass::enter();
+                        self.resync();
+                    }
                     #missed_row_changes
                     <Self as #target_ext>::__refresh_dynamic_regions(self);
                     #component_self_subscription
@@ -12309,10 +12328,6 @@ pub(crate) struct LoweredTemplateBody {
     pub(crate) requires_parent: bool,
 }
 
-/// Lowers a parsed template body through the ordinary view planner and emitters.  Template-specific
-/// behavior is limited to `ViewCtx`'s storage/receiver adapter and the returned refresh closure;
-/// there is intentionally no recursive template compiler here.
-#[allow(clippy::too_many_arguments)]
 /// Gives `tokens` clones of the captured values they read: the template's construction may move the
 /// originals into its elements. Returns the statements that make the clones, to run first.
 fn with_own_captures(
@@ -12335,6 +12350,10 @@ fn with_own_captures(
     (kept, quote! { { #rebinds #tokens } })
 }
 
+/// Lowers a parsed template body through the ordinary view planner and emitters.  Template-specific
+/// behavior is limited to `ViewCtx`'s storage/receiver adapter and the returned refresh closure;
+/// there is intentionally no recursive template compiler here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_template_body(
     body: &ViewBody,
     lets: &[crate::ast::LetBinding],
@@ -12655,7 +12674,12 @@ pub(crate) fn lower_template_body(
     );
     statements.extend(owner_observers.clone().unwrap_or_default());
     statements.extend(wiring.clone());
-    statements.extend(first_resync);
+    statements.extend(quote! {
+        {
+            let __elwindui_pass = elwindui::core::reactive::InitialPass::enter();
+            #first_resync
+        }
+    });
     statements.extend(dynamic_regions.clone());
     let receiver_unit_refreshes = emit_receiver_unit_refreshes(&plan, &ctx, from, table);
     statements.extend(receiver_unit_refreshes.clone());
@@ -23817,9 +23841,10 @@ enum ResyncFilter<'a> {
     /// Every attribute a later re-sync applies again: all but `once!`. A brush role written as
     /// `once!(BrushStyle::Primary)` is still resolved against the current theme.
     Refresh,
-    /// Issue #462: `Refresh` for elements that were just built, or whose values did not change. A
-    /// generated component already has its values, and getting them again would make it apply what
-    /// reads them again, over the values its use site gave it; only its brushes are resolved.
+    /// Issue #462: `Refresh` at the end of a mount (`InitialPass`) and on a theme change. A
+    /// generated component gets its values again only in the former, because they may have changed
+    /// while the view was built. Otherwise only its brushes are resolved: a repeated value would
+    /// make it apply what reads the value again, over the values its use site gave it.
     Repeat,
     Property(&'a str, &'a str),
     /// Issue #462: only the semantic brushes, resolved again against the current theme; every
@@ -24059,7 +24084,6 @@ fn emit_resync_with_receiver(
 ) {
     let yields = self_is_node
         && receiver_override.is_none()
-        && !matches!(filter, ResyncFilter::Property(_, _))
         && ctx.root_yielding_to_claims.as_ref() == Some(&node.binding);
     if !yields {
         emit_attributes_resync(
@@ -24094,9 +24118,21 @@ fn emit_resync_with_receiver(
     let imports = emit(Vec::new()).to_string();
     for attribute in &node.attributes {
         let statements = emit(vec![attribute.clone()]);
-        if statements.to_string() != imports {
-            out.extend(unless_claimed(&attribute.name, statements));
+        if statements.to_string() == imports {
+            continue;
         }
+        let name = &attribute.name;
+        out.extend(if matches!(filter, ResyncFilter::Property(_, _)) {
+            quote! {
+                if !(elwindui::core::reactive::InitialPass::is_active()
+                    && self.__elwindui_claimed_values.borrow().contains(&#name))
+                {
+                    #statements
+                }
+            }
+        } else {
+            unless_claimed(name, statements)
+        });
     }
 }
 
@@ -24204,6 +24240,37 @@ fn emit_attributes_resync(
             && info.is_none_or(|i| i.has_view)
             && (component_property || info.is_some_and(|i| i.has_view))
             && !ctx.reads_element(&emit_expr(expr, ctx, &self_mode));
+        if matches!(filter, ResyncFilter::Repeat)
+            && (has_its_value || before_base_mount)
+            && !(once && changes)
+        {
+            let mut single = node.clone();
+            single.attributes = vec![attribute.clone()];
+            let emit = |filter| {
+                let mut statements = TokenStream::new();
+                emit_attributes_resync(
+                    &single,
+                    ctx,
+                    from,
+                    table,
+                    filter,
+                    &mut statements,
+                    self_is_node,
+                    Some(receiver.clone()),
+                );
+                statements
+            };
+            let brushes = emit(ResyncFilter::Brushes);
+            let again = if follows {
+                emit(ResyncFilter::Refresh)
+            } else {
+                brushes.clone()
+            };
+            out.extend(quote! {
+                if elwindui::core::reactive::InitialPass::is_active() { #again } else { #brushes }
+            });
+            continue;
+        }
         let brushes_only = match filter {
             ResyncFilter::Brushes => {
                 if !semantic_brush_attributes(node, ctx)
@@ -24213,12 +24280,8 @@ fn emit_attributes_resync(
                 }
                 true
             }
-            // Each source applies its own later changes; repeating the value here would replace one
-            // that a more-derived class or a use site gave the base.
             // Keeps what it first got, a brush included.
             ResyncFilter::Refresh | ResyncFilter::Repeat if once && changes => false,
-            ResyncFilter::Refresh | ResyncFilter::Repeat if before_base_mount => true,
-            ResyncFilter::Repeat if has_its_value => true,
             ResyncFilter::Refresh | ResyncFilter::Repeat => {
                 once || (component_property && !follows)
             }

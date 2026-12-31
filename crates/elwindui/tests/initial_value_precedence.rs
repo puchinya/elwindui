@@ -612,3 +612,117 @@ fn a_use_site_sets_a_property_the_template_reads_from_its_base() {
     let reader = children[0].as_any().downcast_ref::<ReadsInherited>();
     assert_eq!(template_text(reader.unwrap()), "use");
 }
+
+#[elwindui::viewmodel]
+mod models {
+    pub struct Model {
+        #[observable(default = String::from("initial"))]
+        label: String,
+    }
+}
+
+/// Writes the model it shares with its siblings while the view is still being built.
+#[component(inherits VerticalLayout)]
+struct Loader {
+    #[bindable]
+    model: Rc<Model>,
+    body: view! {
+        on_mount { self.model().set_label("loaded".to_string()); }
+    },
+}
+
+#[component]
+impl Loader {}
+
+#[component(inherits VerticalLayout)]
+struct Page {
+    #[bindable]
+    model: Rc<Model>,
+    #[param]
+    shared: Rc<Model>,
+    body: view! {
+        Base { note: model.label }
+        elwindui_external_component_fixture::ExternalSummaryCard { summary: model.label }
+        Card { summary: "use" detail: model.label }
+        Card { detail: model.label }
+        Loader { model: shared }
+    },
+}
+
+#[component]
+impl Page {}
+
+/// Its root passes the value to the base, which has already built its view.
+#[component(inherits crate::Base)]
+struct LoadingRoot {
+    #[bindable]
+    model: Rc<Model>,
+    #[param]
+    shared: Rc<Model>,
+    body: view! {
+        note: model.label
+        Loader { model: shared }
+    },
+}
+
+#[component]
+impl LoadingRoot {}
+
+#[component(inherits crate::SummaryBase)]
+struct LoadingTemplate {
+    #[bindable]
+    model: Rc<Model>,
+    #[param]
+    shared: Rc<Model>,
+    template: template_view!(|control: Self| {
+        VerticalLayout {
+            Base { note: control.model.label }
+            Card { summary: "use" detail: control.model.label }
+            Loader { model: control.shared }
+        }
+    }),
+}
+
+#[component]
+impl LoadingTemplate {}
+
+#[test]
+fn a_value_changed_while_the_view_is_built_arrives() {
+    let model = Model::new();
+    let page = Page::new(Rc::clone(&model), Rc::clone(&model));
+    let children = page.children().to_vec();
+    let card = |index: usize| children[index].as_any().downcast_ref::<Card>().unwrap();
+    assert_eq!(
+        base_text(children[0].as_any().downcast_ref::<Base>().unwrap()),
+        "loaded/1"
+    );
+    let external = children[1].as_any().downcast_ref::<ExternalSummaryCard>();
+    assert_eq!(template_text(external.unwrap()), "loaded");
+    assert_eq!(template_text(card(2)), "use", "still an initial value");
+    assert_eq!(template_text(card(3)), "dh-loaded");
+    model.set_label("later".to_string());
+    assert_eq!(template_text(card(2)), "dh-later");
+
+    let model = Model::new();
+    let root = LoadingRoot::new(Rc::clone(&model), Rc::clone(&model));
+    assert_eq!(base_text(&*root), "loaded/1");
+    model.set_label("later".to_string());
+    assert_eq!(base_text(&*root), "later/1");
+
+    let model = Model::new();
+    let control = LoadingTemplate::new(Rc::clone(&model), model);
+    control.apply_template();
+    let root = elwindui::core::ui::ControlExt::__template_root(&*control).unwrap();
+    let children = root
+        .as_any()
+        .downcast_ref::<elwindui::ui::VerticalLayout>()
+        .unwrap()
+        .children()
+        .to_vec();
+    assert_eq!(
+        base_text(children[0].as_any().downcast_ref::<Base>().unwrap()),
+        "loaded/1"
+    );
+    let card = children[1].as_any().downcast_ref::<Card>().unwrap();
+    assert_eq!(template_text(card), "use");
+}

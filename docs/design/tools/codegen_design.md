@@ -309,7 +309,7 @@ binding式からdependencyを抽出し、initial assignment、sourceからtarget
 
 後から設定する値は、構築時と同じ規則で宣言型へ変換する(`Option<T>`のpropへの`T`、`String`のpropへの`&str`など)。
 
-`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Refresh`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。
+`once!`の値は、通常の`view!`でもテンプレートでも一度だけ設定する。通常の`view!`ではmount時の`ResyncFilter::Once`がこれを担い、テーマの変更で走る全体の再同期(`ResyncFilter::Repeat`)には含めない。`once!(BrushStyle::Primary)`のように、式が変化する値を読まないbrushだけは、役割を現在のテーマで解決し直す。generated componentの要素では、どのpropertyがbrushかを宣言元のclassが知るので、`@refresh_brush`と`@initial_brush_with_environment`がbrushだけを設定する。
 
 固定`#[param]`へは、変化しない値(作者自身の`#[param]`を含む)と`once!`の値を、行の外の通常の`view!`でも渡せる。型の変換はconstructor ABIの規則に従う。別クレートの`Option<T>`の`#[param]`は、`T`型のリテラルと式(`Some(..)`は不可)、`None`、作者自身の`Option<T>`型または`T`型のフィールドを受け取り、`Option<T>`型の定数は受け取らない。
 
@@ -325,8 +325,9 @@ view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[pr
 初期値の優先順位は、内側の値の適用を止めて守る。内側の値は、外側の値より後に適用されることがあるためである。
 
 - 外側(派生のrootと使用箇所)は、値を設定する前に、設定する名前を`EmbeddedViewSync::__elwindui_claim_initial_values`で伝える。各階層は受け取った名前を`__elwindui_claimed_values`に加え、自分の基底へ中継する。constructor ABIは、枠組みのpathを書かずに済むよう、`@new`の中で固有method`__elwindui_claim_use_site_values`を呼ぶ。
-- 各階層は、mountまでの適用とテーマの変更では、伝えられた名前を飛ばす。フィールドの変更による再同期(`ResyncFilter::Property`)では飛ばさない。
-- 構築済みのgenerated componentへ同じ値をもう一度設定すると、その値を読む設定が適用し直されてしまう。mount時とテーマの変更時の再同期、テンプレートの構築直後の再同期は`ResyncFilter::Repeat`を使い、generated componentにはbrushだけを設定する。`#[id]`の要素を読む値は構築時にはないので、設定する。
+- 各階層は、mountまでの適用とテーマの変更では、伝えられた名前を飛ばす。フィールドの変更による再同期(`ResyncFilter::Property`)では、下の`InitialPass`の間だけ飛ばす。
+- mountの最後とテンプレートの構築直後の再同期は、`InitialPass`の間に、変化しうる値をgenerated componentへもう一度設定する。viewを作っている間は値の変化を購読していないためである(子の`on_mount`が共有するviewmodelを書き換える場合など)。この間に値から導く設定は、まだ初期値として扱い、外側の値に譲る。その間にmountするcomponentは`InitialPass`を中断するので、そのhookの書き込みは通常の変更になる。埋め込まれた基底は、派生がviewを作る前に自分のviewを作り終えているので、自分の購読を始める直前(`__elwindui_mount_embedded`)に同じ再同期を行う。
+- テーマの変更で走る再同期は、generated componentにはbrushだけを設定する。同じ値をもう一度設定すると、その値を読む設定が適用し直されてしまう。`#[id]`の要素を読む値は、どちらでも設定する。両方の再同期が`ResyncFilter::Repeat`を使う。
 
 作者自身の`Option<T>`型のフィールドは、`@typed`を付けてclassの連鎖へ渡す。宣言元が既定値付きの`Option<T>`の`#[param]`かどうかは、`@if_option_param`で問い合わせる。
 

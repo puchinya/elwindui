@@ -1060,3 +1060,70 @@ fn an_inherited_optional_input_takes_an_option_from_a_method_of_any_name() {
     let view = elwindui::new!(HandWrittenKinds(id: "i", number: compute(|n| n + 1)));
     assert_eq!(view.number(), Some(4));
 }
+
+/// The copies that a branch, a row and an element make keep the type too.
+#[test]
+fn a_captured_reference_stays_one_in_a_branch_and_a_row() {
+    let log = Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+    let seen = Rc::clone(&log);
+    let info: &'static Info = &INFO;
+    let plain = NotClone { n: 5 };
+    let (shown, items, five) = (true, vec![1, 2], matches!(plain, NotClone { n: 5 }));
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            TextBlock { text: number_of(info).to_string() }
+            if shown {
+                TextBlock { text: "a", on_tapped: |_| { log.borrow_mut().push(number_of(info)); } }
+            }
+            for item in items {
+                TextBlock {
+                    text: format!("{item}"),
+                    on_tapped: |_| { log.borrow_mut().push(item + number_of(info)); }
+                }
+            }
+            if five { TextBlock { text: "five" } }
+        }
+    });
+    let (_control, root) = build(&template);
+    assert_eq!(texts(&root), ["3", "a", "1", "2", "five"]);
+    root.visual_children().iter().for_each(tap);
+    assert_eq!(seen.take(), [3, 4, 5]);
+}
+
+impl Shop {
+    fn shop(&self) -> &Shop {
+        self
+    }
+}
+
+#[test]
+fn an_inherited_optional_input_tells_an_undecided_type_from_a_method_of_the_author() {
+    let (own, flag, small, text) = (Shop { left: Some(4) }, true, 4_i32, "4");
+    let view = elwindui::new!(GeneratedKinds(id: "i", number: own.shop().product()));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: [&own][0].product()));
+    assert_eq!(view.number(), Some(4));
+
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: text.parse().ok().unwrap()));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(GeneratedKinds(id: "i", number: { [1_i64, 3].iter().sum() }));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: (1..4).map(i64::from).sum()));
+    assert_eq!(view.number(), Some(6));
+    let held = [1_i64, 3].into_iter();
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: held.clone().sum()));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: From::from(small)));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(GeneratedKinds(
+        id: "i",
+        number: if flag { small.into() } else { 5 }
+    ));
+    assert_eq!(view.number(), Some(4));
+    // A branch with a type of its own decides.
+    let view = elwindui::new!(HandWrittenKinds(
+        id: "i",
+        number: if flag { own.left } else { None.into() }
+    ));
+    assert_eq!(view.number(), Some(4));
+}

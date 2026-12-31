@@ -695,10 +695,24 @@ fn new_expr_may_be_option(expr: &syn::Expr) -> bool {
         && (new_expr_is_some(expr) || !new_expr_takes_its_type_from_the_input(expr))
 }
 
+/// The last two names of the path that `expr` calls: `Rc::new(..)`, `std::rc::Rc::new(..)`.
+fn called_function(expr: &syn::Expr) -> Option<(String, String)> {
+    let syn::Expr::Call(call) = expr else {
+        return None;
+    };
+    let syn::Expr::Path(function) = &*call.func else {
+        return None;
+    };
+    let mut names = function.path.segments.iter().rev();
+    let name = names.next()?.ident.to_string();
+    Some((names.next()?.ident.to_string(), name))
+}
+
 /// Whether nothing but the input gives `expr` its type, so that the input has to receive it as it is
 /// written: a closure, `Rc::new(|x| ..)`, `x.into()`, `text.parse().unwrap()`, `xs.iter().sum()`.
 /// Only the spelling is known, so a method of the author's own (`shop.product()`) must not match.
 fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
+    const POINTERS: [&str; 5] = ["Rc", "Arc", "Box", "Cell", "RefCell"];
     const UNWRAPS: [&str; 5] = [
         "unwrap",
         "expect",
@@ -710,25 +724,105 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::Closure(_) => true,
             syn::Expr::Call(call) => {
-                matches!(&*call.func, syn::Expr::Path(function)
-                    if function.path.segments.len() > 1
-                        && function.path.segments.last().is_some_and(|name| name.ident == "new"))
-                    && call.args.iter().any(wraps_a_closure)
+                called_function(expr).is_some_and(|(owner, name)| {
+                    name == "new" && POINTERS.contains(&owner.as_str())
+                }) && call.args.iter().any(wraps_a_closure)
             }
             _ => false,
         }
     }
+    /// A conversion to `Result` or `Option` that is not unwrapped yet.
     fn converts(expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::Paren(inner) => converts(&inner.expr),
+            syn::Expr::MethodCall(call) if call.method == "ok" || call.method == "map_err" => {
+                converts(&call.receiver)
+            }
             syn::Expr::MethodCall(call) => {
                 call.turbofish.is_none() && (call.method == "parse" || call.method == "try_into")
             }
             _ => false,
         }
     }
+    fn iterates(expr: &syn::Expr) -> bool {
+        const ITERATORS: [&str; 41] = [
+            // An iterator held in a variable is copied to be read more than once.
+            "clone",
+            "iter",
+            "iter_mut",
+            "into_iter",
+            "drain",
+            "chars",
+            "char_indices",
+            "bytes",
+            "lines",
+            "split",
+            "split_whitespace",
+            "keys",
+            "values",
+            "into_keys",
+            "into_values",
+            "windows",
+            "chunks",
+            "chunks_exact",
+            "map",
+            "filter",
+            "filter_map",
+            "flat_map",
+            "flatten",
+            "copied",
+            "cloned",
+            "enumerate",
+            "zip",
+            "chain",
+            "rev",
+            "take",
+            "skip",
+            "take_while",
+            "skip_while",
+            "map_while",
+            "step_by",
+            "inspect",
+            "scan",
+            "peekable",
+            "fuse",
+            "by_ref",
+            "cycle",
+        ];
+        match expr {
+            syn::Expr::Paren(inner) => iterates(&inner.expr),
+            syn::Expr::Range(_) => true,
+            syn::Expr::MethodCall(call) => ITERATORS.iter().any(|name| call.method == name),
+            _ => called_function(expr).is_some_and(|(owner, _)| owner == "iter"),
+        }
+    }
+    fn tail(block: &syn::Block) -> Option<&syn::Expr> {
+        match block.stmts.last()? {
+            syn::Stmt::Expr(expr, None) => Some(expr),
+            _ => None,
+        }
+    }
+    /// A branch that has a type of its own decides for the others.
+    fn branches(branches: &[Option<&syn::Expr>]) -> bool {
+        let undecided = |branch: &Option<&syn::Expr>| {
+            branch.is_some_and(new_expr_takes_its_type_from_the_input)
+        };
+        branches.iter().any(undecided)
+            && branches
+                .iter()
+                .all(|branch| undecided(branch) || matches!(branch, Some(syn::Expr::Lit(_))))
+    }
     match expr {
         syn::Expr::Paren(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
+        syn::Expr::Block(block) => branches(&[tail(&block.block)]),
+        syn::Expr::If(choice) => branches(&[
+            tail(&choice.then_branch),
+            choice.else_branch.as_ref().map(|(_, other)| &**other),
+        ]),
+        syn::Expr::Match(choice) => {
+            let arms: Vec<_> = choice.arms.iter().map(|arm| Some(&*arm.body)).collect();
+            branches(&arms)
+        }
         syn::Expr::Try(inner) => converts(&inner.expr),
         syn::Expr::MethodCall(call) if UNWRAPS.iter().any(|name| call.method == name) => {
             converts(&call.receiver)
@@ -737,8 +831,13 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
             let folds = ["collect", "sum", "product"]
                 .iter()
                 .any(|name| call.method == name)
-                && !matches!(&*call.receiver, syn::Expr::Path(_) | syn::Expr::Field(_));
+                && iterates(&call.receiver);
             call.turbofish.is_none() && call.args.is_empty() && (call.method == "into" || folds)
+        }
+        syn::Expr::Call(_) => {
+            called_function(expr).is_some_and(|(owner, name)| {
+                matches!((&*owner, &*name), ("From", "from") | ("Into", "into"))
+            }) || wraps_a_closure(expr)
         }
         _ => wraps_a_closure(expr),
     }
@@ -780,7 +879,9 @@ fn new_expr_needs_destination(expr: &syn::Expr) -> bool {
                 let function = &function.path.segments.last().expect("a path").ident;
                 self.0 |= owner.arguments.is_none()
                     && (call.args.is_empty() || function == "with_capacity")
-                    && GENERIC.iter().any(|name| owner.ident == name);
+                    && GENERIC.iter().any(|name| owner.ident == name)
+                    || owner.ident == "From"
+                    || owner.ident == "Into";
             }
             syn::visit::visit_expr_call(self, call);
         }
@@ -13181,8 +13282,8 @@ fn with_own_captures(
     for name in captures {
         if contains_ident(&tokens, &name.to_string()) {
             let own = format_ident!("__elwindui_{purpose}_{name}");
-            kept.extend(quote! { let #own = #name.clone(); });
-            rebinds.extend(quote! { let #name = #own.clone(); });
+            kept.extend(quote! { let #own = ::core::clone::Clone::clone(&#name); });
+            rebinds.extend(quote! { let #name = ::core::clone::Clone::clone(&#own); });
         }
     }
     if kept.is_empty() {

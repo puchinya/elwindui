@@ -264,7 +264,9 @@ pub trait TabViewPeer: NativePeer {
     /// Installs, or with `None` removes, a callback for header areas that changed without a Core
     /// layout or list change. A backend that places headers synchronously needs none.
     fn set_on_tab_headers_moved(&self, _callback: Option<Box<dyn Fn()>>) {}
-    /// Installs, or with `None` removes, the user-selection callback.
+    /// Installs, or with `None` removes, the user-selection callback. The peer reports the selected
+    /// tab without showing its page: Core stores the index, shows the page through
+    /// [`Self::set_selected_index`], then notifies.
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>);
     /// Retires every tab's hosted content. Called when the TabView unmounts.
     fn unmount_content(&self);

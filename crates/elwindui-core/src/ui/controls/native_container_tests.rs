@@ -119,6 +119,7 @@ struct MockTabView {
     /// returning), so the removed tab's content is not yet retired when the nested call returns.
     queue_nested: Cell<bool>,
     rebuilding: Cell<bool>,
+    headers_moved: RefCell<Option<Box<dyn Fn()>>>,
 }
 mock_native_peer!(MockTabView);
 
@@ -163,6 +164,9 @@ impl TabViewPeer for MockTabView {
             width: 50.0,
             height: 20.0,
         })
+    }
+    fn set_on_tab_headers_moved(&self, callback: Option<Box<dyn Fn()>>) {
+        *self.headers_moved.borrow_mut() = callback;
     }
     fn set_on_select(&self, callback: Option<Box<dyn Fn(usize)>>) {
         store(&self.on_select, callback);
@@ -308,6 +312,7 @@ impl NativePeerFactory for MockFactory {
             reenter: RefCell::new(None),
             queue_nested: Cell::new(false),
             rebuilding: Cell::new(false),
+            headers_moved: RefCell::new(None),
         });
         self.tab_views.borrow_mut().push(peer.clone());
         peer
@@ -484,9 +489,10 @@ fn tab_view_owns_the_selection_policy_and_reports_each_change_once() {
     assert_eq!(factory.take_log(), ["items:a,b,c,d:true", "selected:0"]);
     let peer = factory.tab_views.borrow()[0].clone();
 
-    // A user selection the peer already shows: stored and reported once; its echo is dropped.
+    // A user selection: stored, shown and reported once; its echo is dropped.
     fire(&peer.on_select, 2);
     fire(&peer.on_select, 2);
+    assert_eq!(factory.take_log(), ["selected:2"]);
     assert_eq!(*seen.borrow(), [2]);
     assert_eq!(tab_view.selected_index(), 2);
 
@@ -593,6 +599,49 @@ fn tab_view_exposes_its_tabs_and_selects_them_like_a_click() {
         }
     );
     assert_eq!(before[2].bounds_in_root.width, 0.0, "not placed");
+
+    // The place of a tab goes through the TabView's own offset and presentation transform.
+    root.arrange(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 300.0,
+    });
+    tab_view.arrange(Rect {
+        x: 7.0,
+        y: 30.0,
+        width: 400.0,
+        height: 200.0,
+    });
+    tab_view.set_transform_origin(crate::ui::UnitPoint { x: 0.0, y: 0.0 });
+    tab_view.set_visual_transform(crate::ui::VisualTransform::new(
+        crate::base::Vector { x: 0.0, y: 0.0 },
+        2.0,
+        0.0,
+    ));
+    assert_eq!(
+        tabs(&runtime)[1].bounds_in_root,
+        Rect {
+            x: 7.0 + 2.0 * 60.0,
+            y: 30.0 + 2.0 * 5.0,
+            width: 100.0,
+            height: 40.0
+        }
+    );
+
+    // A peer that places its headers later asks for one refresh.
+    struct CountingHost(Cell<usize>);
+    impl crate::accessibility::AccessibilityHost for CountingHost {
+        fn request_accessibility_update(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let host = Rc::new(CountingHost(Cell::new(0)));
+    root.set_accessibility_host(Some(host.clone()));
+    let peer = tab_view.__tab_view_peer();
+    let mock = peer.as_any().downcast_ref::<MockTabView>().unwrap();
+    (mock.headers_moved.borrow().as_ref().expect("installed"))();
+    assert_eq!(host.0.get(), 1);
     assert_eq!(
         runtime.hosted_anchor(&owner),
         Some(AccessibilityHostedAnchor {
@@ -641,12 +690,18 @@ fn tab_view_exposes_its_tabs_and_selects_them_like_a_click() {
     assert!(!runtime.dispatch_action(before[2].id, AccessibilityAction::Select));
 
     // Hidden, collapsed and `Ignore` expose neither the tabs nor the page.
+    tab_view.set_accessibility_hidden(true);
+    assert!(runtime.rebuild(&root).roots.is_empty());
+    assert_eq!(runtime.hosted_anchor(&owner), None);
+    assert!(!runtime.dispatch_action(before[0].id, AccessibilityAction::Select));
+    tab_view.set_accessibility_hidden(false);
     tab_view.set_accessibility_children(AccessibilityChildBehavior::Ignore);
     assert!(tabs(&runtime).is_empty());
     assert_eq!(runtime.hosted_anchor(&owner), None);
     tab_view.set_accessibility_children(AccessibilityChildBehavior::Automatic);
     tab_view.set_visibility(Visibility::Collapsed);
     assert!(runtime.rebuild(&root).roots.is_empty());
+    assert_eq!(runtime.hosted_anchor(&owner), None);
     assert!(!runtime.dispatch_action(before[0].id, AccessibilityAction::Select));
     clear_native_peer_factory();
 }

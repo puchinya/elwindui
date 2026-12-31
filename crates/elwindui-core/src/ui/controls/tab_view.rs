@@ -105,15 +105,7 @@ impl TabView {
             .iter()
             .position(|item| item.as_ui_element().accessibility_id() == id);
         let Some(index) = index else { return false };
-        if self.selected_index.replace(index) != index {
-            // Stored first: hiding the old page runs focus handlers, and a selection or list
-            // change one of them makes must win.
-            if let Some(peer) = self.peer.get().cloned() {
-                peer.set_selected_index(index);
-            }
-            self.request_accessibility_update();
-            self.report_selection();
-        }
+        self.on_user_select(index);
         true
     }
 
@@ -134,7 +126,7 @@ impl TabView {
         self.push_items();
         peer.set_on_select(Some(weak_native_callback(
             self.as_ui_element(),
-            |this: &TabView, index: usize| this.on_native_select(index),
+            |this: &TabView, index: usize| this.on_user_select(index),
         )));
         let owner = self.as_ui_element().visual_collection.owner_rc();
         let owner = owner.as_ref().map(Rc::downgrade);
@@ -399,12 +391,16 @@ impl TabView {
         notify_change(&self.on_select, index);
     }
 
-    /// A user selection the peer already shows (§5 two-way rule).
-    fn on_native_select(&self, index: usize) {
-        if self.selected_index.get() == index {
+    /// A user selection, by a click or through accessibility: show the page, then notify.
+    fn on_user_select(&self, index: usize) {
+        if self.selected_index.replace(index) == index {
             return;
         }
-        self.selected_index.set(index);
+        // Stored first: hiding the old page runs focus handlers, and a selection one of them makes
+        // must win, while a list change must keep this one.
+        if let Some(peer) = self.peer.get().cloned() {
+            peer.set_selected_index(index);
+        }
         self.request_accessibility_update();
         self.report_selection();
     }

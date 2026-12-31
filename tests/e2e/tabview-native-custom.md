@@ -58,9 +58,9 @@ evidence. A driver `success: true` alone is never PASS.
   hovering a tab. UIA `search` under the TabView finds no add or close button.
 - **TV-02 selection by real input.** Click a non-selected tab header (real input), then another.
   PASS: each time the page content changes to the chosen tab, the previously selected page's
-  elements are no longer in the UIA tree, and the newly selected page's elements are (#332). Tab
-  headers themselves are not exposed to UIA (tab semantics are outside the current accessibility
-  slice, `docs/specs/accessibility_spec.md`), so selection is by real input only.
+  elements are no longer in the UIA tree, and the newly selected page's elements are (#332). The tabs
+  themselves are exposed as well (#449); selecting them through accessibility is covered by
+  [`tab-view-accessibility.md`](tab-view-accessibility.md), so this row uses real input only.
 - **TV-03 `Ctrl+F4` does nothing.** With a tab selected and keyboard focus inside the TabView,
   `send-keys --via send-input` `Ctrl+F4`. PASS: the tab count and selected tab are unchanged and the
   window stays open. No `Ctrl+F4` accelerator tooltip is shown over the tab content (#304), also

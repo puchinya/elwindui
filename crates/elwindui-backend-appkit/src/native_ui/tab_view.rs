@@ -97,7 +97,8 @@ impl TabViewState {
             .position(|item| item_key(item) == key)
     }
 
-    /// A user selection of the native tab at display `position`: show it, then report it to Core.
+    /// A user selection of the native tab at display `position`: Core stores it, has this peer
+    /// show its page through `set_selected_index`, then notifies.
     /// Native selections raised by this peer's own changes never get here (they are vetoed).
     fn user_select(&self, position: usize) {
         if self.rebuilding.get() {
@@ -107,8 +108,6 @@ impl TabViewState {
         let Some(index) = key.and_then(|key| self.index_of(key)) else {
             return;
         };
-        self.selected_index.set(index);
-        self.sync_selection();
         invoke(&self.on_select, index);
     }
 

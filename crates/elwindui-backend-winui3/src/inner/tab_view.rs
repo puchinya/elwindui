@@ -5,7 +5,10 @@ use crate::bindings;
 use crate::bindings::Microsoft::UI::Xaml::Controls::SelectionChangedEventHandler;
 use crate::bindings::Microsoft::UI::Xaml::Controls::{TabView as XamlTabView, TabViewItem};
 use crate::bindings::Microsoft::UI::Xaml::Input::KeyboardAcceleratorPlacementMode;
-use crate::bindings::Microsoft::UI::Xaml::{SizeChangedEventHandler, UIElement};
+use crate::bindings::Microsoft::UI::Xaml::Media::VisualTreeHelper;
+use crate::bindings::Microsoft::UI::Xaml::{
+    DependencyObject, FrameworkElement, SizeChangedEventHandler, UIElement,
+};
 use crate::ffi::{
     AnyView, UiCallbackRegistryOwner, invoke_ui_event_callback, invoke_ui_index_event_callback,
 };
@@ -14,7 +17,7 @@ use elwindui_core::base::Rect;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Foundation::{EventHandler, PropertyValue};
-use windows::core::{HSTRING, Interface};
+use windows::core::{HSTRING, IInspectable, Interface};
 
 /// See docs/specs/ui_spec.md#tabs. This wraps the native `Microsoft.UI.Xaml.Controls.TabView`
 /// directly, as the AppKit backend wraps `NSTabView`. Each tab's `TabViewItem.Content` is a `TreeHost` holding
@@ -248,7 +251,7 @@ impl InnerTabView {
         let (width, height) = self.content_size();
         self.resize_content_host(&content_host, width, height);
         if let Ok(items) = self.xaml.TabItems() {
-            let item: windows::core::IInspectable = item.into();
+            let item: IInspectable = item.into();
             let _ = items.InsertAt(index as u32, &item);
         }
         content_host
@@ -309,18 +312,15 @@ impl InnerTabView {
     }
 }
 
-/// A `TabViewItem` is its own container in the tab strip: its element is the header.
-fn header_area(xaml: &XamlTabView, position: usize) -> Option<Rect> {
-    let item = xaml.TabItems().ok()?.GetAt(position as u32).ok()?;
-    let item = item.cast::<TabViewItem>().ok()?;
-    let (width, height) = (item.ActualWidth().ok()?, item.ActualHeight().ok()?);
+/// The bounds of `element` in `root`'s coordinates; `None` for an empty one.
+fn area_in(element: &UIElement, root: &UIElement) -> Option<Rect> {
+    let sized = element.cast::<FrameworkElement>().ok()?;
+    let (width, height) = (sized.ActualWidth().ok()?, sized.ActualHeight().ok()?);
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
-    let element = item.cast::<UIElement>().ok()?;
-    let root = xaml.cast::<UIElement>().ok()?;
     let area = element
-        .TransformToVisual(&root)
+        .TransformToVisual(root)
         .and_then(|transform| {
             transform.TransformBounds(windows::Foundation::Rect {
                 X: 0.0,
@@ -336,6 +336,30 @@ fn header_area(xaml: &XamlTabView, position: usize) -> Option<Rect> {
         width: area.Width,
         height: area.Height,
     })
+}
+
+/// A `TabViewItem` is its own container in the tab strip: its element is the header. The strip
+/// scrolls when the headers do not fit, so only the part inside its viewport (every
+/// `ScrollContentPresenter` around the header) counts; a header scrolled out of it has no area.
+fn header_area(xaml: &XamlTabView, position: usize) -> Option<Rect> {
+    let item = xaml.TabItems().ok()?.GetAt(position as u32).ok()?;
+    let root = xaml.cast::<UIElement>().ok()?;
+    let mut area = area_in(&item.cast::<UIElement>().ok()?, &root)?;
+    let mut node = item.cast::<DependencyObject>().ok()?;
+    while let Ok(parent) = VisualTreeHelper::GetParent(&node) {
+        if parent.as_raw() == root.cast::<DependencyObject>().ok()?.as_raw() {
+            break;
+        }
+        let class = parent
+            .cast::<IInspectable>()
+            .and_then(|parent| parent.GetRuntimeClassName())
+            .unwrap_or_default();
+        if class == "Microsoft.UI.Xaml.Controls.ScrollContentPresenter" {
+            area = area.intersect(area_in(&parent.cast::<UIElement>().ok()?, &root)?)?;
+        }
+        node = parent;
+    }
+    Some(area)
 }
 
 fn content_size(xaml: &XamlTabView) -> (f64, f64) {

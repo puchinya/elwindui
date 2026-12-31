@@ -22,7 +22,8 @@ Every row records PASS / FAIL / NOT RUN / BLOCKED with a window capture. No row 
 did not come from the accessibility tree.
 
 - **TA-01 tabs.** PASS: the window has one tab list with every tab shown in the window, in order, and
-  exactly one of them is the shown tab. The shown page's elements follow the tabs under the same list.
+  exactly one of them is the shown tab. Their bounds are not empty, lie inside the tab list and follow each
+  other from left to right. The shown page's elements follow the tabs under the same list.
 - **TA-02 select.** Select `Tab Order` through accessibility. PASS: the page changes, `Tab Order` is the
   shown tab, and the page has a second tab list with exactly `Page 1` (shown) and `Page 2`.
 - **TA-02b shortened tabs.** With the window so narrow that the titles are shortened, click the center of

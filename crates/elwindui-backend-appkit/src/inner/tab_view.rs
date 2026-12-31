@@ -176,8 +176,8 @@ pub(crate) struct InnerTabView {
     gate: Rc<SelectionGate>,
     /// The only owner of the delegate: `NSTabView.delegate` does not retain it.
     _delegate: Retained<TabViewDelegate>,
-    /// The header areas found for a tab view of that size (Issue #449). Dropped by every change
-    /// of the tabs or their titles.
+    /// The drawn header areas of a tab view of that size, once every header has one (Issue #449).
+    /// Dropped by every change of the tabs or their titles.
     header_areas: RefCell<Option<(NSSize, Vec<Option<NSRect>>)>>,
 }
 
@@ -186,12 +186,13 @@ pub(crate) struct InnerTabView {
 /// control, or it is not on a window.
 fn segment_areas(tab_view: &NSTabView) -> Option<Vec<Option<NSRect>>> {
     let window = tab_view.window()?;
+    // The tab view places the control, and the control its segments, in their own layout, which may
+    // not have run for the latest change. The page hosts are not below the tab view.
+    tab_view.layoutSubtreeIfNeeded();
     let control = tab_view
         .subviews()
         .iter()
         .find_map(|view| view.downcast::<NSSegmentedControl>().ok())?;
-    // It places its segments in its own layout, which may not have run for the latest change.
-    control.layoutSubtreeIfNeeded();
     let cell = control.cell()?;
     let segments: Option<Retained<NSArray<AnyObject>>> =
         unsafe { msg_send![&*cell, accessibilityChildren] };
@@ -290,13 +291,24 @@ impl InnerTabView {
     pub(crate) fn header_area(&self, position: usize) -> Option<NSRect> {
         let tab_view = self.tab_view();
         let size = tab_view.bounds().size;
-        let mut cached = self.header_areas.borrow_mut();
-        if cached.as_ref().is_none_or(|(found, _)| *found != size) {
-            tab_view.window()?;
-            let areas = segment_areas(tab_view).unwrap_or_else(|| find_header_areas(tab_view));
-            *cached = Some((size, areas));
+        if let Some((found, areas)) = self.header_areas.borrow().as_ref() {
+            if *found == size {
+                return areas.get(position).copied().flatten();
+            }
         }
-        cached.as_ref()?.1.get(position).copied().flatten()
+        tab_view.window()?;
+        // No borrow is held while AppKit runs its layout. Only a complete answer from the drawing
+        // control is kept; anything else may be a state it has not settled yet.
+        let drawn = segment_areas(tab_view);
+        let complete = drawn
+            .as_ref()
+            .is_some_and(|areas| areas.iter().all(Option::is_some));
+        let areas = drawn.unwrap_or_else(|| find_header_areas(tab_view));
+        let area = areas.get(position).copied().flatten();
+        if complete {
+            *self.header_areas.borrow_mut() = Some((size, areas));
+        }
+        area
     }
 
     pub(crate) fn handle(&self) -> AnyView {

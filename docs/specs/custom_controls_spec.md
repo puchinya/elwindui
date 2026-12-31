@@ -47,7 +47,7 @@ source側のsetterは、変化した `selected_index` を保存するが、書�
 
 表示中の追加ボタンは、`add_button_label` を名前とし、Activateを公開するButtonとしてaccessibilityに公開される。これはtemplate内部の装飾ではなく、`CustomTabView` の公開contentである。1回のActivateは `on_add_request` を1回発行し、暗黙の変更を行わない規則も同じである。非表示の追加ボタンは公開しない。
 
-各項目は、`header` を名前とする `Tab` としてaccessibilityに公開され、選択中の項目では `selected` が設定される。tabへのActivateまたはSelectは、利用者の選択と同じ経路でtabを選択するため、選択が変わると `on_selected_index_change` が1回通知される。表示中の閉じる枠は、そのtabの子のButtonとして公開される。名前は "Close <header>" なので、tabごとの閉じるボタンを名前で区別でき、headerが変わると名前も変わる。1回のActivateは、その添字の `on_close_request` を1回発行し、リストは変更しない。公開するcontentは選択中のページだけで、選択されていないページは公開しない。tab、tabの閉じるボタン、追加ボタン、選択中のページは、template内部の装飾ではなく `CustomTabView` の公開contentである。
+`CustomTabView` 自身は `TabList` としてaccessibilityに公開され（[`accessibility_spec.md`](accessibility_spec.md) 参照）、次のtab、追加ボタン、選択中のページはその子になる。各項目は、`header` を名前とする `Tab` としてaccessibilityに公開され、選択中の項目では `selected` が設定される。tabへのActivateまたはSelectは、利用者の選択と同じ経路でtabを選択するため、選択が変わると `on_selected_index_change` が1回通知される。表示中の閉じる枠は、そのtabの子のButtonとして公開される。名前は "Close <header>" なので、tabごとの閉じるボタンを名前で区別でき、headerが変わると名前も変わる。1回のActivateは、その添字の `on_close_request` を1回発行し、リストは変更しない。公開するcontentは選択中のページだけで、選択されていないページは公開しない。tab、tabの閉じるボタン、追加ボタン、選択中のページは、template内部の装飾ではなく `CustomTabView` の公開contentである。
 
 tabのドラッグcallbackは `TabDragStartedEventArgs`、`TabDragMovedEventArgs`、`TabDragCompletedEventArgs` を使う。それぞれ、現在の子の添字、root相対の位置、省略可能な正規化済み論理デスクトップ座標 `screen_position` を持ち、完了通知は `canceled` も持つ。headerの左ボタンの押下は、4論理ピクセル動くとドラッグになる。このしきい値に満たない押下は、ドラッグcallbackを発行しない。Coreによる取り消しは、canceledの完了通知を1回発行する。項目を取り除くと、切り離す前に実行中のドラッグを取り消す。
 

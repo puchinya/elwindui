@@ -1812,6 +1812,7 @@ pub(crate) fn run_all() {
     hiding_the_focused_page_moves_focus_to_the_tab_view();
     tab_onto_a_refusing_control_keeps_keys_in_its_host();
     focus_moved_by_a_lost_handler_wins_natively();
+    selection_made_by_a_lost_handler_wins();
     focus_taken_back_by_the_losing_field_stays_there();
     collapsing_a_scroll_view_releases_focus_in_it();
     press_on_blank_space_keeps_keys_with_nested_focus();
@@ -4375,6 +4376,91 @@ fn hiding_the_focused_page_moves_focus_to_the_tab_view() {
     }
     eprintln!(
         "native_peer_runtime: PASS hiding_the_focused_page (focus to TabView, then the new page)"
+    );
+}
+
+/// A click hides the page that has focus, and its `on_lost_focus` selects another tab, or the old
+/// one again: that choice wins. A handler that adds or removes another tab keeps the clicked one. The shown tab, the shown page, Core and the
+/// accessibility tree agree, whether the tab is clicked or selected through accessibility.
+fn selection_made_by_a_lost_handler_wins() {
+    for by_click in [false, true] {
+        for (change, shown, index) in [
+            ("other", "Three", 2),
+            ("same", "One", 0),
+            ("remove", "Two", 0),
+            ("add", "Two", 1),
+        ] {
+            let n = NestedTabStops::new();
+            let third = TabViewItem::new();
+            third.set_header("Three");
+            third.set_content(VerticalLayout::new() as Rc<dyn UIElementExt>);
+            ListExt::add(&*n.tabs, third as Rc<dyn TabViewItemExt>);
+            n.settle();
+            let reported = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&reported);
+            n.tabs
+                .set_on_select(Box::new(move |index| sink.borrow_mut().push(index)));
+            assert!(n.text.focus());
+            let weak = Rc::downgrade(&n.tabs);
+            n.text.register_routed_handler::<()>(
+                "on_lost_focus",
+                Box::new(move |_, _| {
+                    let tabs = weak.upgrade().expect("the TabView is alive");
+                    match change {
+                        "other" => tabs.set_selected_index(2),
+                        "same" => tabs.set_selected_index(0),
+                        "add" => {
+                            let last = TabViewItem::new();
+                            last.set_header("Four");
+                            ListExt::add(&*tabs, last as Rc<dyn TabViewItemExt>);
+                        }
+                        _ => {
+                            ListExt::remove_at(&*tabs, 0);
+                        }
+                    }
+                }),
+            );
+            let peer = n.tabs.__tab_view_peer();
+            let peer = peer
+                .as_any()
+                .downcast_ref::<AppKitTabViewPeer>()
+                .expect("AppKit TabView peer");
+            if by_click {
+                peer.regression_user_select(1);
+            } else {
+                let id = n.tabs.__accessibility_owned_nodes()[1].id;
+                n.tabs.__perform_owned_accessibility_action(
+                    id,
+                    elwindui_core::accessibility::AccessibilityAction::Select,
+                );
+            }
+            n.settle();
+            let label = format!("click={by_click} change={change}");
+            let (rows, selected) = peer.regression_snapshot();
+            let pages: Vec<&str> = rows
+                .iter()
+                .filter(|row| row.2)
+                .map(|row| row.0.as_str())
+                .collect();
+            assert_eq!(pages, [shown], "{label}: page");
+            assert_eq!(selected, Some(index), "{label}: native");
+            assert_eq!(n.tabs.selected_index(), index, "{label}: Core");
+            let semantic: Vec<String> = n
+                .tabs
+                .__accessibility_owned_nodes()
+                .into_iter()
+                .filter(|tab| tab.semantics.state.selected == Some(true))
+                .filter_map(|tab| tab.semantics.label)
+                .collect();
+            assert_eq!(semantic, [shown], "{label}: accessibility");
+            // Only a selection that still stands is reported, once.
+            let expected: &[usize] = if change == "add" { &[1] } else { &[] };
+            assert_eq!(*reported.borrow(), expected, "{label}: reported");
+            n.window.close();
+        }
+    }
+    eprintln!(
+        "native_peer_runtime: PASS selection_made_by_a_lost_handler_wins (click and accessibility; other tab, old tab, tab removed or added)"
     );
 }
 

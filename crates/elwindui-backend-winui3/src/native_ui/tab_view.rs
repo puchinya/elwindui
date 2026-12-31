@@ -79,8 +79,8 @@ impl WinUi3TabViewPeer {
                     state.resize_active_content_host(width, height);
                 }
             })));
-        // A native (user) selection activates the selected tab's content host here, then reports
-        // the index to Core. XAML raises transient selection changes synchronously while
+        // A native (user) selection goes to Core, which stores it, has this peer activate the tab's
+        // content host through `set_selected_index`, then notifies. XAML raises transient selection changes synchronously while
         // `rebuild` edits `TabItems`; those are suppressed, and Core pushes the final selection
         // after the list change.
         let weak = Rc::downgrade(&state);
@@ -90,8 +90,6 @@ impl WinUi3TabViewPeer {
             if state.rebuilding.get() {
                 return;
             }
-            state.selected_index.set(index);
-            state.sync_active_content_host();
             invoke_slot(&state.on_select, index);
         })));
         Self { base, state }

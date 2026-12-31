@@ -39,7 +39,19 @@ pub(crate) struct FreeName {
     pub in_rust: bool,
 }
 
-/// The macros whose arguments are ordinary expressions.
+/// The macros of `std` that take a format string after `n` other arguments, all of them expressions.
+/// Codegen leaves their arguments as written, unlike those of [`EXPRESSION_MACROS`].
+fn arguments_before_format(name: &str) -> Option<usize> {
+    Some(match name {
+        "print" | "println" | "eprint" | "eprintln" | "panic" | "todo" | "unimplemented"
+        | "unreachable" => 0,
+        "write" | "writeln" | "assert" | "debug_assert" => 1,
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 2,
+        _ => return None,
+    })
+}
+
+/// The macros whose arguments are ordinary expressions, which codegen resolves.
 const EXPRESSION_MACROS: [&str; 3] = ["format", "format_args", "vec"];
 
 /// Every free name of `view`, once per way it is read, in source order. The arguments of a macro
@@ -314,7 +326,13 @@ impl Collector {
         let name = name
             .map(|segment| segment.ident.to_string())
             .unwrap_or_default();
-        if EXPRESSION_MACROS.contains(&name.as_str()) {
+        let format_at = match name.as_str() {
+            "vec" => None,
+            name if EXPRESSION_MACROS.contains(&name) => Some(0),
+            name if !self.owner_paths => arguments_before_format(name),
+            _ => None,
+        };
+        if name == "vec" || format_at.is_some() {
             let arguments = syn::parse::Parser::parse2(
                 syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
                 call.tokens.clone(),
@@ -333,11 +351,11 @@ impl Collector {
                     _ => None,
                 })
                 .collect();
-            if name != "vec"
+            if let Some(at) = format_at
                 && let Some(syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(format),
                     ..
-                })) = arguments.first()
+                })) = arguments.iter().nth(at)
             {
                 self.scoped(named, |this| this.format_string(&format.value()));
             }
@@ -550,6 +568,11 @@ mod tests {
         assert_eq!(names, ["e"]);
         assert_eq!(free(r#"format!("{x} {y}", x = z)"#), ["y", "z"]);
         assert_eq!(free("matches!(a, Some(b) if b > c)"), ["a", "c"]);
+        assert_eq!(free(r#"println!("{a}", "{b}")"#), ["a"]);
+        assert_eq!(
+            free(r#"assert!(list.iter().all(|a| a > b), "{c}")"#),
+            ["c", "list", "b"]
+        );
     }
 
     fn misread(view: &str) -> Option<String> {

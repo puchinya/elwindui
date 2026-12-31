@@ -179,7 +179,7 @@ constructor ABI macroで構築する（`new_local_expression`の`derived`、#464
 そのため、`@new`の後に使う`@new_initial_params`/`@new_initial_props`は、自分の入力を設定するほか、残りの名前を
 `@new_inherited`から`@initial_named`へ渡し、宣言した祖先に設定させる(#464)。式の見た目で分かることは、使用箇所が値に
 付けて渡す。文字列は`@text`(自分の`Option<String>`が`Some(..)`にできる)、`Option`かもしれない値は`@typed`である。
-`@typed`の値は、宣言側が`T`と`Option<T>`を型で見分ける(`optional_value`)。closureを含む値は、引数の型を宣言から得るので`@typed`を付けない。
+`@typed`の値は、宣言側が`T`と`Option<T>`を型で見分ける(`optional_value`)。受け取る側だけが型を決める値(closure、`Rc::new(|x| ..)`、`x.into()`など。`new_expr_takes_its_type_from_the_input`)には`@typed`を付けず、`Some(..)`の中と同じ位置で渡す。
 
 この境界はmacro processが外部crateの型metadataをregistryへ再構成するものではなく、pathと公開shape macroを
 rustcへ渡すものである。したがって、外部componentのunqualified imported shorthandを自動的に定義crateへ

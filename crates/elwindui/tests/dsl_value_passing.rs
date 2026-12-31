@@ -905,3 +905,101 @@ fn a_row_and_a_condition_of_a_template_read_a_captured_value() {
         assert_eq!(texts(&root), ["1L", "2L", "L"]);
     }
 }
+
+/// Only a value that the input itself gives a type is taken as the plain one.
+#[test]
+fn an_inherited_optional_input_takes_an_expression_with_a_closure_or_an_undecided_type() {
+    let (some, list, flag, small) = (Some(3_i64), Some(vec![1]), true, 4_i32);
+    let view = elwindui::new!(GeneratedKinds(
+        id: "i",
+        number: some.map(|n| n + 1),
+        list: list.clone().map(|list| list)
+    ));
+    assert_eq!(shown(&*view), ["i None Some([1]) None Some(4)"]);
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: flag.then(|| 4)));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(GeneratedKinds(
+        id: "i",
+        number: if flag { [1, 4].into_iter().filter(|n| *n > 1).max() } else { None }
+    ));
+    assert_eq!(view.number(), Some(4));
+
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: small.into()));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(GeneratedKinds(id: "i", number: "4".parse().unwrap()));
+    assert_eq!(view.number(), Some(4));
+    let view = elwindui::new!(HandWrittenKinds(id: "i", number: [1_i64, 3].iter().sum()));
+    assert_eq!(view.number(), Some(4));
+}
+
+fn tap(element: &Rc<dyn UIElementExt>) {
+    use elwindui::core::input::{KeyModifiers, RoutedEventArgs, TappedEventArgs};
+    let args = TappedEventArgs {
+        position: elwindui::core::base::Point { x: 0.0, y: 0.0 },
+        modifiers: KeyModifiers::default(),
+    };
+    elwindui::core::ui::dispatch_routed(element, "on_tapped", &args, &RoutedEventArgs::default());
+}
+
+/// Each handler has its own copy of a captured value, in a row too.
+#[test]
+fn handlers_and_elements_of_a_template_read_the_same_captured_value() {
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = Rc::clone(&log);
+    let (name, items) = ("N".to_string(), vec![1, 2]);
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            TextBlock {
+                text: "a",
+                on_tapped: |_| {
+                    assert!(!name.is_empty(), "{name}");
+                    log.borrow_mut().push(format!("a{name}"));
+                }
+            }
+            TextBlock { text: name, on_tapped: |_| { log.borrow_mut().push(format!("b{name}")); } }
+            for item in items {
+                TextBlock {
+                    text: format!("{item}{name}"),
+                    on_tapped: |_| { log.borrow_mut().push(format!("{item}{name}")); }
+                }
+            }
+        }
+    });
+    for (_control, root) in [build(&template), build(&template)] {
+        assert_eq!(texts(&root), ["a", "N", "1N", "2N"]);
+        root.visual_children().iter().for_each(tap);
+        assert_eq!(seen.take(), ["aN", "bN", "1N", "2N"]);
+    }
+}
+
+/// The only handler of the template is in a row, and nothing else needs the refresh.
+#[test]
+fn a_row_of_a_template_may_hold_its_only_handler() {
+    let items = vec![1, 2];
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            for item in items { TextBlock { text: format!("{item}"), on_tapped: |_| {} } }
+        }
+    });
+    let (_control, root) = build(&template);
+    assert_eq!(texts(&root), ["1", "2"]);
+    root.visual_children().iter().for_each(tap);
+}
+
+#[test]
+fn a_lifecycle_hook_of_a_template_reads_a_captured_value_beside_its_elements() {
+    let name = "N".to_string();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = Rc::clone(&log);
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        on_mount { log.borrow_mut().push(format!("mount {name}")); }
+        on_unmount { log.borrow_mut().push(format!("unmount {name}")); }
+        VerticalLayout {
+            TextBlock { text: name, on_tapped: |_| { log.borrow_mut().push(name.clone()); } }
+        }
+    });
+    let (_control, root) = build(&template);
+    assert_eq!(texts(&root), ["N"]);
+    tap(&root.visual_children()[0]);
+    assert_eq!(seen.take(), ["N"]);
+}

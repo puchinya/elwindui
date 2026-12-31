@@ -688,28 +688,73 @@ fn new_expr_is_typed_option_value(expr: &syn::Expr) -> bool {
         )
 }
 
-/// Whether the value's type has to tell if it is an `Option`. A closure takes its parameter types
-/// from the input, so a value with one goes to the input as it is.
+/// Whether the value's type has to tell if it is an `Option`.
 fn new_expr_may_be_option(expr: &syn::Expr) -> bool {
-    struct Closure(bool);
-    impl<'ast> Visit<'ast> for Closure {
-        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
-            self.0 = true;
-        }
-    }
-    let mut closure = Closure(false);
-    closure.visit_expr(expr);
     new_expr_is_typed_option_value(expr)
         && !new_expr_is_none(expr)
-        && (new_expr_is_some(expr) || !closure.0)
+        && (new_expr_is_some(expr) || !new_expr_takes_its_type_from_the_input(expr))
+}
+
+/// Whether nothing but the input gives `expr` its type, so that the input has to receive it as it is
+/// written: a closure, `Rc::new(|x| ..)`, `x.into()`, `text.parse().unwrap()`.
+fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
+    const METHODS: [&str; 6] = ["into", "try_into", "parse", "collect", "sum", "product"];
+    const UNWRAPS: [&str; 6] = [
+        "unwrap",
+        "expect",
+        "unwrap_or",
+        "unwrap_or_else",
+        "unwrap_or_default",
+        "unwrap_unchecked",
+    ];
+    match expr {
+        syn::Expr::Closure(_) => true,
+        syn::Expr::Paren(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
+        syn::Expr::Try(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
+        syn::Expr::Call(call) if matches!(&*call.func, syn::Expr::Path(_)) => {
+            fn holds_closure(expr: &syn::Expr) -> bool {
+                match expr {
+                    syn::Expr::Closure(_) => true,
+                    syn::Expr::Call(call) if matches!(&*call.func, syn::Expr::Path(_)) => {
+                        call.args.iter().any(holds_closure)
+                    }
+                    _ => false,
+                }
+            }
+            holds_closure(expr)
+        }
+        syn::Expr::MethodCall(call) if UNWRAPS.iter().any(|name| call.method == name) => {
+            new_expr_takes_its_type_from_the_input(&call.receiver)
+        }
+        syn::Expr::MethodCall(call) => {
+            call.turbofish.is_none() && METHODS.iter().any(|name| call.method == name)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `expr` holds a value whose type arguments only its destination decides.
 fn new_expr_needs_destination(expr: &syn::Expr) -> bool {
-    const COLLECTIONS: [&str; 7] = [
-        "Vec", "VecDeque", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "Default",
+    const GENERIC: [&str; 18] = [
+        "Vec",
+        "VecDeque",
+        "BinaryHeap",
+        "LinkedList",
+        "HashMap",
+        "HashSet",
+        "BTreeMap",
+        "BTreeSet",
+        "Default",
+        "Option",
+        "Weak",
+        "Rc",
+        "Arc",
+        "Box",
+        "Cell",
+        "RefCell",
+        "OnceCell",
+        "Mutex",
     ];
-    const METHODS: [&str; 5] = ["into", "try_into", "collect", "parse", "unwrap_or_default"];
     struct Finder(bool);
     impl<'ast> Visit<'ast> for Finder {
         fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
@@ -719,14 +764,16 @@ fn new_expr_needs_destination(expr: &syn::Expr) -> bool {
             if let syn::Expr::Path(function) = &*call.func
                 && let Some(owner) = function.path.segments.iter().rev().nth(1)
             {
+                // `Rc::new(value)` gets its type from the value; `Vec::with_capacity(1)` does not.
+                let function = &function.path.segments.last().expect("a path").ident;
                 self.0 |= owner.arguments.is_none()
-                    && call.args.is_empty()
-                    && COLLECTIONS.iter().any(|name| owner.ident == name);
+                    && (call.args.is_empty() || function == "with_capacity")
+                    && GENERIC.iter().any(|name| owner.ident == name);
             }
             syn::visit::visit_expr_call(self, call);
         }
         fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            self.0 |= call.turbofish.is_none() && METHODS.iter().any(|name| call.method == name);
+            self.0 |= new_expr_takes_its_type_from_the_input(&syn::Expr::MethodCall(call.clone()));
             syn::visit::visit_expr_method_call(self, call);
         }
         fn visit_macro(&mut self, call: &'ast syn::Macro) {
@@ -993,8 +1040,8 @@ fn new_local_expression(
         .map(|(name, expr)| {
             // A converted value, or one the author typed as an `Option`, is taken as it is.
             let converted = inherited_value(name, expr);
-            let typed = converted.is_some() && !new_expr_is_none(expr);
-            let rule = if typed || new_expr_may_be_option(expr) {
+            let undecided = new_expr_is_typed_option_value(expr) && !new_expr_may_be_option(expr);
+            let rule = if converted.is_some() && !undecided || new_expr_may_be_option(expr) {
                 quote! { @initial_named_typed }
             } else {
                 quote! { @initial_named }
@@ -13595,7 +13642,13 @@ pub(crate) fn lower_template_body(
     );
     let has_deferred_views = template_body_has_deferred_views(body, lets);
     // The templated parent keeps the instance's subscriptions.
-    let requires_parent = !wiring.is_empty() || root_is_dynamic || !brush_observers.is_empty();
+    let requires_parent = !wiring.is_empty()
+        || root_is_dynamic
+        || !brush_observers.is_empty()
+        // The handlers of a row or of a branch are wired where that is built.
+        || [&parent_ident, &refresh_cell_ident]
+            .iter()
+            .any(|name| contains_ident(&statements, &name.to_string()));
     let refreshed_root = if root_is_dynamic {
         Vec::new()
     } else {
@@ -16395,7 +16448,7 @@ fn item_property_filter(properties: &Option<BTreeSet<String>>) -> TokenStream {
     }
 }
 
-fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
+pub(crate) fn contains_ident(tokens: &TokenStream, name: &str) -> bool {
     tokens.clone().into_iter().any(|token| match token {
         proc_macro2::TokenTree::Ident(ident) => ident == name,
         proc_macro2::TokenTree::Group(group) => contains_ident(&group.stream(), name),
@@ -23000,9 +23053,20 @@ fn bind_row_items(
     quote! { { #(#bindings)* #body } }
 }
 
-/// Declares the copies of the row's items that `handler` moves in (`bind_row_items`).
+/// Declares the copies that `handler` moves in: of the row's items (`bind_row_items`), and of the
+/// values a template captures, which the rest of the template may read too.
 fn capture_row_items(handler: &TokenStream, ctx: &ViewCtx) -> TokenStream {
-    ctx.rows
+    let captures = ctx.template_captures.iter().filter(|name| {
+        ctx.rows.iter().all(|row| **name != row.name) && contains_ident(handler, &name.to_string())
+    });
+    let captures = captures.map(|name| {
+        quote! {
+            #[allow(unused_variables)]
+            let #name = ::core::clone::Clone::clone(&#name);
+        }
+    });
+    let items = ctx
+        .rows
         .iter()
         .map(|row| row.name.as_str())
         .collect::<BTreeSet<_>>()
@@ -23014,8 +23078,8 @@ fn capture_row_items(handler: &TokenStream, ctx: &ViewCtx) -> TokenStream {
             let source = ctx.shared_row_item(name).unwrap_or(item);
             contains_ident(handler, &captured.to_string())
                 .then(|| quote! { let #captured = ::core::clone::Clone::clone(#source); })
-        })
-        .collect()
+        });
+    captures.chain(items).collect()
 }
 
 /// Rewrites bare references to one of this component's own fields (for example `vm`) inside an

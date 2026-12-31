@@ -150,6 +150,8 @@ required fieldの欠落、未知field、getter-only/computed/stateなど書き�
 `#[param]`/`#[bindable]`(「基底の必須入力の自動転送」参照)と、祖先が宣言した既定値付き`#[param]`・`#[prop]`
 (builtinの`background`などを含む)である。同一クレートでも別クレートでも、何段の継承でも同じである。
 途中のclassが設定した任意の入力に渡した値は、使用箇所の値として優先される。
+継承した任意の`Option<T>`には、`T`の値も`Option<T>`の値も書け、どちらかは値の型で決まる。`x.into()`や
+`text.parse().unwrap()`のように受け取る側が型を決める値は、既定値付き`#[param]`では`T`、`#[prop]`では`Option<T>`とみなす。
 component自身が宣言した入力の値は、宣言した型の式で書く(`x.into()`や`Default::default()`の型は、宣言した型で決まる)。
 `Option<T>`には`T`型のリテラルなども書け、`Option<String>`には文字列リテラル、`format!(..)`、`.to_string()`も書ける。
 ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
@@ -797,6 +799,7 @@ headerの`alias`がtemplate parentの名前、`Target`がexact target typeであ
 構築されるので、構築のたびに変数の値を複製する(Issue #464)。`Clone`でない値はコンパイルエラーになる。
 変数が参照なら、複製するのは参照であり、参照先の値ではない。`for`のitemやclosureの引数が変数と同じ名前でも、その
 有効範囲の外では変数を指す。
+イベント処理と`on_mount`などのhookは、それぞれ変数の複製を持つので、同じ変数を要素の値や別のイベント処理でも読める。
 イベント処理は何度でも呼ばれるので、通常のRustの`Fn`のclosureと同じく、`Copy`でない変数を読めるが、所有権は移せない
 (`label.clone()`と書く)。変数に入れたclosureをイベント処理から呼ぶことはできない。
 

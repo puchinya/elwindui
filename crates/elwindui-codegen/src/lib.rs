@@ -918,6 +918,16 @@ fn template_capture_clones(names: &[syn::Ident]) -> TokenStream {
         .collect()
 }
 
+/// The copies a lifecycle hook moves in, so that the rest of the template keeps the originals.
+fn template_hook_captures(names: &[syn::Ident], hook: &TokenStream) -> TokenStream {
+    let read: Vec<syn::Ident> = names
+        .iter()
+        .filter(|name| codegen::contains_ident(hook, &name.to_string()))
+        .cloned()
+        .collect();
+    template_capture_clones(&read)
+}
+
 fn template_body_uses_ident(body: &TokenStream, wanted: &str) -> bool {
     struct IdentUse<'a> {
         wanted: &'a str,
@@ -1048,6 +1058,7 @@ pub(crate) fn emit_compiled_template_factory(
         let root = &body.root;
         let let_statements = &body.let_statements;
         let capture_clones = template_capture_clones(&body.captured_names);
+        let captured_names = &body.captured_names;
         let on_mount_hook = body
             .on_mount
             .clone()
@@ -1089,7 +1100,7 @@ pub(crate) fn emit_compiled_template_factory(
                     call_arguments,
                 ));
                 mount_call.extend(quote! { ; });
-                let mut outer_body = TokenStream::new();
+                let mut outer_body = template_hook_captures(captured_names, &mount_call);
                 append_tokens(&mut outer_body, &outer_mount_state);
                 append_tokens(&mut outer_body, &mount_call);
                 grouped_tokens(proc_macro2::Delimiter::Brace, outer_body)
@@ -1099,14 +1110,16 @@ pub(crate) fn emit_compiled_template_factory(
             .on_unmount
             .clone()
             .map(|body| {
-                quote! {
+                let captures = template_hook_captures(captured_names, &body);
+                quote! {{
+                    #captures
                     elwindui::core::ui::UIElementExt::add_unmount_hook(
                         &*__root,
                         Box::new(move || {
                             #body
                         }),
                     );
-                }
+                }}
             })
             .unwrap_or_default();
         return quote! {
@@ -1198,7 +1211,9 @@ pub(crate) fn emit_compiled_template_factory(
                 call_arguments,
             ));
             mount_call.extend(quote! { ; });
+            let captures = template_hook_captures(&body.captured_names, &_body);
             let mut outer_body = quote! {
+                #captures
                 let #weak_parent: std::rc::Weak<#target_type> =
                     std::rc::Rc::downgrade(&#parent);
             };
@@ -1242,7 +1257,9 @@ pub(crate) fn emit_compiled_template_factory(
             ));
             let mut push_arguments = TokenStream::new();
             append_tokens(&mut push_arguments, &subscription);
+            let captures = template_hook_captures(&body.captured_names, &callback);
             let mut item_body = quote! {
+                #captures
                 let #weak_parent: std::rc::Weak<#target_type> =
                     std::rc::Rc::downgrade(&__elwindui_template_parent);
                 __subscriptions.borrow_mut().push
@@ -1258,11 +1275,13 @@ pub(crate) fn emit_compiled_template_factory(
     } else {
         TokenStream::new()
     };
-    let on_unmount_hook = body.on_unmount.clone().map(|body| {
+    let on_unmount_hook = body.on_unmount.clone().map(|hook| {
         let weak_parent = format_ident!("__elwindui_template_unmount_weak");
         let parent = format_ident!("__elwindui_template_parent");
+        let captures = template_hook_captures(&body.captured_names, &hook);
         quote! {
             {
+                #captures
                 let #weak_parent: std::rc::Weak<#target_type> =
                     std::rc::Rc::downgrade(&#parent);
                 elwindui::core::ui::UIElementExt::add_unmount_hook(
@@ -1272,7 +1291,7 @@ pub(crate) fn emit_compiled_template_factory(
                             #weak_parent.upgrade();
                         if let Some(#parent) = unmount_parent {
                             let this: std::rc::Rc<#target_type> = #parent.clone();
-                            #body
+                            #hook
                         }
                     }),
                 );
@@ -1473,7 +1492,9 @@ fn emit_view_factory(
                 call_arguments,
             ));
             mount_call.extend(quote! { ; });
+            let captures = template_hook_captures(&body.captured_names, &_body);
             let mut outer_body = quote! {
+                #captures
                 let #weak_parent: std::rc::Weak<#target_type> =
                     std::rc::Rc::downgrade(&#parent);
             };
@@ -1517,7 +1538,9 @@ fn emit_view_factory(
             ));
             let mut push_arguments = TokenStream::new();
             append_tokens(&mut push_arguments, &subscription);
+            let captures = template_hook_captures(&body.captured_names, &callback);
             let mut item_body = quote! {
+                #captures
                 let #weak_parent: std::rc::Weak<#target_type> =
                     std::rc::Rc::downgrade(&__elwindui_template_parent);
                 __subscriptions.borrow_mut().push
@@ -1536,11 +1559,13 @@ fn emit_view_factory(
     let on_unmount_hook = body
         .on_unmount
         .clone()
-        .map(|body| {
+        .map(|hook| {
             let weak_parent = format_ident!("__elwindui_deferred_unmount_weak");
             let parent = format_ident!("__elwindui_template_parent");
+            let captures = template_hook_captures(&body.captured_names, &hook);
             quote! {
                 {
+                #captures
                 let #weak_parent: std::rc::Weak<#target_type> =
                     std::rc::Rc::downgrade(&#parent);
                     elwindui::core::ui::UIElementExt::add_unmount_hook(
@@ -1550,7 +1575,7 @@ fn emit_view_factory(
                                 #weak_parent.upgrade();
                             if let Some(#parent) = unmount_parent {
                                 let this: std::rc::Rc<#target_type> = #parent.clone();
-                                #body
+                                #hook
                             }
                         }),
                     );

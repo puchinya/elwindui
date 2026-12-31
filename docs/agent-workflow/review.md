@@ -32,6 +32,28 @@ Implementer self-review is evidence, not reviewer approval. The reviewer indepen
 
 Use `gh` to inspect PR comments/reviews/threads/checks.
 
+## Independent review
+
+After the PR is created, and before asking the user to review or merge it, the implementing agent has the PR reviewed by one sub-agent that starts with a fresh context. A reviewer that inherits the implementation conversation (a fork) does not qualify: it repeats the implementer's assumptions.
+
+```text
+Claude Code:  Claude Opus, reasoning effort explicitly high
+Codex:        the most capable available model, reasoning effort explicitly high
+```
+
+Give the reviewer:
+
+- the PR and Issue numbers, the checkout path, and at most a neutral summary of the change; do not pass your own conclusions or suspected weak points;
+- the authority to read: this file, the Issue, and the affected specs and designs; PR-body and self-review claims are unproven until checked;
+- the boundary: read-only, no edits, commits, branch switches, GitHub writes, GUI runs, or further delegation;
+- the output: findings by severity with `file:line`, a concrete failure scenario, and confirmed or suspected; then what was and was not verified, and a verdict.
+
+Do not switch branches or edit the reviewed checkout while the review runs.
+
+Check every finding against the code yourself, then treat it as an actionable comment under [Review handling](#review-handling). Fix every confirmed finding in the same PR, whatever its severity, including defects that predate the change and gaps in tests or evidence. Do not defer one to a follow-up Issue unless the user agrees. Rejecting a finding as wrong needs a stated reason. Post the result as a PR comment (`gh pr comment --body-file`): the reviewed HEAD, the reviewer model and effort, the verdict, every finding, how each was resolved, and what was not verified. State that it is an agent review. After remediation, have the same reviewer check the new commits, and repeat until no confirmed finding is left.
+
+The independent review does not replace the implementer self-review, required checks, or user approval. If no suitable sub-agent is available, say in a PR comment that the review was not run; do not substitute another self-review.
+
 ## GitHub Markdown and image evidence
 
 For multiline PR comments and review bodies, use `--body-file` when the `gh` command supports it. The source file must contain real newline characters; `--body` is only for genuinely single-line text, and literal \n must not substitute for an intended Markdown line break.

@@ -1563,6 +1563,8 @@ pub(crate) fn run_all() {
     hiding_the_focused_page_moves_focus_to_the_tab_view();
     tab_onto_a_refusing_control_keeps_keys_in_its_host();
     focus_moved_by_a_lost_handler_wins_natively();
+    focus_taken_back_by_the_losing_field_stays_there();
+    collapsing_a_scroll_view_releases_focus_in_it();
     replaced_and_removed_content_leaves_the_tab_order();
     native_controls_settle_on_their_final_size();
     tab_pages_keep_settled_native_sizes();
@@ -4068,15 +4070,15 @@ fn tab_crosses_nested_hosts() {
 /// enters the page now shown. No first responder stays in the hidden page.
 fn hiding_the_focused_page_moves_focus_to_the_tab_view() {
     for user in [false, true] {
-        for native_focus in [true, false] {
+        // In the page itself, then in the ScrollView nested in it; native and self-drawn.
+        for from in ["text", "pad", "bottom", "top"] {
             let n = NestedTabStops::new();
-            let label = format!("user={user} native={native_focus}");
+            let label = format!("user={user} from={from}");
             let page_host = enclosing_host(&native::<_, objc2_app_kit::NSView>(&n.text));
-            if native_focus {
-                assert!(n.text.focus());
-            } else {
-                assert!(n.pad.focus());
-            }
+            let stops = n.stops();
+            let (_, stop) = stops.iter().find(|(name, _)| *name == from).unwrap();
+            assert!(stop.focus());
+            n.assert_focus(from, &label);
             if user {
                 n.tabs
                     .__tab_view_peer()
@@ -4090,12 +4092,34 @@ fn hiding_the_focused_page_moves_focus_to_the_tab_view() {
             n.settle();
             n.assert_focus("tabs", &label);
             assert!(!n.first_responder_is_in(&page_host), "{label}");
-            assert!(!n.text.focus(), "{label}: a hidden page refuses focus()");
+            assert!(!stop.focus(), "{label}: a hidden page refuses focus()");
             n.assert_focus("tabs", &label);
             n.tab(false);
             n.assert_focus("other", &label);
             n.tab(false);
             n.assert_focus("after", &label);
+            n.window.close();
+        }
+    }
+    // A TabView that takes no focus: focus is released, and keys still reach the outer host. The
+    // same holds for a removed page.
+    for remove in [false, true] {
+        for from in ["text", "pad", "bottom", "top"] {
+            let n = NestedTabStops::new();
+            let label = format!("remove={remove} from={from}");
+            let stops = n.stops();
+            let (_, stop) = stops.iter().find(|(name, _)| *name == from).unwrap();
+            n.tabs.set_tab_stop(false);
+            assert!(stop.focus());
+            if remove {
+                ListExt::remove_at(&*n.tabs, 0);
+            } else {
+                n.tabs.set_selected_index(1);
+            }
+            n.settle();
+            assert!(n.focused().is_empty(), "{label}: released");
+            n.tab(false);
+            n.assert_focus("before", &label);
             n.window.close();
         }
     }
@@ -4166,6 +4190,63 @@ fn focus_moved_by_a_lost_handler_wins_natively() {
     eprintln!(
         "native_peer_runtime: PASS lost_handler_wins (focus() and Tab, self-drawn and native)"
     );
+}
+
+/// Issue #342: a text field that takes focus back once when it loses it (validation) keeps it: the
+/// request that made it lose focus reports failure, and typed text still lands in the field.
+fn focus_taken_back_by_the_losing_field_stays_there() {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+
+    for to in ["other field", "self-drawn", "same host"] {
+        let n = NestedTabStops::new();
+        assert!(n.text.focus());
+        let (losses, field) = (Rc::new(Cell::new(0)), Rc::downgrade(&n.text));
+        let count = Rc::clone(&losses);
+        n.text.register_routed_handler::<()>(
+            "on_lost_focus",
+            Box::new(move |_, _| {
+                count.set(count.get() + 1);
+                if count.get() == 1 {
+                    field.upgrade().expect("the field is alive").focus();
+                }
+            }),
+        );
+        let moved = match to {
+            "other field" => n.bottom.focus(),
+            "self-drawn" => n.after.focus(),
+            _ => n.pad.focus(),
+        };
+        assert!(!moved, "{to}: the older request loses");
+        n.assert_focus("text", to);
+        assert_eq!(losses.get(), 1, "{to}: lost once");
+        n.send(7, "x", Flags::empty());
+        let native: Retained<objc2_app_kit::NSTextField> = native(&n.text);
+        assert_eq!(native.stringValue().to_string(), "x", "{to}: typed into it");
+        n.window.close();
+    }
+    eprintln!("native_peer_runtime: PASS focus_taken_back (the losing field keeps focus and keys)");
+}
+
+/// Issue #342: collapsing a `ScrollView` whose content has focus releases that focus with the next
+/// key, which the enclosing host receives.
+fn collapsing_a_scroll_view_releases_focus_in_it() {
+    for from in ["top", "bottom"] {
+        let n = NestedTabStops::new();
+        if from == "top" {
+            assert!(n.top.focus());
+        } else {
+            assert!(n.bottom.focus());
+        }
+        n.scroll
+            .set_visibility(elwindui_core::layout::Visibility::Collapsed);
+        n.settle();
+        let host = enclosing_host(&native::<_, objc2_app_kit::NSView>(&n.text));
+        let _ = n.ns_window.makeFirstResponder(Some(&host));
+        n.tab(false);
+        n.assert_focus("text", from);
+        n.window.close();
+    }
+    eprintln!("native_peer_runtime: PASS collapsing_a_scroll_view (its focus is released)");
 }
 
 /// Issue #342: replaced `ScrollView` content and a removed `TabView` page leave the tab order at

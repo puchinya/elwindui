@@ -827,8 +827,10 @@ impl KeyboardDispatcher {
             modifiers: event.modifiers,
         };
         // A focused element that has since been collapsed must not keep receiving keys; `Tab`
-        // then starts from the beginning of the reachable tab order.
+        // then starts from the beginning of the reachable tab order. It may be in another host of
+        // the window: collapsing a nested host's owner hands its keys to the owner's host.
         self.focus.release_unreachable();
+        crate::focus::release_unreachable_in_window(root);
         let focused = self.focus.focused();
         if self.shortcuts.try_dispatch(chord, focused.as_ref()) {
             return;
@@ -861,8 +863,9 @@ impl KeyboardDispatcher {
     }
 
     /// Bubbles `on_text_input` from the currently-focused element — a no-op if nothing is focused.
-    pub fn handle_text_input(&self, _root: &Rc<dyn UIElementExt>, event: RawTextInputEvent) {
+    pub fn handle_text_input(&self, root: &Rc<dyn UIElementExt>, event: RawTextInputEvent) {
         self.focus.release_unreachable();
+        crate::focus::release_unreachable_in_window(root);
         let Some(target) = self.focus.focused() else {
             return;
         };

@@ -42,11 +42,11 @@ nativeの `TabView` のページとnativeの `ScrollView` のcontentは、自身
 - そのhostのfocus tracker。
 - キーボード移動の後にnativeのfocusを対象へ合わせ、対象を表示範囲へ入れる処理。
 
-**一意性:** `FocusTracker::set_focus` は、対象から最も外側のhostまでたどり、そこからつながるすべてのhost（inactiveを含む）のtrackerを調べ、対象のhost以外が持つfocusを先に解除する。Window単位の「現在のfocus」は別に保存しない。hostのつなぎ替えで古くなる状態を作らないためである。喪失のhandlerが新しいfocusを要求した場合はその要求が勝ち、元の `set_focus` は対象を設定せず `false` を返す。nativeのfocusを先に動かすhostは、その同期の間にCoreのfocusが対象以外へ移った場合、続けて対象を設定しない。木の走査中とtrackerの借用中には、handlerを呼ばない。
+**一意性:** `FocusTracker::set_focus` は、対象から最も外側のhostまでたどり、そこからつながるすべてのhost（inactiveを含む）のtrackerを調べ、対象のhost以外が持つfocusを先に解除する。Window単位の「現在のfocus」は別に保存しない。hostのつなぎ替えで古くなる状態を作らないためである。喪失のhandlerが新しいfocusを要求した場合はその要求が勝ち、元の `set_focus` は対象を設定せず `false` を返す。nativeのfocusを先に動かすhostは、その同期の間に別の要素がCoreのfocusを得た場合、続けて対象を設定しない。喪失のhandlerが元の要素へfocusを戻した場合も含めるため、前後の要素の比較ではなく、獲得のたびに進む番号で判定する（`FocusWatch`）。木の走査中とtrackerの借用中には、handlerを呼ばない。
 
 **到達可能性:** focusの可否は、visualの祖先に加えて、すべての入れ子のhostがactiveであることと、各ownerとその祖先が参加していることを要求する。
 
-**非活性化:** focusを持つhostが非活性化される場合、Coreのfocusはownerへ移る（ownerがfocusを受け取れなければ解除する）。first responderまたはXAMLのfocusも、非表示になるhostに残さず、ownerまたはownerを含むhostへ移す。残すと、次のキーがどのhostにも届かないためである。退役で所有側も外れる場合は、解除だけを行う。
+**非活性化:** 非活性化されるhost、またはその中にさらに入れ子になったhost（ページ内の `ScrollView` など）がfocusを持つ場合、Coreのfocusはownerへ移る（ownerがfocusを受け取れなければ解除する）。first responderまたはXAMLのfocusも、非表示になるhostに残さず、ownerまたはownerを含むhostへ移す。残すと、次のキーがどのhostにも届かないためである。退役で所有側も外れる場合は、解除だけを行う。部分木のunmountや退場によるfocusの解除も、その部分木の要素が所有する入れ子のhostまで対象にする。
 
 **AppKit:** nativeのcontrolがfirst responderになることを拒否した場合（キーボードナビゲーションがOFFのときの `NSSlider` や `NSTabView`）は、対象のhostをfirst responderにする。移動元のhostに残すと、次のキーが移動元へ届くためである。Coreのfocusは対象のままである。
 
@@ -70,13 +70,14 @@ tabの順序は、Window内のhostを再帰的に連結した1つの列である
 
 Coreは、対象のfocusを確定した後、対象のhostへ通知する。hostは、nativeのfocusを対象に合わせ、続けて対象を表示範囲へ入れる。`on_key_down` のhandlerが `focus()` で移した場合はこの通知を行わず、通常のプログラムからの経路に任せる。
 
-`tab_order` の走査では、collapsedまたはinactiveな部分木を除外する。doc-hiddenの `skips_descendant_tab_stops` を持つ要素は、自身の位置を保ち、子孫と、自身または子孫が所有する入れ子のcontentを除外する（WinUIの `TabNavigation="Once"`。`CustomListView` が使う）。その子孫がfocusを持つ間、`Tab` はその要素の次へ進み、`Shift+Tab` はその要素へ移る。方向キーとショートカットの配送は、同じ参加の判定を共有する。focus自体も同じである。`FocusTracker::set_focus`（したがって、プログラム、accessibility、nativeからのすべてのfocus要求）は、WinUIの `Control.Focus` と同じく、collapsedの対象、またはcollapsedの祖先の下にある対象を拒否する。focus中の要素が後でcollapsedになった場合は、次のキーまたはテキスト入力を配送する前にfocusを解除する。このため、入力が非表示の要素に届くことはなく、`Tab` は到達可能な順序から再開する（[#350](https://github.com/puchinya/elwindui/issues/350)）。クリッピングは表示だけのもので、focusの可否を変えない。
+`tab_order` の走査では、collapsedまたはinactiveな部分木を除外する。doc-hiddenの `skips_descendant_tab_stops` を持つ要素は、自身の位置を保ち、子孫と、自身または子孫が所有する入れ子のcontentを除外する（WinUIの `TabNavigation="Once"`。`CustomListView` が使う）。その子孫がfocusを持つ間、`Tab` はその要素の次へ進み、`Shift+Tab` はその要素へ移る。方向キーとショートカットの配送は、同じ参加の判定を共有する。focus自体も同じである。`FocusTracker::set_focus`（したがって、プログラム、accessibility、nativeからのすべてのfocus要求）は、WinUIの `Control.Focus` と同じく、collapsedの対象、またはcollapsedの祖先の下にある対象を拒否する。focus中の要素が後でcollapsedになった場合は、次のキーまたはテキスト入力を配送する前に、Window内のすべてのhostを調べてfocusを解除する。このため、入力が非表示の要素に届くことはなく、`Tab` は到達可能な順序から再開する（[#350](https://github.com/puchinya/elwindui/issues/350)）。クリッピングは表示だけのもので、focusの可否を変えない。
 
 ### 移動先を表示範囲へ入れる
 
 スクロール量の計算は、Coreの純粋な関数が持つ。表示範囲と対象の矩形、有効な軸から、対象の全体が見える最小の移動量を返す。対象が表示範囲より大きい軸では、先頭の端を合わせる。計算の前に、保留中のlayoutを完了させる。対象の矩形は、accessibilityのboundsと同じ、変換を適用したroot相対の矩形である。
 
 - **AppKit:** 対象のhostから外側へ順に、hostをdocument viewとして持つ `NSScrollView` のclip viewを動かし、矩形を外側のhostの座標へ変換して続ける。`scrollRectToVisible:` は、最も近いclip viewだけを動かし、表示範囲より大きい矩形での位置も保証しないため使わない。
+- **外側へ渡す矩形:** 両backendとも、内側の表示範囲に切り詰めた矩形を渡す（Coreの `visible_part`）。対象が範囲の外に残る場合は、最も近い端の空の矩形とする。
 - **WinUI 3:** `ScrollView` のpeerは `ScrollViewer.BringIntoViewOnFocusChange` を無効にし、XAML標準のfocus連動スクロールを使わない。標準の動作は、自前描画の対象をCanvas全体とみなし、Tab以外のfocus移動でもスクロールするためである。対象のhostのCanvasから外側へ順に、`ScrollViewer` ごとに `TransformToVisual` で矩形を変換し、`ChangeView` をanimationなしで呼ぶ。`ChangeView` は次のlayoutで適用されるので、外側へ渡す矩形は移動後の位置を計算で求める。
 
 ### ショートカット

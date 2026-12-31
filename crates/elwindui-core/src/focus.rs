@@ -2,7 +2,7 @@ use crate::base::{Point, Rect};
 use crate::graphics::RenderTree;
 use crate::input::{FocusState, RoutedEventArgs};
 use crate::ui::{FocusHost, UIElementExt, hosted_content, hosting_owner};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 /// See docs/design/runtime/input_focus_design.md. `Up`/`Down`/`Left`/`Right` are declared for API
@@ -117,34 +117,80 @@ fn visual_root(elem: &Rc<dyn UIElementExt>) -> Rc<dyn UIElementExt> {
     root
 }
 
-/// The trackers of every host in the window `elem` is in, inactive nested hosts included.
-fn window_trackers(elem: &Rc<dyn UIElementExt>) -> Vec<Rc<FocusTracker>> {
-    fn collect(root: &Rc<dyn UIElementExt>, out: &mut Vec<Rc<FocusTracker>>) {
-        out.extend(focus_host(root).and_then(|host| host.focus_tracker()));
-        let mut pending = vec![Rc::clone(root)];
+/// The trackers of the host presenting the tree rooted at `root` and of every host nested in it,
+/// inactive ones included.
+fn trackers_from(root: &Rc<dyn UIElementExt>) -> Vec<Rc<FocusTracker>> {
+    let mut trackers = Vec::new();
+    let mut roots = vec![Rc::clone(root)];
+    while let Some(root) = roots.pop() {
+        trackers.extend(focus_host(&root).and_then(|host| host.focus_tracker()));
+        let mut pending = vec![root];
         while let Some(elem) = pending.pop() {
-            for hosted in hosted_content(&elem) {
-                collect(&hosted, out);
-            }
+            roots.extend(hosted_content(&elem));
             pending.extend(elem.visual_children());
         }
     }
+    trackers
+}
+
+/// The trackers of every host in the window `elem` is in, inactive nested hosts included.
+fn window_trackers(elem: &Rc<dyn UIElementExt>) -> Vec<Rc<FocusTracker>> {
     let mut root = visual_root(elem);
     while let Some(owner) = hosting_owner(&root) {
         root = visual_root(&owner);
     }
-    let mut trackers = Vec::new();
-    collect(&root, &mut trackers);
-    trackers
+    trackers_from(&root)
 }
 
-/// The focused element of the window `elem` is in, in whichever of its nested hosts. A host that
-/// moves platform focus before Core focus compares this before and after, since focus handlers run
-/// in between and may move focus on.
-pub fn window_focus(elem: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
+/// The focused element of the window `elem` is in, in whichever of its nested hosts.
+fn window_focus(elem: &Rc<dyn UIElementExt>) -> Option<Rc<dyn UIElementExt>> {
     window_trackers(elem)
         .iter()
         .find_map(|tracker| tracker.focused())
+}
+
+/// Notices focus given to an element of a window while a host moves platform focus, during which
+/// focus handlers run and may move focus on. Focus that leaves an element and comes back to it
+/// counts, which comparing the focused elements would miss.
+pub struct FocusWatch {
+    target: Rc<dyn UIElementExt>,
+    before: Option<u64>,
+}
+
+impl FocusWatch {
+    /// Starts watching the window `target` is in.
+    pub fn new(target: &Rc<dyn UIElementExt>) -> Self {
+        Self {
+            target: Rc::clone(target),
+            before: Self::current(target).map(|(_, gained)| gained),
+        }
+    }
+
+    /// The window's focused element, if it got focus after this watch started.
+    pub fn moved(&self) -> Option<Rc<dyn UIElementExt>> {
+        Self::current(&self.target)
+            .filter(|(_, gained)| self.before != Some(*gained))
+            .map(|(focused, _)| focused)
+    }
+
+    fn current(target: &Rc<dyn UIElementExt>) -> Option<(Rc<dyn UIElementExt>, u64)> {
+        window_trackers(target)
+            .iter()
+            .find_map(|tracker| Some((tracker.focused()?, tracker.gained.get())))
+    }
+}
+
+thread_local! {
+    /// The number given to the last focus gain, in any window.
+    static LAST_GAIN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Clears the focus of every element of the window `root` is in that has become unreachable; see
+/// `FocusTracker::release_unreachable`.
+pub(crate) fn release_unreachable_in_window(root: &Rc<dyn UIElementExt>) {
+    for tracker in window_trackers(root) {
+        tracker.release_unreachable();
+    }
 }
 
 /// The element `Tab` moves on from while `focused` has focus: the outermost ancestor whose
@@ -186,12 +232,16 @@ fn is_reachable(elem: &Rc<dyn UIElementExt>) -> bool {
 }
 
 /// Moves focus out of a nested host that stops being presented: to the control owning it, or
-/// nowhere when that control cannot take focus or no longer owns `root`. Backends call it once
-/// `FocusHost::is_active` reports `false`, before releasing the host's native views. Does nothing
-/// when nothing in the host has focus. Runs focus handlers.
-pub fn release_deactivated_host(root: &Rc<dyn UIElementExt>, tracker: &FocusTracker) {
-    let Some(focused) = tracker.focused() else {
-        return;
+/// nowhere when that control cannot take focus or no longer owns `root`. The focused element may be
+/// in a host nested further in, such as a `ScrollView` in a `TabView` page. Backends call it once
+/// `FocusHost::is_active` reports `false`, before releasing the host's native views. Runs focus
+/// handlers. Returns `false`, doing nothing, when nothing in there has focus.
+pub fn release_deactivated_host(root: &Rc<dyn UIElementExt>) -> bool {
+    let held = trackers_from(root)
+        .into_iter()
+        .find_map(|tracker| tracker.focused().map(|focused| (tracker, focused)));
+    let Some((tracker, focused)) = held else {
+        return false;
     };
     if let Some(owner) = hosting_owner(root) {
         crate::ui::request_focus(&owner);
@@ -203,6 +253,7 @@ pub fn release_deactivated_host(root: &Rc<dyn UIElementExt>, tracker: &FocusTrac
     {
         tracker.clear_focus();
     }
+    true
 }
 
 /// `target`'s bounds in the coordinates of its own hosted tree's root, transforms applied.
@@ -236,6 +287,24 @@ pub fn reveal_offset(viewport: Rect, target: Rect, horizontal: bool, vertical: b
     }
 }
 
+/// The part of `target` inside `viewport`, for scrolling the viewports further out. A target that
+/// is outside becomes an empty rectangle on the nearest edge, so they still scroll towards it.
+pub fn visible_part(viewport: Rect, target: Rect) -> Rect {
+    fn axis(view_start: f32, view_length: f32, start: f32, length: f32) -> (f32, f32) {
+        let view_end = view_start + view_length.max(0.0);
+        let from = start.clamp(view_start, view_end);
+        (from, (start + length).clamp(from, view_end) - from)
+    }
+    let (x, width) = axis(viewport.x, viewport.width, target.x, target.width);
+    let (y, height) = axis(viewport.y, viewport.height, target.y, target.height);
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
 /// Tracks which element (if any) currently has keyboard focus within a hosted tree — the
 /// `Rc<dyn UIElementExt>`-based counterpart to `elwindui_core::input::PointerDispatcher`, and the
 /// concrete runtime backing for `docs/design/runtime/input_focus_design.md`. Owned by
@@ -247,6 +316,8 @@ pub fn reveal_offset(viewport: Rect, target: Rect, horizontal: bool, vertical: b
 #[derive(Default)]
 pub struct FocusTracker {
     focused: RefCell<Option<Rc<dyn UIElementExt>>>,
+    /// Which focus gain gave `focused` its focus; see `FocusWatch`.
+    gained: Cell<u64>,
     /// Innermost (most recently pushed) scope last — `Dialog`-style focus traps push their own
     /// root here (`docs/specs/ui_spec.md`, not yet implemented) so `tab_order`/
     /// `move_focus` stay confined to that subtree until popped. Unused until some builtin actually
@@ -334,6 +405,8 @@ impl FocusTracker {
         }
         target.set_focus_state(state);
         *self.focused.borrow_mut() = Some(Rc::clone(target));
+        self.gained.set(LAST_GAIN.get() + 1);
+        LAST_GAIN.set(self.gained.get());
         crate::ui::dispatch_direct(target, "on_got_focus", &(), &RoutedEventArgs::default());
         true
     }
@@ -980,7 +1053,7 @@ mod tests {
         let page = as_dyn(&n.page);
         assert!(n.p1.focus());
         n.page_host.active.set(false);
-        release_deactivated_host(&page, &n.page_host.tracker);
+        release_deactivated_host(&page);
         assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.owner)));
         assert_eq!(n.owner.focus_state(), FocusState::Programmatic);
 
@@ -989,13 +1062,102 @@ mod tests {
         assert!(n.p1.focus());
         n.owner.set_tab_stop(false);
         n.page_host.active.set(false);
-        release_deactivated_host(&page, &n.page_host.tracker);
+        release_deactivated_host(&page);
         assert!(focused_in(&n.root).is_none());
 
         // Focus elsewhere is untouched.
         assert!(n.after.focus());
-        release_deactivated_host(&page, &n.page_host.tracker);
+        release_deactivated_host(&page);
         assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.after)));
+    }
+
+    /// `nested()` with a scroll area in its page, whose content `[inner]` is a further nested host.
+    /// The content comes last: links are weak, so the caller keeps it alive as a peer would.
+    fn doubly_nested() -> (Nested, Element, Element, Element) {
+        let n = nested();
+        let (scroll, inner) = (container(&[]), tab_stop());
+        n.page.children().add(scroll.clone());
+        let content = container(&[&inner]);
+        crate::ui::link_hosted_content(&as_dyn(&content), &as_dyn(&scroll));
+        host(&content);
+        (n, scroll, inner, content)
+    }
+
+    #[test]
+    fn deactivating_a_host_releases_focus_nested_further_in() {
+        let (n, _scroll, inner, _content) = doubly_nested();
+        let page = as_dyn(&n.page);
+        assert!(inner.focus());
+        n.page_host.active.set(false);
+        assert!(release_deactivated_host(&page));
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.owner)));
+        assert_eq!(inner.focus_state(), FocusState::Unfocused);
+        press(&n.root, FocusDirection::Next);
+        assert!(Rc::ptr_eq(&focused_in(&n.root).unwrap(), &as_dyn(&n.after)));
+
+        // A removed page no longer has an owner: focus is only released.
+        n.page_host.active.set(true);
+        assert!(inner.focus());
+        crate::ui::unlink_hosted_content(&page, &as_dyn(&n.owner));
+        n.page_host.active.set(false);
+        assert!(release_deactivated_host(&page));
+        assert_eq!(inner.focus_state(), FocusState::Unfocused);
+        assert!(!release_deactivated_host(&page), "nothing left to release");
+    }
+
+    #[test]
+    fn collapsing_or_releasing_an_owner_clears_focus_in_its_content() {
+        use crate::layout::Visibility;
+
+        let (n, scroll, inner, _content) = doubly_nested();
+        assert!(inner.focus());
+        scroll.as_ui_element().set_visibility(Visibility::Collapsed);
+        // The next key arrives at another host of the window.
+        release_unreachable_in_window(&as_dyn(&n.root));
+        assert!(focused_in(&n.root).is_none());
+        assert_eq!(inner.focus_state(), FocusState::Unfocused);
+
+        scroll.as_ui_element().set_visibility(Visibility::Visible);
+        assert!(inner.focus());
+        crate::ui::release_input_in_subtree(&as_dyn(&n.owner));
+        assert_eq!(inner.focus_state(), FocusState::Unfocused);
+    }
+
+    #[test]
+    fn focus_watch_sees_focus_come_back_to_the_same_element() {
+        let n = nested();
+        assert!(n.p1.focus());
+        let watch = FocusWatch::new(&as_dyn(&n.after));
+        assert!(watch.moved().is_none());
+        assert!(n.p1.focus(), "already focused");
+        assert!(watch.moved().is_none(), "not a new gain");
+        n.page_host.tracker.clear_focus();
+        assert!(watch.moved().is_none());
+        assert!(n.p1.focus());
+        assert!(Rc::ptr_eq(&watch.moved().unwrap(), &as_dyn(&n.p1)));
+    }
+
+    #[test]
+    fn visible_part_of_an_outside_target_is_the_nearest_edge() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let viewport = rect(10.0, 100.0, 50.0, 80.0);
+        assert_eq!(
+            visible_part(viewport, rect(0.0, 90.0, 30.0, 40.0)),
+            rect(10.0, 100.0, 20.0, 30.0)
+        );
+        assert_eq!(
+            visible_part(viewport, rect(200.0, 120.0, 30.0, 40.0)),
+            rect(60.0, 120.0, 0.0, 40.0)
+        );
+        assert_eq!(
+            visible_part(viewport, rect(20.0, 0.0, 10.0, 20.0)),
+            rect(20.0, 100.0, 10.0, 0.0)
+        );
     }
 
     #[test]

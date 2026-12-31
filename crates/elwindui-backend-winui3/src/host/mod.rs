@@ -296,15 +296,14 @@ fn scroll_into_view(canvas: &Canvas, bounds: Rect) {
         }
         // `ChangeView` applies at the next layout, so carry the position it leads to. Outer
         // viewers show the part this one shows.
-        let (left, top) = ((rect.x - offset.x).max(0.0), (rect.y - offset.y).max(0.0));
-        let right = (rect.x - offset.x + rect.width).min(viewport.width);
-        let bottom = (rect.y - offset.y + rect.height).min(viewport.height);
-        rect = Rect {
-            x: left,
-            y: top,
-            width: (right - left).max(0.0),
-            height: (bottom - top).max(0.0),
-        };
+        rect = elwindui_core::focus::visible_part(
+            viewport,
+            Rect {
+                x: rect.x - offset.x,
+                y: rect.y - offset.y,
+                ..rect
+            },
+        );
         inner = outer;
     }
 }
@@ -1193,7 +1192,7 @@ impl FocusHost for WinUI3FocusHost {
         // the only public UIA node; this lookup uses private projection bookkeeping solely for
         // the native synchronization step. A self-drawn target takes keys through this host's
         // Canvas, which may not be where XAML focus is when it comes from another host.
-        let before = elwindui_core::focus::window_focus(target);
+        let watch = elwindui_core::focus::FocusWatch::new(target);
         match self.native_element(target) {
             Some(element) => {
                 if !element
@@ -1206,11 +1205,8 @@ impl FocusHost for WinUI3FocusHost {
             None => self.focus_canvas(Microsoft::UI::Xaml::FocusState::Programmatic),
         }
         // Focus handlers may have run meanwhile; focus they moved elsewhere is a newer request.
-        let after = elwindui_core::focus::window_focus(target);
-        if let Some(after) = after
-            && before.is_none_or(|before| !Rc::ptr_eq(&before, &after))
-        {
-            return Rc::ptr_eq(&after, target);
+        if let Some(moved) = watch.moved() {
+            return Rc::ptr_eq(&moved, target);
         }
         focus.set_focus(target, FocusState::Programmatic)
     }
@@ -2433,7 +2429,7 @@ impl TreeHost {
         // child holding it is detached.
         let tree = self.tree.borrow().clone();
         if let Some(tree) = tree {
-            elwindui_core::focus::release_deactivated_host(&tree, &self.keyboard.focus);
+            elwindui_core::focus::release_deactivated_host(&tree);
         }
         if self.active.get() {
             // A focus handler showed this page again.

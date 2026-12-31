@@ -1232,14 +1232,7 @@ impl TreeHost {
         target: &Rc<dyn UIElementExt>,
     ) -> Option<Rc<dyn UIElementExt>> {
         let window = self.window()?;
-        let before = elwindui_core::focus::window_focus(target);
-        let moved = || {
-            elwindui_core::focus::window_focus(target).filter(|after| {
-                before
-                    .as_ref()
-                    .is_none_or(|before| !Rc::ptr_eq(before, after))
-            })
-        };
+        let watch = elwindui_core::focus::FocusWatch::new(target);
         let responder: Option<Retained<NSView>> =
             match self.native_view_for_owner(target.render_group_id()) {
                 Some(native) => Some(native),
@@ -1262,12 +1255,14 @@ impl TreeHost {
                 .firstResponder()
                 .and_then(|current| current.downcast::<NSView>().ok())
                 .is_some_and(|current| is_descendant_or_same(&current, &responder));
-            let superseded = moved().is_some_and(|moved| !Rc::ptr_eq(&moved, target));
+            let superseded = watch
+                .moved()
+                .is_some_and(|moved| !Rc::ptr_eq(&moved, target));
             if !accepted && !superseded {
                 let _ = window.makeFirstResponder(Some(self));
             }
         }
-        moved()
+        watch.moved()
     }
 
     /// Scrolls every enclosing `NSScrollView`, innermost first, by the least amount that shows
@@ -1304,7 +1299,12 @@ impl TreeHost {
                 scroll.reflectScrolledClipView(&clip);
             }
             // Outer scroll views show the part this one shows.
-            rect = objc2_foundation::NSIntersectionRect(rect, clip.bounds());
+            let shown =
+                elwindui_core::focus::visible_part(core_rect(clip.bounds()), core_rect(rect));
+            rect = NSRect::new(
+                objc2_foundation::NSPoint::new(shown.x.into(), shown.y.into()),
+                objc2_foundation::NSSize::new(shown.width.into(), shown.height.into()),
+            );
             rect = scroll.convertRect_fromView(rect, Some(&document));
             view = Retained::into_super(scroll);
         }
@@ -1661,14 +1661,13 @@ impl TreeHost {
             // holds first responder in here is handed to the enclosing host, since keys sent to a
             // hidden view reach no host.
             let tree = self.ivars().tree.borrow().clone();
-            if let Some(tree) = tree {
-                elwindui_core::focus::release_deactivated_host(&tree, &self.ivars().keyboard.focus);
-            }
+            let held_focus =
+                tree.is_some_and(|tree| elwindui_core::focus::release_deactivated_host(&tree));
             if self.ivars().active.get() {
                 // A focus handler showed this page again.
                 return;
             }
-            self.hand_first_responder_to_enclosing_host();
+            self.hand_first_responder_to_enclosing_host(held_focus);
             // `relayout_inner`'s own GC (the `retain` calls below) only runs during a relayout
             // pass, which a suppressed host by definition no longer gets — so every currently-
             // attached CALayer/NSView must be detached here, explicitly, before the caches that
@@ -2430,14 +2429,19 @@ impl TreeHost {
     }
 
     /// Makes the nearest enclosing `TreeHost` first responder if this host, or a view in it, is.
-    fn hand_first_responder_to_enclosing_host(&self) {
+    /// `held_focus`: focus was in here, so the window itself being first responder means AppKit
+    /// already took it from the view being hidden.
+    fn hand_first_responder_to_enclosing_host(&self, held_focus: bool) {
         let Some(window) = self.window() else {
             return;
         };
-        let held = window
-            .firstResponder()
-            .and_then(|responder| responder.downcast::<NSView>().ok())
-            .is_some_and(|responder| responder.isDescendantOf(self));
+        let held =
+            window
+                .firstResponder()
+                .is_some_and(|responder| match responder.downcast::<NSView>() {
+                    Ok(view) => view.isDescendantOf(self),
+                    Err(_) => held_focus,
+                });
         if !held {
             return;
         }

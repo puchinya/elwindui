@@ -2336,14 +2336,26 @@ pub(crate) fn request_focus(target: &Rc<dyn UIElementExt>) -> bool {
     }
 }
 
+/// Clears the focus held in `subtree`, including in the nested hosts its elements own.
 pub(crate) fn clear_focus_in_subtree(subtree: &Rc<dyn UIElementExt>) -> bool {
+    // Collected first: clearing runs focus handlers, which may change the tree.
+    let mut nested = Vec::new();
+    let mut pending = vec![Rc::clone(subtree)];
+    while let Some(element) = pending.pop() {
+        nested.extend(hosted_content(&element));
+        pending.extend(element.visual_children());
+    }
+    let mut cleared = false;
+    for root in &nested {
+        cleared |= clear_focus_in_subtree(root);
+    }
     let mut current = Some(Rc::clone(subtree));
     let mut host = subtree.as_ui_element().focus_host.borrow().clone();
     while let Some(element) = current {
         host = element.as_ui_element().focus_host.borrow().clone().or(host);
         current = element.visual_parent();
     }
-    host.is_some_and(|host| host.clear_focus_in_subtree(subtree))
+    cleared | host.is_some_and(|host| host.clear_focus_in_subtree(subtree))
 }
 
 /// Finds the nearest coordinate host registered on `base`'s Visual ancestry.

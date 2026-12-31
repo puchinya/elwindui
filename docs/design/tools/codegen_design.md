@@ -317,7 +317,7 @@ view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[pr
 
 - 基底の必須入力は、構築に使う。まだ決まっていない値と変化する値は`fixed_root_input_errors`がコンパイルエラーにする。必須かどうかは、同じクレートの基底では`TypeInfo`で、別クレートの基底では`@required_params`で得た一覧で決まる。その名前は、どの再同期も設定しない(`ViewCtx::root_constructor_inputs`)。
 - 作者自身のフィールドを読まない値は、基底を構築した直後に設定する(`shape_root_initial_sets`)。
-- 作者自身のフィールドを読む値は、合成componentの`mount`が、environmentフィールドを解決した後、基底をmountする前に設定する(`root_values_before_base_mount`)。`mount`では作者自身のフィールドの値がすでに決まっている。設定済みの`once!`の値を、後の`ResyncFilter::Once`は繰り返さない。`#[id]`で子要素を読む値は、子要素がまだないので、これまでどおりmountの再同期で設定する。
+- 作者自身のフィールドを読む値は、合成componentの`mount`が、environmentフィールドを解決した後、基底をmountする前に設定する(`root_values_before_base_mount`)。`mount`では作者自身のフィールドの値がすでに決まっている。設定済みの`once!`の値を、後の`ResyncFilter::Once`は繰り返さない。使用箇所の要素に構築時に渡した`once!`の値も同じである。`#[id]`で子要素を読む値は、子要素がまだないので、これまでどおりmountの再同期で設定する。
 - 値を設定する経路は`@initial_with_environment`と`@initial_brush_with_environment`である。変化する値を固定の`#[param]`へ渡すと、再同期の経路`@update_chain_with_environment`がコンパイルエラーにする。
 
 テンプレートを持つcomponentの`body:`の設定は、`construct`の最後に適用する。設定が既定値付きのフィールドを読む場合は、使用箇所の値を受け取る`__set_initial_*`と、mount前の`set_*`が`__elwindui_apply_settings_of_<field>`を呼び、そのフィールドを読む設定だけを適用し直す。`#[environment(..)]`のフィールドを読む設定は、`mount`がそのフィールドを解決した後、基底をmountする前に適用する(`__elwindui_apply_environment_settings`)。
@@ -330,11 +330,18 @@ view rootの要素(基底)は、作者自身の既定値付き`#[param]`と`#[pr
 viewを作っている間は、要素がそろっていないので、本来の購読をまだ始められない。その間に子の`on_mount`などが共有するviewmodelやstoreを書き換えると、先に作った要素に変更が届かない。`BuildChanges`がこの間の変更を記録する。
 
 - `mount`は、基底をmountする前に、viewが読む値の元(自分のフィールド、基底、`#[bindable]`、store、入れ子のowner、`#[environment(..)]`、brushの役割)を観測し、変わったものの名前だけを記録する。
-- 各階層は、自分の購読を終えた直後に、記録した変更を通常の変更と同じmethodで適用する(`__elwindui_apply_build_changes`)。自分の`on_update`は、その後に購読する。基底の`on_mount`は派生の購読より先に動くので、その変更も派生に届く。
+- 各階層は、自分の購読を終えた直後に、記録した変更を通常の変更と同じmethodで適用する(`__elwindui_apply_build_changes`)。自分の`on_update`は、その後に購読する。基底の`on_mount`が起こした変更も派生に届く。本来の購読がすでに適用した変更は、記録から取り除く(`BuildChanges::applied`)。
 - 変わっていない値は設定し直さないので、子の`on_update`は余分に動かない。変わったかどうかはcomponentごとに記録するので、構築中のhookから変更された、mount済みの別のcomponentは、通常どおり動く。
-- テンプレートは、構築の最初に`__elwindui_build_changed`を用意し(`template_build_observers`)、変わっていれば、最初の再同期の代わりに通常の再同期を行う。
+- テンプレートは、構築の最初に`__elwindui_build_changed`を用意し(`template_build_observers`)、変わっていれば、最初の再同期の代わりに通常の再同期を行う。変わらなくなるまで繰り返す。
 
-mountの最後とテーマの変更で走る再同期は、generated componentにはbrushだけを設定する(`ResyncFilter::Repeat`)。同じ値をもう一度設定すると、その値を読む設定が適用し直されてしまう。`#[id]`の要素を読む値は設定する。
+動的な領域の更新中は、領域のslotと分岐のcacheを借用している。領域が作る子が、viewの読む値を`on_mount`などで変えると、同じ更新に再び入ることになる。`RegionRefresh`がこれを順番に処理する。
+
+- viewは、更新中に届いた変更を適用せず、値の元と名前だけを残す(`defer`)。更新が終わってから、`BuildChanges`と同じ`__elwindui_apply_changes`で適用する。更新中に求められた更新は、その更新の後にもう一度行う。
+- 分岐の値の束縛し直し(`__rebind_*`)が求める更新は、続く領域の更新が兼ねる(`bindings_ready`)。
+- テンプレートは、変更ごとに本体全体を再同期するので、更新を繰り返すだけでよい。作りかけの行は通知を受け取れないため、`RowObservers`が通知された読み取りの番号を残し、繰り返しの更新でその番号だけを行へ伝える(`repeat_notified`)。すべての行へ伝えると、必須入力を読む行を作り直し、更新が終わらなくなる。
+- `RegionRefresh::MAX_PASSES`回で落ち着かなければpanicにする。
+
+mountの最後とテーマの変更で走る再同期は、generated componentにはbrushだけを設定する(`ResyncFilter::Repeat`)。同じ値をもう一度設定すると、その値を読む設定が適用し直されてしまう。そのため、generatedの基底に渡した変化しない値は、brushとしてだけ解決し直し、`BrushStyle`のまま受け取るpropertyには設定しない。`#[id]`の要素を読む値は設定する。
 
 作者自身の`Option<T>`型のフィールドは、`@typed`を付けてclassの連鎖へ渡す。宣言元が既定値付きの`Option<T>`の`#[param]`かどうかは、`@if_option_param`で問い合わせる。
 

@@ -6,7 +6,7 @@
 use elwindui::component;
 use elwindui::core::environment::EnvironmentContext;
 use elwindui::core::graphics::{Brush, Color};
-use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment};
+use elwindui::core::theme::{BrushStyle, PrimaryBrushEnvironment, SecondaryBrushEnvironment};
 use elwindui::core::ui::{
     ControlExt as _, ControlTemplate, ControlTemplateContext, LayoutExt as _, UIElementExt,
 };
@@ -729,4 +729,81 @@ fn a_theme_change_sets_the_outer_brush_again() {
     assert_eq!(levels(), [50, 50, 50]);
     environment.set::<PrimaryBrushEnvironment>(gray(2));
     assert_eq!(levels(), [10, 2, 50]);
+}
+
+#[component(inherits VerticalLayout)]
+struct RoleBase {
+    #[prop(default = BrushStyle::Primary)]
+    tint: BrushStyle,
+    body: view! { background: tint },
+}
+
+#[component]
+impl RoleBase {}
+
+#[component(inherits crate::RoleBase)]
+struct RoleOverRole {
+    body: view! { tint: BrushStyle::Primary background: BrushStyle::Secondary },
+}
+
+#[component]
+impl RoleOverRole {}
+
+#[component(inherits crate::RoleBase)]
+struct RoleOverRoleReversed {
+    body: view! { background: BrushStyle::Secondary tint: BrushStyle::Primary },
+}
+
+#[component]
+impl RoleOverRoleReversed {}
+
+#[component(inherits crate::RoleBase)]
+struct LiteralOverRole {
+    body: view! { tint: BrushStyle::Primary background: "#0a0a0a" },
+}
+
+#[component]
+impl LiteralOverRole {}
+
+#[test]
+fn a_role_given_to_the_base_does_not_replace_the_brush_written_beside_it() {
+    let environment = environment(1);
+    environment.set::<SecondaryBrushEnvironment>(gray(2));
+    let first = RoleOverRole::__new_unmounted();
+    let reversed = RoleOverRoleReversed::__new_unmounted();
+    let literal = LiteralOverRole::__new_unmounted();
+    first.__mount(environment.clone());
+    reversed.__mount(environment.clone());
+    literal.__mount(environment.clone());
+    let elements: [Rc<dyn UIElementExt>; 3] = [first, reversed, literal];
+    let shown = || {
+        elements.each_ref().map(|element| {
+            let background = element
+                .as_any()
+                .downcast_ref::<RoleOverRole>()
+                .map(|view| view.background())
+                .or_else(|| {
+                    element
+                        .as_any()
+                        .downcast_ref::<RoleOverRoleReversed>()
+                        .map(|view| view.background())
+                })
+                .or_else(|| {
+                    element
+                        .as_any()
+                        .downcast_ref::<LiteralOverRole>()
+                        .map(|view| view.background())
+                })
+                .expect("one of the three views");
+            match background {
+                Some(Brush::Solid(color)) => color.r,
+                _ => 0,
+            }
+        })
+    };
+    assert_eq!(shown(), [2, 2, 10]);
+    environment.set::<PrimaryBrushEnvironment>(gray(5));
+    assert_eq!(shown(), [2, 2, 10]);
+    environment.set::<SecondaryBrushEnvironment>(gray(6));
+    assert_eq!(shown(), [6, 6, 10]);
 }

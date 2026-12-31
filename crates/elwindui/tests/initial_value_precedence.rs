@@ -965,3 +965,29 @@ fn a_change_made_by_an_on_mount_reaches_everything_that_reads_it() {
         ("own".into(), "mid-own/1".into())
     );
 }
+
+#[component(inherits VerticalLayout)]
+struct OnceUses {
+    #[prop(default = String::from("own"))]
+    own: String,
+    body: view! {
+        Middle { note: "use" memo: once!(own) }
+        Middle { memo: once!(own) note: "use" }
+        if true { Middle { note: "use" memo: once!(own) } }
+    },
+}
+
+#[component]
+impl OnceUses {}
+
+#[test]
+fn a_once_value_beside_an_outer_value_does_not_replace_it() {
+    let view = OnceUses::new();
+    for child in view.children().to_vec() {
+        let middle = child.as_any().downcast_ref::<Middle>().expect("a Middle");
+        assert_eq!(
+            (middle.memo().as_str(), base_text(middle).as_str()),
+            ("own", "use/2")
+        );
+    }
+}

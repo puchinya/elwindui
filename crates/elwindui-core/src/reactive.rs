@@ -93,6 +93,8 @@ pub struct RowObservers {
     revisions: std::cell::RefCell<std::collections::BTreeMap<usize, u64>>,
     /// Counts the changes that concerned every read.
     all_revision: std::cell::Cell<u64>,
+    /// The reads notified since the last region pass (`repeat_notified`).
+    notified: std::cell::RefCell<std::collections::BTreeSet<usize>>,
 }
 
 impl RowObservers {
@@ -125,7 +127,22 @@ impl RowObservers {
                 *revisions.entry(*read).or_default() += 1;
             }
         }
+        self.mark_notified(reads);
         self.run(|read| reads.contains(&read));
+    }
+
+    /// Keeps `reads` for the next `repeat_notified` without updating a row.
+    pub fn mark_notified(&self, reads: &[usize]) {
+        self.notified.borrow_mut().extend(reads);
+    }
+
+    /// Before a region pass. A row that was being built when one of its reads was notified had no
+    /// subscription yet, so a pass that repeats an earlier one updates the rows again.
+    pub fn repeat_notified(&self, repeated: bool) {
+        let notified = self.notified.take();
+        if repeated && !notified.is_empty() {
+            self.run(|read| notified.contains(&read));
+        }
     }
 
     /// For a view that may have missed changes.
@@ -583,11 +600,105 @@ impl BuildChanges {
         self.subscriptions.borrow_mut().extend(subscriptions);
     }
 
+    /// A live subscription has just applied this change.
+    pub fn applied(&self, source: &str, property: &str) {
+        self.changes
+            .borrow_mut()
+            .retain(|change| *change != (source, property));
+    }
+
     /// Ends the observation and returns the `(source, property)` pairs that changed.
     pub fn finish(&self) -> Vec<(&'static str, &'static str)> {
         let subscriptions = self.subscriptions.take();
         drop(subscriptions);
         self.changes.take()
+    }
+}
+
+/// Runs the refresh of a view's dynamic regions. An element the refresh builds may change what the
+/// view reads while the refresh still holds the regions. Such a change waits (`defer`) and is
+/// applied once the regions are complete.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RegionRefresh {
+    running: std::cell::Cell<bool>,
+    again: std::cell::Cell<bool>,
+    applying: std::cell::Cell<bool>,
+    deferred: std::cell::RefCell<Vec<(&'static str, &'static str)>>,
+}
+
+impl RegionRefresh {
+    /// More passes than any view needs that settles at all.
+    pub const MAX_PASSES: usize = 100;
+
+    /// Keeps a change that arrives during the refresh. `false`: nothing is running, so the caller
+    /// applies it.
+    pub fn defer(&self, source: &'static str, property: &'static str) -> bool {
+        if !self.running.get() {
+            return false;
+        }
+        let mut deferred = self.deferred.borrow_mut();
+        if !deferred.contains(&(source, property)) {
+            deferred.push((source, property));
+        }
+        true
+    }
+
+    /// `refresh` learns whether this pass repeats an earlier one. `apply` applies the deferred
+    /// changes; it may refresh the regions again.
+    pub fn run(&self, refresh: impl Fn(bool), apply: impl Fn(Vec<(&'static str, &'static str)>)) {
+        struct Reset<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        if self.running.replace(true) {
+            self.again.set(true);
+            return;
+        }
+        let running = Reset(&self.running);
+        let repeated = std::cell::Cell::new(false);
+        self.settle(|| {
+            self.again.set(false);
+            refresh(repeated.replace(true));
+            self.again.get()
+        });
+        drop(running);
+        if self.applying.replace(true) {
+            return;
+        }
+        let _applying = Reset(&self.applying);
+        self.settle(|| {
+            let deferred = self.deferred.take();
+            let any = !deferred.is_empty();
+            if any {
+                apply(deferred);
+            }
+            any
+        });
+    }
+
+    /// The arm bindings are current and the regions come next, so what the bindings' own re-sync
+    /// asked for needs no further pass.
+    pub fn bindings_ready(&self) {
+        self.again.set(false);
+    }
+
+    fn settle(&self, pass: impl Fn() -> bool) {
+        for _ in 0..Self::MAX_PASSES {
+            if !pass() {
+                return;
+            }
+        }
+        Self::unsettled();
+    }
+
+    pub fn unsettled() -> ! {
+        panic!(
+            "a view never settles: what it shows changes the values that decide what it shows, \
+             every time it is shown"
+        );
     }
 }
 
@@ -684,7 +795,64 @@ impl<T> Default for AsyncComputed<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ObservableExt, OwnerSlot, RowObservers, Subscription};
+    use super::{ObservableExt, OwnerSlot, RegionRefresh, RowObservers, Subscription};
+
+    #[test]
+    fn a_repeated_region_pass_updates_only_the_reads_notified_since_the_last_one() {
+        let rows = RowObservers::default();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        rows.notify(&[1]);
+        let _subscriptions = [1, 2].map(|read| {
+            let log = Rc::clone(&log);
+            rows.subscribe(read, Rc::new(move || log.borrow_mut().push(read)))
+        });
+        rows.repeat_notified(true);
+        rows.repeat_notified(true);
+        assert_eq!(log.take(), [1]);
+        rows.mark_notified(&[2]);
+        rows.repeat_notified(false);
+        rows.repeat_notified(true);
+        assert!(log.take().is_empty());
+    }
+
+    #[test]
+    fn a_region_refresh_repeats_and_applies_what_arrived_meanwhile() {
+        let refresh = RegionRefresh::default();
+        assert!(!refresh.defer("#own", "a"));
+        let log = RefCell::new(Vec::new());
+        refresh.run(
+            |repeated| {
+                log.borrow_mut().push(format!("refresh {repeated}"));
+                if !repeated {
+                    assert!(refresh.defer("#own", "a"));
+                    assert!(refresh.defer("#own", "a"));
+                    refresh.run(|_| unreachable!(), |_| unreachable!());
+                }
+            },
+            |changes| log.borrow_mut().push(format!("apply {changes:?}")),
+        );
+        assert_eq!(
+            log.take(),
+            [
+                "refresh false",
+                "refresh true",
+                r##"apply [("#own", "a")]"##
+            ]
+        );
+        assert!(!refresh.defer("#own", "a"));
+    }
+
+    #[test]
+    fn a_region_refresh_works_again_after_a_panic() {
+        let refresh = RegionRefresh::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            refresh.run(|_| panic!("a view fails to build"), |_| {});
+        }));
+        assert!(panicked.is_err());
+        let runs = std::cell::Cell::new(0);
+        refresh.run(|_| runs.set(runs.get() + 1), |_| {});
+        assert_eq!(runs.get(), 1);
+    }
 
     #[test]
     fn row_observers_run_only_live_callbacks_of_the_notified_reads() {

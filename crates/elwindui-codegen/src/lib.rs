@@ -1721,8 +1721,10 @@ pub(crate) fn emit_compiled_template_factory(
             // not own it.
             let __elwindui_template_refresh_cell_weak =
                 std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
+            let __elwindui_region_refresh =
+                elwindui::core::reactive::RegionRefresh::default();
             let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
-                std::rc::Rc::new(move || {
+                std::rc::Rc::new(move || __elwindui_region_refresh.run(|__elwindui_repeated: bool| {
                     let Some(__elwindui_template_refresh_cell) =
                         __elwindui_template_refresh_cell_weak.upgrade()
                     else {
@@ -1739,7 +1741,7 @@ pub(crate) fn emit_compiled_template_factory(
                         let _ = &this;
                     let __environment = __elwindui_template_refresh_environment.clone();
                     #refresh
-                });
+                }, |_| {}));
             *__elwindui_template_refresh_cell_for_callback.borrow_mut() =
                 Some(__elwindui_template_refresh_callback);
             // The instance keeps the cell until it is unmounted; its handlers hold it weakly.
@@ -1998,8 +2000,10 @@ fn emit_view_factory(
                 // not own it.
                 let __elwindui_template_refresh_cell_weak =
                     std::rc::Rc::downgrade(&__elwindui_template_refresh_cell);
+                let __elwindui_region_refresh =
+                    elwindui::core::reactive::RegionRefresh::default();
                 let __elwindui_template_refresh_callback: std::rc::Rc<dyn Fn()> =
-                    std::rc::Rc::new(move || {
+                    std::rc::Rc::new(move || __elwindui_region_refresh.run(|__elwindui_repeated: bool| {
                         let Some(__elwindui_template_refresh_cell) =
                             __elwindui_template_refresh_cell_weak.upgrade()
                         else {
@@ -2016,7 +2020,7 @@ fn emit_view_factory(
                         let _ = &this;
                         let __environment = __elwindui_template_refresh_environment.clone();
                         #refresh
-                    });
+                    }, |_| {}));
                 *__elwindui_template_refresh_cell_for_callback.borrow_mut() =
                     Some(__elwindui_template_refresh_callback);
                 // The instance keeps the cell until it is unmounted; its handlers hold it weakly.

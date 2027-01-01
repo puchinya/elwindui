@@ -411,3 +411,44 @@ fn locals_arms_closures_and_macros_read_the_fields_they_name() {
     view.set_items(vec![0, 5]);
     assert_eq!(text(&view), r#"0 zero 1 true [" 0"]"#);
 }
+
+#[component(inherits VerticalLayout)]
+struct LeadingBranches {
+    #[prop(default = 2)]
+    amount: i32,
+    #[computed(expr = if amount > 1 { 1 } else { 2 } + amount)]
+    after_if: i32,
+    #[computed(expr = match amount { 0 => 1, _ => 3 } * 2)]
+    after_match: i32,
+    #[computed(expr = matches!(amount, 1 | 2) && amount > 1)]
+    after_matches: bool,
+    #[computed(expr = { amount } - 1)]
+    after_block: i32,
+    body: view! {
+        TextBlock { text: format!("{after_if} {after_match} {after_matches} {after_block}") }
+    },
+}
+
+#[component]
+impl LeadingBranches {}
+
+#[component(inherits crate::LeadingBranches)]
+struct LeadingBranchOverride {
+    #[overrides]
+    #[computed(expr = if amount > 1 { 10 } else { 20 } + amount)]
+    after_if: i32,
+}
+
+#[component]
+impl LeadingBranchOverride {}
+
+/// Rust ends a statement after `if {..}`, so the expression must stand as a value.
+#[test]
+fn computed_goes_on_after_a_leading_branch() {
+    let view = LeadingBranches::new();
+    assert_eq!(shown(&*view), ["3 6 true 1"]);
+    view.set_amount(0);
+    assert_eq!(shown(&*view), ["2 2 false -1"]);
+    let view = LeadingBranchOverride::new();
+    assert_eq!(shown(&*view), ["12 6 true 1"]);
+}

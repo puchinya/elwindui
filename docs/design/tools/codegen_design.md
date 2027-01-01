@@ -399,7 +399,7 @@ generatorは検証済みASTから次を組み立てる。
 - dynamic regionの生成、更新、reconciliation呼出し
 - viewmodel actionとDSL enum連携に必要なRust構文
 
-`if`/`match` のarmに直接置いた要素は、入れ子の動的領域で区切った連続部分ごとに、別のslotを持つ（#468）。1つの連続した範囲として差し替えると、間にある領域の要素を消し、古い要素を残す。
+`if`/`match` のarmに直接置いた要素は、入れ子の動的領域で区切った連続部分ごとに、別のslotを持つ（#468）。1つの連続した範囲として差し替えると、間にある領域の要素を消し、古い要素を残す。armの中の `EnvironmentScope` は自分の要素を持たず、中身はarmに属するので、動的領域を含むscopeは、他の要素と並ぶとき、scopeごと1つの領域にする（`separate_interleaved_runs`）。
 
 要素の添付プロパティは、`PlannedNode` の中では `Owner::field` という名前の属性として持つ（#468）。依存の収集、通知での再同期、`for` の項目の監視が、通常の属性と同じ経路を通る。違うのは代入だけで、`emit_attached_setters` が `set_attached` を呼ぶ。
 

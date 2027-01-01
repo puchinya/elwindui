@@ -594,6 +594,17 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                                         free_names::outside_its_arm_message(&name)
                                     ));
                                 }
+                                if let Some(name) =
+                                    free_names::nested_view_reads_binding(view.parts())
+                                    && !c.fields.iter().any(|field| field.name == name)
+                                {
+                                    errors.item_local(format!(
+                                        "{}: a nested `view! {{ .. }}` reads `{name}`, which only the row or the \
+                                         arm around it has; it is built later and reads the values of the \
+                                         component alone",
+                                        c.name
+                                    ));
+                                }
                                 check_let_elements_in_rows(&resolved_root, c, &mut errors);
                                 for binding in &view.lets {
                                     check_let_elements_in_rows(&binding.element, c, &mut errors);
@@ -1941,6 +1952,9 @@ fn check_vm_references(
             table,
             errors,
         );
+    }
+    for (_, _, value) in &node.attached {
+        check_vm_expr(value, from, component_name, vm_fields, table, errors);
     }
     for child in &node.children {
         check_child_vm_references(child, from, component_name, vm_fields, table, false, errors);

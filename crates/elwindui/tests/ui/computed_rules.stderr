@@ -22,43 +22,67 @@ error: GetterCall.doubled: `vm.count()` calls a method of an owner, whose value 
    |
    = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: WithoutView.doubled: `#[computed]` reads `vm.count`, but `WithoutView` has no view, so nothing follows the changes of that owner
+error: OtherGetterCalls.cloned: `vm.count()` calls a method of an owner, whose value `#[computed]` cannot follow; read the property as `vm.count`
   --> tests/ui/computed_rules.rs:47:1
    |
-47 | #[component]
+47 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: OtherGetterCalls.shared: `vm.count()` calls a method of an owner, whose value `#[computed]` cannot follow; read the property as `vm.count`
+  --> tests/ui/computed_rules.rs:47:1
+   |
+47 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: OtherGetterCalls.renamed: `let` gives the owner `vm` another name, through which `#[computed]` cannot follow its values; read its properties as `vm.property`
+  --> tests/ui/computed_rules.rs:47:1
+   |
+47 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: WithoutView.doubled: `#[computed]` reads `vm.count`, but `WithoutView` has no view, so nothing follows the changes of that owner
+  --> tests/ui/computed_rules.rs:60:1
+   |
+60 | #[component]
    | ^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: WithoutBase.total: #[overrides] needs `inherits`; there is no ancestor whose #[computed] field it could replace
-  --> tests/ui/computed_rules.rs:55:1
+  --> tests/ui/computed_rules.rs:68:1
    |
-55 | #[component]
+68 | #[component]
    | ^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `#[overrides] #[computed]`: `missing` is not a `#[computed]` field of `Base` or of what it inherits
-  --> tests/ui/computed_rules.rs:71:1
+  --> tests/ui/computed_rules.rs:84:1
    |
-71 | #[component]
+84 | #[component]
    | ^^^^^^^^^^^^
 ...
-85 | #[component]
+98 | #[component]
    | ------------ in this attribute macro expansion
    |
    = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths
-  --> tests/ui/computed_rules.rs:71:1
+  --> tests/ui/computed_rules.rs:84:1
    |
-71 | #[component]
+84 | #[component]
    | ^^^^^^^^^^^^
    |
 note: the macro is defined here
-  --> tests/ui/computed_rules.rs:71:1
+  --> tests/ui/computed_rules.rs:84:1
    |
-71 | #[component]
+84 | #[component]
    | ^^^^^^^^^^^^
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
    = note: for more information, see issue #52234 <https://github.com/rust-lang/rust/issues/52234>
@@ -66,30 +90,30 @@ note: the macro is defined here
    = note: this error originates in the attribute macro `elwindui::class` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths
-  --> tests/ui/computed_rules.rs:85:1
+  --> tests/ui/computed_rules.rs:98:1
    |
-85 | #[component]
+98 | #[component]
    | ^^^^^^^^^^^^
    |
 note: the macro is defined here
-  --> tests/ui/computed_rules.rs:71:1
+  --> tests/ui/computed_rules.rs:84:1
    |
-71 | #[component]
+84 | #[component]
    | ^^^^^^^^^^^^
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
    = note: for more information, see issue #52234 <https://github.com/rust-lang/rust/issues/52234>
    = note: this error originates in the attribute macro `component` which comes from the expansion of the attribute macro `elwindui::class` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths
-  --> tests/ui/computed_rules.rs:85:1
+  --> tests/ui/computed_rules.rs:98:1
    |
-85 | #[component]
+98 | #[component]
    | ^^^^^^^^^^^^
    |
 note: the macro is defined here
-  --> tests/ui/computed_rules.rs:85:1
+  --> tests/ui/computed_rules.rs:98:1
    |
-85 | #[component]
+98 | #[component]
    | ^^^^^^^^^^^^
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
    = note: for more information, see issue #52234 <https://github.com/rust-lang/rust/issues/52234>
@@ -104,15 +128,15 @@ warning: unused import: `std::rc::Rc`
   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
 
 error[E0308]: mismatched types
-  --> tests/ui/computed_rules.rs:71:1
+  --> tests/ui/computed_rules.rs:84:1
    |
-71 | #[component]
+84 | #[component]
    | ^^^^^^^^^^^^ expected `String`, found `i32`
 ...
-85 | #[component]
+98 | #[component]
    | ------------ in this attribute macro expansion
    |
 help: try using a conversion method
    |
-71 | #[component].to_string()
+84 | #[component].to_string()
    |             ++++++++++++

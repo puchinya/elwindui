@@ -828,6 +828,16 @@ pub(super) fn compare_items_by_value(value: &syn::Expr, ctx: &ViewCtx) -> syn::E
             self.deref(&mut branch.cond);
         }
 
+        // The arguments of a standard macro are values like any other.
+        fn visit_macro_mut(&mut self, call: &mut syn::Macro) {
+            if let Some(mut arguments) = crate::std_macros::arguments(call) {
+                for argument in &mut arguments {
+                    self.visit_expr_mut(argument);
+                }
+                call.tokens = quote! { #(#arguments),* };
+            }
+        }
+
         // A closure is ordinary Rust, with names of its own.
         fn visit_expr_closure_mut(&mut self, _: &mut syn::ExprClosure) {}
     }

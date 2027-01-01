@@ -20,6 +20,10 @@ component macroは、構築の引数、可変のプロパティ、privateな状�
 
 依存の収集と、参照からaccessorへの書き換えは、同じ1つの走査（`FieldRefRewriter`）が行う。actionの本体の書き換えも、この走査を使う。両者を分けると、書き換えたのに追跡しない参照や、その逆が生じる。
 
+## 購読の解除
+
+購読の解除は、ハンドラの一覧から自分の項目を取り出し、一覧の借用を終えてから項目を破棄する（`reactive::remove_handler`）。ハンドラは、同じownerへの別の購読を所有していることがある（itemを読む分岐を持つ`for`の行）。借用したまま破棄すると、内側の解除が一覧を借用できず、項目が残る（Issue #468）。
+
 ## ViewModelのバインディング
 
 `#[bindable]` のフィールドは、ViewModelのidentityを保持し、プロパティの変更通知を購読する。OneWayとTwoWayのバインディングは、生成した読み取りの経路を共有する。TwoWayは、DSL仕様が定める、targetからsourceへのイベントの経路も設置する。

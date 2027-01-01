@@ -91,6 +91,66 @@ fn collect_arm_names(names: &mut HashSet<String>) -> impl FnMut(Part<'_>) {
     }
 }
 
+/// The first name that a nested `view!` of `view` reads of the row or the arm it stands in, which it
+/// cannot: it is built later, from the values of the component alone.
+pub(crate) fn nested_view_reads_binding(view: ViewParts<'_>) -> Option<String> {
+    fn of_children(entries: &[ChildEntry], bound: &[String]) -> Option<String> {
+        entries.iter().find_map(|entry| match entry {
+            ChildEntry::Literal(node) => of_element(node, bound),
+            ChildEntry::Ref(_) => None,
+            ChildEntry::If {
+                then_branch,
+                else_branch,
+                ..
+            } => of_children(then_branch, bound).or_else(|| of_children(else_branch, bound)),
+            ChildEntry::Match { arms, .. } => arms.iter().find_map(|arm| {
+                of_children(&arm.body, &[bound, &pattern_names(&arm.pattern)].concat())
+            }),
+            ChildEntry::For { binding, body, .. } => {
+                of_children(body, &[bound, &[binding.clone()]].concat())
+            }
+        })
+    }
+    fn of_element(node: &ElementNode, bound: &[String]) -> Option<String> {
+        let values = node.attributes.iter().map(|attribute| &attribute.value);
+        values
+            .into_iter()
+            .find_map(|value| of_value(value, bound))
+            .or_else(|| of_children(&node.children, bound))
+    }
+    fn of_value(value: &ViewExpr, bound: &[String]) -> Option<String> {
+        match value {
+            ViewExpr::Element(node)
+            | ViewExpr::Closure {
+                body: ClosureBody::Element(node),
+                ..
+            } => of_element(node, bound),
+            ViewExpr::DeferredView(deferred) => {
+                let mut collector = Collector {
+                    owner_paths: true,
+                    ..Collector::default()
+                };
+                collector.view(ViewParts::of_deferred(deferred));
+                let mut names = collector.names.into_iter().map(|free| free.name);
+                names
+                    .find(|name| bound.contains(name))
+                    .or_else(|| nested_view_reads_binding(ViewParts::of_deferred(deferred)))
+            }
+            _ => None,
+        }
+    }
+    let lets = view.lets.iter();
+    lets.map(|binding| &binding.element)
+        .find_map(|element| of_element(element, &[]))
+        .or_else(|| {
+            let attributes = view.body.attributes.iter();
+            attributes
+                .map(|attribute| &attribute.value)
+                .find_map(|value| of_value(value, &[]))
+        })
+        .or_else(|| of_children(&view.body.children, &[]))
+}
+
 fn deferred_views(view: ViewParts<'_>) -> Vec<&DeferredViewExpr> {
     let mut deferred_views = Vec::new();
     walk(view, &mut |part| {

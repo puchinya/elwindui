@@ -147,6 +147,104 @@ struct Scoped {
 #[component]
 impl Scoped {}
 
+#[component(inherits VerticalLayout)]
+struct ScopedArms {
+    #[prop(default = 1)]
+    level: i32,
+    #[prop(default = Some("q".to_string()))]
+    d: Option<String>,
+    #[prop(default = Doc::Text("q".to_string()))]
+    doc: Doc,
+    #[prop(default = true)]
+    b: bool,
+    #[prop(default = vec![1, 2])]
+    rows: Vec<i32>,
+    body: view! {
+        if let Some(k) = d {
+            EnvironmentScope { lvl: level TextBlock { text: k } TextBlock { text: format!("{k}!") } }
+        }
+        TextBlock { text: "|" }
+        if let Some(a) = d {
+            EnvironmentScope {
+                lvl: level
+                if b { Scoped {} }
+                TextBlock { text: a }
+            }
+            TextBlock { text: format!("{a}!") }
+        }
+        TextBlock { text: "|" }
+        match doc {
+            Doc::Text(t) => {
+                TextBlock { text: format!("{t}1") }
+                EnvironmentScope {
+                    lvl: level + 1
+                    TextBlock { text: t }
+                    for row in rows { TextBlock { text: format!("{row}") } }
+                    EnvironmentScope { lvl: level + 2 if b { TextBlock { text: t } } Scoped {} }
+                    Scoped {}
+                }
+                TextBlock { text: t }
+            }
+            Doc::Empty => { EnvironmentScope { lvl: 9, Scoped {} } }
+        }
+        TextBlock { text: "|" }
+    },
+}
+
+#[component]
+impl ScopedArms {}
+
+/// What stands in an `EnvironmentScope` of an arm belongs to the arm.
+#[test]
+fn an_arm_shows_its_value_in_an_environment_scope() {
+    let view = ScopedArms::new();
+    let expected = |d: Option<&str>, t: Option<&str>, b: bool, level: i32, rows: &[i32]| {
+        let scoped = |level: i32| format!("level {level}");
+        let mut all = Vec::new();
+        all.extend(d.iter().flat_map(|k| [k.to_string(), format!("{k}!")]));
+        all.push("|".to_string());
+        if let Some(a) = d {
+            all.extend(b.then(|| scoped(level)));
+            all.extend([a.to_string(), format!("{a}!")]);
+        }
+        all.push("|".to_string());
+        if let Some(t) = t {
+            all.extend([format!("{t}1"), t.to_string()]);
+            all.extend(rows.iter().map(i32::to_string));
+            all.extend(b.then(|| t.to_string()));
+            all.extend([scoped(level + 2), scoped(level + 1), t.to_string()]);
+        } else {
+            all.push(scoped(9));
+        }
+        all.push("|".to_string());
+        all
+    };
+    assert_eq!(
+        shown(&*view),
+        expected(Some("q"), Some("q"), true, 1, &[1, 2])
+    );
+    view.set_d(Some("w".to_string()));
+    view.set_doc(Doc::Text("w".to_string()));
+    assert_eq!(
+        shown(&*view),
+        expected(Some("w"), Some("w"), true, 1, &[1, 2])
+    );
+    view.set_b(false);
+    view.set_level(5);
+    view.set_rows(vec![3]);
+    assert_eq!(
+        shown(&*view),
+        expected(Some("w"), Some("w"), false, 5, &[3])
+    );
+    view.set_d(None);
+    view.set_doc(Doc::Empty);
+    assert_eq!(shown(&*view), expected(None, None, false, 5, &[3]));
+    view.set_b(true);
+    view.set_d(Some("e".to_string()));
+    view.set_doc(Doc::Text("e".to_string()));
+    assert_eq!(shown(&*view), expected(Some("e"), Some("e"), true, 5, &[3]));
+}
+
 /// Shows the number it is given.
 #[component(inherits VerticalLayout)]
 struct Gap {
@@ -363,6 +461,68 @@ fn an_attached_property_follows_its_inputs() {
     assert_eq!(places(&*view), [(4, 3), (20, 0), (6, 2), (8, 7)]);
 }
 
+/// The same in a template, and in a branch of a row.
+#[test]
+fn a_scope_in_a_branch_of_a_template_or_a_row_keeps_its_order() {
+    let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
+        VerticalLayout {
+            if control.n > 0 {
+                TextBlock { text: "a" }
+                EnvironmentScope {
+                    lvl: control.n
+                    Scoped {}
+                    if control.b { TextBlock { text: format!("b{}", control.n) } }
+                    Scoped {}
+                }
+                TextBlock { text: format!("c{}", control.n) }
+            }
+            for i in vec![1, 2] {
+                if control.n > i {
+                    EnvironmentScope {
+                        lvl: control.n + i
+                        TextBlock { text: format!("r{i}") }
+                        if control.b { Scoped {} }
+                        TextBlock { text: format!("s{}", control.n) }
+                    }
+                    TextBlock { text: "t" }
+                }
+            }
+        }
+    });
+    let control = Host::new();
+    let root = template.__build(ControlTemplateContext {
+        control: control.clone(),
+        environment: EnvironmentContext::root(),
+    });
+    let expected = |n: i32, b: bool| {
+        let mut all = Vec::new();
+        if n > 0 {
+            all.extend(["a".to_string(), format!("level {n}")]);
+            all.extend(b.then(|| format!("b{n}")));
+            all.extend([format!("level {n}"), format!("c{n}")]);
+        }
+        for i in (1..=2).filter(|i| n > *i) {
+            all.push(format!("r{i}"));
+            all.extend(b.then(|| format!("level {}", n + i)));
+            all.extend([format!("s{n}"), "t".to_string()]);
+        }
+        all
+    };
+    assert_eq!(texts(&root), expected(2, true));
+    for (n, b) in [
+        (3, true),
+        (3, false),
+        (4, false),
+        (4, true),
+        (0, true),
+        (2, false),
+    ] {
+        control.set_n(n);
+        control.set_b(b);
+        assert_eq!(texts(&root), expected(n, b), "{n} {b}");
+    }
+}
+
 #[test]
 fn an_attached_property_of_a_template_follows_the_parent() {
     let template: ControlTemplate<Host> = elwindui::template_view!(|control: Host| {
@@ -489,4 +649,33 @@ fn a_stored_value_may_be_read_while_its_change_is_notified() {
     assert_eq!(view.doc(), Doc::Text("again".to_string()));
     assert!(seen.borrow().contains(&Doc::Empty));
     assert_eq!(shown(&*view)[4], "0");
+}
+
+#[component(inherits VerticalLayout)]
+struct RawStrings {
+    #[prop(default = 1)]
+    level: i32,
+    body: view! {
+        TextBlock { text: r#"a "quoted { text"#, opacity: 0.5 }
+        TextBlock { text: format!(r##"{} "# }}"##, level) }
+        if level > 1 && r#"""# != "a" { TextBlock { text: r"\" } }
+        TextBlock { text: "last" }
+    },
+}
+
+#[component]
+impl RawStrings {}
+
+#[test]
+fn a_raw_string_may_hold_any_quotes() {
+    let view = RawStrings::new();
+    assert_eq!(
+        shown(&*view),
+        [r#"a "quoted { text"#, r##"1 "# }"##, "last"]
+    );
+    view.set_level(2);
+    assert_eq!(
+        shown(&*view),
+        [r#"a "quoted { text"#, r##"2 "# }"##, r"\", "last"]
+    );
 }

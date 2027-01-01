@@ -653,6 +653,29 @@ pub fn computed_follows(depth: &std::cell::Cell<usize>, update: impl FnOnce()) {
     update();
 }
 
+/// Removes the entry of a cancelled subscription from the list of its owner. `active` is already
+/// cleared, so its handler never runs again.
+///
+/// The handler is dropped after the list is released: it may hold other subscriptions to the same
+/// owner, which then remove their own entries (a row whose branch reads the same item). The list
+/// can still be borrowed while it is itself dropped; the entry goes away with it.
+#[doc(hidden)]
+pub fn remove_handler<P>(
+    handlers: &std::cell::RefCell<
+        Vec<(std::rc::Rc<std::cell::Cell<bool>>, std::rc::Rc<dyn Fn(P)>)>,
+    >,
+    active: &std::rc::Rc<std::cell::Cell<bool>>,
+) {
+    let removed = match handlers.try_borrow_mut() {
+        Ok(mut handlers) => handlers
+            .iter()
+            .position(|(known, _)| std::rc::Rc::ptr_eq(known, active))
+            .map(|index| handlers.remove(index)),
+        Err(_) => None,
+    };
+    drop(removed);
+}
+
 /// Issue #468: the overrides of the `#[computed]` fields a Component declares.
 #[doc(hidden)]
 #[derive(Default)]
@@ -1127,6 +1150,32 @@ mod tests {
             assert!(handlers.borrow().is_empty());
         }
         assert_eq!(Rc::strong_count(&handlers), 1);
+    }
+
+    /// A row observes its item, and so does a branch that the row's handler owns.
+    #[test]
+    fn a_removed_handler_may_own_another_subscription_to_the_same_list() {
+        type HandlerEntry = (Rc<Cell<bool>>, Rc<dyn Fn(u8)>);
+
+        fn subscribe(
+            handlers: &Rc<RefCell<Vec<HandlerEntry>>>,
+            handler: Rc<dyn Fn(u8)>,
+        ) -> Subscription {
+            let active = Rc::new(Cell::new(true));
+            handlers.borrow_mut().push((active.clone(), handler));
+            let handlers = handlers.clone();
+            Subscription::new(move || {
+                active.set(false);
+                super::remove_handler(&handlers, &active);
+            })
+        }
+
+        let handlers = Rc::new(RefCell::new(Vec::new()));
+        let inner = subscribe(&handlers, Rc::new(|_| {}));
+        let outer = subscribe(&handlers, Rc::new(move |_| _ = &inner));
+        assert_eq!(handlers.borrow().len(), 2);
+        drop(outer);
+        assert!(handlers.borrow().is_empty());
     }
 
     /// A minimal observable owner whose listeners are counted, for `OwnerSlot` lifecycle tests.

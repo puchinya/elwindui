@@ -67,6 +67,8 @@ pub(super) struct Reads {
     pub(super) inherited: BTreeSet<String>,
     /// Calls such as `vm.count()`, whose value cannot be followed.
     pub(super) owner_calls: Vec<String>,
+    /// Owners that a `let` names anew, after which nothing tells what is read through them.
+    pub(super) owner_aliases: Vec<String>,
 }
 
 impl Reads {
@@ -111,23 +113,51 @@ impl FieldRefRewriter<'_> {
         Some(syn::parse_quote! { #shape!(@inherited_get #base, #name) })
     }
 
+    /// The owner that `value` is as a whole: `vm`, `&vm`, `vm.clone()`, `Rc::clone(&vm)`.
+    fn whole_owner(&self, scope: &ComputedScope, value: &syn::Expr) -> Option<String> {
+        match value {
+            syn::Expr::Paren(paren) => self.whole_owner(scope, &paren.expr),
+            syn::Expr::Group(group) => self.whole_owner(scope, &group.expr),
+            syn::Expr::Reference(reference) => self.whole_owner(scope, &reference.expr),
+            syn::Expr::MethodCall(call) if call.method == "clone" && call.args.is_empty() => {
+                self.whole_owner(scope, &call.receiver)
+            }
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(function) = &*call.func else {
+                    return None;
+                };
+                let path = &function.path.segments;
+                let clones = path.len() > 1 && path.last()?.ident == "clone";
+                let argument = call
+                    .args
+                    .first()
+                    .filter(|_| clones && call.args.len() == 1)?;
+                self.whole_owner(scope, argument)
+            }
+            syn::Expr::Path(path) => {
+                let name = path.path.get_ident()?.to_string();
+                (scope.holds_owner(&name) && !self.is_bound(&name)).then_some(name)
+            }
+            _ => None,
+        }
+    }
+
+    /// Records the owner that a `let` gives another name.
+    pub(super) fn record_owner_alias(&mut self, value: &syn::Expr) {
+        if let Some(owner) = self.scope.and_then(|scope| self.whole_owner(scope, value)) {
+            self.reads.owner_aliases.push(owner);
+        }
+    }
+
     /// Records `vm.count()`. A `clone` of the owner itself reads none of its values.
     pub(super) fn record_owner_call(&mut self, node: &syn::Expr) {
         let (Some(scope), syn::Expr::MethodCall(call)) = (self.scope, node) else {
             return;
         };
-        let syn::Expr::Path(receiver) = &*call.receiver else {
+        let Some(root) = self.whole_owner(scope, &call.receiver) else {
             return;
         };
-        let Some(root) = receiver.path.get_ident().map(ToString::to_string) else {
-            return;
-        };
-        if call.args.is_empty()
-            && call.turbofish.is_none()
-            && call.method != "clone"
-            && scope.holds_owner(&root)
-            && !self.is_bound(&root)
-        {
+        if call.args.is_empty() && call.turbofish.is_none() && call.method != "clone" {
             self.reads
                 .owner_calls
                 .push(format!("{root}.{}", call.method));
@@ -627,7 +657,10 @@ pub(super) fn overriding(input: Overriding<'_>) -> ComputedOverriding {
         let (value, _) = rewrite(expr, field_names, Some(scope), Access::Getters(&this));
         methods.extend(quote! {
             #[doc(hidden)]
-            fn #compute(&self) -> #ty { #value }
+            fn #compute(&self) -> #ty {
+                let value: #ty = #value;
+                value
+            }
             fn #recompute(&self) { #relay #base.refresh_computed(#name, false); }
             fn #notify(&self) { #relay #base.refresh_computed(#name, true); }
         });
@@ -772,6 +805,12 @@ pub(crate) fn rule_errors(
             errors.push(format!(
                 "{item}.{name}: `{call}()` calls a method of an owner, whose value `#[computed]` \
                  cannot follow; read the property as `{call}`"
+            ));
+        }
+        for owner in &reads.owner_aliases {
+            errors.push(format!(
+                "{item}.{name}: `let` gives the owner `{owner}` another name, through which \
+                 `#[computed]` cannot follow its values; read its properties as `{owner}.property`"
             ));
         }
         if let Some(path) = reads.paths.first().filter(|_| !subscribes) {

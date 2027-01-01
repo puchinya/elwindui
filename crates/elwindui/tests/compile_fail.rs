@@ -131,6 +131,12 @@ fn computed_rules_are_reported() {
 }
 
 #[test]
+fn view_expression_limits_are_reported() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/view_expression_limits.rs");
+}
+
+#[test]
 fn constraints_that_mean_nothing_are_rejected() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/dsl_constraints.rs");

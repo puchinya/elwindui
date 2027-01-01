@@ -44,6 +44,19 @@ struct GetterCall {
     body: view! { TextBlock { text: format!("{doubled}") } },
 }
 
+#[component(inherits VerticalLayout)]
+struct OtherGetterCalls {
+    #[bindable]
+    vm: Rc<Counter>,
+    #[computed(expr = vm.clone().count())]
+    cloned: i32,
+    #[computed(expr = Rc::clone(&vm).count() + (&vm).count())]
+    shared: i32,
+    #[computed(expr = { let other = &vm; other.count() })]
+    renamed: i32,
+    body: view! { TextBlock { text: format!("{cloned}{shared}{renamed}") } },
+}
+
 #[component]
 struct WithoutView {
     #[bindable]

@@ -667,9 +667,16 @@ impl<'a> Parser<'a> {
             // Issue #138: `if let Some(name) = subject { .. } else { .. }` is the two-arm `match`
             // `match subject { Some(name) => { .. }, _ => { .. } }` (docs/specs/dsl_spec.md §5).
             if self.eat_keyword("let") {
-                let pattern = self.take_balanced_until(&['='])?.trim().to_string();
+                let pattern = self.take_pattern()?;
                 self.expect_char('=')?;
                 let value = self.parse_control_expr_until('{')?;
+                if let ViewExpr::Expr(syn::Expr::Binary(chain)) = &value
+                    && matches!(chain.op, syn::BinOp::And(_) | syn::BinOp::Or(_))
+                {
+                    return Err(self.err(
+                        "`if let` takes no further condition; write it as an `if` inside the branch",
+                    ));
+                }
                 let then_branch = self.parse_child_block()?;
                 self.skip_trivia();
                 let else_branch = if self.eat_keyword("else") {
@@ -741,7 +748,7 @@ impl<'a> Parser<'a> {
             if self.eat_char('}') {
                 break;
             }
-            let pattern = self.take_balanced_until(&['='])?.trim().to_string();
+            let pattern = self.take_pattern()?;
             self.expect_char('=')?;
             self.expect_char('>')?;
             self.skip_trivia();
@@ -834,6 +841,22 @@ impl<'a> Parser<'a> {
             self.parse_animation_modifier(&args, span)
         } else {
             self.parse_transition_modifier(&args, span)
+        }
+    }
+
+    /// The pattern of an `if let` or of a `match` arm, up to the `=` that follows it.
+    fn take_pattern(&mut self) -> Result<String, String> {
+        let source = self.take_balanced_until(&['='])?.trim().to_string();
+        let parser = |input: syn::parse::ParseStream| {
+            syn::Pat::parse_single(input)?;
+            Ok(input.peek(syn::Token![if]) && input.parse::<proc_macro2::TokenStream>().is_ok())
+        };
+        match syn::parse::Parser::parse_str(parser, &source) {
+            Ok(false) => Ok(source),
+            Ok(true) => Err(self.err(&format!(
+                "`{source}`: an arm takes no `if` guard; write it as an `if` inside the arm"
+            ))),
+            Err(error) => Err(self.err(&format!("invalid pattern `{source}`: {error}"))),
         }
     }
 
@@ -1440,6 +1463,14 @@ impl<'a> Parser<'a> {
         }
         let start = self.pos;
         self.pos += 1;
+        if let Some(hashes) = raw_string_hashes(&self.src[..start]) {
+            let end = format!("\"{}", "#".repeat(hashes));
+            let Some(length) = self.rest().find(&end) else {
+                return Err(self.err("unterminated raw string literal"));
+            };
+            self.pos += length + end.len();
+            return Ok(self.src[start..self.pos].to_string());
+        }
         loop {
             match self.peek_char() {
                 None => return Err(self.err("unterminated string literal")),
@@ -1616,33 +1647,26 @@ fn parse_modifier_expr(source: &str) -> Result<ViewExpr, String> {
     Ok(expr)
 }
 
+/// The number of `#` of the raw string (`r"`, `br##"`, ..) whose opening quote follows `before`, or
+/// `None` if that quote opens an ordinary string.
+fn raw_string_hashes(before: &str) -> Option<usize> {
+    let prefix = before.trim_end_matches('#');
+    let name = prefix
+        .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+        .map_or(prefix, |index| &prefix[index..])
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+    matches!(name, "r" | "br" | "cr").then(|| before.len() - prefix.len())
+}
+
 fn split_top_level(source: &str, separator: char) -> Vec<String> {
+    let mut parser = Parser::new(source);
     let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, character) in source.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match character {
-            '"' => in_string = true,
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            c if c == separator && depth == 0 => {
-                parts.push(source[start..index].trim().to_string());
-                start = index + character.len_utf8();
-            }
-            _ => {}
-        }
+    // The last part ends with the text, not with a separator.
+    let mut start = 0;
+    while let Ok(part) = parser.take_balanced_until(&[separator]) {
+        parts.push(part.trim().to_string());
+        parser.pos += separator.len_utf8();
+        start = parser.pos;
     }
     parts.push(source[start..].trim().to_string());
     parts.into_iter().filter(|part| !part.is_empty()).collect()
@@ -2353,6 +2377,15 @@ Button {
             ]
         );
         assert_eq!(*scope, ShortcutScope::Local);
+    }
+
+    #[test]
+    fn splits_only_at_separators_outside_literals_and_brackets() {
+        let parts = split_top_level(r##"a = f(1, "x,"), b = r#"","#, c = ',', d"##, ',');
+        assert_eq!(
+            parts,
+            [r#"a = f(1, "x,")"#, r##"b = r#"","#"##, "c = ','", "d"]
+        );
     }
 
     #[test]

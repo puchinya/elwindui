@@ -5771,17 +5771,8 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                         std::rc::Rc<std::cell::Cell<bool>>,
                         std::rc::Rc<dyn Fn(#property_enum)>,
                     )>>>> = handlers.upgrade();
-                    // `active` is already cleared, so the handler can never run again. The list can
-                    // be borrowed right now when this cancel runs while it is being cleared (a
-                    // handler's drop releasing another subscription on the same owner); the entry
-                    // then goes away with the list instead.
                     if let Some(handlers) = upgraded_handlers {
-                        if let Ok(mut handlers) = handlers.try_borrow_mut() {
-                            handlers.retain(|entry: &(
-                                std::rc::Rc<std::cell::Cell<bool>>,
-                                std::rc::Rc<dyn Fn(#property_enum)>,
-                            )| !std::rc::Rc::ptr_eq(&entry.0, &active));
-                        }
+                        elwindui::core::reactive::remove_handler(&handlers, &active);
                     }
                 })
             }
@@ -6072,6 +6063,7 @@ impl VisitMut for FieldRefRewriter<'_> {
     /// The initializer is evaluated before the pattern's names come into scope.
     fn visit_local_mut(&mut self, local: &mut syn::Local) {
         if let Some(init) = &mut local.init {
+            self.record_owner_alias(&init.expr);
             self.visit_local_init_mut(init);
         }
         self.bind_pattern(&local.pat);
@@ -6868,14 +6860,8 @@ fn generate_component(
                 )>>> = std::rc::Rc::downgrade(&self.__property_changed_handlers);
                 elwindui::core::reactive::Subscription::new(move || {
                     active.set(false);
-                    // See the viewmodel `subscribe_property_changed`: the entry is already inactive.
                     if let Some(handlers) = handlers.upgrade() {
-                        if let Ok(mut handlers) = handlers.try_borrow_mut() {
-                            handlers.retain(|entry: &(
-                                    std::rc::Rc<std::cell::Cell<bool>>,
-                                    std::rc::Rc<dyn Fn(#component_property_enum)>,
-                            )| !std::rc::Rc::ptr_eq(&entry.0, &active));
-                        }
+                        elwindui::core::reactive::remove_handler(&handlers, &active);
                     }
                 })
             }
@@ -8756,14 +8742,8 @@ fn generate_view(
             )>>> = std::rc::Rc::downgrade(&self.__property_changed_handlers);
             elwindui::core::reactive::Subscription::new(move || {
                 active.set(false);
-                // See the viewmodel `subscribe_property_changed`: the entry is already inactive.
                 if let Some(handlers) = handlers.upgrade() {
-                    if let Ok(mut handlers) = handlers.try_borrow_mut() {
-                        handlers.retain(|entry: &(
-                                std::rc::Rc<std::cell::Cell<bool>>,
-                                std::rc::Rc<dyn Fn(#component_property_enum)>,
-                        )| !std::rc::Rc::ptr_eq(&entry.0, &active));
-                    }
+                    elwindui::core::reactive::remove_handler(&handlers, &active);
                 }
             })
         }
@@ -9094,7 +9074,10 @@ fn generate_view(
                 quote! {
                     match self.__elwindui_computed_overrides.value::<#ty>(#field) {
                         ::core::option::Option::Some(value) => value,
-                        ::core::option::Option::None => #compute_expr,
+                        ::core::option::Option::None => {
+                            let value: #ty = #compute_expr;
+                            value
+                        }
                     }
                 }
             } else {
@@ -17006,7 +16989,9 @@ fn emit_row_outside_observers(
         });
         for (expr, attribute, single) in attributes.chain(attached) {
             let dependencies = RowDependencies::of(expr, ctx);
-            if !dependencies.reach_outside(ctx) {
+            // A scope has no observer of the row's own item but this one.
+            let reads_item = is_scope && !dependencies.items.is_empty();
+            if !dependencies.reach_outside(ctx) && !reads_item {
                 continue;
             }
             let binding = &node.binding;
@@ -17529,22 +17514,23 @@ fn emit_for_item_wiring(
             if !ctx.is_item(owner) {
                 continue;
             }
-            let Some(target_info) = info else {
-                continue;
-            };
             // Issue #362: a property the resolved `TypeInfo` does not declare is inherited
             // from an ancestor this expansion cannot resolve. Its declaring class's props
             // macro registers the change callback, or rejects a property that does not
-            // support two-way binding (as on an ordinary element).
-            if !type_info_declares(target_info, name) {
+            // support two-way binding (as on an ordinary element). So does the one of an element
+            // with no `TypeInfo` at all: every builtin of a real expansion.
+            let Some(target_info) = info.filter(|info| type_info_declares(info, name)) else {
                 let source = format_ident!("{owner}");
                 let source_setter = format_ident!("set_{field}");
                 let name_ident = format_ident!("{name}");
-                let props_macro = dsl_props_macro_path(&node.type_path, Some(target_info));
+                let props_macro = dsl_props_macro_path(&node.type_path, info);
+                let ext_path = dsl_ext_path(&node.type_path, info);
                 out.extend(quote! {
                         {
                             #[allow(unused_imports)]
                             use elwindui::ui::*;
+                            #[allow(unused_imports)]
+                            use #ext_path as _;
                             let source = std::rc::Rc::clone(#source);
                             let widget = #widget_binding;
                             #props_macro!(@set_on_change #name_ident, widget, Box::new(move |new_value| {
@@ -17553,7 +17539,7 @@ fn emit_for_item_wiring(
                         }
                     });
                 continue;
-            }
+            };
             if !target_info.two_way_fields.contains(name) {
                 continue;
             }
@@ -27710,11 +27696,48 @@ fn isolate_binding_receivers(
 /// Gives each run of elements placed directly in an `if`/`match` branch a region of its own when a
 /// nested region precedes it (Issue #468). A branch's own elements are replaced as one contiguous
 /// range, which would otherwise start before the nested region and take its elements for its own.
+///
+/// An `EnvironmentScope` has no element of its own: what stands in it belongs to the branch. One
+/// that holds a region is given a region of its own beside other entries.
 fn separate_interleaved_runs(entries: &mut [ChildEntry]) {
+    fn is_region(entry: &ChildEntry) -> bool {
+        !matches!(entry, ChildEntry::Literal(_) | ChildEntry::Ref(_))
+    }
+    fn is_scope_with_region(entry: &ChildEntry) -> bool {
+        let ChildEntry::Literal(node) = entry else {
+            return false;
+        };
+        node.type_path == "EnvironmentScope"
+            && node
+                .children
+                .iter()
+                .any(|child| is_region(child) || is_scope_with_region(child))
+    }
+    fn in_a_region(branch: Vec<ChildEntry>) -> ChildEntry {
+        ChildEntry::If {
+            condition: ViewExpr::Expr(syn::parse_quote!(true)),
+            then_branch: branch,
+            else_branch: Vec::new(),
+        }
+    }
     fn separate_branch(branch: &mut Vec<ChildEntry>) {
         separate_interleaved_runs(branch);
-        let is_region =
-            |entry: &ChildEntry| !matches!(entry, ChildEntry::Literal(_) | ChildEntry::Ref(_));
+        separate_runs(branch);
+    }
+    fn separate_runs(branch: &mut Vec<ChildEntry>) {
+        let alone = branch.len() == 1;
+        for entry in branch.iter_mut() {
+            if !is_scope_with_region(entry) {
+                continue;
+            }
+            if let ChildEntry::Literal(scope) = entry {
+                separate_runs(&mut scope.children);
+            }
+            if !alone {
+                let scope = std::mem::replace(entry, ChildEntry::Ref(String::new()));
+                *entry = in_a_region(vec![scope]);
+            }
+        }
         let Some(first_region) = branch.iter().position(is_region) else {
             return;
         };
@@ -27725,11 +27748,7 @@ fn separate_interleaved_runs(entries: &mut [ChildEntry]) {
         let mut run = Vec::new();
         let close_run = |run: &mut Vec<ChildEntry>, out: &mut Vec<ChildEntry>| {
             if !run.is_empty() {
-                out.push(ChildEntry::If {
-                    condition: ViewExpr::Expr(syn::parse_quote!(true)),
-                    then_branch: std::mem::take(run),
-                    else_branch: Vec::new(),
-                });
+                out.push(in_a_region(std::mem::take(run)));
             }
         };
         for entry in branch.drain(..) {
@@ -32870,8 +32889,10 @@ struct NotepadWindow {
         );
         assert!(rendered.contains("format ! (\"Live: {}\""), "{rendered}");
         assert!(rendered.contains("Rc :: downgrade"), "{rendered}");
-        assert!(rendered.contains("retain"), "{rendered}");
-        assert!(rendered.contains("Rc :: ptr_eq"), "{rendered}");
+        assert!(
+            rendered.contains("reactive :: remove_handler"),
+            "{rendered}"
+        );
     }
 
     #[test]

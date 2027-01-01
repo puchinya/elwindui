@@ -681,7 +681,7 @@ fn check_template(control: &Rc<Templated>, items: &[Rc<Item>]) {
     assert_eq!(texts(&**control), ["A", "A!", "b", "n"]);
     control.set_items(vec![items[1].clone()]);
     assert_eq!(texts(&**control), ["b", "n"]);
-    assert_eq!(Rc::strong_count(&items[0]), 2);
+    assert_eq!(Rc::strong_count(&items[0]), 1);
 }
 
 #[component(inherits VerticalLayout)]

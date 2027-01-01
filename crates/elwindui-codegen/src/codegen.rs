@@ -15832,9 +15832,11 @@ fn lazy_scope_value(scope: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
         let outer_value = ctx.environment_scope_value(outer);
         construct.extend(quote! { let #outer = #outer_value; });
     }
+    // Like an element of the branch, the scope is only built while the branch is shown, so a
+    // binding of the branch is there to read.
     emit_environment_scope_derivation(
         scope,
-        ctx,
+        &ctx.constructing_row(),
         &EmitMode::WithSelf(ctx.semantic_receiver()),
         &mut construct,
     );
@@ -17480,11 +17482,14 @@ fn emit_for_item_wiring(
         let binding = &node.binding;
         let info = resolve_context_info(ctx, from, table, &node.type_path);
         let widget_binding = quote! { #binding.clone() };
-        // A handler is wired as on any element built after the view's own (`emit_lazy_leaf_value`).
+        // A handler is wired as on any element built after the view's own (`emit_lazy_leaf_value`),
+        // and so is a `<=>` whose target is no property of an item (a store, `vm.document.title`).
+        let targets_item = |target: &ViewExpr| matches!(target, ViewExpr::Path(path) if path.len() == 2 && ctx.is_item(&path[0]));
         let mut handlers = node.clone();
-        handlers
-            .attributes
-            .retain(|attribute| attribute.name.starts_with("on_"));
+        handlers.attributes.retain(|attribute| {
+            attribute.name.starts_with("on_")
+                || (attribute.kind == AssignmentKind::TwoWay && !targets_item(&attribute.value))
+        });
         let mut wiring = TokenStream::new();
         emit_wiring_with_widget(
             &handlers,
@@ -18871,15 +18876,12 @@ fn emit_clear_dynamic_node(
     // the erased borrowed shape in both cases; reborrow the dereferenced getter result at this
     // shared boundary so ordinary and template lowering agree on the same call contract.
     let host_ref = quote! { &*#host };
-    let mut out = quote! {
+    let clear = quote! {
         #slot.replace_children(#host_ref, #start, Vec::new());
     };
+    let mut out = TokenStream::new();
     if let Some(dynamic) = &node.dynamic {
-        // Issue #360: the cleared content was torn down, so none of this node's lazily
-        // materialized branches may be reused when the enclosing branch is selected again.
-        for list in dynamic_lazy_lists(dynamic) {
-            out.extend(emit_drop_lazy_caches(Some(list), ctx));
-        }
+        // The nested regions go first: their positions count this node's own elements as present.
         for nested_binding in direct_nested_marker_bindings(dynamic) {
             let nested_node = plan
                 .iter()
@@ -18887,6 +18889,14 @@ fn emit_clear_dynamic_node(
                 .expect("nested marker must be in plan");
             out.extend(emit_clear_dynamic_node(plan, nested_node, host, ctx));
         }
+        out.extend(clear);
+        // Issue #360: the cleared content was torn down, so none of this node's lazily
+        // materialized branches may be reused when the enclosing branch is selected again.
+        for list in dynamic_lazy_lists(dynamic) {
+            out.extend(emit_drop_lazy_caches(Some(list), ctx));
+        }
+    } else {
+        out.extend(clear);
     }
     out
 }

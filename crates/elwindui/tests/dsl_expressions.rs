@@ -461,6 +461,80 @@ fn an_attached_property_follows_its_inputs() {
     assert_eq!(places(&*view), [(4, 3), (20, 0), (6, 2), (8, 7)]);
 }
 
+#[component(inherits VerticalLayout)]
+struct HiddenArms {
+    #[prop(default = true)]
+    on: bool,
+    #[prop(default = true)]
+    b: bool,
+    #[prop(default = vec![1, 2])]
+    rows: Vec<i32>,
+    #[prop(default = Some(7))]
+    d: Option<i32>,
+    body: view! {
+        if on {
+            TextBlock { text: "s" }
+            EnvironmentScope { lvl: 1, TextBlock { text: "z" } if b { TextBlock { text: "y" } } }
+        }
+        TextBlock { text: "E" }
+        if on { if b { TextBlock { text: "A" } for row in rows { TextBlock { text: "r" } } } }
+        TextBlock { text: "F" }
+        if let Some(k) = d {
+            EnvironmentScope { lvl: k, VerticalLayout { for row in rows { Scoped {} } } for row in rows { Scoped {} } }
+        }
+        TextBlock { text: "G" }
+        if let Some(j) = d {
+            TextBlock { text: format!("{j}") }
+            EnvironmentScope { lvl: 2, Scoped {} if b { TextBlock { text: format!("{j}!") } } }
+        }
+    },
+}
+
+#[component]
+impl HiddenArms {}
+
+/// What follows a hidden branch stays, whatever the branch held last.
+#[test]
+fn a_hidden_branch_takes_only_its_own_elements() {
+    let view = HiddenArms::new();
+    let check = |on: bool, b: bool, rows: usize, d: Option<i32>| {
+        let mut all: Vec<String> = Vec::new();
+        let mut push = |shown: bool, text: &str| all.extend(shown.then(|| text.to_string()));
+        push(on, "s");
+        push(on, "z");
+        push(on && b, "y");
+        push(true, "E");
+        push(on && b, "A");
+        (0..rows).for_each(|_| push(on && b, "r"));
+        push(true, "F");
+        let level = format!("level {}", d.unwrap_or_default());
+        (0..rows * 2).for_each(|_| push(d.is_some(), &level));
+        push(true, "G");
+        let value = d.unwrap_or_default().to_string();
+        push(d.is_some(), &value);
+        push(d.is_some(), "level 2");
+        push(d.is_some() && b, &format!("{value}!"));
+        view.set_on(on);
+        view.set_b(b);
+        view.set_rows((0..rows as i32).collect());
+        view.set_d(d);
+        assert_eq!(shown(&*view), all, "{on} {b} {rows} {d:?}");
+    };
+    for d in [Some(7), None, Some(8)] {
+        for (on, b) in [
+            (true, true),
+            (false, true),
+            (true, false),
+            (false, false),
+            (true, true),
+        ] {
+            for rows in [2, 0, 1] {
+                check(on, b, rows, d);
+            }
+        }
+    }
+}
+
 /// The same in a template, and in a branch of a row.
 #[test]
 fn a_scope_in_a_branch_of_a_template_or_a_row_keeps_its_order() {
@@ -475,7 +549,9 @@ fn a_scope_in_a_branch_of_a_template_or_a_row_keeps_its_order() {
                     Scoped {}
                 }
                 TextBlock { text: format!("c{}", control.n) }
+                if control.b { EnvironmentScope { lvl: 9, Scoped {} if control.b { Scoped {} } } }
             }
+            TextBlock { text: "e" }
             for i in vec![1, 2] {
                 if control.n > i {
                     EnvironmentScope {
@@ -500,7 +576,9 @@ fn a_scope_in_a_branch_of_a_template_or_a_row_keeps_its_order() {
             all.extend(["a".to_string(), format!("level {n}")]);
             all.extend(b.then(|| format!("b{n}")));
             all.extend([format!("level {n}"), format!("c{n}")]);
+            all.extend(vec!["level 9".to_string(); if b { 2 } else { 0 }]);
         }
+        all.push("e".to_string());
         for i in (1..=2).filter(|i| n > *i) {
             all.push(format!("r{i}"));
             all.extend(b.then(|| format!("level {}", n + i)));
@@ -657,6 +735,7 @@ struct RawStrings {
     level: i32,
     body: view! {
         TextBlock { text: r#"a "quoted { text"#, opacity: 0.5 }
+        TextBlock { text: r##"a"#b"## }
         TextBlock { text: format!(r##"{} "# }}"##, level) }
         if level > 1 && r#"""# != "a" { TextBlock { text: r"\" } }
         TextBlock { text: "last" }
@@ -671,11 +750,17 @@ fn a_raw_string_may_hold_any_quotes() {
     let view = RawStrings::new();
     assert_eq!(
         shown(&*view),
-        [r#"a "quoted { text"#, r##"1 "# }"##, "last"]
+        [r#"a "quoted { text"#, r##"a"#b"##, r##"1 "# }"##, "last"]
     );
     view.set_level(2);
     assert_eq!(
         shown(&*view),
-        [r#"a "quoted { text"#, r##"2 "# }"##, r"\", "last"]
+        [
+            r#"a "quoted { text"#,
+            r##"a"#b"##,
+            r##"2 "# }"##,
+            r"\",
+            "last"
+        ]
     );
 }

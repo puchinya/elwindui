@@ -670,6 +670,19 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
 struct ForBinding<'a> {
     name: &'a str,
     collection: &'a ViewExpr,
+    /// The `for` whose body this one is in.
+    outer: Option<&'a ForBinding<'a>>,
+}
+
+impl<'a> ForBinding<'a> {
+    /// The nearest `for`, this one first, whose item is called `name`.
+    fn named(&'a self, name: &str) -> Option<&'a ForBinding<'a>> {
+        if self.name == name {
+            Some(self)
+        } else {
+            self.outer?.named(name)
+        }
+    }
 }
 
 fn check_binding_assignments(
@@ -933,6 +946,7 @@ fn check_binding_assignments(
                         Some(ForBinding {
                             name: binding,
                             collection,
+                            outer: for_binding.as_ref(),
                         }),
                         template_parent_alias,
                         errors,
@@ -969,35 +983,30 @@ fn check_for_item_two_way_target(
         ));
         return;
     };
-    if owner != for_binding.name {
+    let Some(for_binding) = for_binding.named(owner) else {
         errors.item_local(format!(
             "{}: {location}: two-way binding in a `for` item template must target `{}.field`",
             component.name, for_binding.name
         ));
         return;
-    }
-
-    let item_info = match resolve_for_item_info(
-        for_binding.collection,
-        from,
-        component,
-        table,
-        template_parent_alias,
-    ) {
-        Ok(info) => info,
-        Err((dependency, reason)) => {
-            let message = format!(
-                "{}: {location}: cannot use `{}` as a two-way `for` item target: {reason}",
-                component.name,
-                path.join(".")
-            );
-            match dependency {
-                ValidationDependency::ItemLocal => errors.item_local(message),
-                ValidationDependency::RegistryDependent => errors.registry_dependent(message),
-            }
-            return;
-        }
     };
+
+    let item_info =
+        match resolve_for_item_info(for_binding, from, component, table, template_parent_alias) {
+            Ok(info) => info,
+            Err((dependency, reason)) => {
+                let message = format!(
+                    "{}: {location}: cannot use `{}` as a two-way `for` item target: {reason}",
+                    component.name,
+                    path.join(".")
+                );
+                match dependency {
+                    ValidationDependency::ItemLocal => errors.item_local(message),
+                    ValidationDependency::RegistryDependent => errors.registry_dependent(message),
+                }
+                return;
+            }
+        };
     match item_info.fields.get(property) {
         Some(FieldKind::Prop | FieldKind::Observable) => {}
         Some(kind) => errors.registry_dependent(format!(
@@ -1017,12 +1026,43 @@ fn check_for_item_two_way_target(
 /// miss), so the caller (`check_for_item_two_way_target`) must not blanket-classify whatever comes
 /// back; each branch tags its own reason at the point it's produced.
 fn resolve_for_item_info<'a>(
-    collection: &ViewExpr,
+    for_binding: &ForBinding<'_>,
     from: &Module,
     component: &ComponentDef,
     table: &'a SymbolTable,
     template_parent_alias: Option<&str>,
 ) -> Result<&'a crate::codegen::TypeInfo, (ValidationDependency, String)> {
+    let item_type =
+        resolve_for_item_type(for_binding, from, component, table, template_parent_alias)?;
+    resolve_type_ref_info(&item_type, table).ok_or_else(|| {
+        (
+            ValidationDependency::RegistryDependent,
+            format!(
+                "cannot resolve `for` item type `{}`",
+                item_type.declared_type()
+            ),
+        )
+    })
+}
+
+fn resolve_for_item_type(
+    for_binding: &ForBinding<'_>,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    template_parent_alias: Option<&str>,
+) -> Result<ResolvedTypeRef, (ValidationDependency, String)> {
+    let collection = for_binding.collection;
+    // The rows of `for sub in item.subs` belong to the item of an outer `for`.
+    let outer = match collection {
+        ViewExpr::Path(path) if path.len() == 2 => {
+            for_binding.outer.and_then(|outer| outer.named(&path[0]))
+        }
+        _ => None,
+    };
+    let outer_type = outer
+        .map(|outer| resolve_for_item_type(outer, from, component, table, template_parent_alias))
+        .transpose()?;
     let own_fields: HashMap<String, String> = component
         .fields
         .iter()
@@ -1040,7 +1080,7 @@ fn resolve_for_item_info<'a>(
         }
         ViewExpr::Path(path) if path.len() == 2 => {
             let owner = &path[0];
-            if !template_parent_alias.is_some_and(|alias| owner == alias) {
+            if outer.is_none() && !template_parent_alias.is_some_and(|alias| owner == alias) {
                 let Some(owner_field) = component.fields.iter().find(|field| &field.name == owner)
                 else {
                     return Err((
@@ -1083,8 +1123,8 @@ fn resolve_for_item_info<'a>(
         from,
         table,
         own_fields: &own_fields,
-        lexical_name: None,
-        lexical_type: None,
+        lexical_name: outer.map(|outer| outer.name),
+        lexical_type: outer_type.as_ref(),
         template_parent_alias,
         template_parent_type: template_parent_type.as_ref(),
     };
@@ -1129,21 +1169,12 @@ fn resolve_for_item_info<'a>(
             ),
         ));
     }
-    let item_type = resolved.collection_item_type().ok_or_else(|| {
+    resolved.collection_item_type().cloned().ok_or_else(|| {
         (
             ValidationDependency::ItemLocal,
             format!(
                 "collection type `{}` does not provide stable Vec<Rc<T>> item identity",
                 resolved.expression.declared_type
-            ),
-        )
-    })?;
-    resolve_type_ref_info(item_type, table).ok_or_else(|| {
-        (
-            ValidationDependency::RegistryDependent,
-            format!(
-                "cannot resolve `for` item type `{}`",
-                item_type.declared_type()
             ),
         )
     })

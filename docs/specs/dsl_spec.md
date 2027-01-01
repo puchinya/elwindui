@@ -1295,7 +1295,7 @@ impl VolumeSlider {}
 
 - 同一componentの`#[prop]`/`#[state]`フィールド(`<=>`は`view`を持つcomponentの中でしか書けないため、§4のとおりこれらは常に書き込み可能)
 - 末端が書込み可能なproperty(`#[observable]`または`#[prop]`)であるowner path(`vm.count`、`CounterStore::instance().count`、`counter.count`、`doc.title`、`vm.document.title`)。式は不可。`#[computed]`/`#[async_computed]`等の読み取り専用propertyは書けない。owner pathに`?`を含むものは書けない(SwiftUIと同じく、`if let Some(doc) = ..`で外すか、子componentの`#[bindable]`へ渡してから書く)。書き戻しは書き込み時点のowner(張り替え後の現在の参照先)に対して行う
-- 安定した`for` itemの`item.property`——ただしitemの列が明示的な`Vec<Rc<T>>`または`#[observable] Vec<T>`として生成されるviewmodel collectionである場合に限る(§5の`for`要素再利用の仕組みが安定したidを提供できることが前提)。この場合`property`は対象の`#[prop]`または`#[observable]`でなければならない
+- 安定した`for` itemの`item.property`——ただしitemの列が明示的な`Vec<Rc<T>>`または`#[observable] Vec<T>`として生成されるviewmodel collectionである場合に限る(§5の`for`要素再利用の仕組みが安定したidを提供できることが前提)。この場合`property`は対象の`#[prop]`または`#[observable]`でなければならない。`for`が入れ子のときは、外側の`for`のitemも書ける。`for`の中では、componentのフィールドと`vm.count`の形は書けない(コンパイルエラー)。storeと`vm.document.title`の形は書ける
 
 `<=>`の widget→model 方向(ユーザー操作で値が変わったときの書き戻し)は、`target`のsetterを1回呼ぶのと同じであり、そのpropertyに依存する箇所だけが再同期される。
 

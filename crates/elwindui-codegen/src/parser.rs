@@ -849,13 +849,19 @@ impl<'a> Parser<'a> {
         let source = self.take_balanced_until(&['='])?.trim().to_string();
         let parser = |input: syn::parse::ParseStream| {
             syn::Pat::parse_single(input)?;
-            Ok(input.peek(syn::Token![if]) && input.parse::<proc_macro2::TokenStream>().is_ok())
+            let unsupported = if input.peek(syn::Token![if]) {
+                Some("an arm takes no `if` guard; write it as an `if` inside the arm")
+            } else if input.peek(syn::Token![|]) {
+                Some("an arm takes no `|`; write an arm for each pattern")
+            } else {
+                return Ok(None);
+            };
+            input.parse::<proc_macro2::TokenStream>()?;
+            Ok(unsupported)
         };
         match syn::parse::Parser::parse_str(parser, &source) {
-            Ok(false) => Ok(source),
-            Ok(true) => Err(self.err(&format!(
-                "`{source}`: an arm takes no `if` guard; write it as an `if` inside the arm"
-            ))),
+            Ok(None) => Ok(source),
+            Ok(Some(unsupported)) => Err(self.err(&format!("`{source}`: {unsupported}"))),
             Err(error) => Err(self.err(&format!("invalid pattern `{source}`: {error}"))),
         }
     }
@@ -923,14 +929,20 @@ impl<'a> Parser<'a> {
     /// Whether the value here starts like an expression that is none of the DSL's own forms.
     fn starts_rust_expr(&mut self) -> bool {
         let rest = self.rest();
-        let literal = ["r\"", "r#\"", "b\"", "b'", "br\"", "br#\"", "c\""];
+        let raw_string = |prefix: &str| {
+            let rest = rest.strip_prefix(prefix);
+            rest.is_some_and(|rest| rest.trim_start_matches('#').starts_with('"'))
+        };
         rest.starts_with(['(', '!', '&', '*', '{', '\'', '<'])
             || rest.strip_prefix('-').is_some_and(|operand| {
                 !operand
                     .trim_start()
                     .starts_with(|c: char| c.is_ascii_digit())
             })
-            || literal.iter().any(|prefix| rest.starts_with(prefix))
+            || ["b\"", "b'", "c\""]
+                .iter()
+                .any(|prefix| rest.starts_with(prefix))
+            || ["r", "br", "cr"].into_iter().any(raw_string)
             || ["if", "match", "move", "unsafe", "async", "loop", "return"]
                 .iter()
                 .any(|keyword| self.peek_keyword(keyword))

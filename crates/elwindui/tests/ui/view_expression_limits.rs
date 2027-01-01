@@ -35,6 +35,13 @@ struct Guarded {
 }
 
 #[component(inherits VerticalLayout)]
+struct Alternatives {
+    #[prop(default = 1)]
+    a: i32,
+    body: view! { match a { 1 | 2 => { TextBlock { text: "a" } } _ => {} } },
+}
+
+#[component(inherits VerticalLayout)]
 struct Chained {
     #[prop(default = None)]
     o: Option<i32>,

@@ -1446,6 +1446,24 @@ impl<'a> Parser<'a> {
 
     /// Captures raw source text up to (but not including) the first occurrence of any character
     /// in `terminators` that appears at bracket/paren/brace depth 0 and outside a string literal.
+    /// Steps over a character literal (`'{'`), or over the `'` that starts a lifetime or a label.
+    fn take_char_literal_or_quote(&mut self) {
+        let rest = self.rest();
+        let mut chars = rest.char_indices().skip(1);
+        let literal = match chars.next() {
+            // The character after `\\` may itself be a quote.
+            Some((_, '\\')) => chars
+                .nth(1)
+                .and_then(|(from, _)| rest[from..].find('\'').map(|quote| from + quote + 1)),
+            Some(_) => chars
+                .next()
+                .filter(|(_, c)| *c == '\'')
+                .map(|(at, _)| at + 1),
+            None => None,
+        };
+        self.pos += literal.unwrap_or(1);
+    }
+
     fn take_balanced_until(&mut self, terminators: &[char]) -> Result<String, String> {
         self.skip_trivia();
         let start = self.pos;
@@ -1455,6 +1473,10 @@ impl<'a> Parser<'a> {
                 None => return Err(self.err("unexpected end of input")),
                 Some('"') => {
                     self.take_string_literal()?;
+                    continue;
+                }
+                Some('\'') => {
+                    self.take_char_literal_or_quote();
                     continue;
                 }
                 Some(c) if depth == 0 && terminators.contains(&c) => break,
@@ -1487,6 +1509,10 @@ impl<'a> Parser<'a> {
                 None => return Err(self.err("unexpected end of input in block")),
                 Some('"') => {
                     self.take_string_literal()?;
+                    continue;
+                }
+                Some('\'') => {
+                    self.take_char_literal_or_quote();
                     continue;
                 }
                 Some('{') | Some('(') | Some('[') => {
@@ -1523,6 +1549,10 @@ impl<'a> Parser<'a> {
                 None => return Err(self.err("unexpected end of input in array literal")),
                 Some('"') => {
                     self.take_string_literal()?;
+                    continue;
+                }
+                Some('\'') => {
+                    self.take_char_literal_or_quote();
                     continue;
                 }
                 Some('[') | Some('(') | Some('{') => {
@@ -1570,6 +1600,10 @@ impl<'a> Parser<'a> {
                     self.take_string_literal()?;
                     continue;
                 }
+                Some('\'') => {
+                    self.take_char_literal_or_quote();
+                    continue;
+                }
                 Some('\n') if depth == 0 && self.expr_ends_here(start) => break,
                 Some(c) if depth == 0 && terminators.contains(&c) => break,
                 Some(_) if depth == 0 && self.looks_like_next_attribute_ahead() => break,
@@ -1590,14 +1624,25 @@ impl<'a> Parser<'a> {
     /// Whether the newline at the current position ends the expression that began at `start`.
     /// `TokenStream::to_string()` wraps a long line between any two tokens (Issue #466), so it does
     /// only when the expression is complete and nothing that follows could continue it. Whatever
-    /// may come next in a view body starts with an identifier, `#`, `}` or `,`.
+    /// may come next in a view body starts with an identifier other than `as` and `else`, `#`, `}`
+    /// or `,`.
     fn expr_ends_here(&self, start: usize) -> bool {
         let next = self.rest().trim_start();
-        let continues = next.starts_with(|c: char| ".?+-*/%&|^=<>!([".contains(c))
-            || next
-                .strip_prefix("as")
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace));
-        !continues && syn::parse_str::<syn::Expr>(self.src[start..self.pos].trim()).is_ok()
+        let word = |text: &str, word: &str| {
+            text.strip_prefix(word)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        };
+        let continues = next.starts_with(|c: char| ".?+-*/%&|^=<>!([{".contains(c))
+            || next.starts_with("::")
+            || word(next, "as")
+            || word(next, "else");
+        let text = self.src[start..self.pos].trim();
+        // `0..`, `return` and `break` are complete, and may take what follows.
+        let last = text
+            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next();
+        let takes_more = text.ends_with("..") || matches!(last, Some("return" | "break"));
+        !continues && !takes_more && syn::parse_str::<syn::Expr>(text).is_ok()
     }
 
     /// Lookahead-and-rewind (same idiom as `looks_like_element`), called at every unnested position

@@ -43,7 +43,7 @@ backend-independent Rust token generation
 
 `component_frontend` と `attr_frontend` は `struct`、`mod`、`enum` を共通ASTへ変換する。`view!` fieldの内側だけは `parser` がDSL grammarとして解析する。この境界より後のvalidationとgenerationは、どの属性macroから入力されたかに依存しない。
 
-`parser`が読むのは`TokenStream::to_string()`の結果で、長い行は任意のtokenの間で折り返される。そのため、改行だけでは式の終わりとみなさない。そこまでが1つの式として完結し、次のtokenが式の続きになり得ないときだけ終わりとする(`expr_ends_here`、#466)。
+`parser`が読むのは`TokenStream::to_string()`の結果で、長い行は任意のtokenの間で折り返される。そのため、改行だけでは式の終わりとみなさない。そこまでが1つの式として完結し、次のtokenが式の続き(演算子、`::`、`{`、`as`、`else`など)でなく、末尾が`..`・`return`・`break`でもないときだけ終わりとする(`expr_ends_here`、#466)。
 
 `template_view!(|alias: Target| { ... })`、componentの`template:` pseudo-field、通常のRust function
 returning `ControlTemplate<T>`は同じView ASTとtemplate compilation contextへlowerする。contextは宣言された
@@ -185,7 +185,7 @@ constructor ABI macroで構築する（`new_local_expression`の`derived`、#464
 
 文字列の入力への変換は`.to_string()`を使うが、`x.into()`のように受け取る側だけが型を決める値は、先に`.to_string()`を
 呼ぶと型が決まらない。そこで、値を持つすべての分岐がそのような値のとき(`new_expr_is_destined`)は、先に`String`の変数で
-受ける(#466)。文字列リテラルの分岐が混ざるときは、リテラルが型を決めるので、そのまま渡す。入力の型が使用箇所から見えない
+受ける(#466)。対象は`into()`・`From::from`・`collect()`である。`parse().unwrap()`は、自作の`parse`が`String`以外を返すことがあるので含めない。文字列リテラルの分岐が混ざるときは、リテラルが型を決めるので、そのまま渡す。入力の型が使用箇所から見えない
 とき(別クレートのcomponent、継承した入力)は、constructor ABI macroの`@if_text_input name, { 文字列のとき }, { それ以外 }`が
 選ぶ。自分の入力は`String`だけを文字列とし、継承した入力はshape macroが`String`と`Option<String>`を文字列とする。
 

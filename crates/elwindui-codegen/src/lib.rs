@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod component_frontend;
 pub mod environment_frontend;
 mod free_names;
+mod macro_scope;
 pub mod owner_path;
 pub mod parser;
 mod rust_analyzer_shadow;

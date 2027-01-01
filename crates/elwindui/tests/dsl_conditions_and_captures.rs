@@ -51,6 +51,17 @@ fn tap(element: &Rc<dyn UIElementExt>) {
     elwindui::core::ui::dispatch_routed(element, "on_tapped", &args, &RoutedEventArgs::default());
 }
 
+thread_local!(static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
+fn logged() -> Vec<String> {
+    LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+/// An opaque macro in statement and in expression position.
+macro_rules! log {
+    ($($value:expr),+) => {{ $(LOG.with(|log| log.borrow_mut().push($value.to_string()));)+ }};
+}
+
 // --- D: conditions -------------------------------------------------------------------------------
 
 macro_rules! condition_test {
@@ -431,47 +442,50 @@ fn install<T: elwindui::core::ui::ControlExt + 'static>(
     root
 }
 
-/// The token printer wraps a long line at a place that depends on what stands before it.
+#[derive(Clone)]
+struct Named {
+    name: String,
+}
+
+/// The token printer wraps a long line between any two tokens. The padding stands inside each
+/// expression, so that the wrap moves through all of it.
 #[test]
 fn an_expression_is_not_cut_where_a_line_wraps() {
     let panel = Panel::new(Model::new());
     macro_rules! check {
-        ($($before:literal)+) => {
+        ($($pad:literal)+) => {
             $({
-                let name = "N".to_string();
+                let wide = 0;
                 let template: ControlTemplate<Panel> = elwindui::template_view!(|control: Panel| {
                     VerticalLayout {
-                        TextBlock { text: $before }
+                        for line in [1] { TextBlock { text: format!("{line}") } }
+                        if $pad.len() < 999 && wide + 1 > 0 || Mode::Edit == Mode::View {
+                            TextBlock { text: "if" }
+                        }
                         TextBlock {
-                            text: name.trim().to_uppercase().replace("a", "b").to_string() + "qq" + "rr",
+                            text: $pad.replace("x", "").to_uppercase() + Named { name: "n".to_string() }.name.as_str()
+                                + format!("{:?}", Mode::Edit).as_str() + "q",
                             width: 10.0
                         }
-                        if name.as_str() == "N" { TextBlock { text: "if" } }
+                        TextBlock {
+                            text: "t",
+                            on_tapped: |_| if $pad.len() > 999 { log!("then") } else if wide as i64 == 1 { log!("other") } else { log!("else") },
+                            width: 10.0
+                        }
                     }
                 });
-                assert_eq!(texts(&build(&template, &panel)), [$before, "Nqqrr", "if"]);
+                let root = build(&template, &panel);
+                assert_eq!(texts(&root), ["1", "if", "nEditq", "t"]);
+                logged();
+                tap(&root.visual_children()[3]);
+                assert_eq!(logged(), ["else"]);
             })+
         };
     }
-    check!("" "x" "xx" "xxx" "xxxx" "xxxxx" "xxxxxx" "xxxxxxx" "xxxxxxxx" "xxxxxxxxx" "xxxxxxxxxx"
-        "xxxxxxxxxxxxx" "xxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxx"
-        "xxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    check!("" "xx" "xxxx" "xxxxxx" "xxxxxxxx" "xxxxxxxxxx" "xxxxxxxxxxxx" "xxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
 }
 
 // --- C: macros -----------------------------------------------------------------------------------
-
-thread_local!(static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
-
-fn logged() -> Vec<String> {
-    LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
-}
-
-/// An opaque macro in statement and in expression position.
-macro_rules! log {
-    ($($value:expr),+) => {{ $(LOG.with(|log| log.borrow_mut().push($value.to_string()));)+ }};
-}
 
 struct Holder {
     control: i32,
@@ -556,12 +570,15 @@ fn a_macro_does_not_keep_the_control_alive() {
 
 #[component(inherits Control)]
 struct Hooks {
+    #[bindable]
+    vm: Rc<Model>,
     #[prop(default = "P".to_string())]
     p: String,
     template: template_view!(|control: Self| {
         on_mount {
             let read = Rc::downgrade(&control).upgrade().unwrap().p();
             log!("mount", read, control.p());
+            log!(control.p, control.vm.name);
         }
         on_unmount { log!("unmount", control.p()); }
         on_update(p) { log!("update", control.p()); }
@@ -575,26 +592,27 @@ impl Hooks {}
 #[test]
 fn every_template_hook_reads_the_parent() {
     let check = |control: Rc<Hooks>, unmounted: Rc<dyn UIElementExt>| {
-        assert_eq!(logged(), ["mount", "P", "P"]);
+        assert_eq!(logged(), ["mount", "P", "P", "P", "N"]);
         control.set_p("Q".to_string());
         assert_eq!(logged(), ["update", "Q"]);
         elwindui::core::ui::unmount_subtree(&unmounted);
         assert_eq!(logged(), ["unmount", "Q"]);
     };
     logged();
-    let control = Hooks::new();
+    let control = Hooks::new(Model::new());
     control.apply_template();
     check(control.clone(), control);
     let replaced: ControlTemplate<Hooks> = elwindui::template_view!(|control: Hooks| {
         on_mount {
             let read = control.p();
             log!("mount", read, control.p());
+            log!(control.p, control.vm.name);
         }
         on_unmount { log!("unmount", control.p()); }
         on_update(p) { log!("update", control.p()); }
         TextBlock { text: "t" }
     });
-    let control = Hooks::__new_unmounted();
+    let control = Hooks::__new_unmounted(Model::new());
     let root = install(&replaced, &control);
     check(control, root);
 }
@@ -626,6 +644,77 @@ fn a_statement_macro_reads_an_owner_path_unless_a_local_hides_it() {
     logged();
     tap(&view.visual_children()[0]);
     assert_eq!(logged(), ["M", "3"]);
+}
+
+#[derive(Clone)]
+struct Plain {
+    name: &'static str,
+}
+
+macro_rules! bind {
+    ($name:ident => $value:expr) => {{
+        let $name = 5;
+        log!($value)
+    }};
+}
+
+#[component(inherits VerticalLayout)]
+struct Binding {
+    #[bindable]
+    vm: Rc<Model>,
+    body: view! {
+        TextBlock {
+            text: "t",
+            on_tapped: |_| {
+                let rows = [Plain { name: "row" }];
+                log!(rows.iter().map(|vm| vm.name).collect::<String>(), vm.name);
+                log!({ let vm = rows[0].clone(); vm.name });
+                log!(match rows.first() { Some(vm) => vm.name, None => "none" });
+                assert!(matches!(rows.first(), Some(vm) if vm.name == "row"));
+                bind!(vm => vm + 1);
+                fn read(vm: &Plain) { log!(vm.name); }
+                read(&rows[0]);
+                macro_rules! name_of { ($vm:expr) => { log!($vm.name) }; }
+                name_of!(rows[0]);
+                let _unit = log!(rows.iter().map(|vm| vm.name).collect::<String>());
+            }
+        }
+    },
+}
+
+#[component]
+impl Binding {}
+
+#[test]
+fn a_macro_keeps_the_names_it_binds() {
+    let view = Binding::new(Model::new());
+    logged();
+    tap(&view.visual_children()[0]);
+    assert_eq!(
+        logged(),
+        ["row", "N", "row", "row", "6", "row", "row", "row"]
+    );
+}
+
+#[test]
+fn a_macro_keeps_its_own_name_of_the_template_parent() {
+    let control = Logging::new(Model::new());
+    let template: ControlTemplate<Logging> = elwindui::template_view!(|control: Logging| {
+        VerticalLayout {
+            TextBlock {
+                text: "t",
+                on_tapped: |_| {
+                    log!({ let control = 3; control }, control.p());
+                    log!([1].iter().map(|control| control + 1).sum::<i32>(), control.p, control.vm.name);
+                    bind!(control => control + 1);
+                }
+            }
+        }
+    });
+    let root = build(&template, &control);
+    logged();
+    tap(&root.visual_children()[0]);
+    assert_eq!(logged(), ["3", "P", "2", "P", "N", "6"]);
 }
 
 // --- B: captured values --------------------------------------------------------------------------
@@ -754,6 +843,15 @@ impl Handwritten {
     }
 }
 
+/// A `parse` of the author's own, which returns text that is not a `String`.
+struct Source;
+
+impl Source {
+    fn parse(&self) -> Result<&'static str, ()> {
+        Ok("parsed")
+    }
+}
+
 struct Name(&'static str);
 
 impl From<Name> for String {
@@ -767,6 +865,10 @@ fn new_gives_into_the_type_of_a_text_input() {
     fn some(value: &str) -> Option<String> {
         Some(value.to_string())
     }
+    let parsed = elwindui::new!(Inputs(id: Source.parse().unwrap()));
+    assert_eq!(parsed.id(), "parsed");
+    let parsed = elwindui::new!(Derived(id: Source.parse().unwrap()));
+    assert_eq!(parsed.id(), "parsed");
     let first = true;
     let own = elwindui::new!(Inputs(id: "i".into(), label: Name("l").into()));
     assert_eq!((own.id(), own.label()), ("i".to_string(), "l".to_string()));

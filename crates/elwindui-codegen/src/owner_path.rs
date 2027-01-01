@@ -362,6 +362,61 @@ pub fn lower_owner_paths(expr: &mut syn::Expr) {
     Lowerer.visit_expr_mut(expr);
 }
 
+/// Turns every marker in an item back into the field access it was: an item reads nothing from the
+/// view around it.
+pub fn restore_owner_paths(item: &mut syn::Item) {
+    struct Restorer;
+    impl VisitMut for Restorer {
+        fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
+            if let syn::Expr::Macro(mac) = node
+                && let Some(path) = OwnerPath::from_marker(mac)
+            {
+                let root = match &path.root {
+                    OwnerRoot::Name(name) => {
+                        let name = format_ident!("{name}");
+                        quote! { #name }
+                    }
+                    OwnerRoot::Store(type_path) => {
+                        let type_path: syn::Path =
+                            syn::parse_str(type_path).expect("a store path parses");
+                        quote! { #type_path::instance() }
+                    }
+                };
+                *node = syn::parse2(path.original_rust(root))
+                    .expect("restored owner-path expression parses");
+                return;
+            }
+            syn::visit_mut::visit_expr_mut(self, node);
+        }
+
+        fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
+            use syn::parse::Parser as _;
+            if !format_or_vec(&node.mac) {
+                return;
+            }
+            let arguments =
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                    .parse2(node.mac.tokens.clone());
+            if let Ok(mut arguments) = arguments {
+                for argument in arguments.iter_mut() {
+                    self.visit_expr_mut(argument);
+                }
+                node.mac.tokens = quote! { #arguments };
+            }
+        }
+    }
+    Restorer.visit_item_mut(item);
+}
+
+fn format_or_vec(mac: &syn::Macro) -> bool {
+    let name = mac.path.segments.last();
+    name.is_some_and(|name| {
+        ["format", "format_args", "vec"]
+            .iter()
+            .any(|known| name.ident == known)
+    })
+}
+
 /// Every owner path in `expr` (markers, including those nested in `format!`-family arguments).
 pub fn owner_paths_in_expr(expr: &syn::Expr) -> Vec<OwnerPath> {
     struct Collector(Vec<OwnerPath>);

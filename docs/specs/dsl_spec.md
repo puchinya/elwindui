@@ -156,7 +156,7 @@ required fieldの欠落、未知field、getter-only/computed/stateなど書き�
 `sum()`/`product()`/`collect()`、`Rc::new(|x| ..)`)は、既定値付き`#[param]`では`T`、`#[prop]`では`Option<T>`とみなす。同じ名前の
 自作のメソッド(`shop.product()`)と区別できないので、変数やfieldに入れたiteratorや、iteratorを返す自作のメソッドに続けるときは型を書く
 (`it.sum::<i64>()`)。
-component自身が宣言した入力の値は、宣言した型の式で書く(`x.into()`や`Default::default()`の型は、宣言した型で決まる)。
+component自身が宣言した入力の値は、宣言した型の式で書く(`x.into()`や`Default::default()`の型は、宣言した型で決まる)。`String`の入力への`x.into()`は、標準の`Into`による変換とみなす。`into`という名前の自作のメソッドが`String`以外を返すときは、`.to_string()`を付ける。
 `#[param]`の`Option<T>`には`T`型のリテラルなども書け、`Option<String>`には文字列リテラル、`format!(..)`、`.to_string()`も書ける。
 ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
 
@@ -1242,7 +1242,7 @@ impl VolumeSlider {}
 
 ### 式の走査とマクロ
 
-依存解析は、式の中と、`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中を対象にする。それ以外のマクロ呼び出し(不透明マクロ)では、引数の中に書かれたowner path(`vm.count`、`vm.document?.title`、`型パス::instance().field`)だけを依存として追跡し、マクロにはその現在値が渡る。末尾が呼び出し(`vm.save()`)の場合は、呼び出しの手前までがowner pathである。owner pathが1つも見つからない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。イベント処理やhookの中の不透明マクロも、文として書いたもの(`println!("{}", vm.name);`)を含めて、引数のowner pathを現在値として読む。§3の`#[computed(expr = ...)]`の依存検出にも同じ制約がある。解析の方式は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)を参照。
+依存解析は、式の中と、`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中を対象にする。それ以外のマクロ呼び出し(不透明マクロ)では、引数の中に書かれたowner path(`vm.count`、`vm.document?.title`、`型パス::instance().field`)だけを依存として追跡し、マクロにはその現在値が渡る。末尾が呼び出し(`vm.save()`)の場合は、呼び出しの手前までがowner pathである。owner pathが1つも見つからない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。イベント処理やhookの中の不透明マクロも、文として書いたもの(`println!("{}", vm.name);`)を含めて、引数のowner pathを現在値として読む。引数の中で束縛した名前(`rows.iter().all(|vm| vm.ready)`の`vm`、`let`、`match`の分岐、`name => ..`の形のマクロ独自の束縛)は、その束縛を指す。読み取りは式に置き換わるので、`vm.name`をtokenの並びとして受け取るマクロ(`$a:ident . $b:ident`)には、イベント処理でもhookでもowner pathを渡せない。ローカル関数と`macro_rules!`の定義の中は書き換えない。§3の`#[computed(expr = ...)]`の依存検出にも同じ制約がある。解析の方式は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)を参照。
 
 ### `once!(expr)`:明示的なOnce
 

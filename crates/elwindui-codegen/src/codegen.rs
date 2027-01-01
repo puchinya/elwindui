@@ -906,8 +906,10 @@ fn new_expr_is_destined(expr: &syn::Expr) -> bool {
             new_expr_takes_its_type_from_the_input(expr)
                 && choice.arms.iter().all(|arm| decided_by_input(&arm.body))
         }
-        syn::Expr::MethodCall(_) | syn::Expr::Try(_) => {
-            new_expr_takes_its_type_from_the_input(expr)
+        // Not `x.parse().unwrap()`: an author's own `parse` may return any text.
+        syn::Expr::MethodCall(call) => {
+            (call.method == "into" || call.method == "collect")
+                && new_expr_takes_its_type_from_the_input(expr)
         }
         // Not `Rc::new(|x| ..)`, which is never text.
         syn::Expr::Call(_) => called_function(expr).is_some_and(|(owner, name)| {
@@ -1358,6 +1360,11 @@ fn new_local_expression(
             .find(|field| name == &field.name);
         let ty: Option<syn::Type> = field.and_then(|field| syn::parse_str(&field.ty).ok());
         match ty {
+            Some(ty) if is_string(&ty) && new_expr_is_destined(expr) => {
+                Some(quote! { let _: ::std::string::String = #expr; })
+            }
+            // Text for an inherited input, a value of that very type for an own one.
+            Some(ty) if is_optional_string(&ty) && new_expr_is_destined(expr) => None,
             // The declaring module may know a type by a name that means nothing here.
             Some(ty) if !type_names_only_the_prelude(&ty) => {
                 as_written.filter(|_| !new_expr_needs_destination(expr))
@@ -23445,9 +23452,10 @@ impl<'a> ViewClosureRewriter<'a> {
 
     /// The arguments of a macro whose grammar is unknown: an owner path reads its current value
     /// (Issue #138) and the template parent's alias names the parent (Issue #466). Every other
-    /// token stays as written.
-    fn rewrite_opaque_macro(&mut self, tokens: TokenStream) -> TokenStream {
-        self.record_row_items_in_tokens(&tokens);
+    /// token stays as written, and so does a name that the arguments bind themselves.
+    fn rewrite_opaque_macro(&mut self, call: &syn::Macro) -> TokenStream {
+        self.record_row_items_in_tokens(&call.tokens);
+        let tokens = crate::macro_scope::hide_bound_names(call);
         let ctx = self.ctx;
         let mode = self.mode;
         let scopes = &self.scopes;
@@ -23460,18 +23468,38 @@ impl<'a> ViewClosureRewriter<'a> {
                 {
                     return None;
                 }
-                let resolved = resolve_owner_path(path, ctx)?;
-                Some(emit_owner_path_get(&resolved, ctx, mode))
+                if let Some(resolved) = resolve_owner_path(path, ctx) {
+                    return Some(emit_owner_path_get(&resolved, ctx, mode));
+                }
+                let alias = path.root_name()?;
+                if !ctx.is_template_parent_alias(alias) {
+                    return None;
+                }
+                match &path.segments[..] {
+                    [property] if !path.root_optional => {
+                        let path = [alias.to_string(), property.name.clone()];
+                        Some(emit_path_get(&path, ctx, mode))
+                    }
+                    // The `on_mount` of a default template has the component itself.
+                    segments if ctx.default_template_parent && !path.is_optional() => {
+                        let getters = segments
+                            .iter()
+                            .map(|segment| format_ident!("{}", segment.name));
+                        Some(quote! { __elwindui_template_parent #(.#getters())* })
+                    }
+                    _ => None,
+                }
             },
             &mut Vec::new(),
         );
-        let Some(alias) = ctx.template_parent_alias.as_deref() else {
-            return tokens;
-        };
-        match self.resolved_owner(alias) {
-            Some(parent) => crate::owner_path::replace_name_in_tokens(tokens, alias, &parent),
+        let alias = ctx.template_parent_alias.as_deref();
+        let tokens = match alias.and_then(|alias| Some((alias, self.resolved_owner(alias)?))) {
+            Some((alias, parent)) => {
+                crate::owner_path::replace_name_in_tokens(tokens, alias, &parent)
+            }
             None => tokens,
-        }
+        };
+        crate::macro_scope::restore_bound_names(tokens)
     }
 
     fn push_scope(&mut self) {
@@ -24179,9 +24207,18 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         syn::visit_mut::visit_expr_mut(self, node);
     }
 
+    /// An item (a local function, `macro_rules!`) reads nothing of the view, and stays as written.
+    /// A macro's body may still name a row's item.
+    fn visit_item_mut(&mut self, item: &mut syn::Item) {
+        if let syn::Item::Macro(item) = item {
+            self.record_row_items_in_tokens(&item.mac.tokens);
+        }
+        crate::owner_path::restore_owner_paths(item);
+    }
+
     /// A macro in statement position (`println!("{}", vm.name);`).
     fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
-        node.tokens = self.rewrite_opaque_macro(node.tokens.clone());
+        node.tokens = self.rewrite_opaque_macro(node);
     }
 
     fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
@@ -24190,7 +24227,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         if supported_macro_expr_arguments(node).is_none()
             && !crate::owner_path::is_owner_path_marker(node)
         {
-            node.mac.tokens = self.rewrite_opaque_macro(node.mac.tokens.clone());
+            node.mac.tokens = self.rewrite_opaque_macro(&node.mac);
             return;
         }
         if let Some(mut arguments) = supported_macro_expr_arguments(node) {

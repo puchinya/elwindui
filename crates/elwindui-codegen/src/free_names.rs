@@ -7,6 +7,7 @@ use crate::ast::{
     ChildEntry, ClosureBody, DeferredViewExpr, ElementNode, LetBinding, OnUpdateHook, ViewBody,
     ViewExpr,
 };
+use crate::macro_scope::{hide_bound_names, is_hidden};
 use crate::owner_path::{OwnerPath, owner_paths_in_tokens};
 use proc_macro2::TokenTree;
 use std::collections::HashSet;
@@ -415,20 +416,22 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_macro(&mut self, call: &'ast syn::Macro) {
-        self.macro_call(call);
-    }
-
-    fn visit_expr_macro(&mut self, expression: &'ast syn::ExprMacro) {
-        let call = &expression.mac;
         let known = |name: &syn::PathSegment| EXPRESSION_MACROS.iter().any(|m| name.ident == m);
         if !self.owner_paths || call.path.segments.last().is_some_and(known) {
             self.macro_call(call);
-        } else if let Some(path) = OwnerPath::from_marker(expression) {
-            self.owner_path(&path);
-        } else {
-            for path in owner_paths_in_tokens(&call.tokens) {
+            return;
+        }
+        for path in owner_paths_in_tokens(&hide_bound_names(call)) {
+            if !path.root_name().is_some_and(is_hidden) {
                 self.owner_path(&path);
             }
+        }
+    }
+
+    fn visit_expr_macro(&mut self, expression: &'ast syn::ExprMacro) {
+        match OwnerPath::from_marker(expression) {
+            Some(path) if self.owner_paths => self.owner_path(&path),
+            _ => self.visit_macro(&expression.mac),
         }
     }
 

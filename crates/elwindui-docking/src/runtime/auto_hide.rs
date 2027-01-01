@@ -685,7 +685,7 @@ impl AutoHideOverlay {
     }
 
     /// Closes the pane for a model update that may open the same item again. A resize in progress
-    /// then goes on; [`Self::end_suspended_resize`] ends it otherwise.
+    /// then goes on, and so may a press on the header; [`Self::end_suspended`] ends them otherwise.
     pub(crate) fn suspend(&mut self) {
         if let Some(gesture) = self.resize_gesture.take()
             && let Some((item, side)) = self.open_context.borrow().clone()
@@ -695,12 +695,35 @@ impl AutoHideOverlay {
         self.close_presentation();
     }
 
-    pub(crate) fn end_suspended_resize(&mut self) {
+    /// The item whose pane closed because its header is being dragged. `drag` is the item of the
+    /// Docking drag in progress.
+    pub(crate) fn dragged_by_header(&self, drag: Option<&DockItemId>) -> Option<DockItemId> {
+        let gesture = self.header_gesture.borrow();
+        gesture
+            .as_ref()
+            .filter(|gesture| gesture.dragging && drag == Some(&gesture.item))
+            .map(|gesture| gesture.item.clone())
+    }
+
+    /// Ends the gestures that began before [`Self::suspend`] and do not go on after it.
+    pub(crate) fn end_suspended(&mut self, drag: Option<&DockItemId>) {
         self.suspended_resize = None;
+        let goes_on = self.dragged_by_header(drag).is_some()
+            || self
+                .header_gesture
+                .borrow()
+                .as_ref()
+                .is_some_and(|gesture| {
+                    !gesture.dragging && self.open.borrow().as_ref() == Some(&gesture.item)
+                });
+        if !goes_on {
+            self.header_gesture.borrow_mut().take();
+        }
     }
 
     pub(crate) fn close(&mut self) -> Option<DockItemId> {
-        self.end_suspended_resize();
+        self.suspended_resize = None;
+        self.header_gesture.borrow_mut().take();
         self.close_presentation()
     }
 
@@ -717,7 +740,6 @@ impl AutoHideOverlay {
         self.page_host.children().clear();
         self.title.set_text("");
         self.resize_gesture.set(None);
-        self.header_gesture.borrow_mut().take();
         previous
     }
 

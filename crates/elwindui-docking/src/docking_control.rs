@@ -841,13 +841,14 @@ impl DockingControl {
         event: PointerEventArgs,
         canceled: bool,
     ) {
-        // An item that may not be docked starts no drag, and its pane stays open.
-        let dragging = self
-            .runtime_realization()
-            .is_some_and(|realization| realization.borrow().drag_item().as_ref() == Some(&item));
         self.complete_document_drag(event.position, event.screen_position, canceled);
-        // The pane closed when the drag began. If the drag moved nothing, it stays closed.
-        if dragging && self.layout().is_auto_hide_open(&item) {
+        // The pane closed when the drag began. If the drag moved nothing, it stays closed, and the
+        // model follows. The pane is still shown when no drag began, because the item may not be
+        // docked, or when the application took the drop back.
+        let shown = self
+            .runtime_realization()
+            .is_some_and(|realization| realization.borrow().shows_auto_hide(&item));
+        if !shown && self.layout().is_auto_hide_open(&item) {
             self.handle_auto_hide_dismissed(item);
         }
     }

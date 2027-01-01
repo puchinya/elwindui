@@ -925,6 +925,7 @@ impl RuntimeRealization {
                 &self.owner,
             );
         }
+        let drag = self.drag_item();
         for (root, side, item) in open_auto_hide {
             let Some(authored) = self.registry.items.get(&item) else {
                 continue;
@@ -939,6 +940,9 @@ impl RuntimeRealization {
                     floating.get_mut(*index).map(|runtime| &mut runtime.surface)
                 }
             } {
+                if surface.auto_hide.dragged_by_header(drag.as_ref()).as_ref() == Some(&item) {
+                    continue;
+                }
                 let size = surface_extent(&surface.surface);
                 surface.auto_hide.open(item.clone(), side, size);
                 if surface.auto_hide.current().as_ref() == Some(&item) {
@@ -948,9 +952,9 @@ impl RuntimeRealization {
                 }
             }
         }
-        self.main_surface.auto_hide.end_suspended_resize();
+        self.main_surface.auto_hide.end_suspended(drag.as_ref());
         for runtime in &mut floating {
-            runtime.surface.auto_hide.end_suspended_resize();
+            runtime.surface.auto_hide.end_suspended(drag.as_ref());
         }
 
         self.groups = planned_groups
@@ -1767,6 +1771,13 @@ impl RuntimeRealization {
         if let Some(surface) = self.surface_runtime(root) {
             self.present_auto_hide_item(surface, item);
         }
+    }
+
+    /// Whether a surface shows the item's auto-hide pane.
+    pub(crate) fn shows_auto_hide(&self, item: &DockItemId) -> bool {
+        std::iter::once(&self.main_surface)
+            .chain(self.floating.iter().map(|runtime| &runtime.surface))
+            .any(|surface| surface.auto_hide.current().as_ref() == Some(item))
     }
 
     pub(crate) fn dismiss_auto_hide_for_drag(&self, item: &DockItemId) {

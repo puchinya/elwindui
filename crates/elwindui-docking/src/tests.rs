@@ -2945,6 +2945,70 @@ fn a_layout_set_during_a_header_drag_decides_whether_the_pane_shows() {
 }
 
 #[test]
+fn a_header_drag_goes_on_through_another_change() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    for dragging in [false, true] {
+        let (docking, root) = docking_with_open_pane(size);
+        let Point { x, y } = pane_header_point(&docking);
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, point| {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        };
+        send(LEFT_DOWN, Point { x, y });
+        if dragging {
+            send(MOVED, Point { x: x - 60.0, y });
+        }
+        let documents = SnapshotGroupKey::Authored(group("documents"));
+        docking.handle_group_close(documents, 1);
+        layout_root(&root, size);
+        assert!(docking.layout().is_item_closed(&item("second")));
+        assert_eq!(shown_pane(&docking).is_none(), dragging);
+
+        // Dropped on the strip of the remaining group.
+        let strip = Point { x: 60.0, y: 16.0 };
+        send(MOVED, strip);
+        assert_eq!(shown_pane(&docking), None);
+        send(LEFT_UP, strip);
+        assert!(!docking.layout().is_item_auto_hidden(&item("third")));
+        assert!(docking.layout().is_item_closed(&item("second")));
+    }
+}
+
+#[test]
+fn a_pane_drop_the_application_takes_back_shows_the_pane_again() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let (docking, root) = docking_with_open_pane(size);
+    let before = docking.layout();
+    let changes = Rc::new(Cell::new(0));
+    let (weak, back, count) = (Rc::downgrade(&docking), before.clone(), changes.clone());
+    docking.set_on_layout_change(Box::new(move |_| {
+        count.set(count.get() + 1);
+        weak.upgrade().unwrap().set_layout(back.clone());
+    }));
+    let Point { x, y } = pane_header_point(&docking);
+    let strip = Point { x: 60.0, y: 16.0 };
+    let dispatcher = PointerDispatcher::new();
+    for (kind, point) in [
+        (LEFT_DOWN, Point { x, y }),
+        (MOVED, strip),
+        (LEFT_UP, strip),
+    ] {
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+        layout_root(&root, size);
+    }
+    assert_eq!(changes.get(), 1);
+    assert_eq!(docking.layout(), before);
+    assert_eq!(shown_pane(&docking), Some(item("third")));
+}
+
+#[test]
 fn a_strip_click_the_application_takes_back_shows_no_pane() {
     let size = Size {
         width: 928.0,

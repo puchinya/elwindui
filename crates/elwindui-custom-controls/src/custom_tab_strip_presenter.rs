@@ -653,8 +653,18 @@ impl CustomTabStripPresenter {
     /// Fits a newly selected header's outline to the width it already has. A selection that changes
     /// no header's size keeps the viewport's Measure, which fits the outline otherwise.
     fn fit_outline_to_last_layout(&self, items: &[Rc<CustomTabViewItem>], selected: usize) {
+        let Some(item) = items.get(selected) else {
+            return;
+        };
+        if item.measured_size().is_none() {
+            // Its width is not known yet, and the coming Measure may return the old size.
+            if let Some(viewport) = self.viewport() {
+                viewport.invalidate_measure();
+            }
+            return;
+        }
         let widths = self.header_widths(items, self.scroll().last_tabs_width.get());
-        if let (Some(item), Some(width)) = (items.get(selected), widths.get(selected))
+        if let Some(width) = widths.get(selected)
             && *width > 0.0
         {
             item.fit_outline(width + 2.0 * item.header_overhang());
@@ -2583,7 +2593,7 @@ mod tests {
     #[test]
     fn an_explicit_item_width_is_the_headers_whole_width_in_every_mode() {
         let _probe = TextMeasureProbe::install();
-        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
+        for mode in ALL_MODES {
             for width in [60.0, 70.5, 150.0, 300.0] {
                 let (presenter, items) = titled_strip(&TITLES[..3], mode);
                 items[1].set_width(width);
@@ -2602,6 +2612,93 @@ mod tests {
         }
     }
 
+    const ALL_MODES: [TabWidthMode; 3] = [
+        TabWidthMode::Equal,
+        TabWidthMode::SizeToContent,
+        TabWidthMode::Compact,
+    ];
+
+    #[test]
+    fn a_tab_resized_to_its_own_width_and_selected_keeps_an_outline() {
+        use crate::core::ui::layout_root;
+        let _probe = TextMeasureProbe::install();
+        let size = Size {
+            width: 620.0,
+            height: 200.0,
+        };
+        for mode in ALL_MODES {
+            let (presenter, items) = titled_strip(&TITLES[..3], mode);
+            for item in &items {
+                item.set_width(150.0);
+            }
+            let root: Rc<dyn UIElementExt> = presenter.clone();
+            layout_root(&root, size);
+            items[1].set_width(150.0);
+            presenter.set_selected_index(1);
+            presenter.sync_property_update();
+            layout_root(&root, size);
+            assert_eq!(drawn_outline(&items[1])[0].0, 150.0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_width_still_to_be_animated_keeps_the_header_as_it_is() {
+        use crate::core::ui::{
+            Animation, AnimationFrameHost, AnimationRuntime, layout_root, with_animation,
+        };
+        struct Frames(Rc<AnimationRuntime>);
+        impl AnimationFrameHost for Frames {
+            fn animation_runtime(&self) -> Rc<AnimationRuntime> {
+                self.0.clone()
+            }
+            fn request_animation_frame(&self) {}
+        }
+        let _probe = TextMeasureProbe::install();
+        let size = Size {
+            width: 900.0,
+            height: 200.0,
+        };
+        for mode in ALL_MODES {
+            let (presenter, items) = titled_strip(&TITLES[..3], mode);
+            let root: Rc<dyn UIElementExt> = presenter.clone();
+            let host = Rc::new(Frames(AnimationRuntime::new()));
+            root.as_ui_element()
+                .set_animation_frame_host(Some(host.clone()));
+            layout_root(&root, size);
+            let before = strip_geometry(&presenter, &items);
+            with_animation(
+                Animation::linear(std::time::Duration::from_millis(100)),
+                || items[1].set_width(200.0),
+            );
+            // Something else arranges the strip before the animation's first frame.
+            presenter.invalidate_arrange();
+            layout_root(&root, size);
+            assert_eq!(strip_geometry(&presenter, &items), before, "{mode:?}");
+            root.as_ui_element().set_animation_frame_host(None);
+        }
+    }
+
+    #[test]
+    fn a_width_between_the_overhangs_and_a_whole_pixel_is_kept() {
+        let _probe = TextMeasureProbe::install();
+        for mode in ALL_MODES {
+            for (width, slot) in [(5.0, 8.5), (8.0, 8.5), (8.5, 8.5), (8.75, 8.75), (9.0, 9.0)] {
+                let (presenter, items) = titled_strip(&TITLES[..3], mode);
+                items[1].set_width(width);
+                presenter.measure(strip(900.0));
+                arrange_strip(&presenter, 900.0);
+                select(&presenter, 1, 900.0);
+                let start = strip_x(&presenter, &items[1]);
+                let next = strip_x(&presenter, &items[2]) + 2.0 * items[1].header_overhang();
+                assert_eq!(next, start + slot, "{mode:?} {width}");
+                if width < 9.0 {
+                    // No outline to meet, so the baseline stays closed.
+                    assert_eq!(baseline(&presenter), [(0.0, 900.0)], "{mode:?} {width}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_width_equal_to_the_desired_one_reaches_the_strip() {
         use crate::core::ui::layout_root;
@@ -2610,7 +2707,7 @@ mod tests {
             width: 620.0,
             height: 200.0,
         };
-        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
+        for mode in ALL_MODES {
             for pinned in 0..3 {
                 let build = || {
                     let (presenter, items) = titled_strip(&TITLES[..3], mode);
@@ -2642,7 +2739,7 @@ mod tests {
     #[test]
     fn an_extreme_item_width_keeps_the_strip_in_order() {
         let _probe = TextMeasureProbe::install();
-        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
+        for mode in ALL_MODES {
             for width in [0.0, 5.0, 8.0, f32::NAN, f32::INFINITY] {
                 let (presenter, items) = titled_strip(&TITLES[..3], mode);
                 items[1].set_width(width);

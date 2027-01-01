@@ -481,9 +481,10 @@ impl CustomTabViewItem {
 }
 
 impl CustomTabViewItem {
-    /// The item's `width`, unless it is not a length.
+    /// The explicit width the item is laid out with now, which an animation may still be moving to
+    /// `width`. A value that is not finite does not count, though Core still applies it.
     pub(crate) fn explicit_width(&self) -> Option<f32> {
-        self.width().filter(|width| width.is_finite())
+        self.presentation_width().filter(|width| width.is_finite())
     }
 
     /// Natural header width read from this item's own retained DesiredSize, clamped to `maximum`
@@ -495,8 +496,9 @@ impl CustomTabViewItem {
         let width = self.measured_size()?.width;
         if self.explicit_width().is_some() {
             // The item is arranged this wide whatever the strip allots, overhangs included. Only a
-            // collapsed header has no width.
-            return Some((width - 2.0 * self.header_overhang()).max(1.0));
+            // collapsed header has no width; half a pixel is too little for an outline.
+            let logical = width - 2.0 * self.header_overhang();
+            return Some(if logical > 0.0 { logical } else { 0.5 });
         }
         if !width.is_finite() {
             return Some(maximum);

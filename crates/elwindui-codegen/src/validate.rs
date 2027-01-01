@@ -1412,7 +1412,8 @@ fn unsupported_dependency_macro(expr: &ViewExpr, component: &ComponentDef) -> Op
                         .last()
                         .map(|segment| segment.ident.to_string())
                         .unwrap_or_default();
-                    if crate::owner_path::is_owner_path_marker(node) {
+                    // `cfg!` never changes.
+                    if crate::owner_path::is_owner_path_marker(node) || name == "cfg" {
                         return;
                     }
                     // Issue #138: an opaque macro is analyzable when its arguments name at least

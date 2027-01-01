@@ -743,3 +743,37 @@ fn an_item_is_compared_as_the_value_it_is() {
     view.set_limit(1);
     assert_eq!(shown(), "E=d2-d3-dtfabb");
 }
+
+#[component(inherits VerticalLayout)]
+struct Patterns {
+    #[prop(default = Some(1))]
+    given: Option<i32>,
+    #[prop(default = vec![1, 2])]
+    numbers: Vec<i32>,
+    body: view! {
+        TextBlock { text: if matches!(given, Some(1)) { "one" } else { "other" } }
+        for i in numbers {
+            if matches!(given, Some(n) if n == i) { TextBlock { text: format!("{i}") } }
+        }
+    },
+}
+
+#[component]
+impl Patterns {}
+
+#[test]
+fn a_pattern_is_tested_in_an_attribute_and_in_a_row() {
+    let view = Patterns::new();
+    let shown = || {
+        let text = |child: &Rc<dyn UIElementExt>| {
+            let text = child.as_any().downcast_ref::<TextBlock>().expect("a text");
+            text.text.borrow().clone()
+        };
+        view.visual_children().iter().map(text).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(), ["one", "1"]);
+    view.set_given(Some(2));
+    assert_eq!(shown(), ["other", "2"]);
+    view.set_given(None);
+    assert_eq!(shown(), ["other"]);
+}

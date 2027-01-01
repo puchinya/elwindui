@@ -31,6 +31,8 @@
 mod app;
 mod appearance;
 mod bindings;
+#[doc(hidden)]
+pub mod env;
 mod ffi;
 mod host;
 mod inner;

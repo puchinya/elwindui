@@ -419,7 +419,7 @@ event名とpayload型は宣言metadataから導出する。特定event名をcode
 
 #### Attached property
 
-`#[attached]`の値は、`UIElement`の`(owner, field)`をキーとする型消去された格納領域に入る。書き込みは構築直後に`emit_attached_setters`が`set_attached::<T>(..)`を出力して行う。`T`はownerの宣言から決め、同一crateのownerでは`TypeInfo::attached_field_types`、builtinのownerではそのprops macroの`@attached_set`を使う。読み出し側(例: Coreの`grid_cell_of`)は同じ型で`get_attached::<T>(..)`を呼ぶ。owner側のschemaだけで型が決まるので、新しいownerを追加しても`UIElement`とcodegenは変わらない。
+`#[attached]`の値は、`UIElement`の`(owner, field)`をキーとする型消去された格納領域に入る。書き込みは、構築直後と、値が読むものが変わったときに、`emit_attached_setters`が`set_attached::<T>(..)`を出力して行う。`T`はownerの宣言から決め、同一crateのownerでは`TypeInfo::attached_field_types`、builtinのownerではそのprops macroの`@attached_set`を使う。読み出し側(例: Coreの`grid_cell_of`)は同じ型で`get_attached::<T>(..)`を呼ぶ。owner側のschemaだけで型が決まるので、新しいownerを追加しても`UIElement`とcodegenは変わらない。
 
 値を書けるのは、生成コードが構築した要素の`UIElement`へ到達できる場合だけである。`inherits NativeControl`を宣言せずにviewのrootがnativeになるユーザー定義componentにはこの経路がなく、未対応である。invalidationは[`layout_design.md`](../runtime/layout_design.md)を参照する。
 

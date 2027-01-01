@@ -811,3 +811,119 @@ fn an_item_may_be_there_twice() {
     assert_eq!(scopes, ["i@a0", "i@a0", "i@b0", "i@a0"]);
     LOG.take();
 }
+
+#[component(inherits VerticalLayout)]
+struct SingleContents {
+    #[bindable]
+    vm: Rc<Node>,
+    #[prop(default = None)]
+    d: Option<String>,
+    #[prop(default = true)]
+    b: bool,
+    #[prop(default = vec![1])]
+    xs: Vec<i32>,
+    body: view! {
+        if let Some(c) = vm.child {
+            for x in xs {
+                ContentControl {
+                    if b { Fixed { l: format!("{x}{}", c.name) } } else { Fixed { l: "no" } }
+                }
+            }
+        }
+        for x in xs {
+            ContentControl {
+                if let Some(e) = vm.child {
+                    if let Some(k) = d { Fixed { l: format!("{}{k}", e.name) } } else { Fixed { l: "-" } }
+                } else {
+                    Fixed { l: format!("{x}none") }
+                }
+            }
+            ContentControl { if let Some(q) = d { Label { l: q } } else { Label { l: "n" } } }
+        }
+    },
+}
+
+#[component]
+impl SingleContents {}
+
+/// The arm around a single content in a row may close.
+#[test]
+fn a_single_content_in_a_row_follows_the_arms_around_it() {
+    let vm = node("vm");
+    let view = SingleContents::new(vm.clone());
+    for name in ["a", "b"] {
+        vm.set_child(Some(node(name)));
+        view.set_d(Some("k".to_string()));
+        let expected = [
+            format!("fixed 1{name}"),
+            format!("fixed {name}k"),
+            "k@default0".to_string(),
+        ];
+        assert_eq!(shown(&*view), expected);
+        vm.set_child(None);
+        assert_eq!(shown(&*view), ["fixed 1none", "k@default0"]);
+        view.set_d(None);
+        assert_eq!(shown(&*view), ["fixed 1none", "n@default0"]);
+    }
+    LOG.take();
+}
+
+/// The content of a single-content host may remove the row it enters.
+#[test]
+fn a_single_content_that_removes_its_row_is_unmounted() {
+    for trigger in ["+a", "-n"] {
+        let view = SingleContents::new(node("vm"));
+        let weak = Rc::downgrade(&view);
+        on_event(move |event| {
+            if event == trigger {
+                weak.upgrade().unwrap().set_xs(Vec::new());
+            }
+        });
+        view.set_d(Some("a".to_string()));
+        HOOK.set(None);
+        let log = LOG.take();
+        assert!(shown(&*view).is_empty(), "{trigger}");
+        for label in ["a", "n"] {
+            let count = |sign| {
+                log.iter()
+                    .filter(|e| **e == format!("{sign}{label}"))
+                    .count()
+            };
+            // "n" entered before the log was started.
+            let entered = count('+') + usize::from(label == "n");
+            assert_eq!(entered, count('-'), "{trigger}: {log:?}");
+        }
+    }
+}
+
+#[component(inherits VerticalLayout)]
+struct ElseReceivers {
+    #[bindable]
+    vm: Rc<Node>,
+    body: view! {
+        if let Some(c) = vm.child {
+            if let Some(g) = c.child { Fixed { l: g.name } } else { Fixed { l: c.name } }
+        }
+        if let Some(e) = vm.child {
+            match e.child { Some(f) => { Fixed { l: f.name } } None => { Fixed { l: e.name } } }
+        }
+        if let Some(h) = vm.child {
+            ContentControl {
+                if let Some(i) = h.child { Fixed { l: i.name } } else { Fixed { l: h.name } }
+            }
+        }
+    },
+}
+
+#[component]
+impl ElseReceivers {}
+
+#[test]
+fn a_fixed_input_of_an_else_arm_follows_the_arm_around_it() {
+    let vm = node("vm");
+    let view = ElseReceivers::new(vm.clone());
+    for name in ["a", "b", "c"] {
+        vm.set_child(Some(node(name)));
+        assert_eq!(shown(&*view), vec![format!("fixed {name}"); 3]);
+    }
+}

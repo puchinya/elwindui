@@ -784,12 +784,15 @@ impl<T> PlainBranchValue for &BranchValue<'_, T> {}
 #[doc(hidden)]
 pub struct RowBranch<T: ?Sized> {
     shown: RefCell<Option<(usize, BranchKey, Rc<DynamicChild<T>>)>>,
+    /// The row is gone.
+    closed: Cell<bool>,
 }
 
 impl<T: ?Sized> Default for RowBranch<T> {
     fn default() -> Self {
         Self {
             shown: RefCell::new(None),
+            closed: Cell::new(false),
         }
     }
 }
@@ -830,16 +833,30 @@ impl<T: ?Sized> RowBranch<T> {
             .map(|(_, _, shown)| Rc::clone(shown))
     }
 
-    /// The selected arm's only element, for content that holds exactly one.
-    pub fn only_child(&self) -> Rc<T> {
-        self.first_child()
-            .expect("every branch of a single content has one element")
-    }
-
-    /// `only_child`, or `None` while the arm around the branch is being left.
+    /// The selected arm's only element, for content that holds exactly one. `None` while an arm
+    /// around the branch is being left, and once the row is gone: what was built for it since then
+    /// is unmounted with the branch.
     pub fn first_child(&self) -> Option<Rc<T>> {
+        if self.closed.get() {
+            return None;
+        }
         self.shown()
             .and_then(|shown| shown.children().into_iter().next())
+    }
+}
+
+impl<T: ?Sized + 'static> RowBranch<T> {
+    /// Ends the branch together with the row whose element has it as its single content.
+    pub fn close(&self) {
+        self.closed.set(true);
+    }
+
+    /// `child` was written into its host. An element that left for it may have removed the row,
+    /// and the host with it, before `child` was in there.
+    pub fn written(&self, child: &Rc<T>) {
+        if self.closed.get() {
+            teardown_dynamic_child(child);
+        }
     }
 }
 

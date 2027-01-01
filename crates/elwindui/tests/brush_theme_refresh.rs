@@ -807,3 +807,59 @@ fn a_role_given_to_the_base_does_not_replace_the_brush_written_beside_it() {
     environment.set::<SecondaryBrushEnvironment>(gray(6));
     assert_eq!(shown(), [6, 6, 10]);
 }
+
+type Hook = Rc<dyn Fn()>;
+
+thread_local! {
+    static ON_ENTER: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[component(inherits VerticalLayout)]
+struct Entering {
+    body: view! {
+        on_mount {
+            let hook = ON_ENTER.with_borrow(Clone::clone);
+            if let Some(hook) = hook { hook(); }
+        }
+    },
+}
+
+#[component]
+impl Entering {}
+
+#[component(inherits VerticalLayout)]
+struct EnteringRows {
+    #[prop(default = Vec::new())]
+    items: Vec<i32>,
+    body: view! {
+        for item in items {
+            VerticalLayout { background: BrushStyle::Primary, width: *item as f32 }
+            Entering {}
+            VerticalLayout { background: BrushStyle::Primary }
+        }
+    },
+}
+
+#[component]
+impl EnteringRows {}
+
+/// An element of a row may change the theme while the row is built (Issue #468).
+#[test]
+fn a_row_shows_the_theme_its_own_element_sets() {
+    let environment = environment(10);
+    let view = EnteringRows::__new_unmounted();
+    EnteringRowsExt::mount(&*view, environment.clone());
+    let row = || {
+        let children = view.children().to_vec();
+        levels(&[children[0].clone(), children[2].clone()])
+    };
+    let theme = environment.clone();
+    ON_ENTER.set(Some(Rc::new(move || {
+        theme.set::<PrimaryBrushEnvironment>(gray(20))
+    })));
+    view.set_items(vec![1]);
+    ON_ENTER.set(None);
+    assert_eq!(row(), [20, 20]);
+    environment.set::<PrimaryBrushEnvironment>(gray(30));
+    assert_eq!(row(), [30, 30]);
+}

@@ -14325,6 +14325,7 @@ pub(crate) fn lower_template_body(
         from,
         table,
         &quote! { __subscriptions.borrow_mut() },
+        None,
     );
     let (kept, brush_observers) = with_own_captures(brush_observers, captures, "brush");
     statements = quote! { #kept #statements };
@@ -17445,6 +17446,15 @@ fn emit_renderer_local_dynamic_regions(
             .resolve(from, &parent.type_path)
             .map(effective_content_shape)
             == Some(EffectiveContentShape::Scalar);
+        if matches!(node.dynamic, Some(DynamicPlan::RowBranch(_))) {
+            let storage = row_regions::storage_ident(&node.binding);
+            out.extend(quote! {
+                __dynamic_item_subscriptions.push(elwindui::core::reactive::Subscription::new({
+                    let branch = std::rc::Rc::clone(&#storage);
+                    move || branch.close()
+                }));
+            });
+        }
         if !scalar {
             out.extend(quote! {
                 __dynamic_item_subscriptions.push(elwindui::core::reactive::Subscription::new({
@@ -19233,7 +19243,7 @@ fn emit_scalar_dynamic_node_refresh(
         }
         DynamicPlan::Written {
             branch: Some(branch),
-        } => set_content(quote! { #branch.only_child() }),
+        } => row_regions::emit_single_content_write(branch, set_content),
         DynamicPlan::For { .. } | DynamicPlan::Written { branch: None } => {
             quote! {
                 compile_error!("a `for` region cannot be the sole content of a scalar content field");
@@ -25781,6 +25791,7 @@ fn emit_semantic_brush_observers(
     from: &Module,
     table: &SymbolTable,
     subscriptions: &TokenStream,
+    mut before_build: Option<&mut TokenStream>,
 ) -> TokenStream {
     struct Observer {
         scope: Option<syn::Ident>,
@@ -25883,21 +25894,53 @@ fn emit_semantic_brush_observers(
     }
     observers
         .into_iter()
-        .map(|observer| {
+        .enumerate()
+        .map(|(index, observer)| {
             let Observer {
+                scope,
                 environment,
                 queries,
                 refreshes,
                 weak,
-                ..
             } = observer;
             let update = emit_row_update(&refreshes, ctx, &locals, &weak);
+            let mut ready = TokenStream::new();
+            if let Some(before_build) = before_build.as_deref_mut() {
+                // A scope of the row does not exist yet, but follows the environment around it.
+                let mut around = scope;
+                while let Some(marker) = plan.iter().find(|node| {
+                    node.type_path == ENVIRONMENT_SCOPE_MARKER
+                        && Some(&node.binding) == around.as_ref()
+                }) {
+                    around = marker.environment_scope.clone();
+                }
+                let around = semantic_brush_scope_environment(around.as_ref(), ctx);
+                let own_update = format_ident!("__elwindui_brush_update_{index}");
+                let observed = format_ident!("__elwindui_brush_observed_{index}");
+                before_build.extend(quote! {
+                    let #own_update = elwindui::core::reactive::RowUpdate::default();
+                    let #observed = (false #(|| #queries)*).then(|| {
+                        elwindui::core::theme::subscribe_semantic_brushes(
+                            #around,
+                            #own_update.listener(),
+                        )
+                    });
+                });
+                ready = quote! {
+                    #own_update.ready(update);
+                    drop(#observed);
+                };
+            }
             quote! {
                 if false #(|| #queries)* {
                     let update = #update;
                     #subscriptions.extend(
-                        elwindui::core::theme::subscribe_semantic_brushes(#environment, update),
+                        elwindui::core::theme::subscribe_semantic_brushes(
+                            #environment,
+                            std::rc::Rc::clone(&update),
+                        ),
                     );
+                    #ready
                 }
             }
         })
@@ -27849,7 +27892,8 @@ fn isolate_binding_receivers(
                     let already_isolated = matches!(
                         arm.body.as_slice(),
                         [ChildEntry::Literal(node)]
-                            if inner.last().is_some_and(|(name, _, _)| receives(node, name))
+                            if arm_pattern_binding(&arm.pattern)
+                                .is_some_and(|name| receives(node, &name))
                                 && !(in_row
                                     && scope.iter().any(|(name, _, _)| receives(node, name)))
                     );

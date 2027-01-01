@@ -104,7 +104,7 @@ fn trimmed(binding: &syn::Ident) -> String {
     binding.to_string().trim_start_matches('_').to_string()
 }
 
-fn storage_ident(binding: &syn::Ident) -> syn::Ident {
+pub(super) fn storage_ident(binding: &syn::Ident) -> syn::Ident {
     format_ident!("__elwindui_row_region_{}", trimmed(binding))
 }
 
@@ -325,10 +325,6 @@ pub(super) fn emit_single_branch_value(
     }
     let storage = storage_ident(binding);
     let select = branch.select(&storage, ctx);
-    let may_be_gone = branch.arms.iter().any(|arm| is_gone_receiver(&arm.pattern));
-    if !may_be_gone {
-        return quote! {{ #select; #storage.only_child() }};
-    }
     let exit = unbound_binding_exit();
     quote! {{
         #select;
@@ -368,15 +364,22 @@ pub(super) fn emit_single_branch_refresh(
             compile_error!("a dynamic branch cannot be empty for scalar content");
         };
     }
-    let storage = storage_ident(binding);
     let changed = branch_changed_ident();
+    let write = emit_single_content_write(&storage_ident(binding), set);
+    quote! { if #changed { #write } }
+}
+
+/// Writes the element that the branch `storage` shows as a single content.
+pub(super) fn emit_single_content_write(
+    storage: &syn::Ident,
+    set: impl FnOnce(TokenStream) -> TokenStream,
+) -> TokenStream {
     let child = format_ident!("__elwindui_only_child");
-    let set = set(quote! { #child });
+    let set = set(quote! { std::rc::Rc::clone(&#child) });
     quote! {
-        if #changed {
-            if let ::core::option::Option::Some(#child) = #storage.first_child() {
-                #set
-            }
+        if let ::core::option::Option::Some(#child) = #storage.first_child() {
+            #set
+            #storage.written(&#child);
         }
     }
 }
@@ -552,6 +555,7 @@ pub(super) fn emit_row_body(
         .map(|row| emit_for_item_subscriptions(&plan, &row.name, ctx, from, table));
     let (observe_outside, outside_subscriptions) =
         emit_row_outside_observers(&plan, &row_locals, ctx, from, table);
+    let mut observe_brushes = TokenStream::new();
     let brush_subscriptions = emit_semantic_brush_observers(
         &plan,
         &[],
@@ -560,6 +564,7 @@ pub(super) fn emit_row_body(
         from,
         table,
         &quote! { __dynamic_item_subscriptions },
+        ctx.row_builds_components.then_some(&mut observe_brushes),
     );
     let (direct_storage, observe_direct, direct_build) =
         emit_direct_regions(&regions, &row_locals, ctx, item_trait);
@@ -615,6 +620,7 @@ pub(super) fn emit_row_body(
         #observe_regions
         #observe_direct
         #observe_outside
+        #observe_brushes
         #slots
         #direct_storage
         #construct

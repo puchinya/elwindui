@@ -307,7 +307,7 @@ struct ListPage {
         let list_status = TextBlock { text: "Nothing selected" };
         #[id("list")]
         let list = elwindui_custom_controls::CustomListView {
-            height: 230.0
+            height: 210.0
             selected_index <=> model.selected
             on_item_click: |index| {
                 this.list_status().set_text(&format!("Clicked row {index}"));

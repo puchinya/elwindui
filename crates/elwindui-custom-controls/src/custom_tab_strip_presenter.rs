@@ -445,10 +445,10 @@ impl CustomTabStripPresenter {
     }
 
     /// The logical width of each header, from its DesiredSize: a compact header keeps its content
-    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width, one with an
-    /// explicit `width` that width. Headers
-    /// are never reduced to fit; overflow is clipped (connected, like WinUI.Dock). A collapsed
-    /// header (Docking hides a dragged tab) takes no width, so the others close up.
+    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width, one
+    /// with an explicit `width` that width. Headers are never reduced to fit; overflow is clipped
+    /// (connected, like WinUI.Dock). A collapsed header (Docking hides a dragged tab) takes no
+    /// width, so the others close up.
     fn header_widths(&self, items: &[Rc<CustomTabViewItem>], tabs_width: f32) -> Vec<f32> {
         let compact = self.sizes_to_content_mode();
         let ceiling = self.compact_ceiling();
@@ -944,6 +944,8 @@ impl CustomTabStripPresenter {
         };
         for item in &items {
             if item.visibility() != Visibility::Visible {
+                // Measures to zero, so the size it returns with reaches this viewport as a change.
+                item.measure(header_size(item));
                 continue;
             }
             #[cfg(test)]
@@ -1691,6 +1693,40 @@ mod tests {
             strip_x(&presenter, &items[1]) + items[1].header_overhang(),
             first
         );
+    }
+
+    #[test]
+    fn a_header_shown_again_after_another_change_matches_a_fresh_strip() {
+        use crate::core::ui::layout_root;
+        let _probe = TextMeasureProbe::install();
+        let size = |width| Size {
+            width,
+            height: 200.0,
+        };
+        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
+            let build = || {
+                let (presenter, items) = titled_strip(&["One", "Two", "Three"], mode);
+                presenter.set_selected_index(2);
+                presenter.reconcile_items();
+                let root: Rc<dyn UIElementExt> = presenter.clone();
+                (presenter, items, root)
+            };
+            let (presenter, items, root) = build();
+            layout_root(&root, size(260.0));
+            items[1].set_visibility(Visibility::Collapsed);
+            layout_root(&root, size(250.0));
+            items[1].set_visibility(Visibility::Visible);
+            layout_root(&root, size(250.0));
+
+            let (fresh, fresh_items, fresh_root) = build();
+            layout_root(&fresh_root, size(250.0));
+            assert_eq!(
+                strip_geometry(&presenter, &items),
+                strip_geometry(&fresh, &fresh_items),
+                "{mode:?}"
+            );
+            assert_eq!(baseline(&presenter), baseline(&fresh), "{mode:?}");
+        }
     }
 
     /// A generic equal strip of `count` headers (100 px minimum each) in a `width` strip.

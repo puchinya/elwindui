@@ -5,7 +5,7 @@
 
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
-use elwindui::core::graphics::FontWeight;
+use elwindui::core::graphics::{FontWeight, TextWrapping};
 use elwindui::core::input::{MouseButton, PointerEventArgs, TappedEventArgs};
 use elwindui::core::layout::GridLength;
 use elwindui::core::ui::{TextBlock, TextBlockExt, UIElementExt, WindowExt};
@@ -142,6 +142,7 @@ struct OverviewPage {
         TextBlock {
             text: "A reusable tab host composed from ordinary template visuals."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#abb7c4"
         }
         Rectangle {
@@ -152,16 +153,19 @@ struct OverviewPage {
         TextBlock {
             text: "• Headers are authored by the component template."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
         TextBlock {
             text: "• Page content keeps CustomTabViewItem as its logical owner."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
         TextBlock {
             text: "• Selection changes only the visual arrangement."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
     },
@@ -185,21 +189,25 @@ struct InspectorPage {
         TextBlock {
             text: "ContentControl content is presented without reparenting the logical page."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#abb7c4"
         }
         TextBlock {
             text: "• This tab keeps the default close affordance."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
         TextBlock {
             text: "• Click × to emit an advisory close request."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
         TextBlock {
             text: "• The host decides whether an item is removed."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
     },
@@ -223,21 +231,25 @@ struct ActivityPage {
         TextBlock {
             text: "The divider beside this tab view reports logical-axis drag deltas consumed by the demo."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#abb7c4"
         }
         TextBlock {
             text: "• Press and drag the 6-pixel divider to resize the panes."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
         TextBlock {
             text: "• Pointer capture keeps the gesture coherent."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
         TextBlock {
             text: "• Completion updates the status line below."
             font_size: 14.0
+            text_wrapping: TextWrapping::Wrap
             foreground: "#eef2f7"
         }
     },
@@ -610,21 +622,25 @@ struct CustomControlsDemoSurface {
                 TextBlock {
                     text: "Ordinary Core layout content beside the reusable controls."
                     font_size: 14.0
+                    text_wrapping: TextWrapping::Wrap
                     foreground: "#abb7c4"
                 }
                 TextBlock {
                     text: "Click a tab header to update selected_index."
                     font_size: 14.0
+                    text_wrapping: TextWrapping::Wrap
                     foreground: "#eef2f7"
                 }
                 TextBlock {
                     text: "Drag a tab header or divider to resize the panes and test routed input."
                     font_size: 14.0
+                    text_wrapping: TextWrapping::Wrap
                     foreground: "#eef2f7"
                 }
                 TextBlock {
                     text: "Close requests are advisory; the host controls removal."
                     font_size: 14.0
+                    text_wrapping: TextWrapping::Wrap
                     foreground: "#eef2f7"
                 }
             }
@@ -714,7 +730,7 @@ struct CustomControlsDemoWindow {
     body: view! {
         title: "elwindui Custom Controls Demo"
         width: 980.0
-        height: 620.0
+        height: 700.0
         content: VerticalLayout {
             CustomControlsDemoSurface { list_model: list_model }
         }

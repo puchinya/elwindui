@@ -85,7 +85,7 @@ baseのeffective viewが通常viewならretargetし、typed templateならcross-
 合成するため、Control派生のviewless componentは常に`generate_view`で合成Controlとして生成される。
 既定templateの継承(addendum D2)では、parserが`TemplateHeader::bridge_only`を求める。これはalias出現が
 `alias.prop`読み取りと`alias.set_prop(..)`書き込みだけであることをtoken単位で判定し、shadowingは保守的に非bridge扱いとする。
-判定は保守的で、`Ext` traitのmethod呼び出し(汎用targetでもcompileできる)も非bridge扱いになる(addendum D6、拡張は#378)。
+判定は保守的で、`Ext` traitのmethod呼び出し(汎用targetでもcompileできる)も非bridge扱いになる(addendum D6、拡張は#377)。
 bridge_onlyな既定templateは、bodyを`compile_template_body_for`で汎用target `__ElwinduiInheritedTemplateTarget`に対して
 一度だけcompileする(具象factoryは出さない)。collection/content metadataの解決は宣言componentに対して行う。その結果を
 `pub fn __elwindui_default_template<C>() -> ControlTemplate<C>`として出す。boundは`C: <Target>Ext + 'static`と、

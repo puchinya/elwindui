@@ -758,7 +758,10 @@ impl DockingControl {
             let _ = self.commit_user_model(next);
         }
         // Also shows the pane when the model already had the item open and nothing was committed.
-        if let Some(realization) = self.runtime_realization() {
+        // The application may have put another layout in place during the commit.
+        if self.layout().is_auto_hide_open(&item)
+            && let Some(realization) = self.runtime_realization()
+        {
             let mut realization = realization.borrow_mut();
             realization.open_auto_hide_on(root, item.clone());
             realization.present_auto_hide(&item);
@@ -838,9 +841,13 @@ impl DockingControl {
         event: PointerEventArgs,
         canceled: bool,
     ) {
+        // An item that may not be docked starts no drag, and its pane stays open.
+        let dragging = self
+            .runtime_realization()
+            .is_some_and(|realization| realization.borrow().drag_item().as_ref() == Some(&item));
         self.complete_document_drag(event.position, event.screen_position, canceled);
         // The pane closed when the drag began. If the drag moved nothing, it stays closed.
-        if self.layout().is_auto_hide_open(&item) {
+        if dragging && self.layout().is_auto_hide_open(&item) {
             self.handle_auto_hide_dismissed(item);
         }
     }

@@ -380,9 +380,13 @@ fn authored_item(
 }
 
 fn mounted_default_docking() -> Rc<DockingControl> {
+    let (third, _) = authored_item("third", "Third", true);
+    mounted_default_docking_with(third)
+}
+
+fn mounted_default_docking_with(third: Rc<DockItem>) -> Rc<DockingControl> {
     let (first, _) = authored_item("first", "First", true);
     let (second, _) = authored_item("second", "Second", true);
-    let (third, _) = authored_item("third", "Third", true);
     let documents = DockGroup::new_group();
     documents.set_id(group("documents"));
     documents.set_children(vec![first, second]);
@@ -2813,7 +2817,14 @@ fn auto_hide_resizing_remembers_document_axis_extent_and_inverts_trailing_edges(
 
 /// A mounted docking whose "third" is auto-hidden on the right, with its pane open.
 fn docking_with_open_pane(size: Size) -> (Rc<DockingControl>, Rc<dyn UIElementExt>) {
-    let (docking, root) = flushed(mounted_default_docking());
+    with_open_pane(mounted_default_docking(), size)
+}
+
+fn with_open_pane(
+    docking: Rc<DockingControl>,
+    size: Size,
+) -> (Rc<DockingControl>, Rc<dyn UIElementExt>) {
+    let (docking, root) = flushed(docking);
     let side = DockSide::Right;
     let hidden = docking
         .layout()
@@ -2823,6 +2834,21 @@ fn docking_with_open_pane(size: Size) -> (Rc<DockingControl>, Rc<dyn UIElementEx
     docking.handle_auto_hide_open(RootKind::Main, item("third"));
     layout_root(&root, size);
     (docking, root)
+}
+
+/// A point on the open pane's header, beside its buttons.
+fn pane_header_point(docking: &Rc<DockingControl>) -> Point {
+    let realization = docking.realization_for_test().unwrap();
+    let (pane, _) = realization
+        .borrow()
+        .auto_hide_parts_for_test(&RootKind::Main)
+        .unwrap();
+    let pane: Rc<dyn UIElementExt> = pane;
+    let bounds = SurfaceRegistry::bounds_in_host_root(&pane).unwrap();
+    Point {
+        x: bounds.x + 40.0,
+        y: bounds.y + 20.0,
+    }
 }
 
 fn shown_pane(docking: &Rc<DockingControl>) -> Option<DockItemId> {
@@ -2845,16 +2871,7 @@ fn the_pane_shown_follows_the_model_after_it_was_closed() {
             layout_root(&root, size);
         };
         if drag {
-            let pane = docking
-                .realization_for_test()
-                .unwrap()
-                .borrow()
-                .auto_hide_parts_for_test(&RootKind::Main)
-                .unwrap()
-                .0;
-            let pane: Rc<dyn UIElementExt> = pane;
-            let bounds = SurfaceRegistry::bounds_in_host_root(&pane).unwrap();
-            let (x, y) = (bounds.x + 40.0, bounds.y + 20.0);
+            let Point { x, y } = pane_header_point(&docking);
             send(LEFT_DOWN, Point { x, y });
             send(MOVED, Point { x: x - 60.0, y });
             assert_eq!(shown_pane(&docking), None);
@@ -2873,6 +2890,78 @@ fn the_pane_shown_follows_the_model_after_it_was_closed() {
         layout_root(&root, size);
         assert_eq!(shown_pane(&docking), Some(item("third")), "drag {drag}");
     }
+}
+
+#[test]
+fn a_header_drag_that_does_not_start_leaves_the_pane_open() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let (third, _) = authored_item("third", "Third", true);
+    third.set_can_dock(false);
+    let (docking, root) = with_open_pane(mounted_default_docking_with(third), size);
+    let layout = docking.layout();
+    let Point { x, y } = pane_header_point(&docking);
+    let dispatcher = PointerDispatcher::new();
+    for (kind, x) in [(LEFT_DOWN, x), (MOVED, x + 30.0), (LEFT_UP, x + 30.0)] {
+        let event = pointer_event(kind, Point { x, y });
+        dispatcher.handle(&root, &FocusTracker::new(), event);
+        layout_root(&root, size);
+        assert_eq!(shown_pane(&docking), Some(item("third")));
+    }
+    assert_eq!(docking.layout(), layout);
+}
+
+#[test]
+fn a_layout_set_during_a_header_drag_decides_whether_the_pane_shows() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    for open in [false, true] {
+        let (docking, root) = docking_with_open_pane(size);
+        let Point { x, y } = pane_header_point(&docking);
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, x| {
+            let event = pointer_event(kind, Point { x, y });
+            dispatcher.handle(&root, &FocusTracker::new(), event);
+            layout_root(&root, size);
+        };
+        send(LEFT_DOWN, x);
+        send(MOVED, x - 60.0);
+        assert_eq!(shown_pane(&docking), None);
+        let mut next = docking.layout().with_item_closed(&item("second")).unwrap();
+        if !open {
+            next = next.with_auto_hide_dismissed(&item("third"));
+        }
+        docking.set_layout(next.clone());
+        layout_root(&root, size);
+        send(MOVED, x - 90.0);
+        send(LEFT_UP, x - 90.0);
+        assert_eq!(shown_pane(&docking), open.then(|| item("third")));
+        assert_eq!(docking.layout(), next);
+    }
+}
+
+#[test]
+fn a_strip_click_the_application_takes_back_shows_no_pane() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let (docking, root) = docking_with_open_pane(size);
+    docking.handle_auto_hide_dismissed(item("third"));
+    let before = docking.layout();
+    let weak = Rc::downgrade(&docking);
+    let back = before.clone();
+    docking.set_on_layout_change(Box::new(move |_| {
+        weak.upgrade().unwrap().set_layout(back.clone());
+    }));
+    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    layout_root(&root, size);
+    assert_eq!(docking.layout(), before);
+    assert_eq!(shown_pane(&docking), None);
 }
 
 #[test]

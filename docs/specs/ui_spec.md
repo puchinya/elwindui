@@ -704,7 +704,7 @@ Grid {
 
 ### `elwindui::ui::Path`
 
-任意の輪郭を描画する図形要素。`Shape` を継承し `fill`, `stroke`, `stroke_width` を共有する。WinUI 3の `Path` に対応する。sealedであり、継承できない。
+任意の輪郭を描画する図形要素。`Shape` を継承し `fill`, `stroke`, `stroke_width` を共有する。sealedであり、継承できない。
 
 描画データの `graphics::Path` とは別の型である。`elwindui::core::graphics::*` と `elwindui::ui::*` の両方をglobで取り込むコードでは名前が曖昧になるので、使う側を明示的に `use` する。
 

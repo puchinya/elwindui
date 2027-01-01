@@ -350,7 +350,7 @@ impl ContentWrapper {}
 - `inherits`した基底のUI要素そのものになるcomponent(継承による合成)では、子要素に保存されたイベントハンドラや購読はcomponent自身を延命しない。最後の強参照が無くなれば、明示的なunmountの有無にかかわらず解放される。`Window`を継承するcomponent(ホスト合成)も同じで、表示中はアプリケーションのWindow管理が保持し、`close()`後は子要素に保存されたイベントハンドラが残っていても解放される(残ったハンドラは何もしない)。
 - `view`を持たずにlayout builtin(`VerticalLayout`/`HorizontalLayout`/`Grid`)を直接継承するcomponentは、空の`body`を持つcomponentと同じくそのlayoutを合成したUI要素になり、さらに継承の基底として使える(派生側はそのプロパティ・子要素の格納先・動的領域を引き継ぐ)。
 
-**メソッド継承とオーバーライド**(C#の`virtual`/`override`/`base.Method()`相当)。
+**メソッド継承とオーバーライド**。
 
 メソッド本体は`struct`定義には置けないので、`#[elwindui_macros::class]`と同じ**`struct`/`impl`ペア**(`docs/specs/macro_class_spec.md`§2)の形を取る。属性名も`#[class]`と揃え、`#[overridable]`(オーバーライド可能な宣言)と`#[overrides]`(上書き)を使う:
 
@@ -384,7 +384,7 @@ impl ContentControl {
 
 - `#[overridable] fn name(&self, ...) -> T { ... }` — 派生componentがオーバーライド可能なメソッドを宣言する
 - `#[overrides] fn name(...) { ... }` — 基底の同名`#[overridable]`メソッドと同じシグネチャで上書きする(シグネチャ不一致は静的エラー)
-- `base::name(...)` — オーバーライドした本体から基底実装を呼び出す(C#の`base.Method()`相当)。同じ書き方で`on_mount`/`on_unmount`(`docs/design/runtime/ui_tree_design.md`)内から基底のライフサイクルフックを呼ぶこともできる
+- `base::name(...)` — オーバーライドした本体から基底実装を呼び出す。同じ書き方で`on_mount`/`on_unmount`(`docs/design/runtime/ui_tree_design.md`)内から基底のライフサイクルフックを呼ぶこともできる
 - `#[overrides]`したメソッドは、さらに派生したcomponentでも`#[overrides]`できる。`base::name(...)`はいつも直接の`inherits`先の実装を呼ぶ(Issue #468)
 - `impl`側の`#[elwindui::component]`は**引数なし**で書く。`#[class]`と同じく、対応する`struct`が同一ソース上で先に宣言されている必要がある
 - **`impl`ブロックはメソッドが無くても必須**。型を生成するのは`impl`側であり、`struct`側は宣言を登録するだけである(`#[class]`が`struct`側で引数を保存し`impl`側で生成するのと同じ分担)。メソッドを持たないコンポーネントも`#[elwindui::component] impl Name {}`を書く
@@ -1481,7 +1481,7 @@ pub fn get_children_count(element: &dyn UIElementExt) -> usize;
 pub fn get_child(element: &dyn UIElementExt, index: usize) -> Option<Rc<dyn UIElementExt>>;
 pub fn get_parent(element: &dyn UIElementExt) -> Option<Rc<dyn UIElementExt>>; // UIElementExt::parentのラップ
 
-// 型による再帰探索(該当する型の要素をすべて収集。WinUI3のVisualTreeHelperには無い拡張)
+// 型による再帰探索(該当する型の要素をすべて収集)
 pub fn find_all<T: 'static>(root: &dyn UIElementExt) -> Vec<Rc<dyn UIElementExt>>;
 ```
 
@@ -1515,7 +1515,7 @@ impl DocumentView {}
 - `#[id(...)]`ごとに、その束縛の**具象Rust型をそのまま返す名前付きアクセサメソッド**(`pub fn <id>(&self) -> Rc<ConcreteType>`)が、その`view`を持つcomponent自身に生成される。ダウンキャストは要らない
 - **ランタイム文字列idによる検索は意図的に提供しない**。名前付きアクセスは`#[id(...)]`に統一し、コンパイル時に静的に解決する
 
-### 共通属性:`#[routed]`(ルーティングイベント、WinUI3スタイル)
+### 共通属性:`#[routed]`(ルーティングイベント)
 
 コールバック型フィールド(`fn()`等)には`#[routed]`アトリビュートを付けられる。付けたイベントは
 発生元の要素から祖先へバブルする。対象は`Button`の
@@ -1565,8 +1565,8 @@ impl SaveButton {}
 ```
 
 `#[shortcut(...)]`が付けられるのは、イベント引数を持たない`#[routed]`なフィールド(`on_click`等)のみ。
-ショートカットはイベント引数なしでイベントを発生させる(WinUI3の`KeyboardAccelerator`が`Tapped`ではなく
-Click相当を起こすのと同じ)。`on_tapped`/`on_key_down`のようにイベント引数を持つイベント(宣言型が`fn(T)`、
+ショートカットはイベント引数なしでイベントを発生させる。
+`on_tapped`/`on_key_down`のようにイベント引数を持つイベント(宣言型が`fn(T)`、
 またはハンドラーが引数を取るクロージャ)に付けるとコンパイルエラーになる。ショートカットで操作させたい
 Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣言し、使用箇所でそれに付ける。
 `winui3: "..."`と`appkit: "..."`でbackend別の表記を指定でき、`scope: local`は登録範囲を

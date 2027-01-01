@@ -58,7 +58,7 @@ struct CustomButton {
 }
 ```
 
-`template_view!` の本体（componentの既定でも単独でも）は、visual treeだけを持つ。root要素より前のトップレベルの設定（`key: value`、`<=>` binding、`on_*` handler、attached property、`#[shortcut]`）は、コンパイルエラーになる。root要素のための設定は、その要素の中に書く。Control自身のための設定は、componentの `body: view! { .. }` のトップレベルに、`template:` と並べて書く。そこでは、トップレベルの設定はもともとcomponent自身を意味する（WinUIでも、Control自身の挙動はControl側に宣言し、templateの中には書かない）。
+`template_view!` の本体（componentの既定でも単独でも）は、visual treeだけを持つ。root要素より前のトップレベルの設定（`key: value`、`<=>` binding、`on_*` handler、attached property、`#[shortcut]`）は、コンパイルエラーになる。root要素のための設定は、その要素の中に書く。Control自身のための設定は、componentの `body: view! { .. }` のトップレベルに、`template:` と並べて書く。そこでは、トップレベルの設定はもともとcomponent自身を意味する。
 
 ```rust
 #[elwindui::component(inherits ContentControl)]

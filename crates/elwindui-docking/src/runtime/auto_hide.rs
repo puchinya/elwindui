@@ -885,14 +885,6 @@ impl AutoHideOverlay {
             let weak_owner = owner.clone();
             let entry_root = root.clone();
             let entry_item = item.clone();
-            entry.register_routed_handler::<PointerEventArgs>(
-                "on_pointer_pressed",
-                Box::new(move |event, args| {
-                    if event.button == Some(MouseButton::Left) {
-                        args.handled.set(true);
-                    }
-                }),
-            );
             // WinUI.Dock's strip button: the mark and title turn to the accent color only while
             // the pointer is over (or pressing) the entry; otherwise the mark stays gray.
             let marker_enter = marker.clone();
@@ -922,19 +914,12 @@ impl AutoHideOverlay {
                     label_exit.set_foreground(themed_brush(BrushStyle::Foreground));
                 }),
             );
-            entry.register_routed_handler::<PointerEventArgs>(
-                "on_pointer_released",
-                Box::new(move |event, args| {
-                    if event.button != Some(MouseButton::Left) {
-                        return;
-                    }
-                    args.handled.set(true);
-                    let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
-                    if let Some(owner) = owner {
-                        owner.handle_auto_hide_open(entry_root.clone(), entry_item.clone());
-                    }
-                }),
-            );
+            on_click(&entry, move || {
+                let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
+                if let Some(owner) = owner {
+                    owner.handle_auto_hide_open(entry_root.clone(), entry_item.clone());
+                }
+            });
         }
     }
 
@@ -1036,39 +1021,23 @@ impl AutoHideOverlay {
         );
         let weak_owner = owner.clone();
         let root_context = self.root_context.clone();
-        self.pin_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_released",
-            Box::new(move |event, args| {
-                if event.button != Some(MouseButton::Left) {
-                    return;
-                }
-                args.handled.set(true);
-                let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
-                if let Some(owner) = owner {
-                    owner.handle_pin_gesture(root_context.borrow().clone());
-                }
-            }),
-        );
+        on_click(&self.pin_button, move || {
+            let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_pin_gesture(root_context.borrow().clone());
+            }
+        });
         let weak_owner = owner.clone();
         let open_context = self.open_context.clone();
-        self.close_button
-            .register_routed_handler::<PointerEventArgs>(
-                "on_pointer_released",
-                Box::new(move |event, args| {
-                    if event.button != Some(MouseButton::Left) {
-                        return;
-                    }
-                    args.handled.set(true);
-                    let Some(item) = open_context.borrow().as_ref().map(|(item, _)| item.clone())
-                    else {
-                        return;
-                    };
-                    let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
-                    if let Some(owner) = owner {
-                        owner.handle_auto_hide_close(item);
-                    }
-                }),
-            );
+        on_click(&self.close_button, move || {
+            let Some(item) = open_context.borrow().as_ref().map(|(item, _)| item.clone()) else {
+                return;
+            };
+            let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_auto_hide_close(item);
+            }
+        });
     }
 
     pub(crate) fn bind_light_dismiss(&self, surface_root: &Rc<Grid>, owner: &Weak<DockingControl>) {
@@ -1244,14 +1213,6 @@ fn action_button(icon: ChromeIcon, column: i32) -> Rc<Grid> {
     button
         .children()
         .add(chrome_icon(icon, themed_brush(BrushStyle::Foreground)));
-    button.register_routed_handler::<PointerEventArgs>(
-        "on_pointer_pressed",
-        Box::new(|event, args| {
-            if event.button == Some(MouseButton::Left) {
-                args.handled.set(true);
-            }
-        }),
-    );
     button
 }
 
@@ -1387,6 +1348,54 @@ fn set_pane_extent(
             frame.set_max_height(extent);
         }
     }
+}
+
+/// Calls `click` when the left button is pressed and released on `element`. Releasing elsewhere
+/// takes the press back, as on a WinUI Button.
+pub(super) fn on_click(element: &Rc<Grid>, click: impl Fn() + 'static) {
+    let pressed = Rc::new(Cell::new(false));
+    let press = pressed.clone();
+    element.register_routed_handler::<PointerEventArgs>(
+        "on_pointer_pressed",
+        Box::new(move |event, args| {
+            if event.button == Some(MouseButton::Left) {
+                press.set(true);
+                args.handled.set(true);
+            }
+        }),
+    );
+    let cancel = pressed.clone();
+    element.register_routed_handler::<PointerEventArgs>(
+        "on_pointer_canceled",
+        Box::new(move |_, _| cancel.set(false)),
+    );
+    let weak = Rc::downgrade(element);
+    element.register_routed_handler::<PointerEventArgs>(
+        "on_pointer_released",
+        Box::new(move |event, args| {
+            if event.button != Some(MouseButton::Left) {
+                return;
+            }
+            args.handled.set(true);
+            let element: Option<Rc<Grid>> = weak.upgrade();
+            let Some(element) = element.filter(|_| pressed.take()) else {
+                return;
+            };
+            let element: Rc<dyn UIElementExt> = element;
+            element.flush_interactive_relayout();
+            let point = event.position;
+            if super::surface_registry::SurfaceRegistry::bounds_in_host_root(&element).is_some_and(
+                |bounds| {
+                    point.x >= bounds.x
+                        && point.y >= bounds.y
+                        && point.x < bounds.x + bounds.width
+                        && point.y < bounds.y + bounds.height
+                },
+            ) {
+                click();
+            }
+        }),
+    );
 }
 
 fn bind_document_header_drag(

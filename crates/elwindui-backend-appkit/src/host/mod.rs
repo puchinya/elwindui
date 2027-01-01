@@ -313,7 +313,8 @@ impl RelayoutHost for AppKitRelayoutHost {
         // still follows once per event-loop turn.
         let laid_out = view.ivars().render_tree.borrow().is_some()
             && view.ivars().last_layout_size.get() == view.frame().size;
-        let pending = view.ivars().pending_invalidation.get().is_some()
+        // Paint-only work moves nothing, so it waits for that layout too.
+        let pending = view.ivars().pending_invalidation.get() > Some(InvalidationKind::Render)
             && !view.ivars().only_unsettled_pending.get();
         if laid_out && !pending {
             return;

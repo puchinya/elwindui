@@ -723,7 +723,10 @@ impl UIElement {
     fn max_height(&self) -> Option<f32> {
         self.as_ui_element().max_height.get()
     }
+    /// The explicit width layout applies. An element whose parent alone decides its width overrides
+    /// this to ignore one.
     #[doc(hidden)]
+    #[overridable]
     fn presentation_width(&self) -> Option<f32> {
         self.as_ui_element().presentation_width.get()
     }

@@ -887,7 +887,7 @@ impl DockingControl {
                 return;
             };
             if let Some(target) = &resolution.target {
-                let _ = realization.preview_drag(target, 1.0);
+                let _ = realization.preview_drag(&self.layout(), target, 1.0);
             }
             realization.show_drag_targets(
                 &resolution.root,
@@ -907,7 +907,7 @@ impl DockingControl {
             return;
         };
         if canceled {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         }
         self.flush_pending_layout();
@@ -917,7 +917,7 @@ impl DockingControl {
         if let Some(target) = target {
             let next = {
                 let mut current = realization.borrow_mut();
-                let _ = current.preview_drag(&target, 1.0);
+                let _ = current.preview_drag(&self.layout(), &target, 1.0);
                 let root_side = match target.target {
                     crate::DockTarget::DockLeft => Some(crate::DockSide::Left),
                     crate::DockTarget::DockTop => Some(crate::DockSide::Top),
@@ -928,7 +928,7 @@ impl DockingControl {
                 if let (Some(side), Some(item)) = (root_side, current.drag_item()) {
                     current.set_preferred_side(item, side);
                 }
-                current.finish_drag(true)
+                current.commit_drag(&self.layout())
             };
             if let Some(next) = next
                 && next != self.layout()
@@ -938,27 +938,27 @@ impl DockingControl {
             return;
         }
         let Some(screen) = screen_position else {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         };
         let item = realization.borrow().drag_item();
         let geometry = realization.borrow().drag_source_geometry();
         let (Some(item), Some(geometry)) = (item, geometry) else {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         };
         let Some(bounds) = floating_bounds(&geometry, screen) else {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         };
         if !realization.borrow().can_float(&item) {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         }
         let next = {
             let mut current = realization.borrow_mut();
-            let Ok(next) = current.floating_candidate(bounds) else {
-                current.finish_drag(false);
+            let Ok(next) = current.floating_candidate(&self.layout(), bounds) else {
+                current.end_drag();
                 return;
             };
             next
@@ -967,7 +967,7 @@ impl DockingControl {
         if std::env::var_os("ELWINDUI_PERF_TRACE").is_some() {
             eprintln!("[docking] floating_commit={result:?}");
         }
-        realization.borrow_mut().finish_drag(result.is_ok());
+        realization.borrow_mut().end_drag();
     }
 
     pub(crate) fn handle_auto_hide_close(&self, item: DockItemId) {

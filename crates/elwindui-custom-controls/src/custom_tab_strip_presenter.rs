@@ -445,8 +445,8 @@ impl CustomTabStripPresenter {
     }
 
     /// The logical width of each header, from its DesiredSize: a compact header keeps its content
-    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width, one
-    /// with an explicit `width` that width. Headers are never reduced to fit; overflow is clipped
+    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width.
+    /// Headers are never reduced to fit; overflow is clipped
     /// (connected, like WinUI.Dock). A collapsed header (Docking hides a dragged tab) takes no
     /// width, so the others close up.
     fn header_widths(&self, items: &[Rc<CustomTabViewItem>], tabs_width: f32) -> Vec<f32> {
@@ -458,7 +458,7 @@ impl CustomTabStripPresenter {
             .map(|item| {
                 if item.visibility() != Visibility::Visible {
                     0.0
-                } else if compact || item.explicit_width().is_some() {
+                } else if compact {
                     item.measured_intrinsic_header_width(ceiling).unwrap_or(0.0)
                 } else {
                     equal
@@ -2585,28 +2585,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_explicit_item_width_is_the_headers_whole_width_in_every_mode() {
-        let _probe = TextMeasureProbe::install();
-        for mode in ALL_MODES {
-            for width in [60.0, 70.5, 150.0, 300.0] {
-                let (presenter, items) = titled_strip(&TITLES[..3], mode);
-                items[1].set_width(width);
-                presenter.measure(strip(900.0));
-                arrange_strip(&presenter, 900.0);
-                select(&presenter, 1, 900.0);
-                let start = strip_x(&presenter, &items[1]);
-                assert_eq!(items[1].arranged_width(), Some(width));
-                assert_eq!(drawn_outline(&items[1])[0].0, width);
-                // The next header's own overhang reaches back under this one's.
-                let next = strip_x(&presenter, &items[2]) + 2.0 * items[1].header_overhang();
-                assert_eq!(next, start + width, "{mode:?} {width}");
-                let rules = baseline(&presenter);
-                assert_eq!((rules[0].1, rules[1].0), (start, start + width));
-            }
-        }
-    }
-
     struct CountingHost(Cell<usize>);
     impl crate::core::ui::RelayoutHost for CountingHost {
         fn request_relayout(&self, _group: u64, _kind: crate::core::ui::InvalidationKind) {
@@ -2674,88 +2652,34 @@ mod tests {
     ];
 
     #[test]
-    fn a_tab_resized_to_its_own_width_and_selected_keeps_an_outline() {
+    fn a_tab_still_to_be_measured_when_selected_gets_an_outline() {
         use crate::core::ui::layout_root;
         let _probe = TextMeasureProbe::install();
         let size = Size {
             width: 620.0,
             height: 200.0,
         };
+        // At a fixed size, being selected changes none, which would measure the strip again.
         for mode in ALL_MODES {
             let (presenter, items) = titled_strip(&TITLES[..3], mode);
             for item in &items {
-                item.set_width(150.0);
+                item.set_min_width(150.0);
+                item.set_max_width(150.0);
             }
             let root: Rc<dyn UIElementExt> = presenter.clone();
             layout_root(&root, size);
-            items[1].set_width(150.0);
+            items[1].set_min_width(150.0);
             presenter.set_selected_index(1);
             presenter.sync_property_update();
             layout_root(&root, size);
-            assert_eq!(drawn_outline(&items[1])[0].0, 150.0, "{mode:?}");
+            let width = items[1].arranged_width().unwrap();
+            assert!(width > 0.0);
+            assert_eq!(drawn_outline(&items[1])[0].0, width, "{mode:?}");
         }
     }
 
     #[test]
-    fn a_width_still_to_be_animated_keeps_the_header_as_it_is() {
-        use crate::core::ui::{
-            Animation, AnimationFrameHost, AnimationRuntime, layout_root, with_animation,
-        };
-        struct Frames(Rc<AnimationRuntime>);
-        impl AnimationFrameHost for Frames {
-            fn animation_runtime(&self) -> Rc<AnimationRuntime> {
-                self.0.clone()
-            }
-            fn request_animation_frame(&self) {}
-        }
-        let _probe = TextMeasureProbe::install();
-        let size = Size {
-            width: 900.0,
-            height: 200.0,
-        };
-        for mode in ALL_MODES {
-            let (presenter, items) = titled_strip(&TITLES[..3], mode);
-            let root: Rc<dyn UIElementExt> = presenter.clone();
-            let host = Rc::new(Frames(AnimationRuntime::new()));
-            root.as_ui_element()
-                .set_animation_frame_host(Some(host.clone()));
-            layout_root(&root, size);
-            let before = strip_geometry(&presenter, &items);
-            with_animation(
-                Animation::linear(std::time::Duration::from_millis(100)),
-                || items[1].set_width(200.0),
-            );
-            // Something else arranges the strip before the animation's first frame.
-            presenter.invalidate_arrange();
-            layout_root(&root, size);
-            assert_eq!(strip_geometry(&presenter, &items), before, "{mode:?}");
-            root.as_ui_element().set_animation_frame_host(None);
-        }
-    }
-
-    #[test]
-    fn a_width_between_the_overhangs_and_a_whole_pixel_is_kept() {
-        let _probe = TextMeasureProbe::install();
-        for mode in ALL_MODES {
-            for (width, slot) in [(5.0, 8.5), (8.0, 8.5), (8.5, 8.5), (8.75, 8.75), (9.0, 9.0)] {
-                let (presenter, items) = titled_strip(&TITLES[..3], mode);
-                items[1].set_width(width);
-                presenter.measure(strip(900.0));
-                arrange_strip(&presenter, 900.0);
-                select(&presenter, 1, 900.0);
-                let start = strip_x(&presenter, &items[1]);
-                let next = strip_x(&presenter, &items[2]) + 2.0 * items[1].header_overhang();
-                assert_eq!(next, start + slot, "{mode:?} {width}");
-                if width < 9.0 {
-                    // No outline to meet, so the baseline stays closed.
-                    assert_eq!(baseline(&presenter), [(0.0, 900.0)], "{mode:?} {width}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_width_equal_to_the_desired_one_reaches_the_strip() {
+    fn an_item_width_set_by_the_application_changes_nothing() {
         use crate::core::ui::layout_root;
         let _probe = TextMeasureProbe::install();
         let size = Size {
@@ -2763,50 +2687,31 @@ mod tests {
             height: 200.0,
         };
         for mode in ALL_MODES {
-            for pinned in 0..3 {
+            for connected in [false, true] {
                 let build = || {
                     let (presenter, items) = titled_strip(&TITLES[..3], mode);
-                    presenter.set_selected_index(0);
+                    presenter.set_connected_chrome(connected);
+                    presenter.set_selected_index(1);
                     presenter.reconcile_items();
-                    let root: Rc<dyn UIElementExt> = presenter.clone();
-                    (presenter, items, root)
+                    (presenter, items)
                 };
-                let (presenter, items, root) = build();
-                layout_root(&root, size);
-                let width = items[pinned].measured_size().unwrap().width;
-                items[pinned].set_width(width);
-                let host = Rc::new(CountingHost(Cell::new(0)));
-                root.as_ui_element().set_invalidate_host(Some(host.clone()));
-                layout_root(&root, size);
-                root.as_ui_element().set_invalidate_host(None);
-                assert_eq!(host.0.get(), 0, "{mode:?} {pinned} asks for no other pass");
-
-                let (fresh, fresh_items, fresh_root) = build();
-                fresh_items[pinned].set_width(width);
-                layout_root(&fresh_root, size);
-                let name = format!("{mode:?} {pinned}");
-                assert_eq!(
-                    strip_geometry(&presenter, &items),
-                    strip_geometry(&fresh, &fresh_items),
-                    "{name}"
-                );
-                assert_eq!(baseline(&presenter), baseline(&fresh), "{name}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_extreme_item_width_keeps_the_strip_in_order() {
-        let _probe = TextMeasureProbe::install();
-        for mode in ALL_MODES {
-            for width in [0.0, 5.0, 8.0, f32::NAN, f32::INFINITY] {
-                let (presenter, items) = titled_strip(&TITLES[..3], mode);
-                items[1].set_width(width);
-                presenter.measure(strip(900.0));
-                arrange_strip(&presenter, 900.0);
-                let x = |index: usize| strip_x(&presenter, &items[index]);
-                assert!(x(1) < x(2) && x(2).is_finite(), "{mode:?} {width}");
-                assert!(!presenter.is_overflowing(), "{mode:?} {width}");
+                let lay_out = |presenter: &Rc<CustomTabStripPresenter>| {
+                    let root: Rc<dyn UIElementExt> = presenter.clone();
+                    layout_root(&root, size);
+                };
+                let (plain, plain_items) = build();
+                lay_out(&plain);
+                let expected = strip_geometry(&plain, &plain_items);
+                for width in [0.0, 60.0, 300.0, f32::NAN, f32::INFINITY] {
+                    let (presenter, items) = build();
+                    items[0].set_width(width);
+                    lay_out(&presenter);
+                    items[1].set_width(width);
+                    lay_out(&presenter);
+                    let name = format!("{mode:?} {connected} {width}");
+                    assert_eq!(strip_geometry(&presenter, &items), expected, "{name}");
+                    assert_eq!(baseline(&presenter), baseline(&plain), "{name}");
+                }
             }
         }
     }
@@ -2822,25 +2727,6 @@ mod tests {
         retitle(&presenter, &items, &[(0, "First tab, longer")]);
         assert!(presenter.is_overflowing());
         assert_eq!(presenter.scroll_offset(), 0.0);
-    }
-
-    #[test]
-    fn an_explicit_item_width_matches_a_fresh_strip() {
-        let _probe = TextMeasureProbe::install();
-        let (presenter, items) = overflowing_titles(&TITLES, 4);
-        // The item's DesiredSize stays the same, so the strip is not measured again.
-        let width = items[0].measured_size().unwrap().width;
-        items[0].set_width(width);
-        retitle(&presenter, &items, &[]);
-
-        let (fresh, fresh_items) = titled_strip(&TITLES, TabWidthMode::SizeToContent);
-        fresh_items[0].set_width(width);
-        select(&fresh, 4, 300.0);
-        assert_eq!(
-            strip_geometry(&presenter, &items),
-            strip_geometry(&fresh, &fresh_items)
-        );
-        assert_eq!(presenter.scroll_offset(), fresh.scroll_offset());
     }
 
     #[test]

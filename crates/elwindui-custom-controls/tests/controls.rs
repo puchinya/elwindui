@@ -1238,19 +1238,18 @@ fn tab_header_render_tree_is_composed_from_standard_visuals() {
 
 #[test]
 fn tab_insertion_uses_retained_unequal_header_midpoints_and_boundaries() {
-    let first = CustomTabViewItem::new_item();
-    first.set_header("A".to_string());
-    first.set_width(80.0);
-    let second = CustomTabViewItem::new_item();
-    second.set_header("B".to_string());
-    second.set_width(140.0);
-    let third = CustomTabViewItem::new_item();
-    third.set_header("C".to_string());
-    third.set_width(80.0);
+    let items: Vec<_> = ["A", "A rather longer title", "C"]
+        .iter()
+        .map(|title| {
+            let item = CustomTabViewItem::new_item();
+            item.set_header((*title).to_string());
+            item
+        })
+        .collect();
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
     view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
-    view.set_children(vec![first, second, third]);
+    view.set_children(items.clone());
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
         &root,
@@ -1260,58 +1259,43 @@ fn tab_insertion_uses_retained_unequal_header_midpoints_and_boundaries() {
         },
     );
 
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 47.0, y: 16.0 }),
-        Some(0)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 49.0, y: 16.0 }),
-        Some(0)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 50.0, y: 16.0 }),
-        Some(1)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 157.0, y: 16.0 }),
-        Some(1)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 160.0, y: 16.0 }),
-        Some(2)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 267.0, y: 16.0 }),
-        Some(2)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 270.0, y: 16.0 }),
-        Some(3)
-    );
+    let widths: Vec<_> = items
+        .iter()
+        .map(|item| item.arranged_width().unwrap())
+        .collect();
+    assert!(widths[1] > widths[0] + 20.0, "{widths:?}");
+    let index = |x| view.tab_insertion_index_at(Point { x, y: 16.0 });
+    for (at, item) in items.iter().enumerate() {
+        let item: Rc<dyn UIElementExt> = item.clone();
+        let start = root_x(&item);
+        let middle = start + widths[at] * 0.5;
+        assert_eq!(index(middle - 1.0), Some(at));
+        assert_eq!(index(middle + 1.0), Some(at + 1));
+        let edge = |at| view.tab_insertion_boundary(at).unwrap().x;
+        assert!((edge(at) - start).abs() <= 4.0, "{at}");
+        assert!((edge(at + 1) - start - widths[at]).abs() <= 4.0, "{at}");
+    }
     assert_eq!(
         view.tab_insertion_index_at(Point { x: 150.0, y: 60.0 }),
         None
     );
-    assert_eq!(view.tab_insertion_boundary(0).map(|rect| rect.x), Some(9.0));
-    assert_eq!(
-        view.tab_insertion_boundary(1).map(|rect| rect.x),
-        Some(89.0)
-    );
-    assert_eq!(
-        view.tab_insertion_boundary(2).map(|rect| rect.x),
-        Some(229.0)
-    );
-    assert_eq!(
-        view.tab_insertion_boundary(3).map(|rect| rect.x),
-        Some(309.0)
-    );
+}
+
+/// Left edge of an arranged element in its root.
+fn root_x(element: &Rc<dyn UIElementExt>) -> f32 {
+    let mut x = 0.0;
+    let mut current = Some(element.clone());
+    while let Some(element) = current {
+        x += element.arranged_offset().unwrap().x;
+        current = element.visual_parent();
+    }
+    x
 }
 
 #[test]
 fn compact_and_empty_tab_strips_share_the_retained_geometry_path() {
     let first = CustomTabViewItem::new_item();
     first.set_header("compact".to_string());
-    first.set_width(120.0);
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
     view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
@@ -1325,7 +1309,7 @@ fn compact_and_empty_tab_strips_share_the_retained_geometry_path() {
         },
     );
     assert_eq!(
-        view.tab_insertion_index_at(Point { x: 60.0, y: 14.0 }),
+        view.tab_insertion_index_at(Point { x: 12.0, y: 14.0 }),
         Some(0)
     );
     assert_eq!(

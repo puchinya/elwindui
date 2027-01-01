@@ -145,9 +145,6 @@ pub struct CustomTabViewItem {
     document_pin_enabled: bool,
     #[state(default = false)]
     is_pointer_over: bool,
-    // Whether the last Measure found an explicit width.
-    #[state(default = Rc::new(std::cell::Cell::new(false)))]
-    measured_explicit_width: Rc<std::cell::Cell<bool>>,
     #[state(default = TabStripPosition::Top)]
     tab_strip_position: TabStripPosition,
     #[state(default = CloseButtonPresentation::Always)]
@@ -422,17 +419,11 @@ impl CustomTabViewItem {
         self.sync_close_button();
     }
 
-    /// The strip reads an explicit width and a content width differently. When a width equal to
-    /// the DesiredSize is set, no size changes, so the strip's viewport is told here.
+    /// WinUI's TabView sets the `Width` of its items itself, so one set by the application has no
+    /// effect.
     #[overrides]
-    fn measure_override(&self, available: core::base::Size) -> core::base::Size {
-        let explicit = self.explicit_width().is_some();
-        if self.measured_explicit_width().replace(explicit) != explicit
-            && let Some(viewport) = self.visual_parent()
-        {
-            core::ui::update_during_layout(|| viewport.invalidate_measure());
-        }
-        base::measure_override(available)
+    fn presentation_width(&self) -> Option<f32> {
+        None
     }
 
     #[overrides]
@@ -481,25 +472,12 @@ impl CustomTabViewItem {
 }
 
 impl CustomTabViewItem {
-    /// The explicit width the item is laid out with now, which an animation may still be moving to
-    /// `width`. A value that is not finite does not count, though Core still applies it.
-    pub(crate) fn explicit_width(&self) -> Option<f32> {
-        self.presentation_width().filter(|width| width.is_finite())
-    }
-
-    /// Natural header width read from this item's own retained DesiredSize, clamped to `maximum`
-    /// unless the item has an explicit `width`.
+    /// Natural header width read from this item's own retained DesiredSize, clamped to `maximum`.
     /// Never measures: returns `None` while the item has not been measured since its last
     /// invalidation. The item's template Grid reports its header columns' content widths as its
     /// desired width (WinUI Grid semantics), so the strip reads only this direct child.
     pub(crate) fn measured_intrinsic_header_width(&self, maximum: f32) -> Option<f32> {
         let width = self.measured_size()?.width;
-        if self.explicit_width().is_some() {
-            // The item is arranged this wide whatever the strip allots, overhangs included. Only a
-            // collapsed header has no width; half a pixel is too little for an outline.
-            let logical = width - 2.0 * self.header_overhang();
-            return Some(if logical > 0.0 { logical } else { 0.5 });
-        }
         if !width.is_finite() {
             return Some(maximum);
         }

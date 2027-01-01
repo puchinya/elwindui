@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::rc::Weak;
 
+use super::auto_hide::on_click;
 use super::drag::{DragSession, DragSourceGeometry, ResolvedDockTarget};
 #[cfg(test)]
 use super::floating_window::FloatingHostFactory;
@@ -1154,12 +1155,13 @@ impl RuntimeRealization {
 
     pub(crate) fn preview_drag(
         &mut self,
+        model: &DockLayoutModel,
         target: &ResolvedDockTarget,
         weight: f32,
     ) -> Result<(), DockLayoutError> {
         let insertion_marker = self.insertion_marker_rect(target);
         if let Some(drag) = self.drag.as_mut() {
-            drag.preview(target, weight)?;
+            drag.preview(model, target, weight)?;
         } else {
             return Err(DockLayoutError::InvalidSnapshot {
                 reason: "dock preview requested without an active drag".to_owned(),
@@ -1213,6 +1215,7 @@ impl RuntimeRealization {
 
     pub(crate) fn floating_candidate(
         &mut self,
+        model: &DockLayoutModel,
         bounds: crate::Rect,
     ) -> Result<DockLayoutModel, DockLayoutError> {
         let Some(drag) = self.drag.as_mut() else {
@@ -1220,7 +1223,7 @@ impl RuntimeRealization {
                 reason: "floating candidate requested without an active drag".to_owned(),
             });
         };
-        drag.set_floating_candidate(bounds)
+        drag.set_floating_candidate(model, bounds)
     }
 
     #[cfg(test)]
@@ -1567,19 +1570,17 @@ impl RuntimeRealization {
         })
     }
 
-    pub(crate) fn finish_drag(&mut self, commit: bool) -> Option<DockLayoutModel> {
-        self.restore_drag_hidden_tab();
-        let result = if let Some(mut drag) = self.drag.take() {
-            if commit {
-                drag.commit()
-            } else {
-                Some(drag.cancel())
-            }
-        } else {
-            None
-        };
-        self.clear_previews();
+    /// Ends the drag and returns `model` with the drop applied.
+    pub(crate) fn commit_drag(&mut self, model: &DockLayoutModel) -> Option<DockLayoutModel> {
+        let result = self.drag.take().and_then(|mut drag| drag.commit(model));
+        self.end_drag();
         result
+    }
+
+    pub(crate) fn end_drag(&mut self) {
+        self.drag = None;
+        self.restore_drag_hidden_tab();
+        self.clear_previews();
     }
 
     #[cfg(test)]
@@ -2213,27 +2214,12 @@ impl RuntimeRealization {
         pin_button.children().add(Self::private_icon(true));
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let pin_group = group.clone();
-        pin_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_released",
-            Box::new(move |event, args| {
-                if event.button != Some(crate::core::input::MouseButton::Left) {
-                    return;
-                }
-                args.handled.set(true);
-                let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
-                if let Some(owner) = owner {
-                    owner.handle_selected_item_pin(pin_group.clone());
-                }
-            }),
-        );
-        pin_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_pressed",
-            Box::new(|event, args| {
-                if event.button == Some(crate::core::input::MouseButton::Left) {
-                    args.handled.set(true);
-                }
-            }),
-        );
+        on_click(&pin_button, move || {
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_selected_item_pin(pin_group.clone());
+            }
+        });
         content_header.children().add(pin_button.clone());
 
         let close_button = Grid::new();
@@ -2249,27 +2235,12 @@ impl RuntimeRealization {
         close_button.children().add(Self::private_icon(false));
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let close_group = group.clone();
-        close_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_released",
-            Box::new(move |event, args| {
-                if event.button != Some(crate::core::input::MouseButton::Left) {
-                    return;
-                }
-                args.handled.set(true);
-                let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
-                if let Some(owner) = owner {
-                    owner.handle_selected_item_close(close_group.clone());
-                }
-            }),
-        );
-        close_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_pressed",
-            Box::new(|event, args| {
-                if event.button == Some(crate::core::input::MouseButton::Left) {
-                    args.handled.set(true);
-                }
-            }),
-        );
+        on_click(&close_button, move || {
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_selected_item_close(close_group.clone());
+            }
+        });
         content_header.children().add(close_button.clone());
         content_header.set_attached("Grid", "row", 0i32);
         content_header.set_attached("Grid", "column", 0i32);

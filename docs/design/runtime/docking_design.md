@@ -29,7 +29,7 @@ Dockingには、group単位のdrag sessionも、group単位の切り離し・再
 
 実体化した各splitterは、明示的な `Columns`/`Rows` の方向と `PreviousAndCurrent` の挙動を持つ `CustomGridSplitter` である。hostのattachedな行・列は、pane Gridで前後のpaneトラックを解決するための、次のトラックの配置を記録する。12ピクセルの当たり領域が間隔を占め、見える4×24または24×4のgripは中央に保つ。実体化は、Dockingのpaneのmin/maxの規則を、pane Gridの添字付きトラック制約にコピーする。間隔とsplitterのvisualが、paneのトラックや制約になることはない。splitterは、Gridの正しい定義、解決済みサイズ、制約を取得し、すべてのその場のpreview、基準から求めた累積のサイズ変更、再layout、取り消し時の復元を所有する。
 
-Dockingの `SplitterSession` は、分割のアドレス、境界と、開始時に配置済みだった各paneの大きさだけを保持する。開始と変化量のcallbackは、Gridのトラックを変更しない。取り消しの完了は、このモデルだけのsessionを破棄する。ドラッグの途中でモデルの更新が分割を実体化し直すときは、Dockingのsessionとともに `CustomGridSplitter` のsessionも `abandon_resize` で終え、元のトラックへ戻す。ドラッグは終わり、残りの移動と解放は何もしない。成功した完了は、開始時に配置済みだった各paneの大きさに累積変化量を加え、重みの合計を保ったまま、その比を分割の重みにする。最小サイズの合計が収まる限り、再び実体化しても、ドラッグで決めた大きさになる。1度に保存する操作は1つなので、ドラッグ中に別のsplitterがキー操作を受けても始めない。累積変化量がなければ、重みを変えない。その結果を既存の再入安全な値の経路に流す。変化量をGridへ2回目に適用することはない。検証がモデルの更新を拒否した場合は、正しい状態から再び実体化する既存の挙動に従う。
+Dockingの `SplitterSession` は、分割のアドレス、境界と、開始時の各paneの大きさと、それがStarトラックだったかどうかだけを保持する。開始と変化量のcallbackは、Gridのトラックを変更しない。取り消しの完了は、このモデルだけのsessionを破棄する。ドラッグの途中でモデルの更新が分割を実体化し直すときは、Dockingのsessionとともに `CustomGridSplitter` のsessionも `abandon_resize` で終え、元のトラックへ戻す。ドラッグは終わり、残りの移動と解放は何もしない。成功した完了は、splitterがGridに残したトラックと同じ大きさに再び実体化できるように、重みを決める。両側がStarなら、開始時の各paneの大きさに累積変化量を加え、重みの合計を保ったまま、その比を分割の重みにする。そうでなければStarの重みには触れず、両側のうち固定のpaneの重みだけを大きさの変化の比で変える。最小サイズの合計が収まる限り、再び実体化しても、ドラッグで決めた大きさになる。1度に保存する操作は1つなので、ドラッグ中に別のsplitterがキー操作を受けても始めない。累積変化量がなければ、重みを変えない。その結果を既存の再入安全な値の経路に流す。変化量をGridへ2回目に適用することはない。検証がモデルの更新を拒否した場合は、正しい状態から再び実体化する既存の挙動に従う。
 
 ## callbackと供給元の流れ
 
@@ -65,7 +65,7 @@ Centerの挿入は、等幅を推定したりtab viewを差分反映したりせ
 
 `begin_drag` は、drag中のDocumentのtab wrapperを畳む。それが選択中のtabだった場合は、選択のcallbackを呼ばずに、viewの表示上の `selected_index` を隣に設定する。`restore_drag_hidden_tab` は、すべてのdragの終了（確定、取り消し、宣言の更新、一時状態の取り消し、破棄）で両方を元に戻す。`CustomTabView::forward_selected_item_pointer_event` は、content headerのgestureを、押下を受けた項目に保つ。このため、隣を表示していても向き先は変わらない。
 
-`DragSession` は、確定したモデル、drag元の `RootKind`、host root座標でのdrag元groupのbounds、個々のDocumentの400 x 400のfloating windowを置くためのポインタのoffset（そのサイズの内側に制限する）、runtime専用の候補の項目配置を保持する。tabの移動が更新するのは、`DropPreview`、対象の強調、保持した挿入目印だけである。候補の所有の適用、contentの付け替え、ページの計測、モデルの差分反映は行わない。取り消し、captureの喪失、drag元の削除、供給元の適用、unmountは、すべてのsurfaceのpreview、目印、sessionを消す。
+`DragSession` は、drag元の `RootKind`、host root座標でのdrag元groupのbounds、個々のDocumentの400 x 400のfloating windowを置くためのポインタのoffset（そのサイズの内側に制限する）、runtime専用の候補の項目配置を保持する。tabの移動が更新するのは、`DropPreview`、対象の強調、保持した挿入目印だけである。候補の所有の適用、contentの付け替え、ページの計測、モデルの差分反映は行わない。drag中にも、ページの選択やsplitterのキー操作でモデルは変わりうる。そのため `DragSession` はモデルを持たず、解放したときのモデルに候補を適用する。取り消し、captureの喪失、drag元の削除、供給元の適用、unmountは、すべてのsurfaceのpreview、目印、sessionを消す。
 
 ## groupの装飾とtabのサイズ
 

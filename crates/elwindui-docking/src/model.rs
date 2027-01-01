@@ -719,9 +719,12 @@ impl DockLayoutModel {
         next
     }
 
-    /// Returns this model with the panes of a split weighted by their arranged sizes, so that
-    /// rebuilding the split gives those sizes again. The total weight is kept.
-    pub(crate) fn with_split_sizes(&self, address: &SplitAddress, sizes: &[f32]) -> Option<Self> {
+    /// Returns this model with the weights of a split's panes replaced by `update`.
+    pub(crate) fn with_split_weights(
+        &self,
+        address: &SplitAddress,
+        update: impl FnOnce(&mut [f32]) -> Option<()>,
+    ) -> Option<Self> {
         let mut next = self.clone();
         let root = match address.root {
             RootKind::Main => next.workspace.main_root.as_mut(),
@@ -735,16 +738,16 @@ impl DockLayoutModel {
         let Node::Split { children, .. } = node else {
             return None;
         };
-        // A pane keeps some weight even when it was dragged shut.
-        let sizes: Vec<_> = sizes.iter().map(|size| size.max(0.01)).collect();
-        let weight: f32 = children.iter().map(|child| child.weight).sum();
-        let size: f32 = sizes.iter().sum();
-        let scale = weight / size;
-        if sizes.len() != children.len() || !scale.is_finite() || scale <= 0.0 {
+        let mut weights: Vec<_> = children.iter().map(|child| child.weight).collect();
+        update(&mut weights)?;
+        if weights
+            .iter()
+            .any(|weight| !weight.is_finite() || *weight <= 0.0)
+        {
             return None;
         }
-        for (child, size) in children.iter_mut().zip(sizes) {
-            child.weight = size * scale;
+        for (child, weight) in children.iter_mut().zip(weights) {
+            child.weight = weight;
         }
         Some(next)
     }

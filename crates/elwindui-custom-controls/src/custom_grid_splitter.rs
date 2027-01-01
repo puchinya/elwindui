@@ -89,6 +89,10 @@ fn resolve_pair(
 /// A smaller change of a track is no resize.
 const MIN_DELTA: f32 = 0.001;
 
+/// The weight a star track keeps when it is resized to nothing. Docking stores the same one.
+#[doc(hidden)]
+pub const MIN_STAR_WEIGHT: f32 = 0.0001;
+
 fn resize_definitions(
     original_tracks: &[GridLength],
     baseline_sizes: &[f32],
@@ -142,14 +146,9 @@ fn resize_definitions(
     if !sibling_star {
         tracks[sibling_index] = GridLength::Fixed(sibling_baseline - effective_delta);
     }
-    // Star tracks share what is left, so a resized one needs every star track weighted by its
-    // size: the tracks outside the pair then keep theirs. A lone star track takes all of it.
-    let stars = original_tracks
-        .iter()
-        .filter(|track| matches!(track, GridLength::Star(_)))
-        .count();
-    if (target_star || sibling_star) && stars > 1 {
-        const EPSILON: f32 = 0.0001;
+    // Like the toolkit's GridSplitter: two star tracks are resized by weighting every star track by
+    // its size. In a mixed pair only the other track changes, and the star tracks share the rest.
+    if target_star && sibling_star {
         for (index, definition) in original_tracks.iter().enumerate() {
             if let GridLength::Star(_) = definition {
                 let mut basis = baseline_sizes.get(index).copied()?;
@@ -161,7 +160,7 @@ fn resize_definitions(
                 if !basis.is_finite() {
                     return None;
                 }
-                tracks[index] = GridLength::Star(basis.max(EPSILON));
+                tracks[index] = GridLength::Star(basis.max(MIN_STAR_WEIGHT));
             }
         }
     }

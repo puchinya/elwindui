@@ -34,3 +34,5 @@ pub(crate) use support::{
 #[cfg(test)]
 pub(crate) use surface_registry::SurfaceRegistry;
 pub(crate) use surface_view::DockSurfaceView;
+#[cfg(test)]
+pub(crate) use surface_view::SurfaceRuntime;

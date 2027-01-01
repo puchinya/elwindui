@@ -4,7 +4,7 @@
 
 ## 入力の経路
 
-backendは、ポインタとキーボードのmessageを、backendに依存しないイベント引数へ正規化する。hit testingは、配置済みで表示中のactiveなrootから始め、visualの子を描画順の逆にたどる。NativeControlのmessageは、先に対応するElwindUIのownerを解決する。
+backendは、ポインタとキーボードのmessageを、backendに依存しないイベント引数へ正規化する。hit testingは、配置済みで表示中のactiveなrootから始め、visualの子を描画順の逆にたどる。layoutが保留中の要素には当たる矩形がない。押下は操作全体の対象を決めるので、`PointerDispatcher` は押下のhit testの前に `flush_interactive_relayout` で保留中のlayoutを済ませる。移動、解放、wheelの前には済ませない。NativeControlのmessageは、先に対応するElwindUIのownerを解決する。
 
 自前描画のhostは、それぞれ1つの `PointerDispatcher` を所有する。nativeのpressed/moved/released/canceledイベントは、root相対の点と、省略可能な正規化済みのスクリーン座標の両方をこのdispatcherに渡す。dispatcherは暗黙のcaptureを行う。押下の後は、押されているすべてのボタンが離されるまで、moved/releasedを押下した要素へ届ける。hoverの遷移は、引き続き現在のhit testを使う。
 

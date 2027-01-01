@@ -25,7 +25,7 @@ use super::placement::{DockLayoutError, DockPlacement, DockSide};
 use super::runtime::{
     AutoHideOverlay, DockSurfaceView, DockTargetOverlay, DragSession, DragSourceGeometry,
     DropPreview, FloatingHostFactory, FloatingHostRegistry, FloatingWindowHost, LatestOnlyQueue,
-    ResolvedDockTarget, SurfaceRegistry, resolve_local_target_for_test,
+    ResolvedDockTarget, SurfaceRegistry, SurfaceRuntime, resolve_local_target_for_test,
 };
 use super::snapshot::{
     DockLayoutSnapshot, SnapshotAutoHideEntry, SnapshotFloatingRoot, SnapshotGroupKey,
@@ -6963,8 +6963,9 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
     assert!(realization.borrow().active_splitter_for_test());
     assert_eq!(docking.layout(), original);
     assert_ne!(*grid.columns.borrow(), original_tracks);
-    // One before the session reads the track sizes, and one for each move.
-    assert_eq!(relayout.flushes.get(), 1 + 30);
+    // One before the press is hit-tested, one before the session reads the track sizes, and one
+    // for each move.
+    assert_eq!(relayout.flushes.get(), 2 + 30);
     let measure_requests = relayout
         .requests
         .borrow()
@@ -7865,10 +7866,10 @@ fn an_auto_hide_pane_restored_before_the_first_layout_gets_its_size() {
         let pane: Rc<dyn UIElementExt> = pane;
         SurfaceRegistry::bounds_in_host_root(&pane).unwrap()
     };
-    let expected = |width: f32| Rect {
-        x: (width - 28.0) * 2.0 / 3.0,
+    let expected = |surface: f32, width: f32| Rect {
+        x: surface - 28.0 - width,
         y: 0.0,
-        width: (width - 28.0) / 3.0,
+        width,
         height,
     };
     let assert_near = |actual: Rect, expected: Rect| {
@@ -7878,10 +7879,18 @@ fn an_auto_hide_pane_restored_before_the_first_layout_gets_its_size() {
         );
         assert_eq!(actual.height, expected.height);
     };
-    assert_near(pane_bounds(928.0), expected(928.0));
-    // The open pane follows the surface.
-    assert_near(pane_bounds(628.0), expected(628.0));
-    assert_near(pane_bounds(928.0), expected(928.0));
+    let update_model = || {
+        for name in ["first", "third"] {
+            let model = docking.layout().with_item_activated(&item(name));
+            docking.set_layout(model.unwrap());
+        }
+    };
+    // A third of the center, limited while the surface is too small for it.
+    assert_near(pane_bounds(928.0), expected(928.0, 300.0));
+    assert_near(pane_bounds(628.0), expected(628.0, 300.0));
+    assert_near(pane_bounds(428.0), expected(428.0, 240.0));
+    update_model();
+    assert_near(pane_bounds(928.0), expected(928.0, 300.0));
     // A model update while the surface's layout is pending does not lose the size either.
     docking
         .realization_for_test()
@@ -7889,19 +7898,8 @@ fn an_auto_hide_pane_restored_before_the_first_layout_gets_its_size() {
         .borrow()
         .live_surfaces()[0]
         .invalidate_measure();
-    docking.set_layout(
-        docking
-            .layout()
-            .with_item_activated(&item("first"))
-            .unwrap(),
-    );
-    docking.set_layout(
-        docking
-            .layout()
-            .with_item_activated(&item("third"))
-            .unwrap(),
-    );
-    assert_near(pane_bounds(928.0), expected(928.0));
+    update_model();
+    assert_near(pane_bounds(928.0), expected(928.0, 300.0));
 }
 
 #[test]
@@ -7916,4 +7914,70 @@ fn an_auto_hide_pane_closed_before_the_first_layout_remembers_no_size() {
     overlay.open(item("right"), DockSide::Right, size);
     layout_root(&overlay.visual(), size);
     assert_eq!(overlay.pane_for_test().arranged_width(), Some(300.0));
+}
+
+/// An open Right pane on a bare surface, and a function that lays the surface out at a width and
+/// returns the pane's.
+fn opened_right_pane() -> (SurfaceRuntime, impl Fn(f32) -> f32) {
+    let mut runtime = SurfaceRuntime::new(
+        RootKind::Main,
+        DockSurfaceView::empty_surface(),
+        &std::rc::Weak::new(),
+        Default::default(),
+    );
+    runtime
+        .auto_hide
+        .open(item("right"), DockSide::Right, Size::default());
+    let surface: Rc<dyn UIElementExt> = runtime.surface.clone();
+    let pane = runtime.auto_hide.pane_for_test();
+    let layout = move |width| {
+        let height = 600.0;
+        layout_root(&surface, Size { width, height });
+        pane.arranged_width().unwrap()
+    };
+    (runtime, layout)
+}
+
+fn send_to_grip(runtime: &SurfaceRuntime, name: &'static str, x: f32) {
+    let grip: Rc<dyn UIElementExt> = runtime.auto_hide.resize_grip_for_test();
+    let event = PointerEventArgs {
+        position: Point { x, y: 300.0 },
+        screen_position: None,
+        button: Some(MouseButton::Left),
+        modifiers: KeyModifiers::default(),
+    };
+    super::core::ui::dispatch_routed(&grip, name, &event, &Default::default());
+}
+
+#[test]
+fn a_resized_auto_hide_pane_returns_to_its_size_after_the_surface_was_small() {
+    let (mut runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    send_to_grip(&runtime, "on_pointer_moved", 400.0);
+    send_to_grip(&runtime, "on_pointer_released", 400.0);
+    assert_eq!(layout(900.0), 500.0);
+    assert_eq!(layout(400.0), 240.0);
+    // Neither a click on the grip nor closing keeps the limited size.
+    send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+    send_to_grip(&runtime, "on_pointer_released", 160.0);
+    runtime.auto_hide.close();
+    runtime
+        .auto_hide
+        .open(item("right"), DockSide::Right, Size::default());
+    assert_eq!(layout(400.0), 240.0);
+    assert_eq!(layout(900.0), 500.0);
+}
+
+#[test]
+fn a_canceled_auto_hide_resize_stays_inside_a_smaller_surface() {
+    let (runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    send_to_grip(&runtime, "on_pointer_moved", 400.0);
+    assert_eq!(layout(900.0), 500.0);
+    assert_eq!(layout(400.0), 240.0);
+    send_to_grip(&runtime, "on_pointer_canceled", 400.0);
+    assert_eq!(layout(400.0), 240.0);
+    assert_eq!(layout(900.0), 300.0);
 }

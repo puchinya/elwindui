@@ -227,10 +227,8 @@ impl PaneLayout {
     fn configure(&self, item: &DockItemId, side: DockSide, surface_size: Size) {
         let Size { width, height } = surface_size;
         if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
-            // The surface has no size yet. `fit` sizes the pane once it has one, and until then
-            // there is no extent to remember.
+            // The surface has no size yet. `fit` sizes the pane once it has one.
             self.sized_for.set(None);
-            self.current_extent.set(0.0);
             return;
         }
         self.sized_for.set(Some(surface_size));
@@ -271,14 +269,17 @@ impl PaneLayout {
         };
         let limit = (available_extent - 160.0).max(1.0);
         let default_extent = (available_extent / 3.0).clamp(1.0, limit);
-        let remembered = || {
-            let extents = self.remembered_extents.borrow();
-            extents.get(&(item.clone(), axis)).copied()
-        };
+        // The cache keeps the extent the user has, from the first opening on. Limiting it to this
+        // surface changes only what is shown.
+        let remembered = *self
+            .remembered_extents
+            .borrow_mut()
+            .entry((item.clone(), axis))
+            .or_insert(default_extent);
         let extent = if self.resize_gesture.get().is_some() {
             self.current_extent.get()
         } else {
-            remembered().unwrap_or(default_extent)
+            remembered
         }
         .clamp(1.0, limit);
         self.current_extent.set(extent);
@@ -617,18 +618,6 @@ impl AutoHideOverlay {
         if explicit {
             *self.dismissed.borrow_mut() = None;
         }
-        if self
-            .open_context
-            .borrow()
-            .as_ref()
-            .is_some_and(|(open, open_side)| open != &item || *open_side != side)
-        {
-            remember_pane_extent(
-                &self.open_context,
-                &self.remembered_extents,
-                &self.current_extent,
-            );
-        }
         self.pane_layout().configure(&item, side, surface_size);
         let previous = self.open.replace(Some(item.clone()));
         *self.open_context.borrow_mut() = Some((item.clone(), side));
@@ -670,11 +659,6 @@ impl AutoHideOverlay {
     }
 
     pub(crate) fn close(&mut self) -> Option<DockItemId> {
-        remember_pane_extent(
-            &self.open_context,
-            &self.remembered_extents,
-            &self.current_extent,
-        );
         let previous = self.open.replace(None);
         *self.open_context.borrow_mut() = None;
         self.pane.set_visibility(Visibility::Collapsed);
@@ -697,11 +681,6 @@ impl AutoHideOverlay {
         if self.open.borrow().as_ref() != Some(item) {
             return;
         }
-        remember_pane_extent(
-            &self.open_context,
-            &self.remembered_extents,
-            &self.current_extent,
-        );
         *self.dismissed.borrow_mut() = Some(item.clone());
         self.open.borrow_mut().take();
         *self.open_context.borrow_mut() = None;
@@ -1029,8 +1008,6 @@ impl AutoHideOverlay {
         let markers = self.markers.clone();
         let resize_gesture = self.resize_gesture.clone();
         let header_gesture = self.header_gesture.clone();
-        let remembered = self.remembered_extents.clone();
-        let current = self.current_extent.clone();
         surface_root.register_routed_handler::<PointerEventArgs>(
             "on_pointer_pressed",
             Box::new(move |event, args| {
@@ -1042,7 +1019,6 @@ impl AutoHideOverlay {
                 if element_contains(pane.as_ref(), event.position) {
                     return;
                 }
-                remember_pane_extent(&open_context, &remembered, &current);
                 let dismissed_item = dismiss_shared(
                     &open,
                     &dismissed,
@@ -1078,15 +1054,12 @@ impl AutoHideOverlay {
         let markers = self.markers.clone();
         let resize_gesture = self.resize_gesture.clone();
         let header_gesture = self.header_gesture.clone();
-        let remembered = self.remembered_extents.clone();
-        let current = self.current_extent.clone();
         surface_root.register_routed_handler::<KeyEventArgs>(
             "on_key_down",
             Box::new(move |event, args| {
                 if args.handled.get() || event.key != Key::Escape || open.borrow().is_none() {
                     return;
                 }
-                remember_pane_extent(&open_context, &remembered, &current);
                 let dismissed_item = dismiss_shared(
                     &open,
                     &dismissed,
@@ -1171,17 +1144,6 @@ impl AutoHideOverlay {
                 themed_brush(BrushStyle::Foreground)
             });
         }
-    }
-}
-
-impl Drop for AutoHideOverlay {
-    fn drop(&mut self) {
-        // A floating surface may disappear while its Document moves to another surface.
-        remember_pane_extent(
-            &self.open_context,
-            &self.remembered_extents,
-            &self.current_extent,
-        );
     }
 }
 
@@ -1281,8 +1243,11 @@ fn bind_resize_handlers(
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_released",
         Box::new(move |_, args| {
-            if let Some((_, _, side)) = gesture_release.take() {
-                if let Some((item, _)) = context_release.borrow().as_ref() {
+            if let Some((_, initial, side)) = gesture_release.take() {
+                // A click on the grip chooses nothing, and the shown extent may be a limited one.
+                if let Some((item, _)) = context_release.borrow().as_ref()
+                    && current_release.get() != initial
+                {
                     remembered_release
                         .borrow_mut()
                         .insert((item.clone(), axis_for_side(side)), current_release.get());
@@ -1294,6 +1259,7 @@ fn bind_resize_handlers(
 
     let gesture_cancel = gesture.clone();
     let current_cancel = current;
+    let limit_cancel = limit;
     let pane_cancel = Rc::downgrade(&pane);
     let backplate_cancel = backplate;
     let frame_cancel = frame;
@@ -1301,6 +1267,8 @@ fn bind_resize_handlers(
         "on_pointer_canceled",
         Box::new(move |_, args| {
             if let Some((_, initial, side)) = gesture_cancel.take() {
+                // The surface may have shrunk since the press.
+                let initial = initial.min(limit_cancel.get());
                 current_cancel.set(initial);
                 if let Some(pane) = pane_cancel.upgrade() {
                     set_pane_extent(&pane, &backplate_cancel, &frame_cancel, side, initial);
@@ -1439,21 +1407,6 @@ fn bind_document_header_drag(
             }
         }),
     );
-}
-
-fn remember_pane_extent(
-    context: &RefCell<Option<(DockItemId, DockSide)>>,
-    remembered: &RefCell<BTreeMap<(DockItemId, ExtentAxis), f32>>,
-    current: &Cell<f32>,
-) {
-    // A pane closed before its surface was laid out never had an extent.
-    if let Some((item, side)) = context.borrow().as_ref()
-        && current.get() > 0.0
-    {
-        remembered
-            .borrow_mut()
-            .insert((item.clone(), axis_for_side(*side)), current.get());
-    }
 }
 
 fn dismiss_shared(

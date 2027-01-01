@@ -300,8 +300,8 @@ impl RelayoutHost for AppKitRelayoutHost {
 
     fn flush_interactive_relayout(&self) {
         let Some(view) = self.0.load() else { return };
+        // `request_relayout` already deferred a follow-up for anything requested during a pass.
         if view.ivars().relaying_out.get() {
-            view.ivars().needs_another_pass.set(true);
             return;
         }
         // With nothing pending the last pass still stands, so callers may flush before every read.

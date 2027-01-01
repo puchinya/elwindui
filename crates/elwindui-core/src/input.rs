@@ -259,6 +259,9 @@ impl PointerDispatcher {
                 }
             }
             RawPointerEventKind::Pressed(button) => {
+                // An element with pending layout has no bounds to hit. A press chooses the target
+                // of a whole gesture, so it must not miss one that is about to be arranged.
+                root.flush_interactive_relayout();
                 let hit = crate::ui::hit_test(root, event.position);
                 self.update_hover(
                     hit.clone(),
@@ -876,6 +879,64 @@ impl KeyboardDispatcher {
             &payload,
             &RoutedEventArgs::default(),
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_layout_tests {
+    use super::*;
+    use crate::base::Size;
+    use crate::ui::{InvalidationKind, LayoutExt, RelayoutHost, VerticalLayout, layout_root};
+
+    const SIZE: Size = Size {
+        width: 100.0,
+        height: 100.0,
+    };
+
+    /// Runs the pending layout only when it is flushed.
+    struct FlushingHost(std::rc::Weak<dyn UIElementExt>);
+
+    impl RelayoutHost for FlushingHost {
+        fn request_relayout(&self, _: u64, _: InvalidationKind) {}
+
+        fn flush_interactive_relayout(&self) {
+            if let Some(root) = self.0.upgrade() {
+                layout_root(&root, SIZE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_reaches_an_element_that_was_still_to_be_arranged() {
+        let root = VerticalLayout::new();
+        let target = VerticalLayout::new();
+        target.set_background(Some(crate::graphics::Color::TRANSPARENT.into()));
+        target.set_width(SIZE.width);
+        target.set_height(SIZE.height);
+        root.children().add(target.clone());
+        let root: Rc<dyn UIElementExt> = root;
+        layout_root(&root, SIZE);
+        root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root)))));
+        let pressed = Rc::new(Cell::new(0));
+        let count = pressed.clone();
+        target.register_routed_handler::<PointerEventArgs>(
+            "on_pointer_pressed",
+            Box::new(move |_, _| count.set(count.get() + 1)),
+        );
+
+        target.invalidate_arrange();
+        PointerDispatcher::new().handle(
+            &root,
+            &crate::focus::FocusTracker::new(),
+            RawPointerEvent {
+                kind: RawPointerEventKind::Pressed(MouseButton::Left),
+                position: Point { x: 50.0, y: 50.0 },
+                screen_position: None,
+                modifiers: KeyModifiers::default(),
+                timestamp_ms: 0.0,
+            },
+        );
+        assert_eq!(pressed.get(), 1);
     }
 }
 

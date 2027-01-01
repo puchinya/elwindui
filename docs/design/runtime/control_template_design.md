@@ -37,7 +37,7 @@ body: view! { settings only } + template: template_view!(..)
 
 展開が解決できないプロパティ（classに基づく祖先または外部の祖先から継承したもの）は、通常の要素でも `for` の項目でも、宣言したclassのprops macroを通る。再同期は `@set_with_environment` を、双方向バインディングは連鎖を上へ転送される `@set_on_change` を使う。どの祖先も宣言していない名前と、双方向でないプロパティへの `<=>` は、引き続きコンパイルエラーである。
 
-template本体は、最上位の設定を持てない。#362より前は、設定がtemplate rootに畳み込まれ、Controlにも適用されていた。このため、自前描画のControlが2つのtab stopを持ち、handlerはtemplate rootだけで動いた。Tabはrootに届き、`focus()` はgot-focusなしでControlに届いた。WinUIでは、`ControlTemplate` はvisual treeだけであり、`IsTabStop` と入力のhandlerはControlに属する。それに合わせて、変換処理は、componentの既定値でも単独のtemplateでも同じようにこれらを拒否し、両方の移動先を示す診断を出す。
+template本体は、最上位の設定を持てない。#362より前は、設定がtemplate rootに畳み込まれ、Controlにも適用されていた。このため、自前描画のControlが2つのtab stopを持ち、handlerはtemplate rootだけで動いた。Tabはrootに届き、`focus()` はgot-focusなしでControlに届いた。templateはvisual treeだけを持ち、tab stopの設定と入力のhandlerはControlに属する。そのため、変換処理は、componentの既定値でも単独のtemplateでも同じようにこれらを拒否し、両方の移動先を示す診断を出す。
 
 生成componentの `TypeInfo` は、現在の展開が解決した祖先だけを知っている。自身が宣言していない属性（`UIElement` から継承した `tab_stop` や `on_got_focus` など）は、外部の要素とまったく同じく、宣言した祖先に届くcomponentのprops macroを通じて適用する。捨てることはない。
 

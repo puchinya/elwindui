@@ -166,7 +166,6 @@ impl StripEntryLabel {
 pub(crate) struct AutoHideOverlay {
     open: Rc<RefCell<Option<DockItemId>>>,
     open_context: Rc<RefCell<Option<(DockItemId, DockSide)>>>,
-    dismissed: Rc<RefCell<Option<DockItemId>>>,
     remembered_extents: AutoHideExtentCache,
     /// The extent the open pane should have; `current_extent` is that limited to the surface.
     wanted_extent: Rc<Cell<f32>>,
@@ -574,7 +573,6 @@ impl AutoHideOverlay {
 
         let open = Rc::new(RefCell::new(None));
         let open_context = Rc::new(RefCell::new(None));
-        let dismissed = Rc::new(RefCell::new(None));
         let wanted_extent = Rc::new(Cell::new(0.0));
         let current_extent = Rc::new(Cell::new(0.0));
         let extent_limit = Rc::new(Cell::new(0.0));
@@ -601,7 +599,6 @@ impl AutoHideOverlay {
         Self {
             open,
             open_context,
-            dismissed,
             remembered_extents,
             wanted_extent,
             current_extent,
@@ -630,40 +627,13 @@ impl AutoHideOverlay {
         }
     }
 
-    /// Opens a popup in response to a new user activation, clearing any prior light-dismiss state.
+    /// Opens the pane of an item that the model has open.
     pub(crate) fn open(
         &mut self,
         item: DockItemId,
         side: DockSide,
         surface_size: Size,
     ) -> Option<DockItemId> {
-        self.open_with_policy(item, side, surface_size, true)
-    }
-
-    /// Replays the model's open flag unless the same Document was light-dismissed during this
-    /// runtime lifetime. This prevents unrelated model updates from immediately reopening it.
-    pub(crate) fn open_from_model(
-        &mut self,
-        item: DockItemId,
-        side: DockSide,
-        surface_size: Size,
-    ) -> Option<DockItemId> {
-        self.open_with_policy(item, side, surface_size, false)
-    }
-
-    fn open_with_policy(
-        &mut self,
-        item: DockItemId,
-        side: DockSide,
-        surface_size: Size,
-        explicit: bool,
-    ) -> Option<DockItemId> {
-        if !explicit && self.dismissed.borrow().as_ref() == Some(&item) {
-            return None;
-        }
-        if explicit {
-            *self.dismissed.borrow_mut() = None;
-        }
         if self.open_context.borrow().as_ref() != Some(&(item.clone(), side)) {
             // A resize belongs to the item it started on.
             self.resize_gesture.set(None);
@@ -757,7 +727,6 @@ impl AutoHideOverlay {
         if self.open.borrow().as_ref() != Some(item) {
             return;
         }
-        *self.dismissed.borrow_mut() = Some(item.clone());
         self.open.borrow_mut().take();
         *self.open_context.borrow_mut() = None;
         self.pane.set_visibility(Visibility::Collapsed);
@@ -1043,7 +1012,6 @@ impl AutoHideOverlay {
     pub(crate) fn bind_light_dismiss(&self, surface_root: &Rc<Grid>, owner: &Weak<DockingControl>) {
         let weak_owner = owner.clone();
         let open = self.open.clone();
-        let dismissed = self.dismissed.clone();
         let open_context = self.open_context.clone();
         let pane = self.pane.clone();
         let backplate = self.backplate.clone();
@@ -1056,10 +1024,20 @@ impl AutoHideOverlay {
         let markers = self.markers.clone();
         let resize_gesture = self.resize_gesture.clone();
         let header_gesture = self.header_gesture.clone();
-        surface_root.register_routed_handler::<PointerEventArgs>(
+        // A press that reaches the surface through the pane or a strip is no press outside them,
+        // wherever the pointer is: while a button is held, the pressed element gets the next one.
+        let pressed_inside = Rc::new(Cell::new(false));
+        for part in self.strips.iter().chain([&self.pane]) {
+            let pressed_inside = pressed_inside.clone();
+            part.register_routed_handler_handled_too::<PointerEventArgs>(
+                "on_pointer_pressed",
+                Box::new(move |_, _| pressed_inside.set(true)),
+            );
+        }
+        surface_root.register_routed_handler_handled_too::<PointerEventArgs>(
             "on_pointer_pressed",
             Box::new(move |event, args| {
-                if args.handled.get() || open.borrow().is_none() {
+                if pressed_inside.take() || args.handled.get() || open.borrow().is_none() {
                     return;
                 }
                 // A pane with pending layout has no bounds and would count as pressed outside.
@@ -1069,7 +1047,6 @@ impl AutoHideOverlay {
                 }
                 let dismissed_item = dismiss_shared(
                     &open,
-                    &dismissed,
                     &open_context,
                     &pane,
                     &backplate,
@@ -1089,7 +1066,6 @@ impl AutoHideOverlay {
 
         let weak_owner = owner.clone();
         let open = self.open.clone();
-        let dismissed = self.dismissed.clone();
         let open_context = self.open_context.clone();
         let pane = self.pane.clone();
         let backplate = self.backplate.clone();
@@ -1110,7 +1086,6 @@ impl AutoHideOverlay {
                 }
                 let dismissed_item = dismiss_shared(
                     &open,
-                    &dismissed,
                     &open_context,
                     &pane,
                     &backplate,
@@ -1506,7 +1481,6 @@ fn bind_document_header_drag(
 
 fn dismiss_shared(
     open: &Rc<RefCell<Option<DockItemId>>>,
-    dismissed: &Rc<RefCell<Option<DockItemId>>>,
     open_context: &Rc<RefCell<Option<(DockItemId, DockSide)>>>,
     pane: &Rc<Grid>,
     backplate: &Rc<Rectangle>,
@@ -1521,9 +1495,6 @@ fn dismiss_shared(
     header_gesture: &Rc<RefCell<Option<HeaderDragGesture>>>,
 ) -> Option<DockItemId> {
     let previous = open.borrow_mut().take();
-    if let Some(item) = &previous {
-        *dismissed.borrow_mut() = Some(item.clone());
-    }
     *open_context.borrow_mut() = None;
     pane.set_visibility(Visibility::Collapsed);
     backplate.set_visibility(Visibility::Collapsed);

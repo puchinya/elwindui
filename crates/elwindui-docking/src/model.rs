@@ -274,6 +274,15 @@ impl DockLayoutModel {
             .any(|entry| &entry.item == item)
     }
 
+    /// Whether the item's auto-hide pane is open.
+    pub(crate) fn is_auto_hide_open(&self, item: &DockItemId) -> bool {
+        self.workspace
+            .auto_hide
+            .iter()
+            .flatten()
+            .any(|entry| &entry.item == item && entry.open)
+    }
+
     pub(crate) fn activation_is_selection_only(&self, item: &DockItemId) -> bool {
         if self.is_item_closed(item) || self.is_item_auto_hidden(item) {
             return false;

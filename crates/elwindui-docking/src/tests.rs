@@ -2811,41 +2811,138 @@ fn auto_hide_resizing_remembers_document_axis_extent_and_inverts_trailing_edges(
     );
 }
 
+/// A mounted docking whose "third" is auto-hidden on the right, with its pane open.
+fn docking_with_open_pane(size: Size) -> (Rc<DockingControl>, Rc<dyn UIElementExt>) {
+    let (docking, root) = flushed(mounted_default_docking());
+    let side = DockSide::Right;
+    let hidden = docking
+        .layout()
+        .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
+    docking.set_layout(hidden.unwrap());
+    layout_root(&root, size);
+    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    layout_root(&root, size);
+    (docking, root)
+}
+
+fn shown_pane(docking: &Rc<DockingControl>) -> Option<DockItemId> {
+    let realization = docking.realization_for_test().unwrap();
+    let shown = realization.borrow().open_auto_hide_item_on(&RootKind::Main);
+    shown
+}
+
 #[test]
-fn auto_hide_light_dismiss_suppresses_model_reopen_until_explicit_activation() {
-    let mut overlay = AutoHideOverlay::new();
-    let surface_root = Grid::new();
-    surface_root.set_background(Some(super::core::graphics::Color::TRANSPARENT.into()));
-    surface_root.children().add(overlay.visual());
-    overlay.bind_light_dismiss(&surface_root, &std::rc::Weak::new());
-    let root: Rc<dyn UIElementExt> = surface_root.clone();
+fn the_pane_shown_follows_the_model_after_it_was_closed() {
     let size = Size {
-        width: 900.0,
-        height: 600.0,
+        width: 928.0,
+        height: 549.0,
     };
-    layout_root(&root, size);
-    overlay.open(item("right"), DockSide::Right, size);
-    layout_root(&root, size);
-    let event = PointerEventArgs {
-        position: Point { x: 450.0, y: 16.0 },
-        screen_position: None,
-        button: Some(MouseButton::Left),
-        modifiers: KeyModifiers::default(),
+    for drag in [false, true] {
+        let (docking, root) = docking_with_open_pane(size);
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, point| {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        };
+        if drag {
+            let pane = docking
+                .realization_for_test()
+                .unwrap()
+                .borrow()
+                .auto_hide_parts_for_test(&RootKind::Main)
+                .unwrap()
+                .0;
+            let pane: Rc<dyn UIElementExt> = pane;
+            let bounds = SurfaceRegistry::bounds_in_host_root(&pane).unwrap();
+            let (x, y) = (bounds.x + 40.0, bounds.y + 20.0);
+            send(LEFT_DOWN, Point { x, y });
+            send(MOVED, Point { x: x - 60.0, y });
+            assert_eq!(shown_pane(&docking), None);
+            assert_eq!(docking.layout().active_item(), Some(item("third")));
+            send(RawPointerEventKind::Canceled, Point { x: x - 60.0, y });
+        } else {
+            send(LEFT_DOWN, Point { x: 100.0, y: 250.0 });
+            send(LEFT_UP, Point { x: 100.0, y: 250.0 });
+        }
+        assert_eq!(shown_pane(&docking), None, "drag {drag}");
+        assert!(!docking.layout().is_auto_hide_open(&item("third")));
+        assert_eq!(docking.layout().active_item(), None, "drag {drag}");
+
+        let activated = docking.layout().with_item_activated(&item("third"));
+        docking.set_layout(activated.unwrap());
+        layout_root(&root, size);
+        assert_eq!(shown_pane(&docking), Some(item("third")), "drag {drag}");
+    }
+}
+
+#[test]
+fn another_button_does_not_close_the_pane_a_press_began_in() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
     };
-    super::core::ui::dispatch_routed(
-        &root,
-        "on_pointer_pressed",
-        &event,
-        &RoutedEventArgs::default(),
-    );
-    assert_eq!(overlay.current(), None);
-    assert_eq!(
-        overlay.open_from_model(item("right"), DockSide::Right, size),
-        None
-    );
-    assert_eq!(overlay.current(), None);
-    overlay.open(item("right"), DockSide::Right, size);
-    assert_eq!(overlay.current(), Some(item("right")));
+    let outside = Point { x: 100.0, y: 250.0 };
+    let right_down = RawPointerEventKind::Pressed(MouseButton::Right);
+    let pane_point = |docking: &Rc<DockingControl>, part: &str| {
+        let pane = docking
+            .realization_for_test()
+            .unwrap()
+            .borrow()
+            .auto_hide_parts_for_test(&RootKind::Main)
+            .unwrap()
+            .0;
+        let pane: Rc<dyn UIElementExt> = pane;
+        let header = pane.visual_children()[0].visual_children()[0].clone();
+        let element = match part {
+            "pin" => header.visual_children()[1].clone(),
+            "header" => header,
+            _ => pane,
+        };
+        let bounds = SurfaceRegistry::bounds_in_host_root(&element).unwrap();
+        match part {
+            "header" => Point {
+                x: bounds.x + 40.0,
+                y: bounds.y + 20.0,
+            },
+            _ => Point {
+                x: bounds.x + bounds.width / 2.0,
+                y: bounds.y + bounds.height / 2.0,
+            },
+        }
+    };
+    for part in ["page", "header", "pin"] {
+        let (docking, root) = docking_with_open_pane(size);
+        let inside = pane_point(&docking, part);
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, point| {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        };
+        send(LEFT_DOWN, inside);
+        send(right_down, outside);
+        assert_eq!(shown_pane(&docking), Some(item("third")), "{part}");
+        send(RawPointerEventKind::Released(MouseButton::Right), outside);
+        send(LEFT_UP, inside);
+        if part == "pin" {
+            assert!(!docking.layout().is_item_auto_hidden(&item("third")));
+            continue;
+        }
+        // A press of its own outside still closes it.
+        send(right_down, outside);
+        assert_eq!(shown_pane(&docking), None, "{part}");
+    }
+    // The strip is not outside either.
+    let (docking, root) = docking_with_open_pane(size);
+    for y in [20.0, 400.0] {
+        let dispatcher = PointerDispatcher::new();
+        let strip = Point { x: 914.0, y };
+        dispatcher.handle(
+            &root,
+            &FocusTracker::new(),
+            pointer_event(right_down, strip),
+        );
+        assert_eq!(shown_pane(&docking), Some(item("third")), "strip {y}");
+    }
 }
 
 #[test]

@@ -1878,8 +1878,8 @@ thread_local! {
 /// The caller must measure every element `update` changes before its own Measure returns, and each
 /// one whose drawing changes must also change its arranged size, which re-records it. An ancestor
 /// that the same pass arranges afterwards may also have its Arrange alone invalidated, and so may
-/// a child that its parent's Arrange arranges right after `update`. An element may invalidate its
-/// parent's Measure from its own: the parent's walk of dirty children then runs it in this pass.
+/// a child that its parent's Arrange arranges right after `update`. That Arrange may also change what
+/// the child's Measure depends on: arranging an element runs its pending Measure first.
 #[doc(hidden)]
 pub fn update_during_layout(update: impl FnOnce()) {
     struct Restore(bool);

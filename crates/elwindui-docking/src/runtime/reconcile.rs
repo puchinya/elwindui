@@ -940,7 +940,7 @@ impl RuntimeRealization {
                 }
             } {
                 let size = surface_extent(&surface.surface);
-                surface.auto_hide.open_from_model(item.clone(), side, size);
+                surface.auto_hide.open(item.clone(), side, size);
                 if surface.auto_hide.current().as_ref() == Some(&item) {
                     surface
                         .auto_hide

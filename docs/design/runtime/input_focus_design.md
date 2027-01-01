@@ -72,7 +72,7 @@ tabの順序は、Window内のhostを再帰的に連結した1つの列である
 
 Coreは、対象のfocusを確定した後、対象のhostへ通知する。hostは、nativeのfocusを対象に合わせ、続けて対象を表示範囲へ入れる。`on_key_down` のhandlerが `focus()` で移した場合はこの通知を行わず、通常のプログラムからの経路に任せる。
 
-`tab_order` の走査では、collapsedまたはinactiveな部分木を除外する。doc-hiddenの `skips_descendant_tab_stops` を持つ要素は、自身の位置を保ち、子孫と、自身または子孫が所有する入れ子のcontentを除外する（WinUIの `TabNavigation="Once"`。`CustomListView` が使う）。その子孫がfocusを持つ間、`Tab` はその要素の次へ進み、`Shift+Tab` はその要素へ移る。方向キーとショートカットの配送は、同じ参加の判定を共有する。focus自体も同じである。`FocusTracker::set_focus`（したがって、プログラム、accessibility、nativeからのすべてのfocus要求）は、WinUIの `Control.Focus` と同じく、collapsedの対象、またはcollapsedの祖先の下にある対象を拒否する。focus中の要素が後でcollapsedになった場合は、次のキーまたはテキスト入力を配送する前に、Window内のすべてのhostを調べてfocusを解除する。このため、入力が非表示の要素に届くことはなく、`Tab` は到達可能な順序から再開する（[#350](https://github.com/puchinya/elwindui/issues/350)）。クリッピングは表示だけのもので、focusの可否を変えない。
+`tab_order` の走査では、collapsedまたはinactiveな部分木を除外する。doc-hiddenの `skips_descendant_tab_stops` を持つ要素は、自身の位置を保ち、子孫と、自身または子孫が所有する入れ子のcontentを除外する（`CustomListView` が使う）。その子孫がfocusを持つ間、`Tab` はその要素の次へ進み、`Shift+Tab` はその要素へ移る。方向キーとショートカットの配送は、同じ参加の判定を共有する。focus自体も同じである。`FocusTracker::set_focus`（したがって、プログラム、accessibility、nativeからのすべてのfocus要求）は、collapsedの対象、またはcollapsedの祖先の下にある対象を拒否する。focus中の要素が後でcollapsedになった場合は、次のキーまたはテキスト入力を配送する前に、Window内のすべてのhostを調べてfocusを解除する。このため、入力が非表示の要素に届くことはなく、`Tab` は到達可能な順序から再開する（[#350](https://github.com/puchinya/elwindui/issues/350)）。クリッピングは表示だけのもので、focusの可否を変えない。
 
 ### 移動先を表示範囲へ入れる
 
@@ -84,7 +84,7 @@ Coreは、対象のfocusを確定した後、対象のhostへ通知する。host
 
 ### ショートカット
 
-ショートカットの登録は、mountされたhostに属する。部分木をunmountまたは非活性化すると、componentの状態を破棄せずに、そのショートカットが使えなくなる。ショートカットは、payloadなしでイベントを発生させる（`ShortcutRegistry::try_dispatch` は `()` を配送する）。WinUIの `KeyboardAccelerator` が、TappedではなくClickを起こすのと同じである。このためcodegenは、payloadを持つイベント（宣言した `fn(T)`、`on_tapped` のような共通の型付き `UIElement` イベント、引数を持つhandlerのclosure）への `#[shortcut]` を、コンパイルエラーで拒否する。最初のキー入力で、routed handlerのpayload型の検査に失敗することを防ぐためである（[#362](https://github.com/puchinya/elwindui/issues/362)）。
+ショートカットの登録は、mountされたhostに属する。部分木をunmountまたは非活性化すると、componentの状態を破棄せずに、そのショートカットが使えなくなる。ショートカットは、payloadなしでイベントを発生させる（`ShortcutRegistry::try_dispatch` は `()` を配送する）。このためcodegenは、payloadを持つイベント（宣言した `fn(T)`、`on_tapped` のような共通の型付き `UIElement` イベント、引数を持つhandlerのclosure）への `#[shortcut]` を、コンパイルエラーで拒否する。最初のキー入力で、routed handlerのpayload型の検査に失敗することを防ぐためである（[#362](https://github.com/puchinya/elwindui/issues/362)）。
 
 backend別のキー表記は、ビルド対象のOS（`target_os`）で選び、1つのビルドに1つだけ登録する。`elwindui` は対象OSごとにbackendを1つに固定するので、対象OSがコンパイルされたbackendを表す。生成コードはアプリのcrateで展開されるため、`backend-*` のfeatureを条件に使ってはならない。それは `elwindui` ではなくアプリ自身のfeatureを指す（[#443](https://github.com/puchinya/elwindui/issues/443)）。
 

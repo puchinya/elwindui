@@ -274,9 +274,9 @@ struct Dashboard {
 impl Dashboard {}
 ```
 
-### `inherits`:WinUI3方式のクラス継承
+### `inherits`:クラス継承
 
-`#[elwindui::component(inherits Base)] struct Name { ... }` は `Base` を4通りに解決する(単なる構造的契約ではなく、WinUI3/C#の`Control → ContentControl → Button`と同じ実継承):
+`#[elwindui::component(inherits Base)] struct Name { ... }` は `Base` を4通りに解決する(単なる構造的契約ではなく、`Control → ContentControl → Button`のように連鎖する実継承):
 
 1. **`Base`が`NativeControl`マーカー** — 純粋なカテゴリタグ(フィールド継承なし)。ネイティブ実装を持つ末端要素(`Button`等)であることを示すのみ。
 2. **`Base`が`view`を持たないプリミティブ形状ファミリー**(例:`Control`/`Rectangle`)、または**`Base`自身が既にシェイプ合成されているDSLコンポーネント**、または**`Base`が`view`を持たないネイティブ実装のホスト**(例:`Window`/`TrayIcon`) — `Base`の`#[param]`/propフィールドを**再宣言なしに自動継承**し、さらに`Name`自身の`view`の中身は**常に暗黙に`Base`自身の属性・子要素**になる(ラッパー要素は書かない——`Base { ... }`という入れ子は書かず、`Base`の属性・子要素を`view`の`{}`直下にそのまま書く)。シェイプ合成/ホスト合成(`docs/specs/ui_spec.md`参照)。
@@ -657,9 +657,9 @@ struct CounterView {
 
 `#[param]`初期化式中の`env::*`(§8「動的定数」)とは別の仕組みである。`env::*`は実体化時に一度だけ評価される静的な実行環境の値(`env::locale()`等)で、以後変化せず継承もされない。`#[environment(name)]`は親から継承され実行時に変化しうるリアクティブなUI context値であり、`EnvironmentScope`によってsubtreeごとに上書きできる(§5「`EnvironmentScope`」参照)。
 
-### 添付プロパティ(`#[attached]`):WPF/WinUI3方式
+### 添付プロパティ(`#[attached]`)
 
-あるcomponentが宣言し、**任意の別要素が自分自身に設定できる**プロパティ(WPFの`Grid.Row`/`Grid.Column`相当)。
+あるcomponentが宣言し、**任意の別要素が自分自身に設定できる**プロパティ(例:`Grid`が宣言する`row`/`column`)。
 宣言したcomponent自身のインスタンスデータにはならない——スキーマ宣言のみで、宣言したcomponent自身の
 コンストラクタ/生成structには一切現れない。
 
@@ -706,7 +706,7 @@ impl FormPanel {}
 - 設定側の構文は`Owner::field: value`(Rustのパス区切り`::`)——`{}`内で通常の属性と自由に混在できる
 - 値には、通常の属性と同じ式を書ける(§5)。読む値が変わると、更新される(`for`の項目、`if let`/`match`の束縛、`template_view!`の親のフィールドも同じ。Issue #468)
 - `Owner`は静的には「`field`という名前の`#[attached]`フィールドを持つ既知のcomponentか」だけを検証する。
-  設定先の要素が実際に`Owner`(例:`Grid`)の子孫であるかどうかは**検証しない**——WPF同様、対応する
+  設定先の要素が実際に`Owner`(例:`Grid`)の子孫であるかどうかは**検証しない**——対応する
   コンテナの外で設定しても静的エラーにはならず、単に無視される
 - どのcomponentも`#[attached]`フィールドを宣言するだけで独自の添付プロパティを持てる。`UIElement`や
   フレームワーク側の変更は要らない。格納と読み出しの方式は[`codegen_design.md`](../design/tools/codegen_design.md) §3.5を参照
@@ -1021,7 +1021,7 @@ if !vm.name.is_empty() { TextBlock { text: vm.name } }
 
 ### `if let` / `match`の束縛(Issue #138)
 
-SwiftUIの`if let`/`switch`と同じく(構文はRust標準の`if let Some(..) =`)、Optionalやvariant payloadのObservableを分岐内で非Optionalのownerとして扱える:
+Rust標準の`if let Some(..) =`/`match`の構文で、Optionalやvariant payloadのObservableを分岐内で非Optionalのownerとして扱える:
 
 ```rust
 body: view! {
@@ -1295,7 +1295,7 @@ impl VolumeSlider {}
 `<=>`の右辺(`target`)に書けるのは次のいずれかに限る:
 
 - 同一componentの`#[prop]`/`#[state]`フィールド(`<=>`は`view`を持つcomponentの中でしか書けないため、§4のとおりこれらは常に書き込み可能)
-- 末端が書込み可能なproperty(`#[observable]`または`#[prop]`)であるowner path(`vm.count`、`CounterStore::instance().count`、`counter.count`、`doc.title`、`vm.document.title`)。式は不可。`#[computed]`/`#[async_computed]`等の読み取り専用propertyは書けない。owner pathに`?`を含むものは書けない(SwiftUIと同じく、`if let Some(doc) = ..`で外すか、子componentの`#[bindable]`へ渡してから書く)。書き戻しは書き込み時点のowner(張り替え後の現在の参照先)に対して行う
+- 末端が書込み可能なproperty(`#[observable]`または`#[prop]`)であるowner path(`vm.count`、`CounterStore::instance().count`、`counter.count`、`doc.title`、`vm.document.title`)。式は不可。`#[computed]`/`#[async_computed]`等の読み取り専用propertyは書けない。owner pathに`?`を含むものは書けない(`if let Some(doc) = ..`で外すか、子componentの`#[bindable]`へ渡してから書く)。書き戻しは書き込み時点のowner(張り替え後の現在の参照先)に対して行う
 - 安定した`for` itemの`item.property`——ただしitemの列が明示的な`Vec<Rc<T>>`または`#[observable] Vec<T>`として生成されるviewmodel collectionである場合に限る(§5の`for`要素再利用の仕組みが安定したidを提供できることが前提)。この場合`property`は対象の`#[prop]`または`#[observable]`でなければならない。`for`が入れ子のときは、外側の`for`のitemも書ける。列には、fieldのほかに、外側の`for`のitemの列(`item.subs`)、`if let Some(c)`で取り出した値の列(`c.items`)、途中のownerの列(`vm.document.rows`)も使える。`Some`以外のpatternで取り出した値の列は使えない。`for`の中では、componentのフィールドと`vm.count`の形は書けない(コンパイルエラー)。storeと`vm.document.title`の形は書ける
 
 `<=>`の widget→model 方向(ユーザー操作で値が変わったときの書き戻し)は、`target`のsetterを1回呼ぶのと同じであり、そのpropertyに依存する箇所だけが再同期される。
@@ -1474,7 +1474,7 @@ impl Toolbar {}
 
 ### 再帰探索API:`visual_tree`(共通ランタイムライブラリ、DSL非依存)
 
-`elwindui_core::visual_tree`は、WinUI3の`VisualTreeHelper`に相当する自由関数群を提供する。`UIElementExt`自体が既に`visual_children()`/`parent()`を持つため、木の走査そのものはこのモジュールを経由しなくても行えるが、`visual_tree`は(a) WinUI3に近い呼び出し形(`visual_tree::get_child(elem, i)`)と、(b) `UIElementExt`単体には無い型ベースの再帰収集(`find_all`)をまとめて提供する。
+`elwindui_core::visual_tree`は、Visual Treeを調べる自由関数群を提供する。`UIElementExt`自体が既に`visual_children()`/`parent()`を持つため、木の走査そのものはこのモジュールを経由しなくても行えるが、`visual_tree`は(a) 要素と添字を引数に取る呼び出し形(`visual_tree::get_child(elem, i)`)と、(b) `UIElementExt`単体には無い型ベースの再帰収集(`find_all`)をまとめて提供する。
 
 ```rust
 pub fn get_children_count(element: &dyn UIElementExt) -> usize;
@@ -1518,7 +1518,7 @@ impl DocumentView {}
 ### 共通属性:`#[routed]`(ルーティングイベント、WinUI3スタイル)
 
 コールバック型フィールド(`fn()`等)には`#[routed]`アトリビュートを付けられる。付けたイベントは
-発生元の要素から祖先へバブルする(WinUI3の`RoutedEvent`相当)。対象は`Button`の
+発生元の要素から祖先へバブルする。対象は`Button`の
 `on_click`のような入力系イベントに限られ、`TabView`の`on_select(usize)`のような
 ウィジェット固有の型付きペイロードを持つコールバックはルーティング対象外(直接配線)。
 
@@ -1598,7 +1598,7 @@ Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣
 18. (欠番 — アクションはRustの`impl`ブロックの`fn`として自動検出されるため、対応する型検査が存在しない)
 19. `viewmodel`定義内に`view`ブロック、またはビルトイン要素(`Row`/`Text`等)への直接参照が存在する → エラー(`docs/design/runtime/state_management_design.md`参照。ViewModelは表示ロジックを持たず、MVVMのV/VM分離を静的に強制する)
 20. `#[async_computed]` が `viewmodel`/`store` 以外(通常の`component`のprop等)に付与されている → エラー(`docs/design/runtime/state_management_design.md`参照。非同期状態はVM/Model層に閉じ込める)
-21. (欠番 — ElwindUIは宣言的なundo/redo(`#[undoable]`)を提供しないため。SwiftUIの`UndoManager`同様、必要であればアプリ側がhostレベルの仕組みに自分で配線する)
+21. (欠番 — ElwindUIは宣言的なundo/redo(`#[undoable]`)を提供しないため。必要であればアプリ側がhostレベルの仕組みに自分で配線する)
 22. (欠番 — Themeがtoken/variantモデルからEnvironment上のPresetモデルへ再定義されたことに伴い(#96)、`tokens{}`/`variant`ブロック自体が存在しなくなったため不要)
 23. (欠番 — 0.1.0には`VirtualList`固有のkey/reorder契約がないため不要)
 24. `on_foreground`/`on_background`/`on_terminate`(`docs/design/runtime/ui_tree_design.md`)が、アプリのエントリポイント(ルート)コンポーネント以外で宣言されている → 警告(OSレベルのライフサイクルは単一箇所への集約を推奨)
@@ -1684,7 +1684,7 @@ impl VolumeControl {}
 - **`#[sealed]`** — このコンポーネントを`component X inherits Y`の`Y`(継承元)として指定できないようにする。具象的な末端形状(`Rectangle`/`Ellipse`/`Path` — 継承したければ合成可能な`Shape`を使う)や、そもそも継承先を持たないネイティブ末端要素(`Button`/`TextArea`/`TabView`/`TabViewItem`)に付与する。
 - **`#[abstract]`(Rust形式:`#[abstract_]`)** — componentを`view`内で直接instantiateできなくする。`inherits`先には指定できる。唯一の例外として、descendant自身が名指ししたabstract baseを、そのdescendantの`view`ルートとして構築する形を許可する。abstract componentには公開constructorを生成しない。
 - **`#[text_style]`**([`text_style_spec.md`](text_style_spec.md)) — 共通text-style propertyをcomponentへ追加する。同名fieldを自前で宣言したcomponentへの付与は静的エラーとなる。共有基底で宣言したpropertyはdescendantから利用できる。
-- **`#[content(field_name)]`** — WinUI3の`ContentPropertyAttribute`相当。ある要素の`view`本体に「属性名を書かない裸のネスト子要素」(`Type { .. }`を`name: value`形式でなく直接`{}`内に書く)を渡した際、それがどのフィールドに束縛されるかを明示する。scalar fieldはちょうど一つのchildを受け取り、collection fieldは記述順にchildを受け取る。例:`MenuBarItem`は`#[content(submenu)]`を宣言しており、`MenuBarItem { text: "File", Menu { .. } }`の`Menu { .. }`は`submenu`フィールドに束縛される(`Window`/`ContentControl`/`TabViewItem`の`content`フィールドも同様に`#[content(content)]`を宣言している)。派生component自身の`#[content(...)]`は、継承した指定を置き換える。`field_name`は実在するフィールド名でなければならず(静的検証)、componentにつき最大1個。裸のネスト子要素があるのに実効`#[content(..)]`(または専用の children/items surface)が無いcomponentにそれを渡すのは静的診断になる。この属性はビルトイン限定ではなく、ユーザー定義コンポーネントでも使える。`#[content(field_name, lazy)]`と書くと、直下の`for`を遅延させる(§5「遅延`for`」)。`Vec<Rc<dyn UIElementExt>>`のcollection fieldにだけ指定でき、fieldには`for`1つにつき1つの代理要素が入る。
+- **`#[content(field_name)]`** — ある要素の`view`本体に「属性名を書かない裸のネスト子要素」(`Type { .. }`を`name: value`形式でなく直接`{}`内に書く)を渡した際、それがどのフィールドに束縛されるかを明示する。scalar fieldはちょうど一つのchildを受け取り、collection fieldは記述順にchildを受け取る。例:`MenuBarItem`は`#[content(submenu)]`を宣言しており、`MenuBarItem { text: "File", Menu { .. } }`の`Menu { .. }`は`submenu`フィールドに束縛される(`Window`/`ContentControl`/`TabViewItem`の`content`フィールドも同様に`#[content(content)]`を宣言している)。派生component自身の`#[content(...)]`は、継承した指定を置き換える。`field_name`は実在するフィールド名でなければならず(静的検証)、componentにつき最大1個。裸のネスト子要素があるのに実効`#[content(..)]`(または専用の children/items surface)が無いcomponentにそれを渡すのは静的診断になる。この属性はビルトイン限定ではなく、ユーザー定義コンポーネントでも使える。`#[content(field_name, lazy)]`と書くと、直下の`for`を遅延させる(§5「遅延`for`」)。`Vec<Rc<dyn UIElementExt>>`のcollection fieldにだけ指定でき、fieldには`for`1つにつき1つの代理要素が入る。
 
 `#[sealed]`/`#[abstract_]`はユーザー定義componentでも利用できる。`#[text_style]`はtext-style owner contractを実装するcomponentで利用する。
 

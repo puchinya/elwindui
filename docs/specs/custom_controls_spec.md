@@ -30,7 +30,7 @@ pub struct CustomListView { /* ... */ }
 
 - `selected_index: usize`。既定値 `0`、TwoWay。
 - `tab_strip_position: TabStripPosition`。既定値 `Top`。
-- `tab_width_mode: TabWidthMode`。既定値 `Equal`（WinUIの `TabViewWidthMode`）。`Equal` は、すべてのheaderを同じ幅にする。`SizeToContent` はheaderごとのcontentの幅を保つ。`Compact` は `SizeToContent` と同じだが、選択されていないheaderはアイコンだけを表示し（WinUIの `Compact` visual stateと同じくタイトルが畳まれる）、選択中のheaderはタイトルを表示する。connected presentationでは、WinUI.DockのTabViewItem templateにCompact状態がないのと同じく、`Compact` でもタイトルを残す。
+- `tab_width_mode: TabWidthMode`。既定値 `Equal`。`Equal` は、すべてのheaderを同じ幅にする。`SizeToContent` はheaderごとのcontentの幅を保つ。`Compact` は `SizeToContent` と同じだが、選択されていないheaderはタイトルを畳んでアイコンだけを表示し、選択中のheaderはタイトルを表示する。connected presentationでは、`Compact` でも選択されていないheaderのタイトルを残す。
 - `close_button_presentation: CloseButtonPresentation`。既定値 `Always`。
 - `show_add_button: bool`。既定値 `false`。
 - `add_button_label: String`。既定値 `"Add tab"`。追加ボタンのアクセシブルな名前である。ライブラリは翻訳を持たないので、アプリケーションが翻訳済みの文字列を渡す。
@@ -51,15 +51,15 @@ source側のsetterは、変化した `selected_index` を保存するが、書�
 
 tabのドラッグcallbackは `TabDragStartedEventArgs`、`TabDragMovedEventArgs`、`TabDragCompletedEventArgs` を使う。それぞれ、現在の子の添字、root相対の位置、省略可能な正規化済み論理デスクトップ座標 `screen_position` を持ち、完了通知は `canceled` も持つ。headerの左ボタンの押下は、4論理ピクセル動くとドラッグになる。このしきい値に満たない押下は、ドラッグcallbackを発行しない。Coreによる取り消しは、canceledの完了通知を1回発行する。項目を取り除くと、切り離す前に実行中のドラッグを取り消す。
 
-既定のpresentationは、WinUI 3の標準のTabViewに従う。高さ40論理ピクセルのstripは、8ピクセルの外側余白と32ピクセルの項目headerからなり、最初のheaderも先頭の端から8ピクセル後ろに始まる。通常のheaderは、100〜240ピクセルの範囲（nativeの `TabViewItemMinWidth` / `TabViewItemMaxWidth`）でstripを等分し、整数の論理ピクセルに丸める。headerをこの範囲や、compact時のcontentの幅より縮めることはない。項目に `width` を明示しても、どの幅のmodeでも効果はない（WinUIのTabViewが、項目の `Width` を自分で決めた値に置き換えるのと同じ）。headerの `margin`、`min_width`、`max_width` は対応しない。headerの合計がstripより広い場合、stripはnativeのTabViewと同じく横にスクロールする。戻る・進むのスクロールボタン（各32ピクセル、アクセシブルな名前は "Scroll tab list backward" / "Scroll tab list forward"）が、stripがあふれている間だけ先頭と末尾に現れる。クリックまたはホイールの1段ごとに、スクロール可能な範囲内でheaderを50ピクセル動かす。戻るボタンは先頭で、進むボタンは末尾で無効になる。選択、項目の一覧、stripの幅、headerの幅のどれかが変わると、選択中のheader全体が見える位置まで、必要な分だけスクロールする。利用者がスクロールして選択中のheaderから離れていても同じである。選択中のheaderが見える領域より広いときは、その先頭を合わせる。ボタンの下に入ったheaderはクリップする。追加ボタンは、見えているtab領域の後ろに留まる。選択中の輪郭の下端は、nativeのTabViewと同じく、headerの論理的な端から左右に4ピクセルはみ出す。stripは末尾にもこの4ピクセルを確保するため、先頭と末尾のどちらを選んでも輪郭は切れない。タイトルは12ピクセルの文字で、選択中のタイトルはsemiboldである。閉じられるheaderは、先頭8・末尾4ピクセルの余白と、32×24の閉じるボタン枠を使う。選択中のheaderとcontentの背景は、間に線を挟まずつながる。1ピクセルの基線はstripの端を1本だけ通り、選択中のheaderの両側で輪郭の曲線へ続く。contentの枠は、stripが見えている間はstrip側が開いて基線がその辺になり、反対側の角だけが丸い。stripが隠れているときは、閉じた角丸の枠になる。この関係はTopとBottomで上下対称である。hoverとpressedは控えめな背景を使う。色は、プラットフォームのライト・ダークのどちらでも読める。
+既定のpresentationは次のとおりである。高さ40論理ピクセルのstripは、8ピクセルの外側余白と32ピクセルの項目headerからなり、最初のheaderも先頭の端から8ピクセル後ろに始まる。通常のheaderは、100〜240ピクセルの範囲でstripを等分し、整数の論理ピクセルに丸める。headerをこの範囲や、compact時のcontentの幅より縮めることはない。headerの幅はstripだけが決める。項目に `width` を明示しても、どの幅のmodeでもheaderの幅は変わらない。headerの `margin`、`min_width`、`max_width` は対応しない。headerの合計がstripより広い場合、stripは横にスクロールする。戻る・進むのスクロールボタン（各32ピクセル、アクセシブルな名前は "Scroll tab list backward" / "Scroll tab list forward"）が、stripがあふれている間だけ先頭と末尾に現れる。クリックまたはホイールの1段ごとに、スクロール可能な範囲内でheaderを50ピクセル動かす。戻るボタンは先頭で、進むボタンは末尾で無効になる。選択、項目の一覧、stripの幅、headerの幅のどれかが変わると、選択中のheader全体が見える位置まで、必要な分だけスクロールする。利用者がスクロールして選択中のheaderから離れていても同じである。選択中のheaderが見える領域より広いときは、その先頭を合わせる。ボタンの下に入ったheaderはクリップする。追加ボタンは、見えているtab領域の後ろに留まる。選択中の輪郭の下端は、headerの論理的な端から左右に4ピクセルはみ出す。stripは末尾にもこの4ピクセルを確保するため、先頭と末尾のどちらを選んでも輪郭は切れない。タイトルは12ピクセルの文字で、選択中のタイトルはsemiboldである。閉じられるheaderは、先頭8・末尾4ピクセルの余白と、32×24の閉じるボタン枠を使う。選択中のheaderとcontentの背景は、間に線を挟まずつながる。1ピクセルの基線はstripの端を1本だけ通り、選択中のheaderの両側で輪郭の曲線へ続く。contentの枠は、stripが見えている間はstrip側が開いて基線がその辺になり、反対側の角だけが丸い。stripが隠れているときは、閉じた角丸の枠になる。この関係はTopとBottomで上下対称である。hoverとpressedは控えめな背景を使う。色は、プラットフォームのライト・ダークのどちらでも読める。
 
-Dockingは、WinUI.Dockの装飾を保つ独自のconnected presentationを使う。このpresentationでは、`TabStripPosition::Top` はcontentの上に32論理ピクセルのstripを確保する。`Bottom` は下に確保するが、項目がちょうど1つのBottomのviewではstripの高さが0になる。どちらの位置でも、stripとheaderの高さは `tab_width_mode` によらず同じである。選択中のcontentは残りの矩形を占める。選択されていない項目は、状態とnative controlを保ったまま接続され続けるが、選択されていないページはlayout、描画、hit testing、focus、accessibilityに参加しない。ページcontent自身のvisibilityとclipを変えることはない。headerの幅は `Always` と `OnPointerOver` で同じ閉じる枠を確保するため、hoverしてもtabの大きさは変わらない。compactの幅の計測には、タイトル、先頭・末尾の余白、アイコン、確保した操作枠を含める。計測したcompactのtabは、アイコンだけ、操作だけの表示に潰れず、タイトルを表示できる幅を保たなければならない。
+Dockingは、headerと枠を1本の基線でつなぐ独自のconnected presentationを使う。このpresentationでは、`TabStripPosition::Top` はcontentの上に32論理ピクセルのstripを確保する。`Bottom` は下に確保するが、項目がちょうど1つのBottomのviewではstripの高さが0になる。どちらの位置でも、stripとheaderの高さは `tab_width_mode` によらず同じである。選択中のcontentは残りの矩形を占める。選択されていない項目は、状態とnative controlを保ったまま接続され続けるが、選択されていないページはlayout、描画、hit testing、focus、accessibilityに参加しない。ページcontent自身のvisibilityとclipを変えることはない。headerの幅は `Always` と `OnPointerOver` で同じ閉じる枠を確保するため、hoverしてもtabの大きさは変わらない。compactの幅の計測には、タイトル、先頭・末尾の余白、アイコン、確保した操作枠を含める。計測したcompactのtabは、アイコンだけ、操作だけの表示に潰れず、タイトルを表示できる幅を保たなければならない。
 
-connectedのstripの基線は、9論理ピクセルの先頭の線から始まり、compactなtab headerの右側へ続く。headerの文字はWinUI.Dockの余白に従い、先頭12、末尾8論理ピクセルとする。選択中のheaderは、上側の角が丸い1ピクセルの輪郭を持ち、その下端は両側で基線につながる。選択中のheaderの下では基線が途切れ、headerとcontentの背景がつながる。Bottomの位置では、stripとheaderの関係を上下反転し、文字の向きは正立のままにする。
+connectedのstripの基線は、9論理ピクセルの先頭の線から始まり、compactなtab headerの右側へ続く。headerの文字の余白は、先頭12、末尾8論理ピクセルとする。選択中のheaderは、上側の角が丸い1ピクセルの輪郭を持ち、その下端は両側で基線につながる。選択中のheaderの下では基線が途切れ、headerとcontentの背景がつながる。Bottomの位置では、stripとheaderの関係を上下反転し、文字の向きは正立のままにする。
 
 選択中のheaderは、対応する丸い輪郭で選択中contentの枠とつながる。選択されていないheaderは、区切り線と下線の構造を保つ。ポインタを重ねると、選択を変えずにtab headerのhover背景を表示する。これらの見た目の状態の変化が、ページのcontentを作り直すことはない。
 
-connected presentationでは、`Equal` は使えるstripの幅を現在の項目へ配分し、各headerを200論理ピクセルまでに制限する。`SizeToContent` と `Compact` は、各headerをcontentから計測し、200論理ピクセルまでに制限する。このため長いタイトルがstrip全体を占めることはない。WinUI.Dockの `TabView` templateと同じく、connectedのstripはheaderを縮めず、スクロールもしない。stripより広いheaderはstripの外へ伸び、tab viewの端でクリップされる。Compactモードが変えるのは幅の挙動だけで、stripの高さ、headerの高さ、選択、contentの配置は変えない。
+connected presentationでは、`Equal` は使えるstripの幅を現在の項目へ配分し、各headerを200論理ピクセルまでに制限する。`SizeToContent` と `Compact` は、各headerをcontentから計測し、200論理ピクセルまでに制限する。このため長いタイトルがstrip全体を占めることはない。connectedのstripはheaderを縮めず、スクロールもしない。stripより広いheaderはstripの外へ伸び、tab viewの端でクリップされる。Compactモードが変えるのは幅の挙動だけで、stripの高さ、headerの高さ、選択、contentの配置は変えない。
 
 stripは、先頭の線、compactなtab header、末尾の基線をこの順に表示する。Topは、stripを選択中contentとその丸い枠の上に置き、Bottomは下に置く。
 
@@ -74,7 +74,7 @@ stripは、先頭の線、compactなtab header、末尾の基線をこの順に�
 
 項目が宣言する既定templateの部分木は、tab headerである。`TextBlock`、省略可能な `IconSourceElement`、固定の閉じる枠、選択中の枠を含む。継承した `content` はheaderでは描画せず、tab viewのcontent領域に表示する。その間も、項目は論理的なownerのままである。選択によってcontentの親が変わることはない。既定の項目は `32` ピクセルのheaderを使い、独立したindicatorのtrackは持たない。Dockingのconnected presentationでは、項目headerのtrackは、`Top` でheader `30` 論理ピクセルとindicator `2`、`Bottom` でindicator `2` に続けてheader `30` である。項目全体の高さは、compactでもそうでなくても `32` のままである。
 
-既定の閉じるボタンは、4ピクセルの間隔に続く32×24ピクセルの枠と、ベクターの閉じる記号を使う。connectedの装飾では、WinUI.Dockの6ピクセルの操作余白と12ピクセルのアイコン枠に合わせて、24×24ピクセルの枠を使う。`Always` と `OnPointerOver` は同じ幅の枠を確保し、`Never` は枠を取り除く。クローズの要求には、枠の中で押して離すことが必要である。
+既定の閉じるボタンは、4ピクセルの間隔に続く32×24ピクセルの枠と、ベクターの閉じる記号を使う。connectedの装飾では、12ピクセルのアイコン枠の周囲に6ピクセルの操作余白を取り、24×24ピクセルの枠を使う。`Always` と `OnPointerOver` は同じ幅の枠を確保し、`Never` は枠を取り除く。クローズの要求には、枠の中で押して離すことが必要である。
 
 同じ値の `header` と `closable` の代入は何もしない。`header`、`icon`、`closable` を変更すると、表示中のtabを更新する。利用者の画像の色は変えない。
 
@@ -84,11 +84,11 @@ stripは、先頭の線、compactなtab header、末尾の基線をこの順に�
 
 対象のGrid、影響を受けるtrackの組、方向は、リサイズのたびに開始時に決まり、終わるまで変わらない。`Auto` は、水平方向のalignmentが `Stretch` でなければ列、垂直方向のalignmentが `Stretch` でなければ行、配置後の幅が高さ以下なら列、それ以外は行を選ぶ。`BasedOnAlignment` は、stretchでない端を隣接する組に対応させ、中央・stretchのalignmentを前後の組に対応させる。祖先、Grid、解決したサイズ、組の添字が不正な場合、transactionは作られない。
 
-Gridの実際の変更はsplitterが所有する。ポインタの変化量は最初の押下からの累積であり、有効なdrag incrementの単位に切り捨て、影響を受ける両trackのGridが持つmin/max制約で制限し、元のtrackのsnapshotから計算する。Fixed/Autoの組はリサイズするとFixedになる。Starを含む混合の組は、Starでない側だけを変え、Starのtrackは残りを元の重みで分け合う。このため、ほかにもStarのtrackがあればそのサイズも変わり、Starのtrackが最大サイズで止まっていればそのサイズは変わらない（WinUI 3 CommunityToolkit Sizersの `GridSplitter` と同じ）。Star/Starの組はStar定義を保ち、開始時に解決したサイズをすべてのStarの重みの基準に使うので、trackの最小サイズの合計がGridに収まる限り、組の外のtrackのサイズは変わらない。ポインタを取り消すと、完了通知の前に元の定義を正確に復元する。有効な累積変化量が0に戻ったときも、元の定義を復元する。リサイズの途中でアプリケーションがGridのtrackの数を変えた場合、splitterはそのGridを変更しない。左ボタンの操作は左ボタンを離すまで続き、ほかのボタンを離しても終わらない（tabのドラッグと閉じるボタンも同じ）。通常の完了では、リサイズ後の定義を保つ。
+Gridの実際の変更はsplitterが所有する。ポインタの変化量は最初の押下からの累積であり、有効なdrag incrementの単位に切り捨て、影響を受ける両trackのGridが持つmin/max制約で制限し、元のtrackのsnapshotから計算する。Fixed/Autoの組はリサイズするとFixedになる。Starを含む混合の組は、Starでない側だけを、変化量の分だけ大きさの変わったFixedにする。Starのtrackの定義は変えず、残りの領域を元の重みで分け合う。このため、ほかにもStarのtrackがあれば、そのサイズも重みに応じて変わる。Starのtrackが最大サイズに達していて、残りの領域に余りがある間は、Starのtrackのサイズは変わらず、余りが増減する。Star/Starの組はStar定義を保ち、開始時に解決したサイズをすべてのStarの重みの基準に使うので、trackの最小サイズの合計がGridに収まる限り、組の外のtrackのサイズは変わらない。ポインタを取り消すと、完了通知の前に元の定義を正確に復元する。有効な累積変化量が0に戻ったときも、元の定義を復元する。リサイズの途中でアプリケーションがGridのtrackの数を変えた場合、splitterはそのGridを変更しない。左ボタンの操作は左ボタンを離すまで続き、ほかのボタンを離しても終わらない（tabのドラッグと閉じるボタンも同じ）。通常の完了では、リサイズ後の定義を保つ。
 
 `CustomGridSplitter` はフォーカス可能である。対応する矢印キーは、同じ解決・制約・変更の仕組みを使って、分割できないキーボードtransactionを1つ作る。キーボードの位置は `None` であり、ポインタのtransactionが有効な間はキーボード入力を無視する。不正なincrementは `1.0` と `8.0` に置き換える。
 
-公開する通知は `GridSplitterResizeStartedEventArgs`、`GridSplitterResizeDeltaEventArgs`、`GridSplitterResizeCompletedEventArgs` であり、`set_on_resize_started`、`set_on_resize_delta`、`set_on_resize_completed` で受け取る。通知は、方向、対象と隣の添字、入力の種類、省略可能な位置、有効な累積変化量を示す。通知は、Gridを変更または復元した後に送られる。既定templateは、中央に `Rows` では24×4論理ピクセル、`Columns` では4×24のgripを持つ。gripは、親が割り当てたsplitterのhit対象の内側に収まる。Dockingは、`Grid.column_spacing` または `Grid.row_spacing` でpane間に12論理ピクセルの間隔を作り、splitterを次のpaneのtrackから平行移動して、12ピクセルのhit対象をその間隔に置く。このためsplitter専用のtrackは増えない。`Auto` は、方向が明示的に選ばれるまで中央の6×6のgripを使う。見た目はWinUI 3 CommunityToolkit Sizersの `GridSplitter` に従う。静止時の表面は透明で、gripはcontrol strong fillと2ピクセルの角丸を使う。ポインタを重ねるとhit対象全体をsubtle secondary fillで、押下・ドラッグ中はsubtle tertiary fillで塗り、どちらも角丸は4ピクセルとする。gripはcontrol strong fillのまま見える。色は、それぞれの役割のFluentのライト・ダークの値を使う。
+公開する通知は `GridSplitterResizeStartedEventArgs`、`GridSplitterResizeDeltaEventArgs`、`GridSplitterResizeCompletedEventArgs` であり、`set_on_resize_started`、`set_on_resize_delta`、`set_on_resize_completed` で受け取る。通知は、方向、対象と隣の添字、入力の種類、省略可能な位置、有効な累積変化量を示す。通知は、Gridを変更または復元した後に送られる。既定templateは、中央に `Rows` では24×4論理ピクセル、`Columns` では4×24のgripを持つ。gripは、親が割り当てたsplitterのhit対象の内側に収まる。Dockingは、`Grid.column_spacing` または `Grid.row_spacing` でpane間に12論理ピクセルの間隔を作り、splitterを次のpaneのtrackから平行移動して、12ピクセルのhit対象をその間隔に置く。このためsplitter専用のtrackは増えない。`Auto` は、方向が明示的に選ばれるまで中央の6×6のgripを使う。静止時の表面は透明で、gripはcontrol strong fillと2ピクセルの角丸を使う。ポインタを重ねるとhit対象全体をsubtle secondary fillで、押下・ドラッグ中はsubtle tertiary fillで塗り、どちらも角丸は4ピクセルとする。gripはcontrol strong fillのまま見える。色（RGBA）は、ライトではgripが#00000072、secondaryが#00000009、tertiaryが#00000006、ダークではgripが#ffffff8b、secondaryが#ffffff0f、tertiaryが#ffffff0aである。
 
 ## CustomListView
 
@@ -143,7 +143,7 @@ CustomListView {
 
 ### 外観
 
-hover、pressed、selectedの表面、accentの棒、focusの枠は、WinUIの `ListViewItem` のライト・ダークの見た目を使い、`CustomTabView` の配色と同じ方法で選ぶ。accentと区切り線は `accent` と `separator` のstyleから得る。
+hover、pressed、selectedの表面は、行の左右4、上下2論理ピクセル内側に、角丸4で描く。塗り（RGBA）は、hoverだけ、またはselectedだけのときは、ライトで#00000009、ダークで#ffffff0f、pressedのときと、selectedの行にhoverしたときは、ライトで#00000006、ダークで#ffffff0aである。accentの棒は3×16論理ピクセルで、表面の先頭の端の上下中央に置く。focusの枠は太さ2論理ピクセルで、表面の外側に描く。ライトとダークは、`CustomTabView` の配色と同じ方法で選ぶ。accentと区切り線は `accent` と `separator` のstyleから得る。
 
 ## 所有と入力
 

@@ -2421,6 +2421,99 @@ VerticalLayout {
         assert_eq!(literal(&element.children[0]).type_path, "TextBlock");
     }
 
+    /// Issue #468: a value ends where Rust ends the expression, whatever follows it, whether a `,`
+    /// or a line break separates the two or not, and however long the line is.
+    #[test]
+    fn an_attribute_value_ends_where_the_rust_expression_ends() {
+        let values = [
+            "a",
+            "-a",
+            "!a",
+            "1",
+            "-1.5",
+            "a * 2.0",
+            "2.0 * a",
+            "a as f32",
+            "vm.count as f32 * 2.0",
+            "(a + b)",
+            "a && !b || c",
+            "a < b",
+            "a > b",
+            "a == Mode::Edit",
+            "s + \"}{,\"",
+            "'\"'",
+            "if a { \"y\" } else { \"z\" }",
+            "if a { 1 } else if b { 2 } else { 3 }",
+            "match n { 1 => \"a\", _ => \"b\" }",
+            "once!(if a { 1 } else { 2 })",
+            "format!(\"{}, {}\", a, b + 1)",
+            "items[1].to_string()",
+            "Mode::Edit",
+            "[1, 2, 3]",
+            "external::Kind::Long",
+        ];
+        let followers = [
+            "",
+            "other: 1",
+            "Child { text: \"c\" }",
+            "external::Child {}",
+            "Grid::row: 1",
+            "if x { Child {} }",
+            "if let Some(y) = x { Child {} }",
+            "match x { Mode::Edit => { Child {} } }",
+            "for y in x { Child {} }",
+            "named",
+            "on_click: || { a = 1; }",
+            "#[shortcut(\"Ctrl+S\")] on_click: save",
+            "ascii: 1",
+        ];
+        let plain = |text: String| text.split_whitespace().collect::<String>();
+        let long = format!("{} + ", ["a_rather_long_name"; 12].join(" + "));
+        for value in values {
+            for follower in followers {
+                for separator in [", ", " ", "\n", ",\n\n    "] {
+                    for prefix in ["", &long] {
+                        // Only an operand may follow the operator of the prefix.
+                        if !prefix.is_empty() && !value.starts_with(['a', '1', '2', '(']) {
+                            continue;
+                        }
+                        let source =
+                            format!("Host {{ value: {prefix}{value}{separator}{follower} }}");
+                        let parse = |source: &str| {
+                            let mut parser = Parser::new(source);
+                            parser
+                                .parse_element_node()
+                                .unwrap_or_else(|error| panic!("{source}: {error}"))
+                        };
+                        let element = parse(&source);
+                        let alone = parse(&format!("Host {{ value: {prefix}{value} }}"));
+                        let rest = parse(&format!("Host {{ {follower} }}"));
+                        let shown = |element: &ElementNode, skip: usize| {
+                            let attributes: Vec<_> = element.attributes[skip..]
+                                .iter()
+                                .map(|attribute| {
+                                    (&attribute.name, &attribute.kind, &attribute.value)
+                                })
+                                .collect();
+                            (
+                                plain(format!("{attributes:?}")),
+                                element.attached.len(),
+                                element.children.len(),
+                            )
+                        };
+                        assert_eq!(element.attributes[0].name, "value", "{source}");
+                        assert_eq!(
+                            plain(format!("{:?}", element.attributes[0].value)),
+                            plain(format!("{:?}", alone.attributes[0].value)),
+                            "{source}"
+                        );
+                        assert_eq!(shown(&element, 1), shown(&rest, 0), "{source}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn parses_explicit_template_header_and_preserves_body_tokens() {
         let invocation: TemplateViewInvocation =

@@ -14626,6 +14626,9 @@ fn constrain_template_attribute_values(
     for node in plan {
         let info = resolve_template_info(from, table, &node.type_path);
         for attribute in &node.attributes {
+            if attached_property(&attribute.name).is_some() {
+                continue;
+            }
             let mut keys = BTreeSet::new();
             collect_template_property_keys(&attribute.value, parent_alias, &mut keys);
             if keys.is_empty() {
@@ -14746,9 +14749,8 @@ struct PlannedNode {
     /// (a virtual builtin/component) or a real native handle needing `Node::Native(..)`/
     /// `.into_any_view()` wrapping — see `into_node_if_needed`/`into_any_view_if_needed`.
     child_bindings: Vec<(syn::Ident, String)>,
-    /// `Owner::field: value` attached-property setters written directly on this element (§3) —
-    /// copied verbatim from `ElementNode::attached`. Consulted only when constructing this node's
-    /// own `UIElementBase` (see `grid_cell_expr`); a node with none gets `GridCell::default()`.
+    /// The qualified keys of an `EnvironmentScope` (`some_crate::name: value`). The attached
+    /// properties of an element are in `attributes` instead (`attached_property`).
     attached: Vec<(String, String, ViewExpr)>,
     /// `#[shortcut(...)]`-annotated attributes written directly on this element (§8.1) — copied
     /// verbatim (name-keyed, for `emit_wiring`'s lookup) from `ElementNode::attribute_shortcuts`.
@@ -16323,7 +16325,22 @@ fn plan_element_in_scope(
         }
     }
 
-    let attributes = node.attributes.clone();
+    // An attached property follows what it reads like an attribute.
+    let attached = node
+        .attached
+        .iter()
+        .map(|(owner, field, value)| ViewAttribute {
+            name: format!("{owner}::{field}"),
+            value: value.clone(),
+            kind: AssignmentKind::Normal,
+            span: crate::ast::SourceSpan {
+                start: 0,
+                end: 0,
+                line: 1,
+                column: 1,
+            },
+        });
+    let attributes: Vec<_> = node.attributes.iter().cloned().chain(attached).collect();
     // Bindings are implementation details and must always be valid Rust identifiers. Qualified
     // external paths contain `::`, so derive the readable prefix from the final type segment while
     // retaining the monotonically increasing index for uniqueness.
@@ -16355,7 +16372,7 @@ fn plan_element_in_scope(
         type_path: node.type_path.clone(),
         modifiers: node.modifiers.clone(),
         attributes,
-        attached: node.attached.clone(),
+        attached: Vec::new(),
         attribute_shortcuts: node
             .attribute_shortcuts
             .iter()
@@ -16997,7 +17014,7 @@ fn emit_row_outside_observers(
             let mut set = TokenStream::new();
             let info = resolve_context_info(ctx, from, table, &node.type_path);
             let ctor_macro = attribute
-                .filter(|_| !is_scope)
+                .filter(|attribute| !is_scope && attached_property(&attribute.name).is_none())
                 .filter(|attribute| {
                     info.is_none_or(|info| type_info_declares(info, &attribute.name))
                 })
@@ -17573,6 +17590,9 @@ fn emit_for_item_subscriptions(
     let parameter = format_ident!("{parameter}");
     let mut out = TokenStream::new();
     for node in plan {
+        out.extend(emit_attached_for_item_subscriptions(
+            node, &parameter, ctx, from, table,
+        ));
         let Some(info) = table.resolve(from, &node.type_path) else {
             out.extend(emit_external_for_item_subscriptions(
                 node, &parameter, ctx, from, table,
@@ -17680,6 +17700,7 @@ fn emit_inherited_for_item_subscriptions(
         if name.starts_with("on_")
             || name == "content"
             || attribute.kind == AssignmentKind::Once
+            || attached_property(name).is_some()
             || type_info_declares(info, name)
             || reads_outside_row(&attribute.value, ctx)
         {
@@ -17745,6 +17766,79 @@ fn emit_inherited_for_item_subscriptions(
         }
     });
     quote! { #direct_observer #(#nested_observers)* }
+}
+
+/// The item observers of the attached properties of a row's element (`Grid::row: item.row`).
+fn emit_attached_for_item_subscriptions(
+    node: &PlannedNode,
+    parameter: &syn::Ident,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> TokenStream {
+    let parameter_name = parameter.to_string();
+    let prelude = quote! {
+        #[allow(unused_imports)]
+        use elwindui::core::ui::UIElementExt as _;
+    };
+    let mut out = TokenStream::new();
+    for attribute in &node.attributes {
+        let value = &attribute.value;
+        if attached_property(&attribute.name).is_none() || reads_outside_row(value, ctx) {
+            continue;
+        }
+        let paths = for_item_nested_paths(value, ctx);
+        if paths.is_empty() && !view_expr_references_closure_parameter(value, &parameter_name) {
+            continue;
+        }
+        let mut single = node.clone();
+        single.attributes = vec![attribute.clone()];
+        let set = emit_attached_setters(
+            &single,
+            ctx,
+            from,
+            table,
+            &EmitMode::Construction,
+            &quote! { __elwindui_item_widget },
+        );
+        let properties = item_properties(value, &parameter_name);
+        let binding = &node.binding;
+        if !paths.is_empty() {
+            out.extend(for_item_nested_observer(
+                parameter,
+                binding,
+                prelude.clone(),
+                set,
+                &paths,
+                &properties,
+            ));
+            continue;
+        }
+        let concerned = item_property_test(&properties);
+        out.extend(quote! {
+            {
+                #prelude
+                #[allow(unused_imports)]
+                use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                let source = std::rc::Rc::clone(#parameter);
+                let subscription_source = std::rc::Rc::clone(&source);
+                let weak_item: std::rc::Weak<_> = std::rc::Rc::downgrade(&#binding);
+                let subscription = (&elwindui::core::reactive::ItemObservation(&*source))
+                    .observe_item(move |__elwindui_property| {
+                        let _ = __elwindui_property;
+                        if let Some(__elwindui_item_widget) = weak_item.upgrade() {
+                            let #parameter = &subscription_source;
+                            let _ = #parameter;
+                            if #concerned { #set }
+                        }
+                    });
+                if let Some(subscription) = subscription {
+                    __dynamic_item_subscriptions.push(subscription);
+                }
+            }
+        });
+    }
+    out
 }
 
 /// `emit_for_item_subscriptions`' counterpart for an item-template element with no local
@@ -19611,6 +19705,12 @@ fn find_attr<'a>(node: &'a PlannedNode, name: &str) -> Option<&'a ViewExpr> {
         .map(|attribute| &attribute.value)
 }
 
+/// The owner and the name of the attached property that an attribute of a `PlannedNode` sets
+/// (`Grid::row: value`), or `None` for a property of the element itself.
+fn attached_property(attribute: &str) -> Option<(&str, &str)> {
+    attribute.rsplit_once("::")
+}
+
 /// Emits `binding.as_ui_element().set_attached::<T>(owner, field, value)` for every `Owner::field: value`
 /// attached-property setter on `node` (§3) — completely owner/field-name-agnostic on this side,
 /// Adding a future attached-property owner besides
@@ -19630,6 +19730,8 @@ fn find_attr<'a>(node: &'a PlannedNode, name: &str) -> Option<&'a ViewExpr> {
 /// component branch — see those call sites' own doc comments for exactly which child kinds this
 /// reaches. Verified end-to-end by launching the notepad example with a temporary `Grid` in its
 /// status bar (Fixed/Star/Fixed columns rendered with correct proportional widths).
+///
+/// A later change goes through here too (`emit_attributes_resync`, the observers of a row).
 fn emit_attached_setters(
     node: &PlannedNode,
     ctx: &ViewCtx,
@@ -19639,8 +19741,11 @@ fn emit_attached_setters(
     binding: &TokenStream,
 ) -> TokenStream {
     let mut out = TokenStream::new();
-    for (owner, field, value) in &node.attached {
-        let value_ts = emit_expr(value, ctx, mode);
+    for attribute in &node.attributes {
+        let Some((owner, field)) = attached_property(&attribute.name) else {
+            continue;
+        };
+        let value_ts = emit_expr(&attribute.value, ctx, mode);
         match table
             .resolve(from, owner)
             .and_then(|info| info.attached_field_types.get(field))
@@ -20335,6 +20440,9 @@ fn semantic_brush_query_for(
     from: &Module,
     table: &SymbolTable,
 ) -> TokenStream {
+    if attached_property(name).is_some() {
+        return quote! { false };
+    }
     let info = resolve_context_info(ctx, from, table, &node.type_path);
     if let Some(info) = info {
         // Issue #362: a property this expansion cannot resolve (one the generated type inherits
@@ -20603,7 +20711,7 @@ fn external_attribute_values(
     for attribute in &node.attributes {
         let name = &attribute.name;
         let expr = &attribute.value;
-        if name.starts_with("on_") {
+        if name.starts_with("on_") || attached_property(name).is_some() {
             continue;
         }
         let name_ident = format_ident!("{name}");
@@ -21240,7 +21348,11 @@ fn emit_construction(
         });
         // A non-native component exposes its view root through `into_node()`, allowing attached
         // property setters to target that root. Native non-`NativeControl` roots are unsupported.
-        if !info.is_native && !node.attached.is_empty() {
+        let has_attached = node
+            .attributes
+            .iter()
+            .any(|attribute| attached_property(&attribute.name).is_some());
+        if !info.is_native && has_attached {
             let erased = format_ident!("{}_erased", binding);
             let erased_ts = quote! { #erased };
             let setters =
@@ -22051,7 +22163,11 @@ fn shape_root_initial_sets(
     let brush_sets: Vec<TokenStream> = node
         .attributes
         .iter()
-        .filter(|attribute| !attribute.name.starts_with("on_") && is_static(&attribute.name))
+        .filter(|attribute| {
+            !attribute.name.starts_with("on_")
+                && attached_property(&attribute.name).is_none()
+                && is_static(&attribute.name)
+        })
         .map(|attribute| {
             let name = format_ident!("{}", attribute.name);
             let value = emit_expr(&attribute.value, ctx, &self_mode);
@@ -22126,7 +22242,9 @@ fn authored_value_names(node: &PlannedNode) -> Vec<&str> {
     node.attributes
         .iter()
         .map(|attribute| attribute.name.as_str())
-        .filter(|name| !name.starts_with("on_") && *name != "content")
+        .filter(|name| {
+            !name.starts_with("on_") && *name != "content" && attached_property(name).is_none()
+        })
         .collect()
 }
 
@@ -22279,6 +22397,7 @@ fn root_values_before_base_mount(
         let name = &attribute.name;
         if name.starts_with("on_")
             || name == "content"
+            || attached_property(name).is_some()
             || required.contains(name)
             || matches!(
                 attribute.value,
@@ -25579,6 +25698,7 @@ fn semantic_brush_attributes<'a>(
         is_element
             && !attribute.name.starts_with("on_")
             && attribute.name != "content"
+            && attached_property(&attribute.name).is_none()
             && match &attribute.value {
                 ViewExpr::Path(_) => true,
                 ViewExpr::Expr(syn::Expr::Lit(_)) => false,
@@ -25952,6 +26072,24 @@ fn emit_attributes_resync(
         // Issue #458: a templated control's property is followed too.
         let follows = reactive || view_expr_reads_template_property(expr, ctx);
         let changes = view_expr_changes_after_mount(expr, ctx);
+        if attached_property(name).is_some() {
+            let applies = match filter {
+                ResyncFilter::All => true,
+                ResyncFilter::Refresh | ResyncFilter::Repeat => follows || changes,
+                ResyncFilter::Property(owner, property) => {
+                    reactive && view_expr_depends_on(expr, ctx, owner, property)
+                }
+                ResyncFilter::Once | ResyncFilter::Brushes => false,
+            };
+            if applies {
+                let mut single = node.clone();
+                single.attributes = vec![attribute.clone()];
+                out.extend(emit_attached_setters(
+                    &single, ctx, from, table, &self_mode, &receiver,
+                ));
+            }
+            continue;
+        }
         // Issue #462: the generated base of a composed root already has this value.
         let on_generated_base =
             self_is_node && ctx.composition_base_prefix_root.as_ref() == Some(&node.binding);
@@ -27777,7 +27915,9 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                         leaf.dynamic.is_none() && leaf.type_path != ENVIRONMENT_SCOPE_MARKER
                     }) {
                         if leaf.attributes.iter().any(|attribute| {
-                            view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
+                            // Only a fixed input needs a new element.
+                            attached_property(&attribute.name).is_none()
+                                && view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
                         }) {
                             let caches = out.entry(binding.clone()).or_default();
                             if whole_unit {
@@ -28043,6 +28183,9 @@ fn build_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
             owner_graph_visit_expr(&attribute.value, ctx, &mut graph);
         }
     }
+    for (_, _, value) in &view.root.attached {
+        owner_graph_visit_expr(value, ctx, &mut graph);
+    }
     for entry in &view.root.children {
         owner_graph_visit_child(entry, ctx, &mut graph);
     }
@@ -28059,6 +28202,9 @@ fn build_settings_owner_graph(view: &ViewDef, ctx: &ViewCtx) -> OwnerGraph {
             owner_graph_visit_expr(&attribute.value, ctx, &mut graph);
         }
     }
+    for (_, _, value) in &view.root.attached {
+        owner_graph_visit_expr(value, ctx, &mut graph);
+    }
     graph
 }
 
@@ -28068,6 +28214,9 @@ fn owner_graph_visit_node(node: &ElementNode, ctx: &ViewCtx, graph: &mut OwnerGr
             continue;
         }
         owner_graph_visit_expr(&attribute.value, ctx, graph);
+    }
+    for (_, _, value) in &node.attached {
+        owner_graph_visit_expr(value, ctx, graph);
     }
     for child in &node.children {
         owner_graph_visit_child(child, ctx, graph);

@@ -98,7 +98,14 @@ mod todo_view_model {
   `SettingsStore::instance().font_size`. The syntax inside is the same.
 - `#[async_computed(expr = fetch(query))]` runs an `async fn` that returns `Result<T, E>` whenever its
   inputs change. The getter returns `AsyncComputed<T>`: `Loading`, `Ready(T)`, or `Failed(String)`.
-- Put `#[elwindui::dsl_enum]` on an enum used in `match`.
+- Put `#[elwindui::dsl_enum]` on an enum used in `match`. It also gives `Mode::values()`, to list every
+  member with `for mode in Mode::values()`, and `mode.label()`. Set the label with `#[label("..")]` or
+  `#[label(t!("key"))]` on a member; the default is the name.
+- Put `#[elwindui::dsl_struct]` on a plain struct whose fields a `for` row reads (`item.title`).
+- A function may return a value, and `count += 1` works in it.
+- Constrain a field with `#[range(0..=100)]`, `#[step(5)]` (with a range), or `#[length(1..=16)]` on a
+  `String`. A later assignment that breaks it is ignored with a warning; a first value that breaks it
+  panics, and a literal is a compile error.
 
 ## Bindings
 
@@ -108,6 +115,9 @@ mod todo_view_model {
 | `text <=> vm.title` | two-way: also writes user input back |
 | `text: once!(expr)` | evaluated once |
 | `text: format!("{} items", vm.count)` | one-way with formatting |
+
+Operators, `as`, and `if`/`match` expressions work in a value: `spacing: gap * 2.0`,
+`text: if busy { "..." } else { "OK" }`. For other calls, use `#[computed]`.
 
 The value may be a field of the component, or a path from a `#[bindable]` field, a store, an
 `#[environment]` field, an `if let`/`match` binding, or a `for` item. Paths can be nested
@@ -154,9 +164,12 @@ match vm.state {
 }
 ```
 
-- `if` and `match` take a field or path, never a comparison or call.
+- A condition may compare and combine fields and paths (`count > 0 && !busy`). Move other calls to a
+  `#[computed]` field.
+- For code that differs by OS, use `cfg!(target_os = "macos")`. `elwindui::env::locale()` and
+  `env::direction()` are defaults for a `#[param]`.
 - `if let` works on `Option<Rc<T>>`. `match` arms may bind one field: `State::Loaded(doc) => ..`.
-- A `for` body cannot contain `if`, `match`, or `if let`. Put them in a row component.
+- A `for` body may contain `if`, `match`, `if let`, and another `for`, but no `let` element.
 - `for` keeps rows only when the items are `Rc`, including lists of view models. For other types, changing
   the list rebuilds every row.
 - `for` needs a parent that holds a list. `Window`, `ScrollView`, and `ContentControl` hold one child, so

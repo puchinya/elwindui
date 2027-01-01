@@ -721,6 +721,9 @@ fn the_scrollbar_appears_on_overflow_pages_and_drags() {
     host.send(RawPointerEventKind::Moved, x, 98.0);
     let halfway = host.visible()[0].0.clone();
     assert!(halfway == "p46" || halfway == "p47", "{halfway}");
+    // Another button does not end the drag.
+    host.send(RawPointerEventKind::Pressed(MouseButton::Right), x, 98.0);
+    host.send(RawPointerEventKind::Released(MouseButton::Right), x, 98.0);
     host.send(RawPointerEventKind::Moved, x, 5_000.0);
     assert!(host.shows("footer"));
     host.send(RawPointerEventKind::Moved, x, 10.0);

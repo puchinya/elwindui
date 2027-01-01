@@ -266,7 +266,9 @@ impl ListRow {
             self.register_routed_handler::<PointerEventArgs>(
                 name,
                 Box::new(move |event, _| {
-                    let pressed = pressed && event.button == Some(MouseButton::Left);
+                    if name != "on_pointer_canceled" && event.button != Some(MouseButton::Left) {
+                        return;
+                    }
                     if let Some(row) = weak.upgrade()
                         && row.pressed.replace(pressed) != pressed
                     {
@@ -476,7 +478,10 @@ impl ListScrollBar {
             let weak = Rc::downgrade(self);
             self.register_routed_handler::<PointerEventArgs>(
                 name,
-                Box::new(move |_, _| {
+                Box::new(move |event, _| {
+                    if name == "on_pointer_released" && event.button != Some(MouseButton::Left) {
+                        return;
+                    }
                     if let Some(bar) = weak.upgrade()
                         && bar.drag.take().is_some()
                     {

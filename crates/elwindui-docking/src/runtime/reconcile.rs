@@ -1597,6 +1597,9 @@ impl RuntimeRealization {
         grid: Rc<Grid>,
         orientation: crate::Orientation,
     ) -> bool {
+        if self.splitter.is_some() {
+            return false;
+        }
         self.splitter = SplitterSession::begin(address, boundary, grid, orientation.into());
         self.splitter.is_some()
     }
@@ -2712,11 +2715,12 @@ impl RuntimeRealization {
 
     fn wire_splitter(
         &self,
-        host: &SplitterHost,
+        host: &Rc<SplitterHost>,
         grid: Rc<Grid>,
         address: SplitAddress,
         boundary: usize,
     ) {
+        let start_host: Weak<SplitterHost> = Rc::downgrade(host);
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let reconciling = self.reconciling.clone();
         let start_grid: Weak<Grid> = Rc::downgrade(&grid);
@@ -2728,12 +2732,16 @@ impl RuntimeRealization {
             let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
             let start_grid: Option<Rc<Grid>> = start_grid.upgrade();
             if let (Some(owner), Some(start_grid)) = (owner, start_grid) {
-                owner.handle_splitter_started(
+                let started = owner.handle_splitter_started(
                     start_address.clone(),
                     boundary,
                     start_grid.clone(),
                     args,
                 );
+                if !started && let Some(host) = start_host.upgrade() {
+                    // Another splitter is being dragged, and only one resize is stored.
+                    host.with_splitter(|splitter| splitter.abandon_resize());
+                }
             }
         });
 

@@ -655,8 +655,8 @@ impl CustomGridSplitter {
         }
     }
 
-    /// Ends a resize whose Grid the caller is about to rebuild: the Grid gets its original tracks
-    /// back, and nothing is notified.
+    /// Ends a resize that the caller refuses, or whose Grid it is about to rebuild: the Grid gets
+    /// its original tracks back, and nothing is notified.
     #[doc(hidden)]
     pub fn abandon_resize(&self) {
         let Some(session) = self.resize_session() else {
@@ -756,6 +756,10 @@ impl CustomGridSplitter {
         };
         self.set_resize_session(Some(session.clone()));
         self.emit_started(&session);
+        if self.resize_session().is_none() {
+            // The host refused it.
+            return true;
+        }
         if let Some(effective_delta) = self.apply_delta(&session, requested_delta) {
             session.last_effective_delta = effective_delta;
             self.set_resize_session(Some(session.clone()));

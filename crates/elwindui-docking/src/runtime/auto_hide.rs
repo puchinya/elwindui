@@ -206,8 +206,31 @@ struct ResizeGesture {
     /// The shown extent when the grip was pressed.
     initial: f32,
     side: DockSide,
-    /// The extent the pointer last moved to, or `None` while the grip was only pressed.
+    /// The extent the pointer last asked for, not limited to the surface, or `None` while the
+    /// grip was only pressed.
     dragged: Option<f32>,
+}
+
+impl ResizeGesture {
+    fn drag_to(&mut self, position: Point) {
+        let delta = match self.side {
+            DockSide::Left => position.x - self.start.x,
+            DockSide::Right => self.start.x - position.x,
+            DockSide::Top => position.y - self.start.y,
+            DockSide::Bottom => self.start.y - position.y,
+        };
+        if self.dragged.is_some() || delta != 0.0 {
+            self.dragged = Some(self.initial + delta);
+        }
+    }
+
+    /// The extent a release chooses over `wanted`. Returning to the start chooses none, and so
+    /// does asking for more than `limit` while the pane is held there below its wanted extent.
+    fn chosen(&self, wanted: f32, limit: f32) -> Option<f32> {
+        let dragged = self.dragged?;
+        (dragged != self.initial && (dragged < limit || wanted < limit))
+            .then(|| dragged.clamp(1.0, limit))
+    }
 }
 
 /// The parts of an [`AutoHideOverlay`] that size its open pane from the surface's size.
@@ -1250,7 +1273,12 @@ fn bind_resize_handlers(
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_pressed",
         Box::new(move |event, args| {
-            if args.handled.get() || event.button != Some(MouseButton::Left) {
+            if args.handled.get() {
+                return;
+            }
+            if event.button != Some(MouseButton::Left) {
+                // During a resize this is no press outside the pane, wherever the pointer is.
+                args.handled.set(gesture_press.get().is_some());
                 return;
             }
             let Some(side) = context_press.borrow().as_ref().map(|(_, side)| *side) else {
@@ -1269,13 +1297,13 @@ fn bind_resize_handlers(
     // The grip belongs to the pane. Holding its parent strongly from a grip callback
     // would keep the entire popup and its remembered extents alive after teardown.
     let pane = Rc::downgrade(&pane);
+    let limit_show = limit.clone();
     let show = Rc::new(move |side: DockSide, extent: f32| {
-        let extent = extent.clamp(1.0, limit.get().max(1.0));
+        let extent = extent.clamp(1.0, limit_show.get().max(1.0));
         current.set(extent);
         if let Some(pane) = pane.upgrade() {
             set_pane_extent(&pane, &backplate, &frame, side, extent);
         }
-        extent
     });
 
     let gesture_move = gesture.clone();
@@ -1290,31 +1318,26 @@ fn bind_resize_handlers(
                 return;
             };
             args.handled.set(true);
-            let start = gesture.start;
-            let delta = match gesture.side {
-                DockSide::Left => event.position.x - start.x,
-                DockSide::Right => start.x - event.position.x,
-                DockSide::Top => event.position.y - start.y,
-                DockSide::Bottom => start.y - event.position.y,
-            };
-            if gesture.dragged.is_none() && delta == 0.0 {
-                return;
-            }
-            gesture.dragged = Some(show_move(gesture.side, gesture.initial + delta));
+            gesture.drag_to(event.position);
             gesture_move.set(Some(gesture));
+            if let Some(extent) = gesture.dragged {
+                show_move(gesture.side, extent);
+            }
         }),
     );
 
     let gesture_release = gesture.clone();
     let wanted_release = wanted.clone();
+    let show_release = show.clone();
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_released",
         Box::new(move |event, args| {
             if event.button != Some(MouseButton::Left) {
                 return;
             }
-            if let Some(gesture) = gesture_release.take() {
-                if let Some(extent) = gesture.dragged
+            if let Some(mut gesture) = gesture_release.take() {
+                gesture.drag_to(event.position);
+                if let Some(extent) = gesture.chosen(wanted_release.get(), limit.get().max(1.0))
                     && let Some((item, _)) = context.borrow().as_ref()
                 {
                     wanted_release.set(extent);
@@ -1322,6 +1345,7 @@ fn bind_resize_handlers(
                         .borrow_mut()
                         .insert((item.clone(), axis_for_side(gesture.side)), extent);
                 }
+                show_release(gesture.side, wanted_release.get());
                 args.handled.set(true);
             }
         }),

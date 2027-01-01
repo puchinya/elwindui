@@ -991,17 +991,17 @@ impl DockingControl {
         boundary: usize,
         grid: Rc<Grid>,
         args: GridSplitterResizeStartedEventArgs,
-    ) {
+    ) -> bool {
         let orientation = match args.direction {
             GridResizeDirection::Columns => crate::Orientation::Horizontal,
             GridResizeDirection::Rows => crate::Orientation::Vertical,
-            GridResizeDirection::Auto => return,
+            GridResizeDirection::Auto => return false,
         };
-        if let Some(realization) = self.runtime_realization() {
-            let _ = realization
+        self.runtime_realization().is_some_and(|realization| {
+            realization
                 .borrow_mut()
-                .begin_splitter(address, boundary, grid, orientation);
-        }
+                .begin_splitter(address, boundary, grid, orientation)
+        })
     }
 
     pub(crate) fn handle_splitter_completed(&self, args: GridSplitterResizeCompletedEventArgs) {

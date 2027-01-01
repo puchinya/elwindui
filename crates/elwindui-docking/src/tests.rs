@@ -8372,8 +8372,11 @@ fn another_button_does_not_end_a_left_button_drag() {
     };
     let send = drag_steps(&docking, size, grip);
     send(LEFT_DOWN, 0.0);
-    send(MOVED, -50.0);
-    right_click(&send, -50.0);
+    // The second point is outside the pane, where a press would otherwise dismiss it.
+    for delta in [-50.0, -590.0] {
+        send(MOVED, delta);
+        right_click(&send, delta);
+    }
     send(MOVED, -100.0);
     send(LEFT_UP, -100.0);
     let realization = docking.realization_for_test().unwrap();
@@ -8392,4 +8395,77 @@ fn another_button_does_not_end_a_left_button_drag() {
     let realization = docking.realization_for_test().unwrap();
     assert!(realization.borrow().active_drag_for_test());
     assert_eq!(docking.layout(), layout);
+}
+
+#[test]
+fn an_auto_hide_drag_without_effect_keeps_the_remembered_size() {
+    // Asking a limited pane for more, and coming back to the start.
+    for (moved, released) in [(100.0, 100.0), (161.0, 160.0)] {
+        let (runtime, layout) = opened_right_pane();
+        layout(900.0);
+        send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+        // The release position counts, also without a move to it.
+        send_to_grip(&runtime, "on_pointer_released", 400.0);
+        assert_eq!(layout(900.0), 500.0);
+        assert_eq!(layout(400.0), 240.0);
+        send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+        send_to_grip(&runtime, "on_pointer_moved", moved);
+        send_to_grip(&runtime, "on_pointer_released", released);
+        assert_eq!(layout(400.0), 240.0);
+        assert_eq!(layout(900.0), 500.0);
+
+        // The surface grows while the grip is held.
+        assert_eq!(layout(400.0), 240.0);
+        send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+        send_to_grip(&runtime, "on_pointer_moved", 170.0);
+        layout(900.0);
+        send_to_grip(&runtime, "on_pointer_released", 160.0);
+        assert_eq!(layout(900.0), 500.0);
+    }
+
+    // A limited pane made smaller, and one dragged up to the limit, do choose a size.
+    let (runtime, layout) = opened_right_pane();
+    layout(900.0);
+    layout(400.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+    send_to_grip(&runtime, "on_pointer_released", 200.0);
+    assert_eq!(layout(900.0), 200.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 700.0);
+    send_to_grip(&runtime, "on_pointer_released", 0.0);
+    assert_eq!(layout(900.0), 740.0);
+}
+
+#[test]
+fn a_second_splitter_does_not_start_during_a_drag() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let docking = docking_of(&[DockSize::default(); 3]);
+    let before = split_widths(&docking, size);
+    let start = Point {
+        x: before[0] + 6.0,
+        y: 210.0,
+    };
+    let send = drag_steps(&docking, size, start);
+    send(LEFT_DOWN, 0.0);
+    send(MOVED, 50.0);
+    let dragged = split_widths(&docking, size);
+    let second: Rc<dyn UIElementExt> = find_all::<CustomGridSplitter>(docking.as_ref())[1].clone();
+    let event = super::core::input::KeyEventArgs {
+        key: super::core::input::Key::Right,
+        modifiers: KeyModifiers::default(),
+        is_repeat: false,
+    };
+    let key = || {
+        let args = Default::default();
+        super::core::ui::dispatch_routed(&second, "on_key_down", &event, &args);
+    };
+    key();
+    assert_eq!(split_widths(&docking, size), dragged);
+    let layout = docking.layout();
+    send(LEFT_UP, 50.0);
+    assert_ne!(docking.layout(), layout, "the drag is stored");
+    key();
+    assert_ne!(split_widths(&docking, size), dragged, "the key works again");
 }

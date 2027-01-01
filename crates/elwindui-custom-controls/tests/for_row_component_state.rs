@@ -367,3 +367,53 @@ fn realized_rows_follow_a_plain_binding_only_when_its_subject_changes() {
     assert_eq!(built(), 0);
     assert_eq!(texts(&view), ["ay", "2"]);
 }
+
+/// Issue #468: a branch directly in the `for` is a row of the list of its own, whatever it shows.
+#[elwindui::component(inherits VerticalLayout)]
+struct BranchList {
+    #[bindable]
+    vm: Rc<Page>,
+    #[prop(default = Vec::new())]
+    entries: Vec<Rc<Entry>>,
+    #[prop(default = "-".to_string())]
+    marked: String,
+    body: view! {
+        elwindui_custom_controls::CustomListView {
+            item_height: 20.0
+            show_separators: false
+            for it in entries {
+                Row { text: it.name }
+                if it.name == marked { Row { text: format!("{}!{}", it.name, vm.title) } }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl BranchList {}
+
+#[test]
+fn a_branch_in_a_row_built_on_demand() {
+    let page = Page::new();
+    let view = elwindui::new!(BranchList(vm: Rc::clone(&page)));
+    let entries: Vec<_> = (0..50).map(|index| entry(&format!("e{index}"))).collect();
+    view.set_entries(entries.clone());
+    layout(&view, 60.0);
+    let shown = texts(&view);
+    assert!(
+        shown.len() < 40,
+        "only the visible rows are built: {shown:?}"
+    );
+    assert_eq!(shown[..2], ["e0", "e1"]);
+    built();
+
+    view.set_marked("e1".to_string());
+    layout(&view, 60.0);
+    assert_eq!(texts(&view)[..4], ["e0", "e1", "e1!t", "e2"]);
+    assert_eq!(built(), 1, "only the arm is built");
+    page.set_title("u".to_string());
+    assert_eq!(texts(&view)[2], "e1!u");
+    entries[1].set_name("other".to_string());
+    layout(&view, 60.0);
+    assert_eq!(texts(&view)[..3], ["e0", "other", "e2"]);
+}

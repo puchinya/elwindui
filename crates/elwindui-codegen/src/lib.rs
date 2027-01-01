@@ -260,6 +260,51 @@ pub fn generate_dsl_enum_from_item_enum(
     Ok(quote::quote! { #item_enum })
 }
 
+/// `#[elwindui::dsl_struct] struct Row { name: String }` — lets a `view!` read the fields of a plain
+/// struct as `row.name`, which calls `name()` for every type (Issue #468). The struct stays as
+/// written; each field gets a getter that returns a copy, as visible as the field itself.
+pub fn generate_dsl_struct_from_item_struct(
+    item_struct: &syn::ItemStruct,
+) -> Result<proc_macro2::TokenStream, String> {
+    let syn::Fields::Named(fields) = &item_struct.fields else {
+        return Err("only a struct with named fields can be read by name in a `view!`".into());
+    };
+    let getters = fields.named.iter().map(|field| {
+        let name = &field.ident;
+        let ty = &field.ty;
+        let visibility = &field.vis;
+        let cfgs = field
+            .attrs
+            .iter()
+            .filter(|attribute| attribute.path().is_ident("cfg"));
+        let doc = format!(
+            "A copy of `{}`.",
+            name.as_ref().map(ToString::to_string).unwrap_or_default()
+        );
+        quote! {
+            #(#cfgs)*
+            #[doc = #doc]
+            #[allow(dead_code)]
+            #visibility fn #name(&self) -> #ty {
+                ::core::clone::Clone::clone(&self.#name)
+            }
+        }
+    });
+    let name = &item_struct.ident;
+    let (impl_generics, type_generics, where_clause) = item_struct.generics.split_for_impl();
+    let cfgs = item_struct
+        .attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("cfg"));
+    Ok(quote! {
+        #item_struct
+        #(#cfgs)*
+        impl #impl_generics #name #type_generics #where_clause {
+            #(#getters)*
+        }
+    })
+}
+
 /// The attribute-macro counterpart for `component`/`view` (the struct+`view!` frontend, successor
 /// to the removed `elwindui::component!` bang macro): takes an already-parsed
 /// `#[elwindui::component(inherits Base)] struct Name { ..fields.., body: view! { .. } }` (`base`

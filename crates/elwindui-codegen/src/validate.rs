@@ -594,9 +594,9 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                                         free_names::outside_its_arm_message(&name)
                                     ));
                                 }
-                                check_for_body_regions(&resolved_root, c, &mut errors);
+                                check_let_elements_in_rows(&resolved_root, c, &mut errors);
                                 for binding in &view.lets {
-                                    check_for_body_regions(&binding.element, c, &mut errors);
+                                    check_let_elements_in_rows(&binding.element, c, &mut errors);
                                 }
                                 check_param_owner_references(c, &mut errors);
                             }
@@ -1662,23 +1662,16 @@ fn check_arm_bindings(node: &ElementNode, component: &ComponentDef, errors: &mut
     visit_node(node, component, &mut seen, errors);
 }
 
-/// `docs/specs/dsl_spec.md` §5: a `for` body is a template of literal elements; no `if`/`match`
-/// may appear anywhere inside it (an item has no persistent state for a conditional region) —
-/// including inside an element given as an attribute value (`context_menu: Menu { .. }`), which
-/// is built with the item like any child element.
-fn check_for_body_regions(
+/// `docs/specs/dsl_spec.md` §5: an element declared with `let` exists once, so a `for` cannot
+/// repeat it — neither in its body nor in a branch or an element inside it.
+fn check_let_elements_in_rows(
     node: &ElementNode,
     component: &ComponentDef,
     errors: &mut ValidationErrors,
 ) {
-    fn visit_element(
-        node: &ElementNode,
-        in_for: bool,
-        component: &ComponentDef,
-        errors: &mut ValidationErrors,
-    ) {
+    fn visit_element(node: &ElementNode, in_row: bool, found: &mut Vec<String>) {
         for child in &node.children {
-            visit(child, in_for, component, errors);
+            visit(child, in_row, found);
         }
         let values = node
             .attributes
@@ -1687,55 +1680,44 @@ fn check_for_body_regions(
             .chain(node.attached.iter().map(|(_, _, value)| value));
         for value in values {
             if let ViewExpr::Element(element) = value {
-                visit_element(element, in_for, component, errors);
+                visit_element(element, in_row, found);
             }
         }
     }
-    fn visit(
-        entry: &ChildEntry,
-        in_for: bool,
-        component: &ComponentDef,
-        errors: &mut ValidationErrors,
-    ) {
+    fn visit(entry: &ChildEntry, in_row: bool, found: &mut Vec<String>) {
         match entry {
-            ChildEntry::Literal(node) => visit_element(node, in_for, component, errors),
+            ChildEntry::Literal(node) => visit_element(node, in_row, found),
+            ChildEntry::Ref(name) if in_row => found.push(name.clone()),
             ChildEntry::Ref(_) => {}
             ChildEntry::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                if in_for {
-                    errors.item_local(format!(
-                        "{}: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item",
-                        component.name
-                    ));
-                    return;
-                }
                 for child in then_branch.iter().chain(else_branch) {
-                    visit(child, in_for, component, errors);
+                    visit(child, in_row, found);
                 }
             }
             ChildEntry::Match { arms, .. } => {
-                if in_for {
-                    errors.item_local(format!(
-                        "{}: `match`/`if let` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the branch into a component used as the item",
-                        component.name
-                    ));
-                    return;
-                }
                 for child in arms.iter().flat_map(|arm| &arm.body) {
-                    visit(child, in_for, component, errors);
+                    visit(child, in_row, found);
                 }
             }
             ChildEntry::For { body, .. } => {
                 for child in body {
-                    visit(child, true, component, errors);
+                    visit(child, true, found);
                 }
             }
         }
     }
-    visit_element(node, false, component, errors);
+    let mut found = Vec::new();
+    visit_element(node, false, &mut found);
+    for name in found {
+        errors.item_local(format!(
+            "{}: `{name}` is declared with `let`, so it exists once and a `for` cannot repeat it (docs/specs/dsl_spec.md §5); write the element itself in the row",
+            component.name
+        ));
+    }
 }
 
 fn check_match_exhaustiveness(

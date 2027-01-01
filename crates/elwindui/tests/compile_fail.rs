@@ -56,9 +56,10 @@ fn observable_owner_path_rules_are_enforced() {
 }
 
 #[test]
-fn a_conditional_region_inside_a_for_item_template_is_rejected() {
+fn what_a_for_row_cannot_hold_is_rejected() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/for_body_region.rs");
+    cases.compile_fail("tests/ui/dsl_struct_shape.rs");
 }
 
 #[test]

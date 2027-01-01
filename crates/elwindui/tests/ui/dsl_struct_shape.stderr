@@ -1,0 +1,15 @@
+error: #[elwindui::dsl_struct]: only a struct with named fields can be read by name in a `view!`
+ --> tests/ui/dsl_struct_shape.rs:2:1
+  |
+2 | #[elwindui::dsl_struct]
+  | ^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `elwindui::dsl_struct` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::dsl_struct]: expected a `struct Name { .. }`: expected `struct`
+ --> tests/ui/dsl_struct_shape.rs:5:1
+  |
+5 | #[elwindui::dsl_struct]
+  | ^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `elwindui::dsl_struct` (in Nightly builds, run with -Z macro-backtrace for more info)

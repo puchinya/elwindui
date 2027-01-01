@@ -161,11 +161,95 @@ impl RowObservers {
             .filter(|(read, _)| selected(*read))
             .copied()
             .collect();
-        for key in keys {
-            let update = self.callbacks.borrow().get(&key).cloned();
-            if let Some(update) = update {
-                update();
+        if keys.is_empty() {
+            return;
+        }
+        with_region_updates(|| {
+            for key in keys {
+                let update = self.callbacks.borrow().get(&key).cloned();
+                if let Some(update) = update {
+                    update();
+                }
             }
+        });
+    }
+}
+
+thread_local! {
+    /// The region updates that the running notification of a view's rows asked for, once each.
+    static PENDING_REGION_UPDATES: std::cell::RefCell<Option<Vec<RegionUpdate>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+type RegionUpdate = (Option<usize>, std::rc::Rc<dyn Fn()>);
+
+/// Runs `notify`, and then the region updates its rows asked for. A view's own regions are updated
+/// together, so they are only once, whatever the number of rows that changed.
+fn with_region_updates(notify: impl FnOnce()) {
+    struct Batch(bool);
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            if self.0 {
+                PENDING_REGION_UPDATES.take();
+            }
+        }
+    }
+    let outermost = PENDING_REGION_UPDATES.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let outermost = pending.is_none();
+        pending.get_or_insert_with(Vec::new);
+        outermost
+    });
+    let batch = Batch(outermost);
+    notify();
+    if outermost {
+        std::mem::forget(batch);
+        for (_, update) in PENDING_REGION_UPDATES.take().unwrap_or_default() {
+            update();
+        }
+    }
+}
+
+/// Writes the elements of a region's rows into its host again, after an `if`/`match` in a row
+/// selected another arm (Issue #468). The view, or the row, that owns the region owns this; what
+/// is inside the region only holds a [`RegionUpdater`].
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RegionUpdateOwner(std::rc::Rc<std::cell::RefCell<Option<RegionUpdate>>>);
+
+impl RegionUpdateOwner {
+    /// `view` is the address of the view if `update` updates all of its regions.
+    pub fn set(&self, view: Option<usize>, update: std::rc::Rc<dyn Fn()>) {
+        *self.0.borrow_mut() = Some((view, update));
+    }
+
+    pub fn updater(&self) -> RegionUpdater {
+        RegionUpdater(std::rc::Rc::downgrade(&self.0))
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RegionUpdater(std::rc::Weak<std::cell::RefCell<Option<RegionUpdate>>>);
+
+impl RegionUpdater {
+    /// Does nothing once the region is gone, or while it is still being built.
+    pub fn run(&self) {
+        let Some((view, update)) = self.0.upgrade().and_then(|owner| owner.borrow().clone()) else {
+            return;
+        };
+        let deferred = PENDING_REGION_UPDATES.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            let (Some(pending), true) = (pending.as_mut(), view.is_some()) else {
+                return false;
+            };
+            if pending.iter().all(|(other, _)| *other != view) {
+                pending.push((view, std::rc::Rc::clone(&update)));
+            }
+            true
+        });
+        if !deferred {
+            update();
         }
     }
 }

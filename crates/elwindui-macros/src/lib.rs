@@ -276,6 +276,24 @@ pub fn new(input: TokenStream) -> TokenStream {
     }
 }
 
+/// `#[elwindui::dsl_struct] struct Row { name: String }` — lets a `view!` read the fields of a plain
+/// struct (`for row in rows { TextBlock { text: row.name } }`). It adds one getter per field, which
+/// returns a copy and is as visible as the field. The struct must have named fields, whose types
+/// implement `Clone`.
+#[proc_macro_attribute]
+pub fn dsl_struct(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let result = syn::parse::<syn::ItemStruct>(item)
+        .map_err(|error| format!("expected a `struct Name {{ .. }}`: {error}"))
+        .and_then(|item| elwindui_codegen::generate_dsl_struct_from_item_struct(&item));
+    match result {
+        Ok(tokens) => tokens.into(),
+        Err(error) => {
+            let message = format!("#[elwindui::dsl_struct]: {error}");
+            quote::quote! { compile_error!(#message); }.into()
+        }
+    }
+}
+
 /// `#[elwindui::dsl_enum] enum Name { A, B, C }` — opts a plain Rust `enum` into `view!`'s
 /// `match`/`if let` exhaustiveness checking, the same way the DSL text form's own `enum Name { .. }`
 /// syntax always got it. Nothing about a bare `enum` item is otherwise visible to any proc-macro

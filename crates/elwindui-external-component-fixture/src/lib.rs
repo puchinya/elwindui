@@ -15,6 +15,14 @@ use std::rc::Rc;
 
 use elwindui::component;
 
+/// A plain struct whose fields a `view!` of another crate reads (Issue #468).
+#[elwindui::dsl_struct]
+#[derive(Clone)]
+pub struct ExternalRow {
+    pub name: String,
+    pub open: bool,
+}
+
 /// An external component with an owned public property and inherited scalar content.
 #[component(inherits ContentControl)]
 pub struct ExternalProbeItem {

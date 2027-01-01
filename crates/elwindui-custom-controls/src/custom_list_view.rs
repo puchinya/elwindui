@@ -545,12 +545,7 @@ impl CustomListView {
                     let built = item.source.build(item.index);
                     let contents = built
                         .as_ref()
-                        .map(|built| {
-                            std::iter::once(&built.child)
-                                .chain(&built.siblings)
-                                .cloned()
-                                .collect()
-                        })
+                        .map(DynamicChild::children)
                         .unwrap_or_default();
                     (built, contents, item.source.children_per_item().max(1))
                 }

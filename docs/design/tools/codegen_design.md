@@ -454,7 +454,15 @@ active branch を setter で置換し、collection なら effective getter に�
 - `Rc` identity の無い collection は、それ自体も番号を持つ（`DynamicPlan::For::revision`）。`RowObservers` は番号ごとに通知回数を数え、slot は行を作ったときの回数を覚える。回数が同じなら、view の refresh は行に触れない。
 - 分岐の binding（`if let` / `match`）を読む行は、binding の subject が読む property の変更で更新する（`read_depends_on` が subject をたどる）。領域の refresh は binding を毎回束縛し直し、`Rc` でない値は変わったかを判定できないため、束縛し直しただけでは行へ通知しない。binding が指す owner 自身の変更は、その購読（`__owner_dispatch_<binding>`）から通知する。
 
-入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
+すべての購読は行の `DynamicChild` に属する。
+
+**行の中の領域**（#468、`codegen/row_regions.rs`）: 行と、行の中の分岐の arm は、同じ `emit_row_body` が組み立てる。結果の `DynamicChild` は、要素・分岐・入れ子の `for` の並び（`RowContent`）を持つ。
+
+- 分岐の実体は `RowBranch`、直下の `for` の実体は `RowList` で、どちらも選ばれた中身を覚えるだけで、host には触れない。`RowBranch::select` は、arm の番号か、取り出した値の identity（`BranchKey`。`Rc` は同一性、ほかの値は毎回別とみなす）が変わったときだけ arm を組み立て、前の arm の購読をその場で解放する。
+- host へ書くのは、その行を置く `DynamicChildSlot` だけである。`reconcile` が、行の現在の中身を平らに並べ、host の自分の範囲と比べて、違う要素だけを出し入れする。出し入れの最中に別の変更が来たら、終わってからもう一度書く。
+- 中身が変わった領域は、`RegionUpdater` で書き直しを頼む。行の要素が持つ領域では、その要素の slot（単一の content なら setter）を書き直す。view の `for` の直下の領域では、行の位置を知る view の refresh を呼ぶ。1回の通知で何行の分岐が変わっても、view の refresh は1回にまとめる（`RowObservers::run`）。updater は弱参照で、行が所有する `RegionUpdateOwner` とともに無効になるので、循環しない。
+- arm の pattern が取り出す値は、行の item と同じ扱い（`ViewCtx::with_row_arm`）なので、読み取り・購読・ハンドラの捕捉は item の仕組みをそのまま使う。
+- 遅延 `for` の host は、行を組み立てずに行数を知る必要がある。そこで、直下の領域を1つずつ `VerticalLayout` で包んだ body から、遅延用の renderer を別に作る（`lazy_host_entries`）。
 
 行の `on_*` ハンドラは、分岐の要素と同じく共通の `emit_wiring_with_widget` で配線する（#425）。行の item は借用なので、`bind_row_items` / `capture_row_items` が、本体が読む item だけの `Rc`（`Rc` でない item は `row_item_ident`）を登録前に clone し、本体の中で同じ名前と型の参照として束縛し直す。どの item を読むかは `ViewClosureRewriter` が字句スコープに従って集める（`row_items`）。ローカル変数に隠された名前や、メソッド名・フィールド名は数えない。構文の分からない macro の中だけは、token に名前があれば読むとみなす。配線の receiver は、行の中でも外でも常に内部専用の名前（`wiring_receiver`）なので、item、ハンドラの引数、本体のローカル変数を `this` と名付けてもよい。本体が、それらに隠されていない `this` を読むときだけ、component 自身を `this` として束縛する。
 

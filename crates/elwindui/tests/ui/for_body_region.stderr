@@ -1,12 +1,28 @@
-error: IfInForItem: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item
+error: LetInRow: `shared` is declared with `let`, so it exists once and a `for` cannot repeat it (docs/specs/dsl_spec.md §5); write the element itself in the row
+ --> tests/ui/for_body_region.rs:7:1
+  |
+7 | #[elwindui::component(inherits VerticalLayout)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: LetInRow: no `#[elwindui::component] struct LetInRow { .. }` was expanded before this `impl` block — declare the struct first
   --> tests/ui/for_body_region.rs:21:1
    |
-21 | #[elwindui::component(inherits VerticalLayout)]
+21 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: LetInBranchOfRow: `shared` is declared with `let`, so it exists once and a `for` cannot repeat it (docs/specs/dsl_spec.md §5); write the element itself in the row
+  --> tests/ui/for_body_region.rs:24:1
+   |
+24 | #[elwindui::component(inherits VerticalLayout)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: IfInForItem: no `#[elwindui::component] struct IfInForItem { .. }` was expanded before this `impl` block — declare the struct first
+error: LetInBranchOfRow: no `#[elwindui::component] struct LetInBranchOfRow { .. }` was expanded before this `impl` block — declare the struct first
   --> tests/ui/for_body_region.rs:39:1
    |
 39 | #[elwindui::component]
@@ -14,50 +30,10 @@ error: IfInForItem: no `#[elwindui::component] struct IfInForItem { .. }` was ex
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: IfLetInForItem: `match`/`if let` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the branch into a component used as the item
-  --> tests/ui/for_body_region.rs:42:1
+error: a dynamic branch cannot be empty for scalar content
+  --> tests/ui/for_body_region.rs:56:1
    |
-42 | #[elwindui::component(inherits VerticalLayout)]
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: IfLetInForItem: no `#[elwindui::component] struct IfLetInForItem { .. }` was expanded before this `impl` block — declare the struct first
-  --> tests/ui/for_body_region.rs:60:1
-   |
-60 | #[elwindui::component]
+56 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: IfInTemplateForItem: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item
-  --> tests/ui/for_body_region.rs:63:1
-   |
-63 | #[elwindui::component(inherits ContentControl)]
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: IfInTemplateForItem: no `#[elwindui::component] struct IfInTemplateForItem { .. }` was expanded before this `impl` block — declare the struct first
-  --> tests/ui/for_body_region.rs:81:1
-   |
-81 | #[elwindui::component]
-   | ^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: IfInForItemAttributeElement: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item
-  --> tests/ui/for_body_region.rs:84:1
-   |
-84 | #[elwindui::component(inherits VerticalLayout)]
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: IfInForItemAttributeElement: no `#[elwindui::component] struct IfInForItemAttributeElement { .. }` was expanded before this `impl` block — declare the struct first
-   --> tests/ui/for_body_region.rs:105:1
-    |
-105 | #[elwindui::component]
-    | ^^^^^^^^^^^^^^^^^^^^^^
-    |
-    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

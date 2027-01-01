@@ -4,6 +4,7 @@
 //! 依存関係グラフに基づくCell/RefCellベースの更新関数生成は`docs/design/runtime/state_management_design.md`に対応する。
 
 pub(crate) mod computed;
+mod row_regions;
 
 use crate::ast::{
     AssignmentKind, Attr, ChildEntry, ClosureBody, ComponentDef, DeferredViewExpr, ElementNode,
@@ -7288,6 +7289,7 @@ fn generate_view(
         rows: Vec::new(),
         outside_rows: None,
         constructs_row: false,
+        region_updater: None,
         row_serial: Default::default(),
         row_reads: Default::default(),
         own_fields,
@@ -11451,7 +11453,8 @@ fn generate_view(
                 Some(DynamicPlan::For { collection, .. }) => {
                     collect_inherited_dependency_names(collection, &ctx, &mut candidates);
                 }
-                None => {}
+                // Only inside rows, which have their own observers.
+                Some(DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. }) | None => {}
             }
         }
         for read in ctx.component_row_reads() {
@@ -11519,7 +11522,7 @@ fn generate_view(
                 Some(DynamicPlan::For { collection, .. }) => {
                     view_expr_depends_on(collection, &ctx, "", property_name)
                 }
-                None => false,
+                Some(DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. }) | None => false,
             });
         let property_literal = syn::LitStr::new(property_name, proc_macro2::Span::call_site());
         if !root_statements.is_empty() {
@@ -13050,6 +13053,9 @@ struct ViewCtx {
     /// Issue #422: set while emitting the construction of a row. It runs while the arm around the
     /// `for` is active, so an arm binding read there has no inactive case (`emit_binding_read`).
     constructs_row: bool,
+    /// Issue #468: the `RegionUpdater` of the region whose elements the current row, or branch in a
+    /// row, is a part of.
+    region_updater: Option<syn::Ident>,
     /// Issue #422: numbers `for` regions and row reads, shared like `binding_serial`.
     row_serial: Rc<std::cell::Cell<usize>>,
     /// Issue #422: what this view's rows read from outside themselves, filled while planning.
@@ -13296,6 +13302,26 @@ impl ViewCtx {
             .fold(self.clone(), |ctx, row| ctx.with_row(row.clone()))
     }
 
+    /// The context of a region whose elements `updater` writes into their host.
+    fn with_region_updater(&self, updater: syn::Ident) -> ViewCtx {
+        let mut ctx = self.clone();
+        ctx.region_updater = Some(updater);
+        ctx
+    }
+
+    /// The context inside an arm of a row's `match`: what its pattern takes out is an item of the
+    /// row (Issue #468).
+    fn with_row_arm(&self, binding: Option<&str>) -> ViewCtx {
+        match binding {
+            Some(name) => self.with_row(RowItem {
+                name: name.to_string(),
+                ty: None,
+                rc: false,
+            }),
+            None => self.clone(),
+        }
+    }
+
     fn constructing_row(&self) -> ViewCtx {
         let mut ctx = self.clone();
         ctx.constructs_row = true;
@@ -13530,7 +13556,8 @@ impl ViewCtx {
             .receiver_unit
             .as_ref()
             .is_some_and(|unit| unit.iter().any(|node| &node.binding == binding));
-        if self.is_template_storage() || unit_local {
+        // The elements of a `for` row are locals of the row.
+        if self.is_template_storage() || unit_local || !self.rows.is_empty() {
             quote! { #binding.clone() }
         } else {
             quote! {
@@ -13783,6 +13810,7 @@ pub(crate) fn lower_template_body(
         rows: Vec::new(),
         outside_rows: None,
         constructs_row: false,
+        region_updater: None,
         row_serial: Default::default(),
         row_reads: Default::default(),
         own_fields: HashMap::new(),
@@ -14408,7 +14436,9 @@ fn constrain_template_dynamic_selectors(
                     )
                 }),
             ),
-            DynamicPlan::For { .. } => (None, false),
+            DynamicPlan::For { .. } | DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. } => {
+                (None, false)
+            }
         };
         if boolean_match {
             if let Some(selector) = selector {
@@ -14658,6 +14688,11 @@ enum DynamicPlan {
         rc_identity: bool,
         lazy_host: Option<LazyForHost>,
     },
+    /// Issue #468: an `if`/`match` in an element of a `for` row.
+    RowBranch(row_regions::RowBranchPlan),
+    /// Issue #468: a region of a row's element whose rows or branches already changed, and only
+    /// have to be written into the host. Never planned; see `row_regions::emit_region_update`.
+    Written { branch: Option<syn::Ident> },
 }
 
 /// What a `for` region needs to also support a lazy content host (Issue #416,
@@ -14667,6 +14702,8 @@ struct LazyForHost {
     props_macro: TokenStream,
     /// Children one item produces: the number of literal elements in the `for` body.
     children_per_item: usize,
+    /// Issue #468: the renderer for a lazy host, if it differs from an eager host's.
+    renderer: Option<TokenStream>,
     /// The enclosing EnvironmentScope the renderer reads, when it is a lexical local.
     lexical_scope: Option<syn::Ident>,
 }
@@ -15077,7 +15114,9 @@ fn dynamic_lazy_lists(dynamic: &DynamicPlan) -> Vec<&Vec<PlannedNode>> {
             .iter()
             .filter_map(|(_, _, lazy)| lazy.as_ref())
             .collect(),
-        DynamicPlan::For { .. } => Vec::new(),
+        DynamicPlan::For { .. } | DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. } => {
+            Vec::new()
+        }
     }
 }
 
@@ -15148,7 +15187,10 @@ fn rename_unit_nodes(nodes: &mut [PlannedNode], defined: &HashSet<String>, prefi
                     }
                 }
             }
-            Some(DynamicPlan::For { .. }) | None => {}
+            Some(
+                DynamicPlan::For { .. } | DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. },
+            )
+            | None => {}
         }
     }
 }
@@ -15608,7 +15650,9 @@ fn emit_drop_dynamic_node_caches(
                 emit_drop_branch_caches(plan, children, lazy.as_deref(), ctx)
             })
             .collect(),
-        DynamicPlan::For { .. } => TokenStream::new(),
+        DynamicPlan::For { .. } | DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. } => {
+            TokenStream::new()
+        }
     }
 }
 
@@ -16171,9 +16215,12 @@ fn plan_element_in_scope(
     (binding, node.type_path.clone())
 }
 
+/// The closure that builds one row of a `for` from its item.
+#[allow(clippy::too_many_arguments)]
 fn emit_for_renderer(
     binding: &str,
     body: &[ChildEntry],
+    parent_type_path: &str,
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
@@ -16184,7 +16231,6 @@ fn emit_for_renderer(
 ) -> TokenStream {
     let param_ident = format_ident!("{}", binding);
     let renderer_scope = environment_scope.map(|_| format_ident!("__elwindui_for_scope"));
-    let item_environment_scope = renderer_scope.as_ref();
     let scope_setup = environment_scope.map(|scope| {
         let renderer_scope = renderer_scope
             .as_ref()
@@ -16197,7 +16243,7 @@ fn emit_for_renderer(
     // Resolve the incoming enclosing scope with the caller's access policy above. Any
     // EnvironmentScope markers created while planning this renderer's item body are lexical locals
     // in this closure, so the item-body context must use the lexical policy afterward.
-    let closure_ctx = ctx
+    let mut closure_ctx = ctx
         .with_row(RowItem {
             name: binding.to_string(),
             ty: item_type.cloned(),
@@ -16205,87 +16251,25 @@ fn emit_for_renderer(
         })
         .with_lexical_environment_scope_bindings()
         .with_lazy_unit_planning(false);
-    let mut plan = Vec::new();
-    let mut roots = Vec::new();
-    for entry in body {
-        let ChildEntry::Literal(element) = entry else {
-            unreachable!()
-        };
-        roots.push(plan_element_in_scope(
-            element,
-            &closure_ctx,
-            from,
-            table,
-            &mut plan,
-            true,
-            &HashMap::new(),
-            item_environment_scope,
-        ));
-    }
-    // The names an observer of this row may have to keep: everything below that is a local of the
-    // renderer rather than of the view.
-    let mut row_locals: Vec<syn::Ident> = item_environment_scope.cloned().into_iter().collect();
-    row_locals.extend(
-        plan.iter()
-            .filter(|node| node.type_path == ENVIRONMENT_SCOPE_MARKER)
-            .map(|node| node.binding.clone()),
-    );
-    let construct_ctx = closure_ctx.constructing_row();
-    let mut construct = TokenStream::new();
-    for planned in &plan {
-        if planned.dynamic.is_none() {
-            emit_construction(planned, &construct_ctx, from, table, &mut construct, &plan);
-        }
-    }
-    let renderer_local_dynamic_slot_declarations =
-        emit_renderer_local_dynamic_slot_declarations(&plan, from, table);
-    let renderer_local_dynamic_refreshes =
-        emit_renderer_local_dynamic_refreshes(&plan, &construct_ctx, from, table);
-    let wiring = emit_for_item_wiring(&plan, &closure_ctx, from, table);
-    let subscriptions = subscribe_to_item_changes
-        .then(|| emit_for_item_subscriptions(&plan, binding, &closure_ctx, from, table))
-        .unwrap_or_default();
-    let outside_subscriptions =
-        emit_row_outside_observers(&plan, &row_locals, &closure_ctx, from, table);
-    let brush_subscriptions = emit_semantic_brush_observers(
-        &plan,
-        &[],
-        &row_locals,
+    // A row of the view itself has the view place its elements again (Issue #468); a row inside
+    // another one belongs to a region of that one.
+    let (updater, updater_setup) = if ctx.rows.is_empty() && row_regions::has_direct_region(body) {
+        let updater = format_ident!("__elwindui_region_updater");
+        closure_ctx = closure_ctx.with_region_updater(updater.clone());
+        row_regions::view_region_updater(&updater, &closure_ctx)
+    } else {
+        (TokenStream::new(), TokenStream::new())
+    };
+    let row = row_regions::emit_row_body(
+        body,
+        parent_type_path,
         &closure_ctx,
         from,
         table,
-        &quote! { __dynamic_item_subscriptions },
+        item_trait,
+        renderer_scope.as_ref(),
+        &updater_setup,
     );
-    let renderer_local_dynamic_subscriptions =
-        emit_renderer_local_dynamic_subscriptions(&plan, &row_locals, &closure_ctx, from, table);
-    let children = roots.iter().map(|(binding, ty)| {
-        dynamic_child_binding(quote! { #binding }, ty, item_trait, from, table)
-    });
-    let transition = plan.iter().find_map(|node| {
-        node.modifiers.iter().find_map(|modifier| match modifier {
-            ViewModifier::Transition { transition, .. } => Some(transition),
-            ViewModifier::Animation { .. } => None,
-        })
-    });
-    let transition = transition.map(|transition| {
-        let receiver = closure_ctx.semantic_receiver();
-        emit_expr(transition, &construct_ctx, &EmitMode::WithSelf(receiver))
-    });
-    let dynamic_item = if let Some(transition) = transition {
-        quote! {
-            elwindui::core::ui::DynamicChild::with_children(
-                vec![#(#children),*],
-                __dynamic_item_subscriptions,
-            ).with_transition(#transition)
-        }
-    } else {
-        quote! {
-            elwindui::core::ui::DynamicChild::with_children(
-                vec![#(#children),*],
-                __dynamic_item_subscriptions,
-            )
-        }
-    };
     let (parameter, item) = if subscribe_to_item_changes {
         (quote! { #param_ident: &_ }, TokenStream::new())
     } else {
@@ -16299,10 +16283,6 @@ fn emit_for_renderer(
         )
     };
     // The renderer runs once per row, and a row may keep what it reads.
-    let row = quote! {
-        #construct #renderer_local_dynamic_refreshes #wiring #renderer_local_dynamic_subscriptions
-        #subscriptions #outside_subscriptions #brush_subscriptions #dynamic_item
-    };
     let own_captures = ctx
         .template_captures
         .iter()
@@ -16315,16 +16295,8 @@ fn emit_for_renderer(
             #own_captures
             #item
             #scope_setup
-            #renderer_local_dynamic_slot_declarations
-            #construct
-            #renderer_local_dynamic_refreshes
-            #wiring
-            let mut __dynamic_item_subscriptions = Vec::new();
-            #renderer_local_dynamic_subscriptions
-            #subscriptions
-            #outside_subscriptions
-            #brush_subscriptions
-            #dynamic_item
+            #updater
+            #row
         }
     }
 }
@@ -16347,6 +16319,7 @@ fn lazy_for_host(
     Some(LazyForHost {
         props_macro: dynamic_content_props_macro_path(parent_type_path, info),
         children_per_item,
+        renderer: None,
         lexical_scope: environment_scope
             .filter(|_| ctx.is_template_storage() || ctx.environment_scope_bindings_are_lexical)
             .cloned(),
@@ -16460,12 +16433,19 @@ fn capture_scope(
     }
     let observers = template_row_observers_ident();
     let closed = template_closed_ident();
+    // An item of the same name hides a captured value.
+    let captures_of_template = ctx
+        .template_captures
+        .iter()
+        .filter(|name| !ctx.is_item(&name.to_string()));
     for name in locals
         .iter()
         .chain(ctx.is_template_storage().then_some(&closed))
         .chain(ctx.template_environment().iter())
         .chain(ctx.template_refresh_cell().iter())
         .chain(ctx.is_template_storage().then_some(&observers))
+        .chain(ctx.region_updater.iter())
+        .chain(captures_of_template)
     {
         if !contains_ident(tokens, &name.to_string()) {
             continue;
@@ -17051,6 +17031,22 @@ fn replace_ident(tokens: TokenStream, name: &str, replacement: &TokenStream) -> 
         .collect()
 }
 
+/// The type of the elements of a region in a row's element of type `parent_type_path`.
+fn region_item_trait(
+    parent_type_path: &str,
+    from: &Module,
+    table: &SymbolTable,
+) -> ItemTraitTokens {
+    if table
+        .resolve(from, parent_type_path)
+        .map(effective_content_shape)
+        == Some(EffectiveContentShape::Scalar)
+    {
+        return ItemTraitTokens::KnownIdent(format_ident!("UIElementExt"));
+    }
+    dynamic_collection_item_trait_for_type(parent_type_path, from, table)
+}
+
 /// Declares the `DynamicChildSlot` values needed by dynamic regions whose real host is built in a
 /// persistent `for` renderer. Component-main plans keep these slots on `self`; a renderer-local
 /// plan has no generated struct field, so the slot must live beside the item's constructed nodes
@@ -17067,6 +17063,10 @@ fn emit_renderer_local_dynamic_slot_declarations(
         }
         let parent = find_dynamic_region_anchor(plan, &node.binding);
         let parent_info = table.resolve(from, &parent.type_path);
+        out.extend(row_regions::emit_region_storage(node, || {
+            let item_trait = region_item_trait(&parent.type_path, from, table);
+            quote! { #item_trait }
+        }));
         if parent_info.map(effective_content_shape) == Some(EffectiveContentShape::Scalar) {
             continue;
         }
@@ -17092,35 +17092,6 @@ fn emit_renderer_local_dynamic_slot_declarations(
             let #slot: std::rc::Rc<#slot_type> =
                 std::rc::Rc::new(<#slot_type as ::std::default::Default>::default());
         });
-    }
-    out
-}
-
-/// Emits initial refreshes for the dynamic regions directly hosted by real nodes in a renderer's
-/// local plan. `emit_dynamic_node_refresh` recursively reaches nested `if`/`match`/`for` markers,
-/// so only the real-hosted entries are emitted here.
-fn emit_renderer_local_dynamic_refreshes(
-    plan: &[PlannedNode],
-    ctx: &ViewCtx,
-    from: &Module,
-    table: &SymbolTable,
-) -> TokenStream {
-    let mut out = TokenStream::new();
-    for node in plan {
-        if node.dynamic.is_none() {
-            continue;
-        }
-        let Some(parent) = plan.iter().find(|candidate| {
-            candidate
-                .child_bindings
-                .iter()
-                .any(|(child, _)| child == &node.binding)
-        }) else {
-            continue;
-        };
-        out.extend(emit_renderer_local_dynamic_refresh(
-            plan, node, parent, ctx, from, table,
-        ));
     }
     out
 }
@@ -17199,8 +17170,15 @@ fn emit_renderer_local_dynamic_refresh(
         } else {
             TokenStream::new()
         };
+    let select = match &node.dynamic {
+        Some(DynamicPlan::RowBranch(branch)) => {
+            row_regions::emit_branch_select(branch, &node.binding, ctx)
+        }
+        _ => TokenStream::new(),
+    };
     quote! {
         {
+            #select
             use #parent_ext_path as _;
             #layout_children_use
             #body
@@ -17208,27 +17186,34 @@ fn emit_renderer_local_dynamic_refresh(
     }
 }
 
-/// Keeps the regions inside a row up to date (`for item in outer.items`). The row already exists
-/// when such a region changes, so refreshing the view cannot reach it: the row observes what the
-/// region's collection reads and refreshes the region itself.
-fn emit_renderer_local_dynamic_subscriptions(
+/// The regions hosted by the elements of a row: their first content, and the observers that keep
+/// them up to date. The row already exists when such a region changes, so refreshing the view
+/// cannot reach it: the row observes what the region's collection or condition reads and refreshes
+/// the region itself.
+fn emit_renderer_local_dynamic_regions(
     plan: &[PlannedNode],
     row_locals: &[syn::Ident],
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
-) -> TokenStream {
+) -> (TokenStream, TokenStream) {
+    let mut refreshes = TokenStream::new();
     let mut out = TokenStream::new();
-    let slots: Vec<syn::Ident> = plan
+    let region_locals = plan
         .iter()
         .filter(|node| node.dynamic.is_some())
-        .map(|node| dynamic_slot_ident(&node.binding))
-        .collect();
-    let locals: Vec<syn::Ident> = row_locals.iter().chain(&slots).cloned().collect();
+        .flat_map(|node| {
+            let mut names = row_regions::region_locals(node);
+            names.push(dynamic_slot_ident(&node.binding));
+            names
+        });
+    let locals: Vec<syn::Ident> = row_locals.iter().cloned().chain(region_locals).collect();
     let update = format_ident!("__elwindui_region_update");
     for node in plan {
-        let Some(DynamicPlan::For { collection, .. }) = node.dynamic.as_ref() else {
-            continue;
+        let subject = match node.dynamic.as_ref() {
+            Some(DynamicPlan::For { collection, .. }) => collection,
+            Some(DynamicPlan::RowBranch(branch)) => &branch.subject,
+            _ => continue,
         };
         let Some(parent) = plan.iter().find(|candidate| {
             candidate
@@ -17238,8 +17223,9 @@ fn emit_renderer_local_dynamic_subscriptions(
         }) else {
             continue;
         };
-        let subscriptions = emit_row_subscriptions(collection, &update, ctx);
+        let observers = emit_row_subscriptions(subject, &update, ctx);
         let parent_binding = &parent.binding;
+        let weak_nodes = std::slice::from_ref(parent_binding);
         let slot = dynamic_slot_ident(&node.binding);
         // The slot owns the region's rows and their observers, so it lives as long as this row.
         let scalar = table
@@ -17254,19 +17240,39 @@ fn emit_renderer_local_dynamic_subscriptions(
                 }));
             });
         }
-        if subscriptions.is_empty() {
+        out.extend(row_regions::emit_region_update(
+            node,
+            &locals,
+            weak_nodes,
+            ctx,
+            |written| emit_renderer_local_dynamic_refresh(plan, written, parent, ctx, from, table),
+        ));
+        if observers.is_empty() {
+            refreshes.extend(emit_renderer_local_dynamic_refresh(
+                plan,
+                node,
+                parent,
+                &ctx.constructing_row(),
+                from,
+                table,
+            ));
             continue;
         }
         let refresh = emit_renderer_local_dynamic_refresh(plan, node, parent, ctx, from, table);
-        let action = emit_row_update(&refresh, ctx, &locals, std::slice::from_ref(parent_binding));
+        let action = emit_row_update(&refresh, ctx, &locals, weak_nodes);
+        let own_update = format_ident!("{}_update", slot);
+        refreshes.extend(quote! {
+            let #own_update = #action;
+            #own_update();
+        });
         out.extend(quote! {
             {
-                let #update = #action;
-                #subscriptions
+                let #update = #own_update;
+                #observers
             }
         });
     }
-    out
+    (refreshes, out)
 }
 
 /// Wires every `on_*` event attribute declared on an element inside a `for` loop's own item
@@ -17850,16 +17856,6 @@ impl quote::ToTokens for ItemTraitTokens {
     }
 }
 
-/// Dispatches to `dynamic_collection_item_trait` (a shape table resolves `parent`) or the
-/// `@content_item_dyn` shape-macro query (it doesn't) — see `ItemTraitTokens`'s own doc comment.
-fn dynamic_collection_item_trait_ty(
-    parent: &PlannedNode,
-    from: &Module,
-    table: &SymbolTable,
-) -> ItemTraitTokens {
-    dynamic_collection_item_trait_for_type(&parent.type_path, from, table)
-}
-
 /// Returns the concrete item type stored by a generated component's `Vec<Rc<T>>` content field.
 /// This is deliberately parsed from the declaration rather than inferred from a type name: an
 /// external component's exported shape carries the same information through its
@@ -18345,7 +18341,10 @@ fn dynamic_content_value(
             });
             quote! { match #value { #(#arm_stmts)* } }
         }
-        DynamicPlan::For { .. } => {
+        DynamicPlan::RowBranch(branch) => {
+            row_regions::emit_single_branch_value(branch, marker_binding, ctx)
+        }
+        DynamicPlan::For { .. } | DynamicPlan::Written { .. } => {
             quote! {
                 compile_error!("a `for` region cannot be the sole content of a scalar content field");
                 unreachable!()
@@ -18415,7 +18414,9 @@ fn direct_nested_marker_bindings(plan: &DynamicPlan) -> Vec<&syn::Ident> {
             .filter(|(_, ty)| ty == DYNAMIC_CHILD_SLOT_MARKER)
             .map(|(b, _)| b)
             .collect(),
-        DynamicPlan::For { .. } => Vec::new(),
+        DynamicPlan::For { .. } | DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. } => {
+            Vec::new()
+        }
     }
 }
 
@@ -18452,7 +18453,9 @@ fn dynamic_plan_branch_containing<'a>(
             .map(|(_, children, _)| children.as_slice())
             .find(|children| children.iter().any(|(b, _)| b == target))
             .expect("target must be in one of this Match's arms"),
-        DynamicPlan::For { .. } => panic!("`For` has no branches to search"),
+        DynamicPlan::For { .. } | DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. } => {
+            panic!("a region of rows has no branches to search")
+        }
     }
 }
 
@@ -18676,6 +18679,10 @@ fn emit_dynamic_node_refresh(
         .as_ref()
         .expect("only called for a dynamic node")
     {
+        DynamicPlan::RowBranch(_) => {
+            row_regions::emit_branch_refresh(&node.binding, &slot, &host_ref, &start)
+        }
+        DynamicPlan::Written { .. } => quote! { #slot.reconcile(#host_ref, #start); },
         DynamicPlan::For {
             collection,
             renderer,
@@ -18692,6 +18699,9 @@ fn emit_dynamic_node_refresh(
                         if !#slot.holds_revision(__elwindui_revision) {
                             #body
                             #slot.set_revision(__elwindui_revision);
+                        } else {
+                            // A branch in a row may have selected another arm.
+                            #slot.reconcile(#host_ref, #start);
                         }
                     }
                 }
@@ -18723,7 +18733,8 @@ fn emit_dynamic_node_refresh(
                 return keep_rows(eager);
             };
             let props_macro = &lazy_host.props_macro;
-            let render = emit_lazy_for_renderer(renderer, lazy_host, ctx);
+            let lazy_renderer = lazy_host.renderer.as_ref().unwrap_or(renderer);
+            let render = emit_lazy_for_renderer(lazy_renderer, lazy_host, ctx);
             let children_per_item = lazy_host.children_per_item;
             let source = if *rc_identity {
                 quote! {
@@ -18910,12 +18921,32 @@ fn emit_scalar_dynamic_node_refresh(
     table: &SymbolTable,
     template_presentation: bool,
 ) -> TokenStream {
+    let set_content = |value: TokenStream| {
+        emit_scalar_content_set(
+            value,
+            TokenStream::new(),
+            owner_binding,
+            setter,
+            owner_is_self,
+            owner_type,
+            ctx,
+            from,
+            table,
+            template_presentation,
+        )
+    };
     match node
         .dynamic
         .as_ref()
         .expect("only called for a dynamic node")
     {
-        DynamicPlan::For { .. } => {
+        DynamicPlan::RowBranch(branch) => {
+            row_regions::emit_single_branch_refresh(branch, &node.binding, set_content)
+        }
+        DynamicPlan::Written {
+            branch: Some(branch),
+        } => set_content(quote! { #branch.only_child() }),
+        DynamicPlan::For { .. } | DynamicPlan::Written { branch: None } => {
             quote! {
                 compile_error!("a `for` region cannot be the sole content of a scalar content field");
             }
@@ -19060,7 +19091,6 @@ fn emit_scalar_branch_value(
     }
     let value = lazy_leaf_or_field_value(lazy, binding, ctx, from, table);
     let value = dynamic_child_binding(value, ty, item_ext, from, table);
-    let receiver = ctx.node_receiver(owner_binding, owner_is_self, None);
     // The view's own unmount did not see an element that was being built.
     let unmount_late = lazy
         .is_some_and(|lazy| lazy.iter().any(|leaf| &leaf.binding == binding))
@@ -19078,8 +19108,37 @@ fn emit_scalar_branch_value(
                 }
             }
         });
+    emit_scalar_content_set(
+        value,
+        quote! { #unmount_late },
+        owner_binding,
+        setter,
+        owner_is_self,
+        owner_type,
+        ctx,
+        from,
+        table,
+        template_presentation,
+    )
+}
+
+/// Makes `value` the single content of `owner_binding`, followed by `after`.
+#[allow(clippy::too_many_arguments)]
+fn emit_scalar_content_set(
+    value: TokenStream,
+    after: TokenStream,
+    owner_binding: &syn::Ident,
+    setter: Option<&syn::Ident>,
+    owner_is_self: bool,
+    owner_type: &str,
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+    template_presentation: bool,
+) -> TokenStream {
+    let receiver = ctx.node_receiver(owner_binding, owner_is_self, None);
     if let Some(setter) = setter {
-        quote! { #receiver.#setter(#value); #unmount_late }
+        quote! { #receiver.#setter(#value); #after }
     } else {
         let props_macro = if ctx.is_template_storage() {
             template_dynamic_props_macro_path(
@@ -19091,14 +19150,14 @@ fn emit_scalar_branch_value(
         };
         let content = quote! {
             #props_macro!(@children_erased #receiver, [#value]);
-            #unmount_late
+            #after
         };
         if template_presentation {
             quote! {
                 {
                     use elwindui::core::ui::ControlExt as _;
                     #receiver.__set_template_root(#value);
-                    #unmount_late
+                    #after
                 }
             }
         } else {
@@ -19178,6 +19237,23 @@ fn plan_dynamic_entry(
     match entry {
         ChildEntry::Literal(_) | ChildEntry::Ref(_) => {
             unreachable!("plan_dynamic_entry is only called for If/Match/For entries")
+        }
+        ChildEntry::If { .. } | ChildEntry::Match { .. } if !ctx.rows.is_empty() => {
+            let binding = format_ident!("__node_{}", ctx.next_binding_index());
+            let branch = row_regions::plan_row_branch(
+                entry,
+                parent_type_path,
+                &ctx.with_region_updater(row_regions::updater_ident(&binding)),
+                from,
+                table,
+                &region_item_trait(parent_type_path, from, table),
+                environment_scope,
+            );
+            out.push(dynamic_marker(
+                binding.clone(),
+                DynamicPlan::RowBranch(branch),
+            ));
+            (binding, DYNAMIC_CHILD_SLOT_MARKER.to_string())
         }
         ChildEntry::If {
             condition,
@@ -19293,36 +19369,30 @@ fn plan_dynamic_entry(
             collection,
             body,
         } => {
-            if body.is_empty()
-                || !body
-                    .iter()
-                    .all(|entry| matches!(entry, ChildEntry::Literal(_)))
-            {
-                panic!("a `for` body currently requires one or more literal element templates");
+            if body.is_empty() {
+                panic!("a `for` needs at least one element to repeat");
             }
-            let parent = PlannedNode {
-                binding: format_ident!("__for_parent"),
-                type_path: parent_type_path.to_string(),
-                modifiers: Vec::new(),
-                attributes: Vec::new(),
-                attached: Vec::new(),
-                attribute_shortcuts: HashMap::new(),
-                child_bindings: Vec::new(),
-                element_attr_bindings: HashMap::new(),
-                stored: false,
-                id: None,
-                dynamic: None,
-                environment_scope: None,
+            let node_binding = format_ident!("__node_{}", ctx.next_binding_index());
+            let rows_ctx = if ctx.rows.is_empty() {
+                ctx.clone()
+            } else {
+                ctx.with_region_updater(row_regions::updater_ident(&node_binding))
             };
-            let item_trait = dynamic_collection_item_trait_ty(&parent, from, table);
-            let collection_resolution = ctx.resolve_collection(collection, from, table).ok();
-            let rc_identity = collection_uses_rc_identity(
-                collection_resolution.as_ref(),
-                body,
-                binding,
-                from,
-                table,
-            );
+            let item_trait = dynamic_collection_item_trait_for_type(parent_type_path, from, table);
+            let plan_rows = |body: &[ChildEntry]| {
+                row_regions::plan_rows(
+                    binding,
+                    collection,
+                    body,
+                    parent_type_path,
+                    &rows_ctx,
+                    from,
+                    table,
+                    &item_trait,
+                    environment_scope,
+                )
+            };
+            let (renderer, rc_identity) = plan_rows(body);
             let revision = (!rc_identity && ctx.rows.is_empty()).then(|| {
                 let id = ctx.next_row_index();
                 ctx.row_reads.borrow_mut().push(RowRead {
@@ -19332,50 +19402,49 @@ fn plan_dynamic_entry(
                 });
                 id
             });
-            let renderer = emit_for_renderer(
-                binding,
-                body,
+            let lazy_body =
+                row_regions::has_direct_region(body).then(|| row_regions::lazy_host_entries(body));
+            let mut lazy_host = lazy_for_host(
+                parent_type_path,
+                row_regions::children_per_item(lazy_body.as_deref().unwrap_or(body)),
+                environment_scope,
                 ctx,
                 from,
                 table,
-                &item_trait,
-                collection_resolution
-                    .as_ref()
-                    .and_then(|resolved| resolved.collection_item_type()),
-                rc_identity,
-                environment_scope,
             );
-            let index = ctx.next_binding_index();
-            let node_binding = format_ident!("__node_{index}");
-            out.push(PlannedNode {
-                binding: node_binding.clone(),
-                type_path: DYNAMIC_CHILD_SLOT_MARKER.to_string(),
-                modifiers: Vec::new(),
-                attributes: Vec::new(),
-                attached: Vec::new(),
-                attribute_shortcuts: HashMap::new(),
-                child_bindings: Vec::new(),
-                element_attr_bindings: HashMap::new(),
-                stored: true,
-                id: None,
-                dynamic: Some(DynamicPlan::For {
+            if let (Some(host), Some(body)) = (&mut lazy_host, &lazy_body) {
+                host.renderer = Some(plan_rows(body).0);
+            }
+            out.push(dynamic_marker(
+                node_binding.clone(),
+                DynamicPlan::For {
                     revision,
                     collection: collection.clone(),
                     renderer,
                     rc_identity,
-                    lazy_host: lazy_for_host(
-                        parent_type_path,
-                        body.len(),
-                        environment_scope,
-                        ctx,
-                        from,
-                        table,
-                    ),
-                }),
-                environment_scope: None,
-            });
+                    lazy_host,
+                },
+            ));
             (node_binding, DYNAMIC_CHILD_SLOT_MARKER.to_string())
         }
+    }
+}
+
+/// The marker a region takes among its parent's children.
+fn dynamic_marker(binding: syn::Ident, dynamic: DynamicPlan) -> PlannedNode {
+    PlannedNode {
+        binding,
+        type_path: DYNAMIC_CHILD_SLOT_MARKER.to_string(),
+        modifiers: Vec::new(),
+        attributes: Vec::new(),
+        attached: Vec::new(),
+        attribute_shortcuts: HashMap::new(),
+        child_bindings: Vec::new(),
+        element_attr_bindings: HashMap::new(),
+        stored: true,
+        id: None,
+        dynamic: Some(dynamic),
+        environment_scope: None,
     }
 }
 
@@ -25032,7 +25101,7 @@ fn owner_properties_read(
             Some(DynamicPlan::For { collection, .. }) => {
                 collect_view_expr_owner_properties(collection, ctx, owner_name, &mut properties);
             }
-            None => {}
+            Some(DynamicPlan::RowBranch(_) | DynamicPlan::Written { .. }) | None => {}
         }
     }
     for (_, leaf) in &lazy_leaves {
@@ -26707,10 +26776,8 @@ fn collect_bindings_in_child(child: &ChildEntry, out: &mut HashMap<String, Bindi
                     .for_each(|entry| collect_bindings_in_child(entry, out));
             }
         }
-        ChildEntry::For { body, .. } => body
-            .iter()
-            .for_each(|entry| collect_bindings_in_child(entry, out)),
-        _ => {}
+        // What an arm inside a row takes out is an item of the row (`ViewCtx::with_row_arm`).
+        ChildEntry::For { .. } | ChildEntry::Ref(_) => {}
     }
 }
 
@@ -27395,7 +27462,8 @@ fn separate_interleaved_runs(entries: &mut [ChildEntry]) {
                     separate_branch(&mut arm.body);
                 }
             }
-            ChildEntry::For { body, .. } => separate_interleaved_runs(body),
+            // A row keeps the order of its elements and regions itself (`row_regions`).
+            ChildEntry::For { .. } => {}
         }
     }
 }
@@ -27877,8 +27945,10 @@ fn owner_graph_visit_child(child: &ChildEntry, ctx: &ViewCtx, graph: &mut OwnerG
         ChildEntry::Match { value, arms } => {
             owner_graph_visit_expr(value, ctx, graph);
             for arm in arms {
+                let binding = arm_pattern_binding(&arm.pattern).filter(|_| !ctx.rows.is_empty());
+                let arm_ctx = ctx.with_row_arm(binding.as_deref());
                 for entry in &arm.body {
-                    owner_graph_visit_child(entry, ctx, graph);
+                    owner_graph_visit_child(entry, &arm_ctx, graph);
                 }
             }
         }
@@ -28564,6 +28634,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         rows: Vec::new(),
         outside_rows: None,
         constructs_row: false,
+        region_updater: None,
         row_serial: Default::default(),
         row_reads: Default::default(),
         own_fields: HashMap::new(),

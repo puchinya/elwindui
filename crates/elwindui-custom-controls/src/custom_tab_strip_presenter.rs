@@ -458,7 +458,7 @@ impl CustomTabStripPresenter {
             .map(|item| {
                 if item.visibility() != Visibility::Visible {
                     0.0
-                } else if compact || item.width().is_some() {
+                } else if compact || item.explicit_width().is_some() {
                     item.measured_intrinsic_header_width(ceiling).unwrap_or(0.0)
                 } else {
                     equal
@@ -2584,7 +2584,7 @@ mod tests {
     fn an_explicit_item_width_is_the_headers_whole_width_in_every_mode() {
         let _probe = TextMeasureProbe::install();
         for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
-            for width in [60.0, 150.0, 300.0] {
+            for width in [60.0, 70.5, 150.0, 300.0] {
                 let (presenter, items) = titled_strip(&TITLES[..3], mode);
                 items[1].set_width(width);
                 presenter.measure(strip(900.0));
@@ -2598,6 +2598,59 @@ mod tests {
                 assert_eq!(next, start + width, "{mode:?} {width}");
                 let rules = baseline(&presenter);
                 assert_eq!((rules[0].1, rules[1].0), (start, start + width));
+            }
+        }
+    }
+
+    #[test]
+    fn a_width_equal_to_the_desired_one_reaches_the_strip() {
+        use crate::core::ui::layout_root;
+        let _probe = TextMeasureProbe::install();
+        let size = Size {
+            width: 620.0,
+            height: 200.0,
+        };
+        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
+            for pinned in 0..3 {
+                let build = || {
+                    let (presenter, items) = titled_strip(&TITLES[..3], mode);
+                    presenter.set_selected_index(0);
+                    presenter.reconcile_items();
+                    let root: Rc<dyn UIElementExt> = presenter.clone();
+                    (presenter, items, root)
+                };
+                let (presenter, items, root) = build();
+                layout_root(&root, size);
+                let width = items[pinned].measured_size().unwrap().width;
+                items[pinned].set_width(width);
+                layout_root(&root, size);
+
+                let (fresh, fresh_items, fresh_root) = build();
+                fresh_items[pinned].set_width(width);
+                layout_root(&fresh_root, size);
+                let name = format!("{mode:?} {pinned}");
+                assert_eq!(
+                    strip_geometry(&presenter, &items),
+                    strip_geometry(&fresh, &fresh_items),
+                    "{name}"
+                );
+                assert_eq!(baseline(&presenter), baseline(&fresh), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_extreme_item_width_keeps_the_strip_in_order() {
+        let _probe = TextMeasureProbe::install();
+        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
+            for width in [0.0, 5.0, 8.0, f32::NAN, f32::INFINITY] {
+                let (presenter, items) = titled_strip(&TITLES[..3], mode);
+                items[1].set_width(width);
+                presenter.measure(strip(900.0));
+                arrange_strip(&presenter, 900.0);
+                let x = |index: usize| strip_x(&presenter, &items[index]);
+                assert!(x(1) < x(2) && x(2).is_finite(), "{mode:?} {width}");
+                assert!(!presenter.is_overflowing(), "{mode:?} {width}");
             }
         }
     }

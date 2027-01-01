@@ -145,6 +145,9 @@ pub struct CustomTabViewItem {
     document_pin_enabled: bool,
     #[state(default = false)]
     is_pointer_over: bool,
+    // Whether the last Measure found an explicit width.
+    #[state(default = Rc::new(std::cell::Cell::new(false)))]
+    measured_explicit_width: Rc<std::cell::Cell<bool>>,
     #[state(default = TabStripPosition::Top)]
     tab_strip_position: TabStripPosition,
     #[state(default = CloseButtonPresentation::Always)]
@@ -419,6 +422,19 @@ impl CustomTabViewItem {
         self.sync_close_button();
     }
 
+    /// The strip reads an explicit width and a content width differently. When a width equal to
+    /// the DesiredSize is set, no size changes, so the strip's viewport is told here.
+    #[overrides]
+    fn measure_override(&self, available: core::base::Size) -> core::base::Size {
+        let explicit = self.explicit_width().is_some();
+        if self.measured_explicit_width().replace(explicit) != explicit
+            && let Some(viewport) = self.visual_parent()
+        {
+            core::ui::update_during_layout(|| viewport.invalidate_measure());
+        }
+        base::measure_override(available)
+    }
+
     #[overrides]
     fn hit_test_content(&self) -> bool {
         true
@@ -465,6 +481,11 @@ impl CustomTabViewItem {
 }
 
 impl CustomTabViewItem {
+    /// The item's `width`, unless it is not a length.
+    pub(crate) fn explicit_width(&self) -> Option<f32> {
+        self.width().filter(|width| width.is_finite())
+    }
+
     /// Natural header width read from this item's own retained DesiredSize, clamped to `maximum`
     /// unless the item has an explicit `width`.
     /// Never measures: returns `None` while the item has not been measured since its last
@@ -472,9 +493,13 @@ impl CustomTabViewItem {
     /// desired width (WinUI Grid semantics), so the strip reads only this direct child.
     pub(crate) fn measured_intrinsic_header_width(&self, maximum: f32) -> Option<f32> {
         let width = self.measured_size()?.width;
-        if self.width().is_some() {
-            // The item is arranged this wide whatever the strip allots, overhangs included.
-            return Some((width - 2.0 * self.header_overhang()).max(0.0));
+        if self.explicit_width().is_some() {
+            // The item is arranged this wide whatever the strip allots, overhangs included. Only a
+            // collapsed header has no width.
+            return Some((width - 2.0 * self.header_overhang()).max(1.0));
+        }
+        if !width.is_finite() {
+            return Some(maximum);
         }
         // The overhang is arranged outside the logical width (`header_overhang`). Whole pixels keep
         // every header edge, and the outline and baseline rule that meet there, crisp.

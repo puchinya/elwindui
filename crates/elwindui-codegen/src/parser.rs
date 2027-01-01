@@ -848,22 +848,21 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    /// The condition of an `if`: one of the forms any other region head takes, or else the whole
-    /// source up to `{` as one Rust expression (`vm.count > 0 && !busy`, Issue #466).
+    /// The condition of an `if`: everything up to `{` as one expression (`vm.count > 0 && !busy`,
+    /// Issue #466).
     fn parse_condition(&mut self) -> Result<ViewExpr, String> {
         let source = self.take_balanced_until(&['{'])?;
         let source = source.trim();
         let mut parser = Parser::new(source);
-        if let Ok(expr) = parser.parse_view_expr() {
+        let parsed = parser.parse_view_expr().and_then(|expr| {
             parser.skip_trivia();
             if parser.at_eof() {
-                return Ok(expr);
+                Ok(expr)
+            } else {
+                Err(format!("unexpected `{}`", parser.rest().trim()))
             }
-        }
-        let mut expr = syn::parse_str::<syn::Expr>(source)
-            .map_err(|error| self.err(&format!("invalid `if` condition `{source}`: {error}")))?;
-        crate::owner_path::lower_owner_paths(&mut expr);
-        Ok(ViewExpr::Expr(expr))
+        });
+        parsed.map_err(|error| self.err(&format!("invalid `if` condition `{source}`: {error}")))
     }
 
     /// Parses one view expression, then lowers every owner-path chain inside a Rust expression to
@@ -876,35 +875,133 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    /// A value in one of the DSL's own forms, or, when it starts like none of them or goes on with
+    /// an operator, one whole Rust expression (Issue #468). The `if`/`match` of an expression ends
+    /// where Rust ends it, so a child element or a control-flow child may follow on the same line.
     fn parse_view_expr_unlowered(&mut self) -> Result<ViewExpr, String> {
         self.skip_trivia();
+        let start = self.pos;
+        if self.starts_rust_expr() {
+            return self.parse_rust_expr().map(ViewExpr::Expr);
+        }
+        let expr = self.parse_short_view_expr()?;
+        if matches!(expr, ViewExpr::Path(_) | ViewExpr::Expr(_)) && self.rust_expr_continues() {
+            self.pos = start;
+            return self.parse_rust_expr().map(ViewExpr::Expr);
+        }
+        Ok(expr)
+    }
 
+    /// Whether the value here starts like an expression that is none of the DSL's own forms.
+    fn starts_rust_expr(&mut self) -> bool {
+        let rest = self.rest();
+        let literal = ["r\"", "r#\"", "b\"", "b'", "br\"", "br#\"", "c\""];
+        rest.starts_with(['(', '!', '&', '*', '{', '\'', '<'])
+            || rest.strip_prefix('-').is_some_and(|operand| {
+                !operand
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })
+            || literal.iter().any(|prefix| rest.starts_with(prefix))
+            || ["if", "match", "move", "unsafe", "async", "loop", "return"]
+                .iter()
+                .any(|keyword| self.peek_keyword(keyword))
+    }
+
+    /// Whether what follows a complete value can only be more of the same expression: whatever may
+    /// come next in a view body starts with an identifier other than `as`, or with `#`, `}` or `,`.
+    fn rust_expr_continues(&self) -> bool {
+        let next = self.rest().trim_start();
+        next.starts_with(|c: char| ".?+-*/%&|^<>=!([".contains(c))
+            || next
+                .strip_prefix("as")
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    }
+
+    /// The Rust expression that starts here, as far as Rust itself reads it. Nothing else can tell
+    /// where it ends: `TokenStream::to_string()` keeps no line breaks, and `,` is optional.
+    fn parse_rust_expr(&mut self) -> Result<syn::Expr, String> {
+        self.skip_trivia();
+        let start = self.pos;
+        // Up to the delimiter that closes the enclosing element, so that the text has balanced
+        // tokens.
+        let text = self.take_enclosed_rest()?;
+        self.pos = start;
+        let tokens = text
+            .parse::<proc_macro2::TokenStream>()
+            .map_err(|error| self.err(&format!("invalid expression: {error}")))?;
+        let parser = |input: syn::parse::ParseStream| {
+            let expr = input.parse::<syn::Expr>()?;
+            Ok((expr, input.parse::<proc_macro2::TokenStream>()?))
+        };
+        let (expr, rest) = syn::parse::Parser::parse2(parser, tokens.clone()).map_err(|error| {
+            let shown: String = text.trim().chars().take(60).collect();
+            self.err(&format!("invalid expression `{shown}`: {error}"))
+        })?;
+        let printed = |tokens: &proc_macro2::TokenStream| {
+            let text = tokens.to_string();
+            text.chars().filter(|c| !c.is_whitespace()).count()
+        };
+        self.skip_printed(printed(&tokens) - printed(&rest));
+        Ok(expr)
+    }
+
+    /// The text up to the delimiter that closes the one this position is in, or to the end.
+    fn take_enclosed_rest(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        let mut depth = 0u32;
+        while let Some(c) = self.peek_char() {
+            match c {
+                '"' => {
+                    self.take_string_literal()?;
+                    continue;
+                }
+                '\'' => {
+                    self.take_char_literal_or_quote();
+                    continue;
+                }
+                '/' if self.peek_str("//") => {
+                    self.skip_trivia();
+                    continue;
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => break,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            self.pos += c.len_utf8();
+        }
+        Ok(self.src[start..self.pos].to_string())
+    }
+
+    /// Advances over source text that prints as `count` characters other than white space.
+    fn skip_printed(&mut self, mut count: usize) {
+        while count > 0 {
+            self.skip_trivia();
+            let start = self.pos;
+            match self.peek_char() {
+                // A quote inside a character literal (`'"'`) starts no string.
+                Some('\'') => self.take_char_literal_or_quote(),
+                Some('"') if self.take_string_literal().is_ok() => {}
+                _ => self.pos = start + self.rest().chars().next().map_or(0, char::len_utf8),
+            }
+            if self.pos == start {
+                return;
+            }
+            let taken = self.src[start..self.pos].chars();
+            count = count.saturating_sub(taken.filter(|c| !c.is_whitespace()).count());
+        }
+    }
+
+    fn parse_short_view_expr(&mut self) -> Result<ViewExpr, String> {
         if self.peek_char() == Some('|') {
             return self.parse_closure();
         }
 
         if self.peek_char() == Some('"') {
-            // A bare string literal is common enough (`text: "hello"`) to deserve its own fast
-            // path, but a literal immediately followed by a method chain (`locale:
-            // "ja-JP".to_string()`) is a larger expression, not just the literal — probing one
-            // character ahead (after the literal, past any trivia) and rewinding to the whole
-            // expression's start when a `.` follows avoids silently truncating at the closing
-            // quote (CI-7 of #80 found this: `EnvironmentScope`'s override values are ordinary
-            // `t!("locale", value: "ja-JP".to_string())`-style expressions and hit exactly this).
             let start = self.pos;
             self.take_string_literal()?;
-            let after_literal = self.pos;
-            self.skip_trivia();
-            let continues_as_method_chain = self.peek_char() == Some('.');
-            self.pos = start;
-            if continues_as_method_chain {
-                let expr_src = self.take_expr_until_line_end_or(&[',', '}'])?;
-                let expr = syn::parse_str::<syn::Expr>(expr_src.trim())
-                    .map_err(|e| format!("invalid expression `{}`: {e}", expr_src.trim()))?;
-                return Ok(ViewExpr::Expr(expr));
-            }
-            self.pos = after_literal;
-            let lit_src = self.src[start..after_literal].to_string();
+            let lit_src = self.src[start..self.pos].to_string();
             let expr = syn::parse_str::<syn::Expr>(&lit_src)
                 .map_err(|e| format!("invalid string literal: {e}"))?;
             return Ok(ViewExpr::Expr(expr));
@@ -925,32 +1022,19 @@ impl<'a> Parser<'a> {
         // `corner_radius`/`stroke_width` or `VerticalLayout`'s `spacing`. Must be checked before
         // the dotted-path branch below (a bare identifier can't start with a digit, but without
         // this check a leading `-` would otherwise fall through and fail `parse_ident`).
-        if self.peek_char().is_some_and(|c| c.is_ascii_digit())
-            || (self.peek_char() == Some('-')
-                && self.rest()[1..].starts_with(|c: char| c.is_ascii_digit()))
+        if self
+            .peek_char()
+            .is_some_and(|c| c == '-' || c.is_ascii_digit())
         {
-            let lit_src = self.take_number_literal()?;
-            let expr = syn::parse_str::<syn::Expr>(&lit_src)
-                .map_err(|e| format!("invalid number literal: {e}"))?;
-            return Ok(ViewExpr::Expr(expr));
+            return self.parse_rust_expr().map(ViewExpr::Expr);
         }
 
         // `[GridLength::Auto, GridLength::Star(1.0), GridLength::Fixed(100.0)]` — an array literal
         // attribute value (`Grid`'s `rows`/`columns`, §3). Captured verbatim and handed to `syn`
         // directly (same take-then-`syn::parse_str` fallback `parse_initializer` already uses for
         // a field's default expr) rather than taught to this function's own dotted-path/`t!` sugar,
-        // since a bracketed literal can't be confused with any of those. Unlike a general
-        // expression (`take_expr_until_line_end_or`, relied on by `parse_closure_expr_body` and
-        // needed there because an arbitrary expression has no self-delimiting end marker), an
-        // array literal *is* self-delimiting — its own matching `]` unambiguously ends it — so
-        // `take_bracketed_src` stops exactly there regardless of trailing separators or
-        // whitespace/newlines. This matters beyond style: relying on an unnested newline to end
-        // the capture (as this used to) silently breaks whenever this DSL text didn't come from a
-        // real DSL module with real line breaks but from a macro's `TokenStream::to_string()`
-        // (`elwindui::component!`'s removed bang-macro form, or `view!`'s tokens today) —
-        // `to_string()` never preserves original source line breaks, so the "stop at newline"
-        // fallback would keep consuming every subsequent attribute/child until the next stray
-        // `,`/`}`, exactly the class of bug `eat_keyword_bang` fixed for `t!`/`once!`/`command!`.
+        // since a bracketed literal can't be confused with any of those, and its matching `]` ends
+        // it.
         if self.peek_char() == Some('[') {
             let expr_src = self.take_bracketed_src()?;
             let expr = syn::parse_str::<syn::Expr>(expr_src.trim())
@@ -977,7 +1061,7 @@ impl<'a> Parser<'a> {
             // `TokenStream::to_string()` removes the source newline between a simple qualified
             // path value and the following child (`background: BrushStyle::Background TextBlock {
             // .. }`). Recognize that self-delimiting path before falling back to the raw `syn`
-            // expression capture. Do not put this lookahead in `take_expr_until_line_end_or`:
+            // expression capture:
             // enum-variant struct expressions such as `ShapeKind::RoundedRect { .. }` are also
             // qualified paths, and their own path must be consumed before checking for a child.
             let save = self.pos;
@@ -989,10 +1073,7 @@ impl<'a> Parser<'a> {
                 return Ok(ViewExpr::Expr(expr));
             }
             self.pos = save;
-            let expr_src = self.take_expr_until_line_end_or(&[',', '}'])?;
-            let expr = syn::parse_str::<syn::Expr>(expr_src.trim())
-                .map_err(|e| format!("invalid expression `{}`: {e}", expr_src.trim()))?;
-            return Ok(ViewExpr::Expr(expr));
+            return self.parse_rust_expr().map(ViewExpr::Expr);
         }
 
         // `context_popup: view! { .. }` — a nested deferred view, parsed with exactly the same
@@ -1079,19 +1160,9 @@ impl<'a> Parser<'a> {
         // Dotted field path. `()` is no longer special-cased here — a trailing call like
         // `vm.close_tab(index)` only ever appears inside a closure body (`parse_closure_expr_body`
         // falls back to `syn::Expr` for it), never as a bare top-level attribute value.
-        let start = self.pos;
         let mut path = vec![self.parse_ident()?];
         while self.eat_str(".") {
             path.push(self.parse_ident()?);
-        }
-        // Issue #138: a dotted path continued by optional chaining (`vm.document?.title`) or a
-        // method call (`vm.count.to_string()`) is an ordinary Rust expression around an owner path.
-        if matches!(self.peek_char(), Some('?' | '(')) {
-            self.pos = start;
-            let expr_src = self.take_expr_until_line_end_or(&[',', '}'])?;
-            let expr = syn::parse_str::<syn::Expr>(expr_src.trim())
-                .map_err(|e| format!("invalid expression `{}`: {e}", expr_src.trim()))?;
-            return Ok(ViewExpr::Expr(expr));
         }
         Ok(ViewExpr::Path(path))
     }
@@ -1140,7 +1211,8 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let body = self.parse_closure_expr_body()?;
+        // An expression body is an ordinary DSL value, so it reads owner paths like one.
+        let body = self.parse_view_expr()?;
         Ok(ViewExpr::Closure {
             params,
             body: ClosureBody::Expr(Box::new(body)),
@@ -1222,36 +1294,6 @@ impl<'a> Parser<'a> {
         };
         self.pos = save;
         ok
-    }
-
-    /// A closure expression body. View attributes have no required separator between them (a
-    /// closure body followed directly by the next attribute on its own line, with no trailing
-    /// `,`, is the DSL's own convention — see `parse_element_node`'s optional `self.eat_char(',')`)
-    /// so the body's extent can't be determined by trying the DSL's own dotted-path grammar
-    /// in-place and inspecting whatever character happens to follow — `parse_view_expr`'s dotted-
-    /// path branch already calls `skip_trivia()` internally before returning, which would silently
-    /// consume the very whitespace boundary being inspected. Instead, first capture the bounded
-    /// span up to end-of-line (via `take_expr_until_line_end_or`), then try the DSL's own
-    /// dotted-path/`t!` sugar on an isolated sub-parser over just that text (so `doc.file_name`
-    /// still gets the "call the getter" treatment every other attribute value gets), falling back
-    /// to a raw `syn::Expr` only if that grammar doesn't consume the whole span — e.g.
-    /// `std::rc::Rc::as_ptr(doc) as usize` (`::` paths, casts) — same "hand off to syn" idiom
-    /// `parse_initializer`'s fallback already uses.
-    fn parse_closure_expr_body(&mut self) -> Result<ViewExpr, String> {
-        let expr_src = self.take_expr_until_line_end_or(&[',', '}'])?;
-        let trimmed = expr_src.trim();
-
-        let mut sub_parser = Parser::new(trimmed);
-        if let Ok(expr) = sub_parser.parse_view_expr() {
-            sub_parser.skip_trivia();
-            if sub_parser.at_eof() {
-                return Ok(expr);
-            }
-        }
-
-        let expr = syn::parse_str::<syn::Expr>(trimmed)
-            .map_err(|e| format!("invalid closure body `{trimmed}`: {e}"))?;
-        Ok(ViewExpr::Expr(expr))
     }
 
     // --- low-level helpers ---
@@ -1404,46 +1446,6 @@ impl<'a> Parser<'a> {
         Ok(self.src[start..self.pos].to_string())
     }
 
-    /// An optional leading `-`, digits, and an optional `.` followed by more digits — just enough
-    /// to feed `syn` a valid Rust integer/float literal (no exponents, no suffixes like `8.0f32`,
-    /// which the DSL has never needed so far).
-    fn take_number_literal(&mut self) -> Result<String, String> {
-        self.skip_trivia();
-        let rest = self.rest();
-        let mut len = 0;
-        let mut chars = rest.char_indices().peekable();
-        if let Some((_, '-')) = chars.peek().copied() {
-            len += 1;
-            chars.next();
-        }
-        let mut saw_digit = false;
-        while let Some((_, c)) = chars.peek().copied() {
-            if !c.is_ascii_digit() {
-                break;
-            }
-            saw_digit = true;
-            len += 1;
-            chars.next();
-        }
-        if let Some((_, '.')) = chars.peek().copied() {
-            len += 1;
-            chars.next();
-            while let Some((_, c)) = chars.peek().copied() {
-                if !c.is_ascii_digit() {
-                    break;
-                }
-                len += 1;
-                chars.next();
-            }
-        }
-        if !saw_digit {
-            return Err(self.err("expected number literal"));
-        }
-        let lit = rest[..len].to_string();
-        self.pos += len;
-        Ok(lit)
-    }
-
     /// Captures raw source text up to (but not including) the first occurrence of any character
     /// in `terminators` that appears at bracket/paren/brace depth 0 and outside a string literal.
     /// Steps over a character literal (`'{'`), or over the `'` that starts a lifetime or a label.
@@ -1570,102 +1572,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(self.src[start..self.pos].to_string())
-    }
-
-    /// Like `take_balanced_until`, but also stops at an unnested newline that ends the expression
-    /// (`expr_ends_here`) — needed for a closure
-    /// body's `syn::Expr` fallback, since view attributes have no required separator between them
-    /// (`parse_element_node`'s trailing `,` is optional; one-attribute-per-line with no comma is
-    /// the DSL's own convention), so only `,`/`}` would otherwise swallow the following attributes'
-    /// text as part of the expression.
-    ///
-    /// The newline check alone isn't enough when this text came from `view!`-macro token recovery
-    /// (`TokenStream::to_string()`, `component_frontend.rs`) rather than a real DSL module —
-    /// `to_string()` never preserves original source line breaks, and doesn't reliably insert space
-    /// between every adjacent token pair either (`take_bracketed_src`'s own doc comment notes the
-    /// same line-break gap for array literals, fixed there by that value being self-delimiting; a
-    /// closure body has no such delimiter of its own). So at every unnested position this also
-    /// checks whether what's ahead looks like the *next* attribute starting — a bare identifier
-    /// immediately followed by `:` (not `::`), or a `#[` shortcut-attribute prefix — exactly the
-    /// grammar `parse_element_node`'s own attribute loop uses to begin one, checked regardless of
-    /// whether any whitespace actually separates it from the expression text so far.
-    fn take_expr_until_line_end_or(&mut self, terminators: &[char]) -> Result<String, String> {
-        self.skip_trivia();
-        let start = self.pos;
-        let mut depth: i32 = 0;
-        loop {
-            match self.peek_char() {
-                None => break,
-                Some('"') => {
-                    self.take_string_literal()?;
-                    continue;
-                }
-                Some('\'') => {
-                    self.take_char_literal_or_quote();
-                    continue;
-                }
-                Some('\n') if depth == 0 && self.expr_ends_here(start) => break,
-                Some(c) if depth == 0 && terminators.contains(&c) => break,
-                Some(_) if depth == 0 && self.looks_like_next_attribute_ahead() => break,
-                Some('(') | Some('[') | Some('{') => {
-                    depth += 1;
-                    self.pos += 1;
-                }
-                Some(')') | Some(']') | Some('}') => {
-                    depth -= 1;
-                    self.pos += 1;
-                }
-                Some(c) => self.pos += c.len_utf8(),
-            }
-        }
-        Ok(self.src[start..self.pos].to_string())
-    }
-
-    /// Whether the newline at the current position ends the expression that began at `start`.
-    /// `TokenStream::to_string()` wraps a long line between any two tokens (Issue #466), so it does
-    /// only when the expression is complete and nothing that follows could continue it. Whatever
-    /// may come next in a view body starts with an identifier other than `as` and `else`, `#`, `}`
-    /// or `,`.
-    fn expr_ends_here(&self, start: usize) -> bool {
-        let next = self.rest().trim_start();
-        let word = |text: &str, word: &str| {
-            text.strip_prefix(word)
-                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
-        };
-        let continues = next.starts_with(|c: char| ".?+-*/%&|^=<>!([{".contains(c))
-            || next.starts_with("::")
-            || word(next, "as")
-            || word(next, "else");
-        let text = self.src[start..self.pos].trim();
-        // `0..`, `return` and `break` are complete, and may take what follows.
-        let last = text
-            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .next();
-        let takes_more = text.ends_with("..") || matches!(last, Some("return" | "break"));
-        !continues && !takes_more && syn::parse_str::<syn::Expr>(text).is_ok()
-    }
-
-    /// Lookahead-and-rewind (same idiom as `looks_like_element`), called at every unnested position
-    /// inside a closure body's raw-text capture: skips the trivia and checks whether what follows is
-    /// the start of a new view attribute (`ident:`, not `::`) or a `#[shortcut]`-style attribute,
-    /// without consuming anything either way.
-    fn looks_like_next_attribute_ahead(&mut self) -> bool {
-        let save = self.pos;
-        self.skip_trivia();
-        // Tolerate whitespace between `#` and `[`: `view!` tokens recovered via
-        // `TokenStream::to_string()` (`component_frontend.rs`) always render `#[shortcut(...)]`
-        // as two separate tokens with an inserted space (`# [shortcut (...)]`), never the literal
-        // `#[` a hand-typed `.elwind`/DSL-text source would have — a plain `peek_str("#[")` misses
-        // that spelling entirely and lets this attribute's tokens get swallowed into the previous
-        // attribute's raw-text capture (`take_expr_until_line_end_or`) instead.
-        let looks_like_attribute = (self.eat_char('#') && self.eat_char('[')) || {
-            self.parse_ident().is_ok() && {
-                self.skip_trivia();
-                self.peek_char() == Some(':') && !self.peek_str("::")
-            }
-        };
-        self.pos = save;
-        looks_like_attribute
     }
 
     fn err(&self, msg: &str) -> String {

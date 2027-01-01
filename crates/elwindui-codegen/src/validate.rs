@@ -2294,6 +2294,10 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
     fn reads_owner_path(expr: &syn::Expr) -> bool {
         !crate::owner_path::owner_paths_in_expr(expr).is_empty()
     }
+    /// The branch of an `if`/`match` expression: one value.
+    fn allowed_block(block: &syn::Block) -> bool {
+        matches!(block.stmts.as_slice(), [syn::Stmt::Expr(value, None)] if allowed(value))
+    }
     fn allowed(expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::Macro(marker) if crate::owner_path::is_owner_path_marker(marker) => true,
@@ -2320,6 +2324,26 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
             syn::Expr::Unary(unary) => allowed(&unary.expr),
             syn::Expr::Binary(binary) => allowed(&binary.left) && allowed(&binary.right),
             syn::Expr::Cast(cast) => allowed(&cast.expr),
+            syn::Expr::Reference(reference) => allowed(&reference.expr),
+            syn::Expr::Index(index) => allowed(&index.expr) && allowed(&index.index),
+            syn::Expr::If(branch) => {
+                allowed(&branch.cond)
+                    && allowed_block(&branch.then_branch)
+                    && branch
+                        .else_branch
+                        .as_ref()
+                        .is_none_or(|(_, other)| allowed(other))
+            }
+            syn::Expr::Let(condition) => allowed(&condition.expr),
+            syn::Expr::Block(block) => allowed_block(&block.block),
+            syn::Expr::Match(choice) => {
+                allowed(&choice.expr)
+                    && choice.arms.iter().all(|arm| {
+                        arm.guard.as_ref().is_none_or(|(_, guard)| allowed(guard))
+                            && allowed(&arm.body)
+                    })
+            }
+            syn::Expr::Macro(constant) if constant.mac.path.is_ident("cfg") => true,
             syn::Expr::Macro(expression)
                 if expression.mac.path.segments.last().is_some_and(|segment| {
                     matches!(

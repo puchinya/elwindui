@@ -13505,10 +13505,12 @@ pub(crate) fn lower_template_body(
     // Issue #138: rebuildable regions for binding receivers, as in an ordinary view.
     let mut isolated_body = body.clone();
     isolate_binding_receivers(&mut isolated_body.children, "", &[], from, table);
+    separate_interleaved_runs(&mut isolated_body.children);
     let mut isolated_lets = lets.to_vec();
     for binding in &mut isolated_lets {
         let node_type = binding.element.type_path.clone();
         isolate_binding_receivers(&mut binding.element.children, &node_type, &[], from, table);
+        separate_interleaved_runs(&mut binding.element.children);
     }
     let body = &isolated_body;
     let lets = isolated_lets.as_slice();
@@ -27183,6 +27185,64 @@ fn isolate_binding_receivers(
     }
 }
 
+/// Gives each run of elements placed directly in an `if`/`match` branch a region of its own when a
+/// nested region precedes it (Issue #468). A branch's own elements are replaced as one contiguous
+/// range, which would otherwise start before the nested region and take its elements for its own.
+fn separate_interleaved_runs(entries: &mut [ChildEntry]) {
+    fn separate_branch(branch: &mut Vec<ChildEntry>) {
+        separate_interleaved_runs(branch);
+        let is_region =
+            |entry: &ChildEntry| !matches!(entry, ChildEntry::Literal(_) | ChildEntry::Ref(_));
+        let Some(first_region) = branch.iter().position(is_region) else {
+            return;
+        };
+        if branch[first_region..].iter().all(is_region) {
+            return;
+        }
+        let mut separated = Vec::new();
+        let mut run = Vec::new();
+        let close_run = |run: &mut Vec<ChildEntry>, out: &mut Vec<ChildEntry>| {
+            if !run.is_empty() {
+                out.push(ChildEntry::If {
+                    condition: ViewExpr::Expr(syn::parse_quote!(true)),
+                    then_branch: std::mem::take(run),
+                    else_branch: Vec::new(),
+                });
+            }
+        };
+        for entry in branch.drain(..) {
+            if is_region(&entry) {
+                close_run(&mut run, &mut separated);
+                separated.push(entry);
+            } else {
+                run.push(entry);
+            }
+        }
+        close_run(&mut run, &mut separated);
+        *branch = separated;
+    }
+    for entry in entries {
+        match entry {
+            ChildEntry::Literal(node) => separate_interleaved_runs(&mut node.children),
+            ChildEntry::Ref(_) => {}
+            ChildEntry::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                separate_branch(then_branch);
+                separate_branch(else_branch);
+            }
+            ChildEntry::Match { arms, .. } => {
+                for arm in arms {
+                    separate_branch(&mut arm.body);
+                }
+            }
+            ChildEntry::For { body, .. } => separate_interleaved_runs(body),
+        }
+    }
+}
+
 fn receiver_placeholder(receiver: &ElementNode) -> ElementNode {
     let mut placeholder = receiver.clone();
     placeholder.type_path = "VerticalLayout".to_string();
@@ -27234,9 +27294,11 @@ fn isolate_binding_receivers_in_view(
     for binding in &mut lets {
         let node_type = binding.element.type_path.clone();
         isolate_binding_receivers(&mut binding.element.children, &node_type, &[], from, table);
+        separate_interleaved_runs(&mut binding.element.children);
     }
     view.lets = lets;
     isolate_binding_receivers(&mut view.root.children, "", &[], from, table);
+    separate_interleaved_runs(&mut view.root.children);
     view
 }
 

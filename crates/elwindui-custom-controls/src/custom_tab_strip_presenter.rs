@@ -490,6 +490,10 @@ impl CustomTabStripPresenter {
             return Some(0);
         }
         for (index, item) in items.iter().enumerate() {
+            // A collapsed header (the dragged tab's) has no place among the others.
+            if item.visibility() != Visibility::Visible {
+                continue;
+            }
             let offset = self.header_strip_offset(item)?;
             let item_width = item.arranged_width()?;
             if !offset.x.is_finite() || !item_width.is_finite() || item_width < 0.0 {
@@ -518,23 +522,19 @@ impl CustomTabStripPresenter {
                 height,
             });
         }
-        let (x, y, item_height) = if index == items.len() {
-            let item = items.last()?;
-            let offset = self.header_strip_offset(item)?;
-            (
-                offset.x + item.arranged_width()? - item.header_overhang(),
-                offset.y,
-                item.arranged_height()?,
-            )
-        } else {
-            let item = items.get(index)?;
-            let offset = self.header_strip_offset(item)?;
-            (
-                offset.x + item.header_overhang(),
-                offset.y,
-                item.arranged_height()?,
-            )
+        // A collapsed header (the dragged tab's) has no edge, so the nearest visible one gives it.
+        let visible = |item: &&Rc<CustomTabViewItem>| item.visibility() == Visibility::Visible;
+        let (item, trailing) = match items[index..].iter().find(visible) {
+            Some(item) => (item, false),
+            None => (items[..index].iter().rev().find(visible)?, true),
         };
+        let offset = self.header_strip_offset(item)?;
+        let x = if trailing {
+            offset.x + item.arranged_width()? - item.header_overhang()
+        } else {
+            offset.x + item.header_overhang()
+        };
+        let (y, item_height) = (offset.y, item.arranged_height()?);
         (x.is_finite() && y.is_finite() && item_height.is_finite() && item_height >= 0.0).then_some(
             Rect {
                 x,
@@ -2542,13 +2542,7 @@ mod tests {
 
     #[test]
     fn a_width_change_settles_in_one_pass_of_the_layout_root() {
-        use crate::core::ui::{InvalidationKind, RelayoutHost, layout_root};
-        struct CountingHost(Cell<usize>);
-        impl RelayoutHost for CountingHost {
-            fn request_relayout(&self, _group: u64, _kind: InvalidationKind) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
+        use crate::core::ui::layout_root;
         let _probe = TextMeasureProbe::install();
         let size = Size {
             width: 308.0,
@@ -2610,6 +2604,61 @@ mod tests {
                 assert_eq!((rules[0].1, rules[1].0), (start, start + width));
             }
         }
+    }
+
+    struct CountingHost(Cell<usize>);
+    impl crate::core::ui::RelayoutHost for CountingHost {
+        fn request_relayout(&self, _group: u64, _kind: crate::core::ui::InvalidationKind) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn insertion_edges_skip_collapsed_headers() {
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) = titled_strip(&TITLES[..3], TabWidthMode::Equal);
+        let lay_out = || {
+            presenter.measure(strip(900.0));
+            arrange_strip(&presenter, 900.0);
+        };
+        for hidden in 0..3 {
+            items[hidden].set_visibility(Visibility::Collapsed);
+            lay_out();
+            let edges: Vec<_> = (0..=3)
+                .map(|index| presenter.tab_insertion_boundary(index).unwrap())
+                .collect();
+            let expected = match hidden {
+                0 => [0.0, 0.0, 240.0, 480.0],
+                1 => [0.0, 240.0, 240.0, 480.0],
+                _ => [0.0, 240.0, 480.0, 480.0],
+            };
+            assert_eq!(
+                edges.iter().map(|edge| edge.x).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(edges.iter().all(|edge| edge.height > 0.0), "{edges:?}");
+            // Left of the first visible header's middle inserts before that header.
+            let first = if hidden == 0 { 1 } else { 0 };
+            let y = edges[0].y + 1.0;
+            let index = |x| presenter.tab_insertion_index_at(Point { x, y });
+            assert_eq!((index(0.0), index(800.0)), (Some(first), Some(3)));
+            items[hidden].set_visibility(Visibility::Visible);
+        }
+        for item in &items {
+            item.set_visibility(Visibility::Collapsed);
+        }
+        lay_out();
+        assert_eq!(presenter.tab_insertion_boundary(0), None);
+
+        // Scrolled to its end, a strip has headers left of where a collapsed one is arranged.
+        let (presenter, items) = overflowing_titles(&TITLES, 4);
+        items[0].set_visibility(Visibility::Collapsed);
+        retitle(&presenter, &items, &[]);
+        presenter.scroll_by(1000.0);
+        arrange_strip(&presenter, 300.0);
+        assert!(presenter.is_overflowing());
+        let index = presenter.tab_insertion_index_at(Point { x: 20.0, y: 16.0 });
+        assert!(index > Some(1), "{index:?}");
     }
 
     const ALL_MODES: [TabWidthMode; 3] = [
@@ -2720,7 +2769,11 @@ mod tests {
                 layout_root(&root, size);
                 let width = items[pinned].measured_size().unwrap().width;
                 items[pinned].set_width(width);
+                let host = Rc::new(CountingHost(Cell::new(0)));
+                root.as_ui_element().set_invalidate_host(Some(host.clone()));
                 layout_root(&root, size);
+                root.as_ui_element().set_invalidate_host(None);
+                assert_eq!(host.0.get(), 0, "{mode:?} {pinned} asks for no other pass");
 
                 let (fresh, fresh_items, fresh_root) = build();
                 fresh_items[pinned].set_width(width);

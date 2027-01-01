@@ -7452,3 +7452,39 @@ fn floating_the_selected_tab_by_drag_keeps_a_valid_group_selection() {
         "the group selects First, the tab that is left"
     );
 }
+
+#[test]
+fn any_dragged_tab_can_be_dropped_on_its_own_strip() {
+    for dragged in ["first", "second", "third"] {
+        let docking = mounted_docking_with_items(
+            ["first", "second", "third"]
+                .map(|name| authored_item(name, name, true).0)
+                .to_vec(),
+        );
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        let size = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        realization
+            .borrow_mut()
+            .begin_drag(&docking.layout(), item(dragged), Point { x: 0.0, y: 0.0 })
+            .expect("the drag begins");
+        // The dragged tab has left the strip.
+        layout_root(&root, size);
+        for (x, index) in [(10.0, if dragged == "first" { 1 } else { 0 }), (500.0, 3)] {
+            let target = realization
+                .borrow()
+                .target_for_drop(None, Point { x, y: 16.0 })
+                .unwrap_or_else(|| panic!("{dragged} at {x} has a target"));
+            assert_eq!(target.target, DockTarget::Center, "{dragged} at {x}");
+            assert_eq!(target.tab_insert_index, Some(index), "{dragged} at {x}");
+        }
+        let views = find_all::<CustomTabView>(docking.as_ref());
+        let view = views[0].as_any().downcast_ref::<CustomTabView>().unwrap();
+        let end = view.tab_insertion_boundary(3).unwrap();
+        assert!(end.x > 50.0 && end.height > 0.0, "{dragged}: {end:?}");
+    }
+}

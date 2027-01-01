@@ -966,6 +966,11 @@ impl RuntimeRealization {
         host_sync
     }
 
+    /// The surfaces whose layout a drop is resolved against.
+    pub(crate) fn drop_surfaces(&self) -> Vec<Rc<dyn UIElementExt>> {
+        self.surfaces.live_surfaces()
+    }
+
     pub(crate) fn begin_drag(
         &mut self,
         model: &DockLayoutModel,

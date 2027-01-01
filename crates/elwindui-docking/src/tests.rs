@@ -7597,3 +7597,81 @@ fn the_insertion_marker_stays_inside_an_overflowing_group() {
     let (marker, ..) = drag_along_own_strip(&names, names[0], true, 590.0);
     assert_eq!(marker.map(|marker| marker.x), Some(598.0));
 }
+
+/// Lays `root` out only when asked to flush, as a native host does between two event-loop turns.
+struct FlushingHost {
+    root: std::rc::Weak<dyn UIElementExt>,
+    size: Size,
+}
+
+impl RelayoutHost for FlushingHost {
+    fn request_relayout(&self, _dirty_group_id: u64, _kind: InvalidationKind) {}
+
+    fn flush_interactive_relayout(&self) {
+        if let Some(root) = self.root.upgrade() {
+            layout_root(&root, self.size);
+        }
+    }
+}
+
+#[test]
+fn a_tab_released_before_the_next_layout_stays_in_its_strip() {
+    let names = ["first", "second", "third"];
+    for dragged in 0..3 {
+        let docking =
+            mounted_docking_with_items(names.map(|name| authored_item(name, name, true).0).into());
+        docking.install_floating_host_factory_for_test(individual_fake_factory(Rc::new(
+            RefCell::new(Vec::new()),
+        )));
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        root.set_coordinate_host(Some(Rc::new(OffsetCoordinateHost {
+            screen_origin: Point { x: 0.0, y: 0.0 },
+        })));
+        let size = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        layout_root(&root, size);
+        root.set_invalidate_host(Some(Rc::new(FlushingHost {
+            root: Rc::downgrade(&root),
+            size,
+        })));
+        let tab: Rc<dyn UIElementExt> =
+            find_all::<CustomTabViewItem>(docking.as_ref())[dragged].clone();
+        let bounds = SurfaceRegistry::bounds_in_host_root(&tab).unwrap();
+        let start = Point {
+            x: bounds.x + 6.0,
+            y: bounds.y + 15.0,
+        };
+        let end = Point {
+            x: start.x + 8.0,
+            y: start.y,
+        };
+        let dispatcher = PointerDispatcher::new();
+        let focus = FocusTracker::new();
+        for (kind, point) in [
+            (RawPointerEventKind::Pressed(MouseButton::Left), start),
+            (RawPointerEventKind::Moved, end),
+            (RawPointerEventKind::Released(MouseButton::Left), end),
+        ] {
+            dispatcher.handle(&root, &focus, pointer_event_with_screen(kind, point, point));
+            if matches!(kind, RawPointerEventKind::Moved) {
+                let realization = docking.realization_for_test().unwrap();
+                let realization = realization.borrow();
+                assert!(realization.active_drag_for_test(), "{dragged}");
+                let marker = realization.insertion_marker_for_test(&RootKind::Main);
+                assert!(marker.is_some(), "{dragged}");
+                drop(realization);
+                // Something else may invalidate the group between the last move and the release.
+                find_all::<CustomTabView>(docking.as_ref())[0].invalidate_arrange();
+            }
+        }
+        let snapshot = docking.layout().snapshot();
+        assert!(snapshot.floating_roots.is_empty(), "{dragged}");
+        assert_eq!(
+            snapshot_group_items(&snapshot, &SnapshotGroupKey::Authored(group("main"))),
+            Some(names.map(item).to_vec()),
+            "{dragged}"
+        );
+    }
+}

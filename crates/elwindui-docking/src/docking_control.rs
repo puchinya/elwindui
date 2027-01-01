@@ -840,6 +840,18 @@ impl DockingControl {
         self.complete_document_drag(event.position, event.screen_position, canceled);
     }
 
+    /// Runs the layout that is still pending on any surface. Hiding the dragged tab and selecting
+    /// another clear the strip's geometry, and a drop is resolved against that geometry.
+    fn flush_drop_surfaces(&self) {
+        let surfaces: Vec<Rc<dyn UIElementExt>> = self
+            .runtime_realization()
+            .map(|realization| realization.borrow().drop_surfaces())
+            .unwrap_or_default();
+        for surface in surfaces {
+            surface.flush_interactive_relayout();
+        }
+    }
+
     fn handle_document_drag_started(&self, item: DockItemId, position: Point) {
         if let Some(realization) = self.runtime_realization() {
             let result = realization
@@ -849,6 +861,7 @@ impl DockingControl {
                 eprintln!("[docking] drag_begin={result:?}");
             }
         }
+        self.flush_drop_surfaces();
     }
 
     fn update_document_drag_target(&self, screen_position: Option<Point>, position: Point) {
@@ -893,6 +906,7 @@ impl DockingControl {
             realization.borrow_mut().finish_drag(false);
             return;
         }
+        self.flush_drop_surfaces();
         let target = realization
             .borrow()
             .target_for_drop(screen_position, position);

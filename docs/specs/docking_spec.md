@@ -36,7 +36,7 @@ groupの5つの対象は、つながった124論理ピクセルの十字のコ�
 
 root端の4つの対象（`DockLeft`、`DockTop`、`DockRight`、`DockBottom`）は、面を基準とする別の対象の集合である。root端の対象が、同じ向きのgroupのSplit対象と混同されたり、それを強調したりすることはない。どちらの集合もhit testの対象にならない。
 
-個々のDocumentのドラッグでは、対象groupの配置済みのtab headerの矩形の内側にポインタがあると、そのgroupのCenterへの挿入に決まる。これにより、Centerへの挿入と同じgroup内の並べ替えで、実際のheaderの中点を使える。同じドラッグでも、コンパスの対象はセルの内側でだけ決まる。
+個々のDocumentのドラッグでは、対象groupのtab stripの内側（headerのない余白を含む）にポインタがあると、そのgroupのCenterへの挿入に決まる。これにより、Centerへの挿入と同じgroup内の並べ替えで、実際のheaderの中点を使える。同じドラッグでも、コンパスの対象はセルの内側でだけ決まる。
 
 Centerへのドロップは、tabの挿入位置も持てる。挿入位置は、表示中のheaderの中点から決まる。中点の左側ならそのheaderの前に挿入し、右側なら次のheaderへ進む。content本体の点には挿入位置がない。空のstripでは位置0になる。groupの唯一のtabをドラッグしている間の、そのgroupのstripも同じで、そこで離すとtabは元の場所に残る。stripの端とgroupの端の間の余白は、stripの端として扱う。ドラッグ中に隠れているtabは、この判定に加わらず、隣の表示中のheaderの端を境界に使う。同じgroup内の移動では、決まった位置を適用する前に、移動元を1回取り除く。プレビュー、強調、挿入marker、離したときの確定は、すべて同じ位置を使う。
 

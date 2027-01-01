@@ -11,11 +11,15 @@ use super::*;
 /// two identities taken at different times can be compared.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct LazyItemIdentity(Rc<dyn Any>);
+pub struct LazyItemIdentity {
+    address: *const (),
+    /// The `Rc` of the item.
+    _item: Rc<dyn Any>,
+}
 
 impl PartialEq for LazyItemIdentity {
     fn eq(&self, other: &Self) -> bool {
-        Rc::as_ptr(&self.0) as *const () == Rc::as_ptr(&other.0) as *const ()
+        self.address == other.address
     }
 }
 
@@ -34,12 +38,12 @@ trait LazySourceItems {
     fn build(&self, index: usize) -> Option<DynamicChild<dyn UIElementExt>>;
 }
 
-struct RcItems<U, F> {
+struct RcItems<U: ?Sized, F> {
     items: Vec<Rc<U>>,
     render: F,
 }
 
-impl<U: 'static, F: Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>>> LazySourceItems
+impl<U: ?Sized + 'static, F: Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>>> LazySourceItems
     for RcItems<U, F>
 {
     fn len(&self) -> usize {
@@ -47,13 +51,15 @@ impl<U: 'static, F: Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>>> LazySo
     }
     fn identity(&self, index: usize) -> Option<LazyItemIdentity> {
         let item = Rc::clone(self.items.get(index)?);
-        Some(LazyItemIdentity(item))
+        Some(LazyItemIdentity {
+            address: Rc::as_ptr(&item) as *const (),
+            _item: Rc::new(item),
+        })
     }
     fn position(&self, identity: &LazyItemIdentity) -> Option<usize> {
-        let wanted = Rc::as_ptr(&identity.0) as *const ();
         self.items
             .iter()
-            .position(|item| Rc::as_ptr(item) as *const () == wanted)
+            .position(|item| Rc::as_ptr(item) as *const () == identity.address)
     }
     fn build(&self, index: usize) -> Option<DynamicChild<dyn UIElementExt>> {
         (self.render)(self.items.get(index)?)
@@ -85,7 +91,7 @@ impl<U, F: Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>>> LazySourceItems
 
 impl LazyItemsSource {
     /// Items with a stable `Rc` identity, which survives reordering and filtering.
-    pub fn from_rc_items<U: 'static>(
+    pub fn from_rc_items<U: ?Sized + 'static>(
         items: &[Rc<U>],
         children_per_item: usize,
         render: impl Fn(&Rc<U>) -> Option<DynamicChild<dyn UIElementExt>> + 'static,

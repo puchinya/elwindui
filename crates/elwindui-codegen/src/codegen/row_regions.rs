@@ -252,7 +252,9 @@ fn dynamic_entry_is_one_element(entry: &ChildEntry) -> bool {
             else_branch,
             ..
         } => is_one(then_branch) && is_one(else_branch),
-        ChildEntry::Match { arms, .. } => arms.iter().all(|arm| is_one(&arm.body)),
+        ChildEntry::Match { arms, .. } => arms
+            .iter()
+            .all(|arm| arm.pattern == GONE_RECEIVER_PATTERN || is_one(&arm.body)),
         ChildEntry::For { .. } => false,
     }
 }
@@ -323,7 +325,18 @@ pub(super) fn emit_single_branch_value(
     }
     let storage = storage_ident(binding);
     let select = branch.select(&storage, ctx);
-    quote! {{ #select; #storage.only_child() }}
+    let may_be_gone = branch.arms.iter().any(|arm| is_gone_receiver(&arm.pattern));
+    if !may_be_gone {
+        return quote! {{ #select; #storage.only_child() }};
+    }
+    let exit = unbound_binding_exit();
+    quote! {{
+        #select;
+        match #storage.first_child() {
+            ::core::option::Option::Some(child) => child,
+            ::core::option::Option::None => #exit
+        }
+    }}
 }
 
 /// Whether the region `binding` of a row's element selected another arm, in `if #.. {}` of the
@@ -357,8 +370,15 @@ pub(super) fn emit_single_branch_refresh(
     }
     let storage = storage_ident(binding);
     let changed = branch_changed_ident();
-    let set = set(quote! { #storage.only_child() });
-    quote! { if #changed { #set } }
+    let child = format_ident!("__elwindui_only_child");
+    let set = set(quote! { #child });
+    quote! {
+        if #changed {
+            if let ::core::option::Option::Some(#child) = #storage.first_child() {
+                #set
+            }
+        }
+    }
 }
 
 /// Writes the selected arm into `slot`'s range of a collection content.
@@ -470,11 +490,17 @@ pub(super) fn emit_row_body(
             .filter(|node| node.type_path == ENVIRONMENT_SCOPE_MARKER)
             .map(|node| node.binding.clone()),
     );
-    let construct_ctx = ctx.constructing_row();
     let mut construct = TokenStream::new();
     for planned in &plan {
         if planned.dynamic.is_none() {
-            emit_construction(planned, &construct_ctx, from, table, &mut construct, &plan);
+            emit_construction(planned, ctx, from, table, &mut construct, &plan);
+            if planned.type_path != ENVIRONMENT_SCOPE_MARKER {
+                let binding = &planned.binding;
+                construct.extend(quote! {
+                    __elwindui_row_elements
+                        .add((&elwindui::core::ui::UnplacedElement(&#binding)).element());
+                });
+            }
         }
     }
     let slots = emit_renderer_local_dynamic_slot_declarations(&plan, from, table);
@@ -497,7 +523,7 @@ pub(super) fn emit_row_body(
         &quote! { __dynamic_item_subscriptions },
     );
     let (direct_storage, direct_build, direct_subscriptions) =
-        emit_direct_regions(&regions, &row_locals, ctx, &construct_ctx, item_trait);
+        emit_direct_regions(&regions, &row_locals, ctx, item_trait);
     let transition = plan.iter().find_map(|node| {
         node.modifiers.iter().find_map(|modifier| match modifier {
             ViewModifier::Transition { transition, .. } => Some(transition),
@@ -507,7 +533,7 @@ pub(super) fn emit_row_body(
     let transition = transition.map(|transition| {
         let transition = emit_expr(
             transition,
-            &construct_ctx,
+            ctx,
             &EmitMode::WithSelf(ctx.semantic_receiver()),
         );
         quote! { .with_transition(#transition) }
@@ -519,7 +545,8 @@ pub(super) fn emit_row_body(
             elwindui::core::ui::DynamicChild::with_children(
                 vec![#(#children),*],
                 __dynamic_item_subscriptions,
-            ) #transition
+            )
+            .of_row(__elwindui_row_elements) #transition
         }
     } else {
         let children = contents.iter().map(|content| {
@@ -534,10 +561,15 @@ pub(super) fn emit_row_body(
             elwindui::core::ui::DynamicChild::with_contents(
                 vec![#(#children),*],
                 __dynamic_item_subscriptions,
-            ) #transition
+            )
+            .of_row(__elwindui_row_elements) #transition
         }
     };
     quote! {
+        #[allow(unused_imports)]
+        use elwindui::core::ui::{UnplacedOther as _, UnplacedUi as _};
+        #[allow(unused_mut)]
+        let mut __elwindui_row_elements = elwindui::core::ui::UnplacedElements::default();
         #slots
         #direct_storage
         #construct
@@ -710,7 +742,6 @@ fn emit_direct_regions(
     regions: &[DirectRegion],
     row_locals: &[syn::Ident],
     ctx: &ViewCtx,
-    construct_ctx: &ViewCtx,
     item_trait: &ItemTraitTokens,
 ) -> (TokenStream, TokenStream, TokenStream) {
     let mut storages = TokenStream::new();
@@ -720,11 +751,6 @@ fn emit_direct_regions(
     for region in regions {
         let storage = &region.storage;
         let observers = emit_row_subscriptions(&region.subject, &update, ctx);
-        let ctx = if observers.is_empty() {
-            construct_ctx
-        } else {
-            ctx
-        };
         let updater = ctx
             .region_updater
             .as_ref()
@@ -741,7 +767,7 @@ fn emit_direct_regions(
                 renderer,
                 rc_identity,
             } => {
-                let collection = emit_expr(
+                let collection = emit_match_subject(
                     &region.subject,
                     ctx,
                     &EmitMode::WithSelf(ctx.semantic_receiver()),

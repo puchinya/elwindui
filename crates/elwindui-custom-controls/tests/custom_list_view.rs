@@ -1200,3 +1200,52 @@ fn an_unmounted_list_that_is_still_referenced_holds_no_rows() {
     assert_eq!(name.as_deref(), Some("p1"), "its subscription is gone");
     assert_eq!(host.list.selected_index(), None);
 }
+
+#[elwindui::viewmodel]
+mod shared_text {
+    pub struct Words {
+        #[observable(default = Vec::new())]
+        words: Vec<std::rc::Rc<str>>,
+    }
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct WordList {
+    #[bindable]
+    vm: Rc<Words>,
+    body: view! {
+        elwindui_custom_controls::CustomListView {
+            selected_index: Some(1)
+            for word in vm.words { TextBlock { text: format!("{word}") } }
+        }
+    },
+}
+
+#[elwindui::component]
+impl WordList {}
+
+/// The selection follows an `Rc` item, also one without a size (Issue #468).
+#[test]
+fn the_selection_follows_unsized_items() {
+    let (a, b): (Rc<str>, Rc<str>) = ("a".into(), "b".into());
+    let vm = Words::new();
+    vm.set_words(vec![a.clone(), b.clone()]);
+    let view: Rc<dyn UIElementExt> = WordList::new(vm.clone());
+    layout_root(
+        &view,
+        Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    assert_eq!(find_list(&view).unwrap().selected_index(), Some(1));
+    vm.set_words(vec![b, a]);
+    layout_root(
+        &view,
+        Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    assert_eq!(find_list(&view).unwrap().selected_index(), Some(0));
+}

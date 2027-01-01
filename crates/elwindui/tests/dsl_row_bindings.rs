@@ -278,6 +278,76 @@ fn two_way_in_a_row_reaches_the_items_of_an_arm_value() {
     assert_eq!([&own, &a].map(|item| item.name()), ["0", "1"]);
 }
 
+#[derive(Clone, Debug)]
+pub struct Plain {
+    lab: String,
+}
+
+impl Plain {
+    fn lab(&self) -> String {
+        self.lab.clone()
+    }
+}
+
+#[elwindui::viewmodel]
+mod plain_items {
+    use std::rc::Rc;
+    pub struct Shelf {
+        #[observable(default = Vec::new())]
+        strings: Vec<Rc<String>>,
+        #[observable(default = Vec::new())]
+        slices: Vec<Rc<str>>,
+        #[observable(default = Vec::new())]
+        plains: Vec<Rc<Plain>>,
+        #[observable(default = None)]
+        next: Option<Rc<Shelf>>,
+    }
+}
+
+#[component(inherits VerticalLayout)]
+struct Caption {
+    #[prop(default = String::new())]
+    l: String,
+    body: view! { TextBlock { text: l } },
+}
+
+#[component]
+impl Caption {}
+
+#[component(inherits VerticalLayout)]
+struct PlainRows {
+    #[bindable]
+    vm: Rc<Shelf>,
+    body: view! {
+        for it in vm.strings { Caption { l: format!("{it}") } }
+        if let Some(c) = vm.next {
+            for it in c.strings { Caption { l: format!("{it}") } TextBlock { text: format!("{it}") } }
+            for it in c.slices { Caption { l: format!("{it}") } TextBlock { text: format!("{it}") } }
+            for it in c.plains { Caption { l: it.lab() } TextBlock { text: format!("{}", it.lab()) } }
+        }
+    },
+}
+
+#[component]
+impl PlainRows {}
+
+/// A `for` takes any `Rc<T>`, whether or not `T` publishes changes.
+#[test]
+fn rows_of_shared_values_that_are_no_models() {
+    let (vm, next) = (Shelf::new(), Shelf::new());
+    vm.set_strings(vec![Rc::new("s".to_string())]);
+    next.set_strings(vec![Rc::new("t".to_string())]);
+    next.set_slices(vec!["u".into()]);
+    next.set_plains(vec![Rc::new(Plain {
+        lab: "v".to_string(),
+    })]);
+    vm.set_next(Some(next.clone()));
+    let view = PlainRows::new(vm);
+    assert_eq!(texts(&view), ["s", "t", "t", "u", "u", "v", "v"]);
+    next.set_slices(vec!["u".into(), "w".into()]);
+    assert_eq!(texts(&view), ["s", "t", "t", "u", "u", "w", "w", "v", "v"]);
+}
+
 // --- leaks ---------------------------------------------------------------------------------------
 
 #[component(inherits VerticalLayout)]

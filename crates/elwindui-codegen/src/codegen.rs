@@ -7377,7 +7377,6 @@ fn generate_view(
         closure_param_type: None,
         rows: Vec::new(),
         outside_rows: None,
-        constructs_row: false,
         region_updater: None,
         row_serial: Default::default(),
         row_reads: Default::default(),
@@ -11285,7 +11284,7 @@ fn generate_view(
         mark_inherent(owner_graph_rebind_methods(
             &ctx.owner_graph,
             &ctx,
-            &binding_lazy_rebuilds(own_resync_plan, &ctx),
+            &binding_lazy_rebuilds(own_resync_plan, &ctx, from, table),
         ))
     };
     let property_resync_methods: TokenStream = quote! {
@@ -13189,9 +13188,6 @@ struct ViewCtx {
     /// Issue #422: the context around the outermost row, where the subject of an arm binding is
     /// evaluated: no item hides a name there.
     outside_rows: Option<Rc<ViewCtx>>,
-    /// Issue #422: set while emitting the construction of a row. It runs while the arm around the
-    /// `for` is active, so an arm binding read there has no inactive case (`emit_binding_read`).
-    constructs_row: bool,
     /// Issue #468: the `RegionUpdater` of the region whose elements the current row, or branch in a
     /// row, is a part of.
     region_updater: Option<syn::Ident>,
@@ -13430,7 +13426,6 @@ impl ViewCtx {
             return self.clone();
         };
         ViewCtx {
-            constructs_row: self.constructs_row,
             template_property_bounds: self.template_property_bounds.clone(),
             ..(**outside).clone()
         }
@@ -13459,12 +13454,6 @@ impl ViewCtx {
             }),
             None => self.clone(),
         }
-    }
-
-    fn constructing_row(&self) -> ViewCtx {
-        let mut ctx = self.clone();
-        ctx.constructs_row = true;
-        ctx
     }
 
     /// The `row_item_ident` of the item called `name`, if it is one without `Rc` identity.
@@ -13962,19 +13951,11 @@ pub(crate) fn lower_template_body(
     }
     // Issue #138: rebuildable regions for binding receivers, as in an ordinary view.
     let mut isolated_body = body.clone();
-    isolate_binding_receivers(&mut isolated_body.children, "", &[], false, from, table);
+    isolate_binding_receivers(&mut isolated_body.children, &[], false, from, table);
     separate_interleaved_runs(&mut isolated_body.children);
     let mut isolated_lets = lets.to_vec();
     for binding in &mut isolated_lets {
-        let node_type = binding.element.type_path.clone();
-        isolate_binding_receivers(
-            &mut binding.element.children,
-            &node_type,
-            &[],
-            false,
-            from,
-            table,
-        );
+        isolate_binding_receivers(&mut binding.element.children, &[], false, from, table);
         separate_interleaved_runs(&mut binding.element.children);
     }
     let body = &isolated_body;
@@ -13990,7 +13971,6 @@ pub(crate) fn lower_template_body(
         closure_param_type: None,
         rows: Vec::new(),
         outside_rows: None,
-        constructs_row: false,
         region_updater: None,
         row_serial: Default::default(),
         row_reads: Default::default(),
@@ -14272,7 +14252,7 @@ pub(crate) fn lower_template_body(
     let owner_observers = template_owner_observers(
         &ctx.owner_graph,
         &ctx,
-        &binding_lazy_rebuilds(&plan, &ctx),
+        &binding_lazy_rebuilds(&plan, &ctx, from, table),
         &row_dependencies,
     );
     statements.extend(owner_observers.clone().unwrap_or_default());
@@ -15874,11 +15854,9 @@ fn lazy_scope_value(scope: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
         let outer_value = ctx.environment_scope_value(outer);
         construct.extend(quote! { let #outer = #outer_value; });
     }
-    // A row is built by a closure of its own, which a failed binding read cannot leave.
-    let in_row = (!ctx.rows.is_empty()).then(|| ctx.constructing_row());
     emit_environment_scope_derivation(
         scope,
-        in_row.as_ref().unwrap_or(ctx),
+        ctx,
         &EmitMode::WithSelf(ctx.semantic_receiver()),
         &mut construct,
     );
@@ -16436,7 +16414,7 @@ fn emit_for_renderer(
         let renderer_scope = renderer_scope
             .as_ref()
             .expect("a renderer scope alias must exist for a scoped renderer");
-        let scope_value = ctx.constructing_row().environment_scope_value(scope);
+        let scope_value = ctx.environment_scope_value(scope);
         quote! {
             let #renderer_scope = #scope_value;
         }
@@ -17452,12 +17430,7 @@ fn emit_renderer_local_dynamic_regions(
         ));
         if observers.is_empty() {
             refreshes.extend(emit_renderer_local_dynamic_refresh(
-                plan,
-                node,
-                parent,
-                &ctx.constructing_row(),
-                from,
-                table,
+                plan, node, parent, ctx, from, table,
             ));
             continue;
         }
@@ -17695,7 +17668,9 @@ fn emit_for_item_subscriptions(
                     let source = std::rc::Rc::clone(#parameter);
                     let subscription_source = std::rc::Rc::clone(&source);
                     let weak_item: std::rc::Weak<_> = std::rc::Rc::downgrade(&#binding);
-                    __dynamic_item_subscriptions.push(elwindui::core::reactive::ObservableExt::subscribe_property_changed(&*source, move |__elwindui_property| {
+                    #[allow(unused_imports)]
+                    use elwindui::core::reactive::{ObservableItem as _, PlainItem as _};
+                    __dynamic_item_subscriptions.extend((&elwindui::core::reactive::ItemObservation(&*source)).observe_item(move |__elwindui_property: &'static str| {
                         #filter
                         if let Some(__elwindui_item_widget) = weak_item.upgrade() {
                             let #parameter = &subscription_source;
@@ -18590,6 +18565,9 @@ fn dynamic_content_value(
             let arm_stmts = arms.iter().map(|(pattern, children, lazy)| {
                 let arm_value = children.first().map_or_else(
                     || {
+                        if is_gone_receiver(pattern) {
+                            return unbound_binding_exit();
+                        }
                         quote! {
                             compile_error!("a dynamic branch cannot be empty for scalar content");
                             unreachable!()
@@ -18997,18 +18975,7 @@ fn emit_dynamic_node_refresh(
                 None => body,
             };
             let receiver = ctx.semantic_receiver();
-            // The view refreshes a region of an arm only while the arm is active; a row's own observer
-            // may still run while the arm is being left.
-            let collection_ctx = if ctx.rows.is_empty() {
-                ctx.constructing_row()
-            } else {
-                ctx.clone()
-            };
-            let collection = emit_expr(
-                collection,
-                &collection_ctx,
-                &EmitMode::WithSelf(receiver.clone()),
-            );
+            let collection = emit_match_subject(collection, ctx, &EmitMode::WithSelf(receiver));
             let eager = if *rc_identity {
                 quote! {
                     #slot.replace_rc_items(#host_ref, #start, &(#collection), #renderer);
@@ -19019,7 +18986,7 @@ fn emit_dynamic_node_refresh(
                 }
             };
             let Some(lazy_host) = lazy_host else {
-                return keep_rows(eager);
+                return guard_binding_reads(keep_rows(eager));
             };
             let props_macro = &lazy_host.props_macro;
             let lazy_renderer = lazy_host.renderer.as_ref().unwrap_or(renderer);
@@ -19038,13 +19005,13 @@ fn emit_dynamic_node_refresh(
                     )
                 }
             };
-            keep_rows(quote! {
+            guard_binding_reads(keep_rows(quote! {
                 #props_macro!(@content_lazy {
                     #slot.replace_lazy_items(#host_ref, #start, #source);
                 } {
                     #eager
                 });
-            })
+            }))
         }
         DynamicPlan::If {
             condition,
@@ -19313,6 +19280,9 @@ fn emit_scalar_dynamic_node_refresh(
             let arm_stmts = arms.iter().map(|(pattern, children, lazy)| {
                 let arm_value = children.first().map_or_else(
                     || {
+                        if is_gone_receiver(pattern) {
+                            return TokenStream::new();
+                        }
                         quote! {
                             compile_error!("a dynamic branch cannot be empty for scalar content");
                         }
@@ -27165,8 +27135,9 @@ fn binding_node_name(name: &str) -> String {
     format!("__bind_{name}")
 }
 
-/// The subject of a `match`. The temporaries in it live as long as the arms, which run application
-/// code: the borrow of a field ends before them (Issue #468).
+/// The subject of a `match`, or the collection of a `for`. The temporaries in it live as long as
+/// the arms or rows are built, which runs application code: the borrow of a field ends before that
+/// (Issue #468).
 fn emit_match_subject(subject: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
     struct EndBorrows;
     impl syn::visit_mut::VisitMut for EndBorrows {
@@ -27218,30 +27189,28 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
     let subject = emit_match_subject(&info.subject, &ctx.subject_ctx(), subject_mode);
     let pattern = &info.pattern;
     let ident = format_ident!("{}", name);
-    // A row is only built while the arm around it is active. An element of the arm may find the
-    // binding gone, when one built before it changed the subject: the refresh gives up, and the one
-    // that change asked for follows. Eager construction never reads a binding
-    // (`emit_binding_free_construction`).
-    if ctx.constructs_row || (!ctx.rows.is_empty() && matches!(mode, EmitMode::Construction)) {
-        let message = format!("arm binding `{name}` read while its arm is inactive");
-        return quote! {
-            match #subject {
-                #pattern => #ident,
-                #[allow(unreachable_patterns)]
-                _ => unreachable!(#message),
-            }
-        };
-    }
-    let marker = format_ident!("{}", UNBOUND_BINDING_MARKER);
+    // An element built before this one may have changed the subject: what is being built (a region
+    // refresh, a row) gives up, and the refresh that the change asked for follows. Eager
+    // construction never reads a binding (`emit_binding_free_construction`).
+    let exit = unbound_binding_exit();
     quote! {
         match #subject {
             #pattern => #ident,
             #[allow(unreachable_patterns)]
-            _ => {
-                let #marker = ();
-                let _ = #marker;
-                return ::core::default::Default::default();
-            }
+            _ => #exit
+        }
+    }
+}
+
+/// Leaves the enclosing closure or guarded statement, as a read of a binding whose arm is not
+/// selected does.
+fn unbound_binding_exit() -> TokenStream {
+    let marker = format_ident!("{}", UNBOUND_BINDING_MARKER);
+    quote! {
+        {
+            let #marker = ();
+            let _ = #marker;
+            return ::core::default::Default::default();
         }
     }
 }
@@ -27316,7 +27285,8 @@ fn guard_region_refresh(tokens: TokenStream, node: &PlannedNode, ctx: &ViewCtx) 
             quote! {
                 let __elwindui_built = #cache.borrow_mut().take();
                 if let Some(__elwindui_built) = __elwindui_built {
-                    (&elwindui::core::ui::UnplacedElement(&__elwindui_built)).leave();
+                    __elwindui_unplaced
+                        .add((&elwindui::core::ui::UnplacedElement(&__elwindui_built)).element());
                 }
             }
         })
@@ -27331,6 +27301,8 @@ fn guard_region_refresh(tokens: TokenStream, node: &PlannedNode, ctx: &ViewCtx) 
             if __elwindui_refreshed.is_none() {
                 #[allow(unused_imports)]
                 use elwindui::core::ui::{UnplacedOther as _, UnplacedUi as _};
+                #[allow(unused_mut)]
+                let mut __elwindui_unplaced = elwindui::core::ui::UnplacedElements::default();
                 #abandon
             }
         }
@@ -27727,13 +27699,22 @@ fn owner_node_option_value(
             let subject = emit_match_subject(&info.subject, ctx, mode);
             let pattern = &info.pattern;
             let ident = format_ident!("{}", binding);
-            quote! {
+            let value = quote! {
                 match #subject {
                     #pattern => ::core::option::Option::Some(#ident),
                     #[allow(unreachable_patterns)]
                     _ => ::core::option::Option::None,
                 }
+            };
+            // The subject may read the binding of an arm around this one.
+            if crate::owner_path::tokens_mention_ident(&value, UNBOUND_BINDING_MARKER) {
+                return quote! {{
+                    #[allow(clippy::redundant_closure_call, clippy::let_and_return)]
+                    let __elwindui_owner = (|| { #value })();
+                    __elwindui_owner
+                }};
             }
+            value
         }
         OwnerNodeKind::Nested {
             parent,
@@ -27751,6 +27732,13 @@ fn owner_node_option_value(
     }
 }
 
+/// The pattern of the other arm of an isolated receiver. Like `_`, it matches anything.
+const GONE_RECEIVER_PATTERN: &str = "__elwindui_gone";
+
+fn is_gone_receiver(pattern: &impl ToTokens) -> bool {
+    pattern.to_token_stream().to_string() == GONE_RECEIVER_PATTERN
+}
+
 /// Issue #138 (`docs/specs/dsl_spec.md` §5): a child component receiving an `if let`/`match`
 /// binding as a fixed construction input (`#[bindable]`/`#[param]`, or the bound value itself) must
 /// be rebuilt when the binding's identity changes, wherever it sits in the arm. Each such element
@@ -27760,36 +27748,29 @@ fn owner_node_option_value(
 /// (`binding_lazy_rebuilds`). Siblings and enclosing layouts keep their identity. The receiver is
 /// planned with its whole subtree as one receiver unit (`lazy_branch_plan`): it is itself the
 /// element its parent holds, and its subtree's dynamic regions are refreshed against the unit's
-/// cached elements (`emit_receiver_unit_refreshes`). A scalar parent gets an empty placeholder in
-/// the other arm.
+/// cached elements (`emit_receiver_unit_refreshes`). The other arm (`GONE_RECEIVER_PATTERN`) shows
+/// nothing, also in a parent with a single content: it is only selected while the outer arm, which
+/// matches the same pattern, is being left.
 fn isolate_binding_receivers(
     entries: &mut Vec<ChildEntry>,
-    parent_type: &str,
     scope: &[(String, ViewExpr, String)],
     in_row: bool,
     from: &Module,
     table: &SymbolTable,
 ) {
-    // A parent whose content shape is not known here (a builtin or external type) may be scalar
-    // too, so it gets the placeholder arm as well; it is never shown while the outer arm is active.
-    let parent_is_scalar = !parent_type.is_empty()
-        && table
-            .resolve(from, parent_type)
-            .is_none_or(|info| effective_content_shape(info) != EffectiveContentShape::Collection);
     for entry in entries.iter_mut() {
         match entry {
             ChildEntry::Literal(node) => {
-                let node_type = node.type_path.clone();
-                isolate_binding_receivers(
-                    &mut node.children,
-                    &node_type,
-                    scope,
-                    in_row,
-                    from,
-                    table,
-                );
+                isolate_binding_receivers(&mut node.children, scope, in_row, from, table);
                 let receiver = scope.iter().rev().find(|(name, _, _)| {
-                    element_receives_binding_as_fixed_input(node, name, in_row, from, table)
+                    element_receives_binding_as_fixed_input(
+                        &node.type_path,
+                        &node.attributes,
+                        name,
+                        in_row,
+                        from,
+                        table,
+                    )
                 });
                 if let Some((_, subject, pattern)) = receiver {
                     let element = node.clone();
@@ -27801,15 +27782,8 @@ fn isolate_binding_receivers(
                                 body: vec![ChildEntry::Literal(element)],
                             },
                             crate::ast::MatchArm {
-                                pattern: "_".to_string(),
-                                // A single (scalar) content needs an element in every arm: an
-                                // empty, UI-less placeholder, never shown while the outer arm
-                                // (which matches the same pattern) is active.
-                                body: if parent_is_scalar {
-                                    vec![ChildEntry::Literal(receiver_placeholder(node))]
-                                } else {
-                                    Vec::new()
-                                },
+                                pattern: GONE_RECEIVER_PATTERN.to_string(),
+                                body: Vec::new(),
                             },
                         ],
                     };
@@ -27820,8 +27794,8 @@ fn isolate_binding_receivers(
                 else_branch,
                 ..
             } => {
-                isolate_binding_receivers(then_branch, parent_type, scope, in_row, from, table);
-                isolate_binding_receivers(else_branch, parent_type, scope, in_row, from, table);
+                isolate_binding_receivers(then_branch, scope, in_row, from, table);
+                isolate_binding_receivers(else_branch, scope, in_row, from, table);
             }
             ChildEntry::Match { value, arms } => {
                 for arm in arms.iter_mut() {
@@ -27834,24 +27808,17 @@ fn isolate_binding_receivers(
                         arm.body.as_slice(),
                         [ChildEntry::Literal(node)]
                             if inner.last().is_some_and(|(name, _, _)| {
-                                    element_receives_binding_as_fixed_input(node, name, in_row, from, table)
+                                    element_receives_binding_as_fixed_input(&node.type_path, &node.attributes, name, in_row, from, table)
                                 })
                     );
                     if already_isolated {
                         continue;
                     }
-                    isolate_binding_receivers(
-                        &mut arm.body,
-                        parent_type,
-                        &inner,
-                        in_row,
-                        from,
-                        table,
-                    );
+                    isolate_binding_receivers(&mut arm.body, &inner, in_row, from, table);
                 }
             }
             ChildEntry::For { body, .. } => {
-                isolate_binding_receivers(body, parent_type, scope, true, from, table);
+                isolate_binding_receivers(body, scope, true, from, table);
             }
             ChildEntry::Ref(_) => {}
         }
@@ -27961,32 +27928,50 @@ fn receiver_placeholder(receiver: &ElementNode) -> ElementNode {
     placeholder
 }
 
-/// Whether `node` passes binding `name` itself, or a path through it, to a fixed construction
+/// Whether `expr` reads the binding `name` itself or a property reached through it.
+fn view_expr_reads_binding(expr: &ViewExpr, name: &str) -> bool {
+    match expr {
+        ViewExpr::Path(path) => path.first().is_some_and(|root| root == name),
+        ViewExpr::Expr(value) => {
+            !view_expr_bare_names(expr, &|read| read == name).is_empty()
+                || crate::owner_path::owner_paths_in_expr(value)
+                    .iter()
+                    .any(|path| path.root_name() == Some(name))
+        }
+        ViewExpr::TFluent(_, args) => args
+            .iter()
+            .any(|(_, value)| view_expr_reads_binding(value, name)),
+        _ => false,
+    }
+}
+
+/// Whether an element passes binding `name`, or a value read through it, to a fixed construction
 /// input (`#[bindable]`/`#[param]` of a type known here; for a type or property not known here, any
 /// attribute that reads the bound value itself). In a row, which re-evaluates expressions itself,
-/// only a value that is the binding or a path through it counts.
+/// only the binding alone counts for the latter. An `EnvironmentScope` is no element: it is
+/// re-synchronized in place.
 fn element_receives_binding_as_fixed_input(
-    node: &ElementNode,
+    type_path: &str,
+    attributes: &[ViewAttribute],
     name: &str,
     in_row: bool,
     from: &Module,
     table: &SymbolTable,
 ) -> bool {
-    let info = table.resolve(from, &node.type_path);
-    node.attributes.iter().any(|attribute| {
-        let path = match &attribute.value {
-            ViewExpr::Path(path) => Some(path),
-            _ => None,
-        };
-        let reads_itself = match path {
-            Some(path) => path.len() == 1 && path[0] == name,
-            None => {
-                !in_row
-                    && !attribute.name.starts_with("on_")
-                    && attached_property(&attribute.name).is_none()
-                    && !view_expr_bare_names(&attribute.value, &|read| read == name).is_empty()
-            }
-        };
+    if type_path == "EnvironmentScope" || type_path == ENVIRONMENT_SCOPE_MARKER {
+        return false;
+    }
+    let info = table.resolve(from, type_path);
+    attributes.iter().any(|attribute| {
+        if attached_property(&attribute.name).is_some() {
+            return false;
+        }
+        // A handler reads the binding when it is called.
+        let is_handler =
+            attribute.name.starts_with("on_") && !matches!(&attribute.value, ViewExpr::Path(_));
+        if is_handler {
+            return false;
+        }
         let is_fixed = info.is_some_and(|info| {
             info.bindable_fields.contains(&attribute.name)
                 || info
@@ -27995,10 +27980,17 @@ fn element_receives_binding_as_fixed_input(
                     .any(|(field, _)| field == &attribute.name)
         });
         if is_fixed {
-            return reads_itself || path.is_some_and(|path| path[0] == name);
+            return view_expr_reads_binding(&attribute.value, name);
         }
         let is_known = info.is_some_and(|info| type_info_declares(info, &attribute.name));
-        reads_itself && !is_known
+        let is_binding = matches!(
+            &attribute.value,
+            ViewExpr::Path(path) if path.len() == 1 && path[0] == name
+        );
+        !is_known
+            && (is_binding
+                || (!in_row
+                    && !view_expr_bare_names(&attribute.value, &|read| read == name).is_empty()))
     })
 }
 
@@ -28010,19 +28002,11 @@ fn isolate_binding_receivers_in_view(
     let mut view = view.clone();
     let mut lets: Vec<crate::ast::LetBinding> = view.lets.clone();
     for binding in &mut lets {
-        let node_type = binding.element.type_path.clone();
-        isolate_binding_receivers(
-            &mut binding.element.children,
-            &node_type,
-            &[],
-            false,
-            from,
-            table,
-        );
+        isolate_binding_receivers(&mut binding.element.children, &[], false, from, table);
         separate_interleaved_runs(&mut binding.element.children);
     }
     view.lets = lets;
-    isolate_binding_receivers(&mut view.root.children, "", &[], false, from, table);
+    isolate_binding_receivers(&mut view.root.children, &[], false, from, table);
     separate_interleaved_runs(&mut view.root.children);
     view
 }
@@ -28098,8 +28082,19 @@ fn binding_free_node(node: &PlannedNode, ctx: &ViewCtx) -> Option<PlannedNode> {
 /// the binding value itself as an attribute (`DocumentEditor { doc: doc }`). One inside another
 /// element is re-synchronized in place: the element around it would keep the old one, and a receiver
 /// that cannot be re-assigned has an arm of its own (`isolate_binding_receivers`).
-fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String, Vec<syn::Ident>> {
-    fn walk(nodes: &[PlannedNode], ctx: &ViewCtx, out: &mut HashMap<String, Vec<syn::Ident>>) {
+fn binding_lazy_rebuilds(
+    plan: &[PlannedNode],
+    ctx: &ViewCtx,
+    from: &Module,
+    table: &SymbolTable,
+) -> HashMap<String, Vec<syn::Ident>> {
+    fn walk(
+        nodes: &[PlannedNode],
+        ctx: &ViewCtx,
+        from: &Module,
+        table: &SymbolTable,
+        out: &mut HashMap<String, Vec<syn::Ident>>,
+    ) {
         for node in nodes {
             let Some(dynamic) = &node.dynamic else {
                 continue;
@@ -28120,11 +28115,21 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                             && leaf.dynamic.is_none()
                             && leaf.type_path != ENVIRONMENT_SCOPE_MARKER
                     }) {
-                        if leaf.attributes.iter().any(|attribute| {
+                        let reads_binding = leaf.attributes.iter().any(|attribute| {
                             // Only a fixed input needs a new element.
                             attached_property(&attribute.name).is_none()
                                 && view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
-                        }) {
+                        });
+                        if reads_binding
+                            || element_receives_binding_as_fixed_input(
+                                &leaf.type_path,
+                                &leaf.attributes,
+                                &binding,
+                                false,
+                                from,
+                                table,
+                            )
+                        {
                             let caches = out.entry(binding.clone()).or_default();
                             if whole_unit {
                                 unit_cache_idents(leaves, caches);
@@ -28140,12 +28145,12 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                 }
             }
             for list in dynamic_lazy_lists(dynamic) {
-                walk(list, ctx, out);
+                walk(list, ctx, from, table, out);
             }
         }
     }
     let mut out: HashMap<String, Vec<syn::Ident>> = HashMap::new();
-    walk(plan, ctx, &mut out);
+    walk(plan, ctx, from, table, &mut out);
     for caches in out.values_mut() {
         let mut seen = HashSet::new();
         caches.retain(|cache| seen.insert(cache.to_string()));
@@ -28624,7 +28629,9 @@ fn template_owner_observers(
             #captures
             std::rc::Rc::new(move || {
                 let Some(#parent) = weak_parent.upgrade() else { return; };
-                let _ = &#parent;
+                // The subject of an arm in an arm is read through `this`.
+                let this = std::rc::Rc::clone(&#parent);
+                let _ = (&#parent, &this);
                 #rebinds
             })
         };
@@ -29148,7 +29155,6 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         closure_param_type: None,
         rows: Vec::new(),
         outside_rows: None,
-        constructs_row: false,
         region_updater: None,
         row_serial: Default::default(),
         row_reads: Default::default(),
@@ -32588,7 +32594,7 @@ struct NotepadWindow {
         assert!(window_str.contains("__refresh_dynamic_regions"));
         assert!(window_str.contains("DynamicChild :: with_children"));
         assert!(window_str.contains("__dynamic_item_subscriptions"));
-        assert!(window_str.contains("ObservableExt :: subscribe_property_changed (& * source"));
+        assert!(window_str.contains("ItemObservation (& * source)) . observe_item"));
         assert!(window_str.contains("__elwindui_item_widget . set_header"));
         assert!(!window_str.contains("set_items_source"));
     }

@@ -441,3 +441,227 @@ fn an_arm_may_change_its_value_while_it_is_left() {
         assert_eq!(shown(&*view), ["end"]);
     }
 }
+
+#[component(inherits VerticalLayout)]
+struct EnteringRows {
+    #[bindable]
+    vm: Rc<Node>,
+    #[prop(default = vec!["1".to_string(), "2".to_string()])]
+    xs: Vec<String>,
+    body: view! {
+        if let Some(c) = vm.child {
+            Label { l: "a" }
+            EnvironmentScope { arm_tag: c.name, for x in xs { Label { l: x } } }
+            for y in xs { EnvironmentScope { arm_tag: c.name, Label { l: y } Label { l: c.name } } }
+            VerticalLayout { for z in xs { Label { l: z } if c.name != "" { Label { l: c.name } } } }
+        }
+        for w in xs { Label { l: w } }
+    },
+}
+
+#[component]
+impl EnteringRows {}
+
+fn entering_rows(child: Option<&str>, xs: &[&str]) -> Vec<String> {
+    let mut all = Vec::new();
+    if let Some(c) = child {
+        all.push("a@default0".to_string());
+        all.extend(xs.iter().map(|x| format!("{x}@{c}0")));
+        all.extend(
+            xs.iter()
+                .flat_map(|y| [format!("{y}@{c}0"), format!("{c}@{c}0")]),
+        );
+        all.extend((xs.iter()).flat_map(|z| [format!("{z}@default0"), format!("{c}@default0")]));
+    }
+    all.extend(xs.iter().map(|w| format!("{w}@default0")));
+    all
+}
+
+/// The same from a row, also when the value comes back before the view is refreshed.
+#[test]
+fn a_row_may_change_the_arm_and_the_collection_it_is_built_from() {
+    let vm = node("vm");
+    let view = EnteringRows::new(vm.clone());
+    let balanced = |what: &str| {
+        let log = LOG.take();
+        let entered = log.iter().filter(|event| event.starts_with('+')).count();
+        assert_eq!(entered * 2, log.len(), "{what}: {log:?}");
+    };
+    for changing in ["+a", "+1", "+2", "+n"] {
+        for at in 0..5 {
+            for values in [
+                vec![None],
+                vec![Some("m")],
+                vec![None, Some("m")],
+                vec![Some("m"), None],
+            ] {
+                view.set_xs(Vec::new());
+                let (target, last) = (vm.clone(), *values.last().expect("a value"));
+                let what = format!("{changing} {at} {values:?}");
+                let count = std::cell::Cell::new(0);
+                on_event(move |event| {
+                    if event == changing && count.replace(count.get() + 1) == at {
+                        values
+                            .iter()
+                            .for_each(|value| target.set_child(value.map(node)));
+                    }
+                });
+                view.set_xs(vec!["1".to_string(), "2".to_string()]);
+                vm.set_child(Some(node("n")));
+                let child = vm.child().map(|child| child.name());
+                let expected = entering_rows(child.as_deref(), &["1", "2"]);
+                assert!(
+                    child.as_deref() == Some("n") || child.as_deref() == last,
+                    "{what}"
+                );
+                assert_eq!(shown(&*view), expected, "{what}");
+                HOOK.set(None);
+                vm.set_child(None);
+                view.set_xs(Vec::new());
+                balanced(&what);
+            }
+        }
+    }
+    for at in ["+1", "+2"] {
+        let target = Rc::downgrade(&view);
+        on_event(move |event| {
+            if event == at {
+                let target = target.upgrade().expect("the view");
+                target.set_xs(vec!["3".to_string()]);
+            }
+        });
+        view.set_xs(vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(shown(&*view), ["3@default0"]);
+        HOOK.set(None);
+        view.set_xs(Vec::new());
+        balanced(at);
+    }
+}
+
+// --- receivers -----------------------------------------------------------------------------------
+
+/// Takes its owner once.
+#[component(inherits VerticalLayout)]
+struct Owned {
+    #[bindable]
+    it: Rc<Node>,
+    body: view! { TextBlock { text: format!("owned {}", it.name) } },
+}
+
+#[component]
+impl Owned {}
+
+#[component(inherits VerticalLayout)]
+struct Receivers {
+    #[bindable]
+    vm: Rc<Node>,
+    #[prop(default = Some("q".to_string()))]
+    d: Option<String>,
+    body: view! {
+        if let Some(c) = vm.child { EnvironmentScope { arm_tag: c.name, VerticalLayout { Owned { it: c } } } }
+        if let Some(k) = d { EnvironmentScope { arm_tag: k, VerticalLayout { Fixed { l: k } Label { l: "s" } } } }
+        if let Some(e) = vm.child {
+            Fixed { l: e.name }
+            VerticalLayout { Fixed { l: format!("<{}>", e.name) } }
+            for x in vec![1] { Fixed { l: format!("{x}{}", e.name) } }
+        }
+        if let Some(j) = d {
+            for x in vec![1, 2] { Fixed { l: format!("{j}{x}") } ContentControl { Fixed { l: format!("{x}{j}") } } }
+        }
+        if let Some(h) = d {
+            TabView {
+                TabViewItem { header: format!("{h}!"), TextBlock { text: "c" } }
+                TabViewItem { header: h, TextBlock { text: h } }
+            }
+        }
+    },
+}
+
+#[component]
+impl Receivers {}
+
+#[component(inherits Control)]
+struct ReceiversInTemplate {
+    #[bindable]
+    vm: Rc<Node>,
+    template: template_view!(|t: Self| {
+        VerticalLayout {
+            if let Some(c) = t.vm.child {
+                EnvironmentScope { arm_tag: c.name, VerticalLayout { Owned { it: c } Fixed { l: c.name } } }
+                if let Some(g) = c.child { TextBlock { text: g.name } Owned { it: g } } else { TextBlock { text: "no" } }
+            }
+        }
+    }),
+}
+
+#[component]
+impl ReceiversInTemplate {}
+
+fn headers(element: &Rc<dyn UIElementExt>) -> Vec<String> {
+    use elwindui::core::ui::TabViewExt;
+    let header = |item: &Rc<dyn elwindui::core::ui::TabViewItemExt>| {
+        let item = item.as_any().downcast_ref::<elwindui::ui::TabViewItem>();
+        item.expect("a tab").header()
+    };
+    if let Some(tabs) = element.as_any().downcast_ref::<elwindui::ui::TabView>() {
+        let items = tabs.children().to_vec();
+        return items.iter().map(header).collect();
+    }
+    element.visual_children().iter().flat_map(headers).collect()
+}
+
+#[test]
+fn a_fixed_input_takes_the_new_value_of_the_arm_anywhere() {
+    let vm = node("vm");
+    let view = Receivers::new(vm.clone());
+    let template = ReceiversInTemplate::new(vm.clone());
+    assert!(template.apply_template());
+    for (c, k) in [
+        (Some("a"), Some("q")),
+        (Some("b"), Some("w")),
+        (None, None),
+        (Some("d"), Some("e")),
+    ] {
+        vm.set_child(c.map(node));
+        view.set_d(k.map(String::from));
+        let mut expected = Vec::new();
+        expected.extend(c.map(|c| format!("owned {c}")));
+        expected.extend(
+            k.iter()
+                .flat_map(|k| [format!("fixed {k}"), format!("s@{k}0")]),
+        );
+        expected.extend(c.iter().flat_map(|c| {
+            ["{}", "<{}>", "1{}"].map(|text| format!("fixed {}", text.replace("{}", c)))
+        }));
+        expected.extend(
+            k.iter()
+                .flat_map(|k| [1, 2].map(|x| [format!("fixed {k}{x}"), format!("fixed {x}{k}")]))
+                .flatten(),
+        );
+        let all: Vec<_> = shown(&*view).into_iter().take(expected.len()).collect();
+        assert_eq!(all, expected);
+        let expected: Vec<String> = k
+            .iter()
+            .flat_map(|k| [format!("{k}!"), k.to_string()])
+            .collect();
+        let root: Rc<dyn UIElementExt> = view.clone();
+        assert_eq!(headers(&root), expected);
+
+        let in_template = |child: Option<&str>| {
+            let Some(c) = c else { return Vec::new() };
+            let mut all = vec![format!("owned {c}"), format!("fixed {c}")];
+            match child {
+                Some(g) => all.extend([g.to_string(), format!("owned {g}")]),
+                None => all.push("no".to_string()),
+            }
+            all
+        };
+        assert_eq!(shown(&*template), in_template(None));
+        if let Some(child) = vm.child() {
+            for g in [Some("x"), Some("y"), None] {
+                child.set_child(g.map(node));
+                assert_eq!(shown(&*template), in_template(g));
+            }
+        }
+    }
+}

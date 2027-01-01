@@ -13563,6 +13563,31 @@ impl ViewCtx {
         from: &Module,
         table: &SymbolTable,
     ) -> Result<ResolvedCollection, crate::type_resolution::ResolutionFailure> {
+        self.with_resolution_context(collection, from, table, |context| {
+            crate::type_resolution::resolve_collection(collection, context)
+        })
+    }
+
+    fn resolve_expr_type(
+        &self,
+        expr: &ViewExpr,
+        from: &Module,
+        table: &SymbolTable,
+    ) -> Result<crate::type_resolution::ResolvedExprType, crate::type_resolution::ResolutionFailure>
+    {
+        self.with_resolution_context(expr, from, table, |context| {
+            crate::type_resolution::resolve_view_expr_type(expr, context)
+        })
+    }
+
+    /// Runs `resolve` with the names that `collection` can start with.
+    fn with_resolution_context<T>(
+        &self,
+        collection: &ViewExpr,
+        from: &Module,
+        table: &SymbolTable,
+        resolve: impl FnOnce(&ResolutionContext<'_>) -> T,
+    ) -> T {
         let root = match collection {
             ViewExpr::Path(path) => path.first(),
             _ => None,
@@ -13573,10 +13598,20 @@ impl ViewCtx {
             .rev()
             .find(|row| Some(&row.name) == root)
             .map(|row| (Some(row.name.as_str()), row.ty.as_ref()));
-        let (lexical_name, lexical_type) = row.unwrap_or((
-            self.closure_param.as_deref(),
-            self.closure_param_type.as_ref(),
-        ));
+        let arm = root
+            .filter(|_| row.is_none())
+            .and_then(|root| self.bindings.get_key_value(root));
+        let arm_type = arm.and_then(|(_, info)| {
+            let subject = self.resolve_expr_type(&info.subject, from, table).ok()?;
+            let pattern = &info.pattern;
+            subject.some_payload(&quote! { #pattern }.to_string(), from, table)
+        });
+        let (lexical_name, lexical_type) = row
+            .or_else(|| arm.map(|(name, _)| (Some(name.as_str()), arm_type.as_ref())))
+            .unwrap_or((
+                self.closure_param.as_deref(),
+                self.closure_param_type.as_ref(),
+            ));
         // A deferred view reads the fields of the component around it by their bare names.
         let own_fields: std::borrow::Cow<'_, HashMap<String, String>> =
             match (&self.implicit_owner, collection) {
@@ -13607,7 +13642,7 @@ impl ViewCtx {
             template_parent_alias: self.template_parent_alias.as_deref(),
             template_parent_type: self.template_parent_type.as_ref(),
         };
-        crate::type_resolution::resolve_collection(collection, &context)
+        resolve(&context)
     }
 
     fn is_template_storage(&self) -> bool {
@@ -13927,12 +13962,19 @@ pub(crate) fn lower_template_body(
     }
     // Issue #138: rebuildable regions for binding receivers, as in an ordinary view.
     let mut isolated_body = body.clone();
-    isolate_binding_receivers(&mut isolated_body.children, "", &[], from, table);
+    isolate_binding_receivers(&mut isolated_body.children, "", &[], false, from, table);
     separate_interleaved_runs(&mut isolated_body.children);
     let mut isolated_lets = lets.to_vec();
     for binding in &mut isolated_lets {
         let node_type = binding.element.type_path.clone();
-        isolate_binding_receivers(&mut binding.element.children, &node_type, &[], from, table);
+        isolate_binding_receivers(
+            &mut binding.element.children,
+            &node_type,
+            &[],
+            false,
+            from,
+            table,
+        );
         separate_interleaved_runs(&mut binding.element.children);
     }
     let body = &isolated_body;
@@ -15832,11 +15874,11 @@ fn lazy_scope_value(scope: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
         let outer_value = ctx.environment_scope_value(outer);
         construct.extend(quote! { let #outer = #outer_value; });
     }
-    // Like an element of the branch, the scope is only built while the branch is shown, so a
-    // binding of the branch is there to read.
+    // A row is built by a closure of its own, which a failed binding read cannot leave.
+    let in_row = (!ctx.rows.is_empty()).then(|| ctx.constructing_row());
     emit_environment_scope_derivation(
         scope,
-        &ctx.constructing_row(),
+        in_row.as_ref().unwrap_or(ctx),
         &EmitMode::WithSelf(ctx.semantic_receiver()),
         &mut construct,
     );
@@ -15939,16 +15981,17 @@ fn emit_lazy_leaf_value(
     let wiring = lazy_leaf_wiring(wiring, ctx);
     quote! {
         {
-            let mut __elwindui_lazy_cache = #cache.borrow_mut();
-            if __elwindui_lazy_cache.is_none() {
-                #construct
-                #wiring
-                *__elwindui_lazy_cache = Some(#binding);
+            // Building an element runs application code, which may drop the branch's caches.
+            let __elwindui_lazy_cached = #cache.borrow().clone();
+            match __elwindui_lazy_cached {
+                Some(__elwindui_lazy_cached) => __elwindui_lazy_cached,
+                None => {
+                    #construct
+                    #wiring
+                    *#cache.borrow_mut() = Some(#binding.clone());
+                    #binding
+                }
             }
-            __elwindui_lazy_cache
-                .as_ref()
-                .expect("just constructed above if it was None")
-                .clone()
         }
     }
 }
@@ -16393,7 +16436,7 @@ fn emit_for_renderer(
         let renderer_scope = renderer_scope
             .as_ref()
             .expect("a renderer scope alias must exist for a scoped renderer");
-        let scope_value = ctx.environment_scope_value(scope);
+        let scope_value = ctx.constructing_row().environment_scope_value(scope);
         quote! {
             let #renderer_scope = #scope_value;
         }
@@ -18543,7 +18586,7 @@ fn dynamic_content_value(
             }
         }
         DynamicPlan::Match { value, arms } => {
-            let value = emit_expr(value, ctx, mode);
+            let value = emit_match_subject(value, ctx, mode);
             let arm_stmts = arms.iter().map(|(pattern, children, lazy)| {
                 let arm_value = children.first().map_or_else(
                     || {
@@ -19062,23 +19105,27 @@ fn emit_dynamic_node_refresh(
             let refresh_else = refresh_nested(&else_nested);
             let drop_else = emit_drop_lazy_caches(else_lazy.as_deref(), ctx);
             let drop_then = emit_drop_lazy_caches(then_lazy.as_deref(), ctx);
-            guard_binding_reads(quote! {
-                if #condition {
-                    #clear_else
-                    #slot.replace_dynamic_children(#host_ref, #start, vec![#(#then_children),*]);
-                    #drop_else
-                    #refresh_then
-                } else {
-                    #clear_then
-                    #slot.replace_dynamic_children(#host_ref, #start, vec![#(#else_children),*]);
-                    #drop_then
-                    #refresh_else
-                }
-            })
+            guard_region_refresh(
+                quote! {
+                    if #condition {
+                        #clear_else
+                        #slot.replace_dynamic_children(#host_ref, #start, vec![#(#then_children),*]);
+                        #drop_else
+                        #refresh_then
+                    } else {
+                        #clear_then
+                        #slot.replace_dynamic_children(#host_ref, #start, vec![#(#else_children),*]);
+                        #drop_then
+                        #refresh_else
+                    }
+                },
+                node,
+                ctx,
+            )
         }
         DynamicPlan::Match { value, arms } => {
             let receiver = ctx.semantic_receiver();
-            let value = emit_expr(value, ctx, &EmitMode::WithSelf(receiver));
+            let value = emit_match_subject(value, ctx, &EmitMode::WithSelf(receiver));
             // Each arm clears every *other* arm's own nested markers before repopulating its own —
             // never its own (unlike `If`'s fixed two-way "clear the other side" split, a `match`
             // has no single "other" side, so which markers count as "other" depends on which arm
@@ -19140,9 +19187,13 @@ fn emit_dynamic_node_refresh(
                         }
                     }
                 });
-            guard_binding_reads(quote! {
-                match #value { #(#arm_stmts)* }
-            })
+            guard_region_refresh(
+                quote! {
+                    match #value { #(#arm_stmts)* }
+                },
+                node,
+                ctx,
+            )
         }
     }
 }
@@ -19248,13 +19299,17 @@ fn emit_scalar_dynamic_node_refresh(
             // when it is selected again.
             let drop_else = emit_drop_branch_caches(plan, else_bindings, else_lazy.as_deref(), ctx);
             let drop_then = emit_drop_branch_caches(plan, then_bindings, then_lazy.as_deref(), ctx);
-            guard_binding_reads(quote! {
-                if #condition { #then_value #drop_else } else { #else_value #drop_then }
-            })
+            guard_region_refresh(
+                quote! {
+                    if #condition { #then_value #drop_else } else { #else_value #drop_then }
+                },
+                node,
+                ctx,
+            )
         }
         DynamicPlan::Match { value, arms } => {
             let receiver = ctx.semantic_receiver();
-            let value = emit_expr(value, ctx, &EmitMode::WithSelf(receiver));
+            let value = emit_match_subject(value, ctx, &EmitMode::WithSelf(receiver));
             let arm_stmts = arms.iter().map(|(pattern, children, lazy)| {
                 let arm_value = children.first().map_or_else(
                     || {
@@ -19288,9 +19343,13 @@ fn emit_scalar_dynamic_node_refresh(
                     .collect();
                 quote! { #[allow(unused_variables)] #pattern => { #arm_value #drop_other_arms } }
             });
-            guard_binding_reads(quote! {
-                match #value { #(#arm_stmts)* }
-            })
+            guard_region_refresh(
+                quote! {
+                    match #value { #(#arm_stmts)* }
+                },
+                node,
+                ctx,
+            )
         }
     }
 }
@@ -21056,7 +21115,7 @@ fn emit_environment_scope_resync(
     {
         writes.extend(quote! { self.__elwindui_refresh_scoped_brushes(); });
     }
-    out.extend(writes);
+    out.extend(guard_binding_reads(writes));
 }
 
 fn emit_construction(
@@ -27106,6 +27165,39 @@ fn binding_node_name(name: &str) -> String {
     format!("__bind_{name}")
 }
 
+/// The subject of a `match`. The temporaries in it live as long as the arms, which run application
+/// code: the borrow of a field ends before them (Issue #468).
+fn emit_match_subject(subject: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
+    struct EndBorrows;
+    impl syn::visit_mut::VisitMut for EndBorrows {
+        fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
+            syn::visit_mut::visit_expr_mut(self, expr);
+            let is_borrowed_clone = matches!(
+                &*expr,
+                syn::Expr::MethodCall(clone) if clone.method == "clone"
+                    && matches!(
+                        &*clone.receiver,
+                        syn::Expr::MethodCall(borrow) if borrow.method == "borrow"
+                    )
+            );
+            if is_borrowed_clone {
+                *expr = syn::parse_quote!({
+                    let __elwindui_subject = #expr;
+                    __elwindui_subject
+                });
+            }
+        }
+    }
+    let tokens = emit_expr(subject, ctx, mode);
+    match syn::parse2::<syn::Expr>(tokens.clone()) {
+        Ok(mut expr) => {
+            syn::visit_mut::VisitMut::visit_expr_mut(&mut EndBorrows, &mut expr);
+            quote! { #expr }
+        }
+        Err(_) => tokens,
+    }
+}
+
 /// The ident marking a binding read's unbound fallback; statements containing it are wrapped so
 /// the fallback `return` only skips that statement (`guard_binding_reads`).
 const UNBOUND_BINDING_MARKER: &str = "__elwindui_unbound_binding";
@@ -27123,13 +27215,14 @@ fn emit_binding_read(name: &str, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream 
         EmitMode::Construction => &self_mode,
         other => other,
     };
-    let subject = emit_expr(&info.subject, &ctx.subject_ctx(), subject_mode);
+    let subject = emit_match_subject(&info.subject, &ctx.subject_ctx(), subject_mode);
     let pattern = &info.pattern;
     let ident = format_ident!("{}", name);
-    // Construction-mode reads only happen while building a lazy arm leaf, i.e. while the arm (and
-    // so the binding) is active; eager construction never reads a binding
+    // A row is only built while the arm around it is active. An element of the arm may find the
+    // binding gone, when one built before it changed the subject: the refresh gives up, and the one
+    // that change asked for follows. Eager construction never reads a binding
     // (`emit_binding_free_construction`).
-    if ctx.constructs_row || matches!(mode, EmitMode::Construction) {
+    if ctx.constructs_row || (!ctx.rows.is_empty() && matches!(mode, EmitMode::Construction)) {
         let message = format!("arm binding `{name}` read while its arm is inactive");
         return quote! {
             match #subject {
@@ -27202,9 +27295,56 @@ fn guard_binding_reads(tokens: TokenStream) -> TokenStream {
     }
 }
 
+/// `guard_binding_reads` for the refresh of the `if`/`match` region `node`. An element of the arm
+/// that changed the arm's subject while it was built ends the refresh: what the arm had built so
+/// far was never placed in the view, so it leaves here (Issue #468).
+fn guard_region_refresh(tokens: TokenStream, node: &PlannedNode, ctx: &ViewCtx) -> TokenStream {
+    if !crate::owner_path::tokens_mention_ident(&tokens, UNBOUND_BINDING_MARKER) {
+        return tokens;
+    }
+    let lists = node.dynamic.as_ref().map(dynamic_lazy_lists);
+    let abandon: TokenStream = lists
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|leaf| leaf.dynamic.is_none())
+        .map(|leaf| {
+            let cache = lazy_cache_expr(&leaf.binding, ctx);
+            if leaf.type_path == ENVIRONMENT_SCOPE_MARKER {
+                return quote! { let _ = #cache.borrow_mut().take(); };
+            }
+            quote! {
+                let __elwindui_built = #cache.borrow_mut().take();
+                if let Some(__elwindui_built) = __elwindui_built {
+                    (&elwindui::core::ui::UnplacedElement(&__elwindui_built)).leave();
+                }
+            }
+        })
+        .collect();
+    quote! {
+        {
+            #[allow(clippy::redundant_closure_call, unreachable_code)]
+            let __elwindui_refreshed: ::core::option::Option<()> = (|| {
+                #tokens
+                ::core::option::Option::Some(())
+            })();
+            if __elwindui_refreshed.is_none() {
+                #[allow(unused_imports)]
+                use elwindui::core::ui::{UnplacedOther as _, UnplacedUi as _};
+                #abandon
+            }
+        }
+    }
+}
+
 /// Bare reads of a binding (`text: name`, `doc: doc`, `format!("{}", name)`, `format!("{name}")`).
 fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
-    let is_binding = |name: &str| ctx.bindings.contains_key(name) && !ctx.is_item(name);
+    view_expr_bare_names(expr, &|name| {
+        ctx.bindings.contains_key(name) && !ctx.is_item(name)
+    })
+}
+
+fn view_expr_bare_names(expr: &ViewExpr, is_binding: &dyn Fn(&str) -> bool) -> Vec<String> {
     match expr {
         ViewExpr::Path(path) if path.len() == 1 && is_binding(&path[0]) => vec![path[0].clone()],
         ViewExpr::Expr(expr) => {
@@ -27238,7 +27378,7 @@ fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
                 }
             }
             let mut collector = Collector {
-                is_binding: &is_binding,
+                is_binding,
                 out: Vec::new(),
             };
             collector.visit_expr(expr);
@@ -27246,7 +27386,7 @@ fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
         }
         ViewExpr::TFluent(_, args) => args
             .iter()
-            .flat_map(|(_, value)| view_expr_bare_bindings(value, ctx))
+            .flat_map(|(_, value)| view_expr_bare_names(value, is_binding))
             .collect(),
         _ => Vec::new(),
     }
@@ -27584,7 +27724,7 @@ fn owner_node_option_value(
         }
         OwnerNodeKind::Binding(binding) => {
             let info = &ctx.bindings[binding];
-            let subject = emit_expr(&info.subject, ctx, mode);
+            let subject = emit_match_subject(&info.subject, ctx, mode);
             let pattern = &info.pattern;
             let ident = format_ident!("{}", binding);
             quote! {
@@ -27626,6 +27766,7 @@ fn isolate_binding_receivers(
     entries: &mut Vec<ChildEntry>,
     parent_type: &str,
     scope: &[(String, ViewExpr, String)],
+    in_row: bool,
     from: &Module,
     table: &SymbolTable,
 ) {
@@ -27639,9 +27780,16 @@ fn isolate_binding_receivers(
         match entry {
             ChildEntry::Literal(node) => {
                 let node_type = node.type_path.clone();
-                isolate_binding_receivers(&mut node.children, &node_type, scope, from, table);
+                isolate_binding_receivers(
+                    &mut node.children,
+                    &node_type,
+                    scope,
+                    in_row,
+                    from,
+                    table,
+                );
                 let receiver = scope.iter().rev().find(|(name, _, _)| {
-                    element_receives_binding_as_fixed_input(node, name, from, table)
+                    element_receives_binding_as_fixed_input(node, name, in_row, from, table)
                 });
                 if let Some((_, subject, pattern)) = receiver {
                     let element = node.clone();
@@ -27672,8 +27820,8 @@ fn isolate_binding_receivers(
                 else_branch,
                 ..
             } => {
-                isolate_binding_receivers(then_branch, parent_type, scope, from, table);
-                isolate_binding_receivers(else_branch, parent_type, scope, from, table);
+                isolate_binding_receivers(then_branch, parent_type, scope, in_row, from, table);
+                isolate_binding_receivers(else_branch, parent_type, scope, in_row, from, table);
             }
             ChildEntry::Match { value, arms } => {
                 for arm in arms.iter_mut() {
@@ -27686,17 +27834,24 @@ fn isolate_binding_receivers(
                         arm.body.as_slice(),
                         [ChildEntry::Literal(node)]
                             if inner.last().is_some_and(|(name, _, _)| {
-                                    element_receives_binding_as_fixed_input(node, name, from, table)
+                                    element_receives_binding_as_fixed_input(node, name, in_row, from, table)
                                 })
                     );
                     if already_isolated {
                         continue;
                     }
-                    isolate_binding_receivers(&mut arm.body, parent_type, &inner, from, table);
+                    isolate_binding_receivers(
+                        &mut arm.body,
+                        parent_type,
+                        &inner,
+                        in_row,
+                        from,
+                        table,
+                    );
                 }
             }
             ChildEntry::For { body, .. } => {
-                isolate_binding_receivers(body, parent_type, scope, from, table);
+                isolate_binding_receivers(body, parent_type, scope, true, from, table);
             }
             ChildEntry::Ref(_) => {}
         }
@@ -27807,32 +27962,43 @@ fn receiver_placeholder(receiver: &ElementNode) -> ElementNode {
 }
 
 /// Whether `node` passes binding `name` itself, or a path through it, to a fixed construction
-/// input (`#[bindable]`/`#[param]` of a type known here; for a type not known here, any attribute
-/// whose value is exactly the bound value).
+/// input (`#[bindable]`/`#[param]` of a type known here; for a type or property not known here, any
+/// attribute that reads the bound value itself). In a row, which re-evaluates expressions itself,
+/// only a value that is the binding or a path through it counts.
 fn element_receives_binding_as_fixed_input(
     node: &ElementNode,
     name: &str,
+    in_row: bool,
     from: &Module,
     table: &SymbolTable,
 ) -> bool {
     let info = table.resolve(from, &node.type_path);
     node.attributes.iter().any(|attribute| {
-        let ViewExpr::Path(path) = &attribute.value else {
-            return false;
+        let path = match &attribute.value {
+            ViewExpr::Path(path) => Some(path),
+            _ => None,
         };
-        if path.first().map(String::as_str) != Some(name) {
-            return false;
-        }
-        match info {
-            Some(info) => {
-                info.bindable_fields.contains(&attribute.name)
-                    || info
-                        .param_fields
-                        .iter()
-                        .any(|(field, _)| field == &attribute.name)
+        let reads_itself = match path {
+            Some(path) => path.len() == 1 && path[0] == name,
+            None => {
+                !in_row
+                    && !attribute.name.starts_with("on_")
+                    && attached_property(&attribute.name).is_none()
+                    && !view_expr_bare_names(&attribute.value, &|read| read == name).is_empty()
             }
-            None => path.len() == 1,
+        };
+        let is_fixed = info.is_some_and(|info| {
+            info.bindable_fields.contains(&attribute.name)
+                || info
+                    .param_fields
+                    .iter()
+                    .any(|(field, _)| field == &attribute.name)
+        });
+        if is_fixed {
+            return reads_itself || path.is_some_and(|path| path[0] == name);
         }
+        let is_known = info.is_some_and(|info| type_info_declares(info, &attribute.name));
+        reads_itself && !is_known
     })
 }
 
@@ -27845,11 +28011,18 @@ fn isolate_binding_receivers_in_view(
     let mut lets: Vec<crate::ast::LetBinding> = view.lets.clone();
     for binding in &mut lets {
         let node_type = binding.element.type_path.clone();
-        isolate_binding_receivers(&mut binding.element.children, &node_type, &[], from, table);
+        isolate_binding_receivers(
+            &mut binding.element.children,
+            &node_type,
+            &[],
+            false,
+            from,
+            table,
+        );
         separate_interleaved_runs(&mut binding.element.children);
     }
     view.lets = lets;
-    isolate_binding_receivers(&mut view.root.children, "", &[], from, table);
+    isolate_binding_receivers(&mut view.root.children, "", &[], false, from, table);
     separate_interleaved_runs(&mut view.root.children);
     view
 }
@@ -27921,8 +28094,10 @@ fn binding_free_node(node: &PlannedNode, ctx: &ViewCtx) -> Option<PlannedNode> {
     Some(filtered)
 }
 
-/// For every binding, the lazy-leaf caches of the leaves in its arm that receive the binding value
-/// itself as an attribute (`DocumentEditor { doc: doc }`).
+/// For every binding, the lazy-leaf caches of the elements placed directly in its arm that receive
+/// the binding value itself as an attribute (`DocumentEditor { doc: doc }`). One inside another
+/// element is re-synchronized in place: the element around it would keep the old one, and a receiver
+/// that cannot be re-assigned has an arm of its own (`isolate_binding_receivers`).
 fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String, Vec<syn::Ident>> {
     fn walk(nodes: &[PlannedNode], ctx: &ViewCtx, out: &mut HashMap<String, Vec<syn::Ident>>) {
         for node in nodes {
@@ -27930,7 +28105,7 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                 continue;
             };
             if let DynamicPlan::Match { arms, .. } = dynamic {
-                for (pattern, _, lazy) in arms {
+                for (pattern, children, lazy) in arms {
                     let Some(binding) = arm_pattern_binding(&quote! { #pattern }.to_string())
                     else {
                         continue;
@@ -27941,7 +28116,9 @@ fn binding_lazy_rebuilds(plan: &[PlannedNode], ctx: &ViewCtx) -> HashMap<String,
                     let whole_unit = leaves.iter().any(|leaf| leaf.dynamic.is_some());
                     // A unit's `EnvironmentScope` is re-synchronized in place, not rebuilt.
                     for leaf in leaves.iter().filter(|leaf| {
-                        leaf.dynamic.is_none() && leaf.type_path != ENVIRONMENT_SCOPE_MARKER
+                        children.iter().any(|(child, _)| *child == leaf.binding)
+                            && leaf.dynamic.is_none()
+                            && leaf.type_path != ENVIRONMENT_SCOPE_MARKER
                     }) {
                         if leaf.attributes.iter().any(|attribute| {
                             // Only a fixed input needs a new element.
@@ -27994,7 +28171,7 @@ fn binding_rebind_method(
     let rebind = format_ident!("__rebind_{}", node.name);
     let resync = format_ident!("__resync_{}", node.name);
     let info = &ctx.bindings[binding];
-    let subject = emit_expr(&info.subject, ctx, &self_mode);
+    let subject = emit_match_subject(&info.subject, ctx, &self_mode);
     let pattern = &info.pattern;
     let ident = format_ident!("{}", binding);
     let children = node

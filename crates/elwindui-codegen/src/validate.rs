@@ -10,7 +10,7 @@ use crate::codegen::{self, SymbolTable, strip_option, strip_rc_wrapper, strip_we
 use crate::free_names;
 use crate::type_resolution::{
     CollectionIdentity, ResolutionContext, ResolvedTypeRef, resolve_collection,
-    resolve_type_ref_info,
+    resolve_type_ref_info, resolve_view_expr_type,
 };
 use std::collections::{HashMap, HashSet};
 use syn::visit::Visit;
@@ -669,13 +669,38 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
 #[derive(Clone, Copy)]
 struct ForBinding<'a> {
     name: &'a str,
-    collection: &'a ViewExpr,
-    /// The `for` whose body this one is in.
+    source: NameSource<'a>,
+    /// The `for` or the arm this one is in.
     outer: Option<&'a ForBinding<'a>>,
 }
 
+/// Where a name of a view body comes from.
+#[derive(Clone, Copy)]
+enum NameSource<'a> {
+    /// `for name in collection`.
+    Items(&'a ViewExpr),
+    /// `match subject { Some(name) => .. }`.
+    Arm {
+        subject: &'a ViewExpr,
+        pattern: &'a str,
+    },
+}
+
 impl<'a> ForBinding<'a> {
-    /// The nearest `for`, this one first, whose item is called `name`.
+    fn is_item(&self) -> bool {
+        matches!(self.source, NameSource::Items(_))
+    }
+
+    /// The nearest `for`, this one first.
+    fn row(self) -> Option<ForBinding<'a>> {
+        if self.is_item() {
+            Some(self)
+        } else {
+            self.outer?.row()
+        }
+    }
+
+    /// The nearest `for` or arm, this one first, whose name is `name`.
     fn named(&'a self, name: &str) -> Option<&'a ForBinding<'a>> {
         if self.name == name {
             Some(self)
@@ -690,10 +715,11 @@ fn check_binding_assignments(
     from: &Module,
     component: &ComponentDef,
     table: &SymbolTable,
-    for_binding: Option<ForBinding<'_>>,
+    scope: Option<ForBinding<'_>>,
     template_parent_alias: Option<&str>,
     errors: &mut ValidationErrors,
 ) {
+    let for_binding = scope.and_then(ForBinding::row);
     let target_info = table.resolve(from, &node.type_path);
     for attribute in &node.attributes {
         if attribute.kind != AssignmentKind::Once
@@ -867,7 +893,7 @@ fn check_binding_assignments(
             from,
             component,
             table,
-            for_binding,
+            scope,
             template_parent_alias,
             errors,
         );
@@ -879,7 +905,7 @@ fn check_binding_assignments(
                 from,
                 component,
                 table,
-                for_binding,
+                scope,
                 template_parent_alias,
                 errors,
             ),
@@ -904,7 +930,7 @@ fn check_binding_assignments(
                         from,
                         component,
                         table,
-                        for_binding,
+                        scope,
                         template_parent_alias,
                         errors,
                     );
@@ -920,16 +946,27 @@ fn check_binding_assignments(
                     template_parent_alias,
                     errors,
                 );
-                for child in arms.iter().flat_map(|arm| &arm.body) {
-                    check_binding_assignment_child(
-                        child,
-                        from,
-                        component,
-                        table,
-                        for_binding,
-                        template_parent_alias,
-                        errors,
-                    );
+                for arm in arms {
+                    let binding = codegen::arm_pattern_binding(&arm.pattern);
+                    let arm_scope = binding.as_deref().map(|name| ForBinding {
+                        name,
+                        source: NameSource::Arm {
+                            subject: value,
+                            pattern: &arm.pattern,
+                        },
+                        outer: scope.as_ref(),
+                    });
+                    for child in &arm.body {
+                        check_binding_assignment_child(
+                            child,
+                            from,
+                            component,
+                            table,
+                            arm_scope.or(scope),
+                            template_parent_alias,
+                            errors,
+                        );
+                    }
                 }
             }
             ChildEntry::For {
@@ -945,8 +982,8 @@ fn check_binding_assignments(
                         table,
                         Some(ForBinding {
                             name: binding,
-                            collection,
-                            outer: for_binding.as_ref(),
+                            source: NameSource::Items(collection),
+                            outer: scope.as_ref(),
                         }),
                         template_parent_alias,
                         errors,
@@ -983,7 +1020,7 @@ fn check_for_item_two_way_target(
         ));
         return;
     };
-    let Some(for_binding) = for_binding.named(owner) else {
+    let Some(for_binding) = for_binding.named(owner).filter(|named| named.is_item()) else {
         errors.item_local(format!(
             "{}: {location}: two-way binding in a `for` item template must target `{}.field`",
             component.name, for_binding.name
@@ -1045,6 +1082,34 @@ fn resolve_for_item_info<'a>(
     })
 }
 
+/// The type of what `scope` names: an item of a `for`, or what an arm takes out.
+fn resolve_scope_type(
+    scope: &ForBinding<'_>,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    template_parent_alias: Option<&str>,
+) -> Result<ResolvedTypeRef, (ValidationDependency, String)> {
+    let NameSource::Arm { subject, pattern } = scope.source else {
+        return resolve_for_item_type(scope, from, component, table, template_parent_alias);
+    };
+    let subject = resolve_path(
+        subject,
+        scope.outer,
+        from,
+        component,
+        table,
+        template_parent_alias,
+        |subject, context| resolve_view_expr_type(subject, context),
+    )?;
+    subject.some_payload(pattern, from, table).ok_or_else(|| {
+        (
+            ValidationDependency::ItemLocal,
+            format!("the type of `{}` is not known here", scope.name),
+        )
+    })
+}
+
 fn resolve_for_item_type(
     for_binding: &ForBinding<'_>,
     from: &Module,
@@ -1052,124 +1117,22 @@ fn resolve_for_item_type(
     table: &SymbolTable,
     template_parent_alias: Option<&str>,
 ) -> Result<ResolvedTypeRef, (ValidationDependency, String)> {
-    let collection = for_binding.collection;
-    // The rows of `for sub in item.subs` belong to the item of an outer `for`.
-    let outer = match collection {
-        ViewExpr::Path(path) if path.len() == 2 => {
-            for_binding.outer.and_then(|outer| outer.named(&path[0]))
-        }
-        _ => None,
-    };
-    let outer_type = outer
-        .map(|outer| resolve_for_item_type(outer, from, component, table, template_parent_alias))
-        .transpose()?;
-    let own_fields: HashMap<String, String> = component
-        .fields
-        .iter()
-        .map(|field| (field.name.clone(), field.ty.clone()))
-        .collect();
-
-    match collection {
-        ViewExpr::Path(path) if path.len() == 1 => {
-            if !own_fields.contains_key(&path[0]) {
-                return Err((
-                    ValidationDependency::ItemLocal,
-                    format!("collection `{}` is not a component field", path[0]),
-                ));
-            }
-        }
-        ViewExpr::Path(path) if path.len() == 2 => {
-            let owner = &path[0];
-            if outer.is_none() && !template_parent_alias.is_some_and(|alias| owner == alias) {
-                let Some(owner_field) = component.fields.iter().find(|field| &field.name == owner)
-                else {
-                    return Err((
-                        ValidationDependency::ItemLocal,
-                        format!("collection owner `{owner}` is not a component field"),
-                    ));
-                };
-                if !owner_field
-                    .attrs
-                    .iter()
-                    .any(|attr| matches!(attr, Attr::Bindable))
-                {
-                    return Err((
-                        ValidationDependency::ItemLocal,
-                        format!("collection owner `{owner}` is not #[bindable]"),
-                    ));
-                }
-            }
-        }
-        ViewExpr::Path(path) => {
-            return Err((
-                ValidationDependency::ItemLocal,
-                format!(
-                    "collection path `{}` is not a direct component or bindable-owner field",
-                    path.join(".")
-                ),
-            ));
-        }
-        _ => {
-            return Err((
-                ValidationDependency::ItemLocal,
-                "collection is not a statically resolvable path".to_string(),
-            ));
-        }
-    }
-
-    let template_parent_type = template_parent_alias
-        .map(|_| ResolvedTypeRef::from_module(component.name.clone(), from, table));
-    let context = ResolutionContext {
-        from,
-        table,
-        own_fields: &own_fields,
-        lexical_name: outer.map(|outer| outer.name),
-        lexical_type: outer_type.as_ref(),
-        template_parent_alias,
-        template_parent_type: template_parent_type.as_ref(),
-    };
-    let resolved = resolve_collection(collection, &context).map_err(|failure| {
-        let (dependency, reason) = match failure {
-            crate::type_resolution::ResolutionFailure::UnknownOwnerType(owner) => (
-                ValidationDependency::RegistryDependent,
-                format!("cannot resolve collection owner type `{owner}`"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnknownField { owner, field } => (
-                ValidationDependency::RegistryDependent,
-                format!("bindable owner `{owner}` has no collection `{field}`"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnknownOwner(owner) => (
-                ValidationDependency::ItemLocal,
-                format!("collection owner `{owner}` is not a component field"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnknownOwnField(field) => (
-                ValidationDependency::ItemLocal,
-                format!("collection `{field}` is not a component field"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnsupportedPath(path) => (
-                ValidationDependency::ItemLocal,
-                format!(
-                    "collection path `{path}` is not a direct component or bindable-owner field"
-                ),
-            ),
-            crate::type_resolution::ResolutionFailure::NotStaticPath => (
-                ValidationDependency::ItemLocal,
-                "collection is not a statically resolvable path".to_string(),
-            ),
-        };
-        (dependency, reason)
-    })?;
-
-    if resolved.collection_identity() != CollectionIdentity::RcIdentity {
+    let NameSource::Items(collection) = for_binding.source else {
         return Err((
             ValidationDependency::ItemLocal,
-            format!(
-                "collection type `{}` does not provide stable Vec<Rc<T>> item identity",
-                resolved.expression.declared_type
-            ),
+            format!("`{}` is not a `for` item", for_binding.name),
         ));
-    }
-    resolved.collection_item_type().cloned().ok_or_else(|| {
+    };
+    let resolved = resolve_path(
+        collection,
+        for_binding.outer,
+        from,
+        component,
+        table,
+        template_parent_alias,
+        |collection, context| resolve_collection(collection, context),
+    )?;
+    let unstable = || {
         (
             ValidationDependency::ItemLocal,
             format!(
@@ -1177,6 +1140,101 @@ fn resolve_for_item_type(
                 resolved.expression.declared_type
             ),
         )
+    };
+    if resolved.collection_identity() != CollectionIdentity::RcIdentity {
+        return Err(unstable());
+    }
+    resolved
+        .collection_item_type()
+        .cloned()
+        .ok_or_else(unstable)
+}
+
+/// Runs `resolve` on the path `expr`, which may start with a name of `scope`, a field or the
+/// template's parent.
+fn resolve_path<T>(
+    expr: &ViewExpr,
+    scope: Option<&ForBinding<'_>>,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    template_parent_alias: Option<&str>,
+    resolve: impl FnOnce(
+        &ViewExpr,
+        &ResolutionContext<'_>,
+    ) -> Result<T, crate::type_resolution::ResolutionFailure>,
+) -> Result<T, (ValidationDependency, String)> {
+    let item_local = |reason: String| (ValidationDependency::ItemLocal, reason);
+    let ViewExpr::Path(path) = expr else {
+        return Err(item_local(
+            "collection is not a statically resolvable path".to_string(),
+        ));
+    };
+    let named = scope.and_then(|scope| scope.named(&path[0]));
+    let named_type = named
+        .map(|named| resolve_scope_type(named, from, component, table, template_parent_alias))
+        .transpose()?;
+    if named.is_none() && template_parent_alias != Some(path[0].as_str()) {
+        let root = &path[0];
+        let field = component.fields.iter().find(|field| &field.name == root);
+        let Some(field) = field else {
+            return Err(item_local(if path.len() == 1 {
+                format!("collection `{root}` is not a component field")
+            } else {
+                format!("collection owner `{root}` is not a component field")
+            }));
+        };
+        let is_owner = field
+            .attrs
+            .iter()
+            .any(|attr| matches!(attr, Attr::Bindable));
+        if path.len() > 1 && !is_owner {
+            return Err(item_local(format!(
+                "collection owner `{root}` is not #[bindable]"
+            )));
+        }
+    }
+    let own_fields: HashMap<String, String> = component
+        .fields
+        .iter()
+        .filter(|field| named.is_none_or(|named| named.name != field.name))
+        .map(|field| (field.name.clone(), field.ty.clone()))
+        .collect();
+    let template_parent_type = template_parent_alias
+        .map(|_| ResolvedTypeRef::from_module(component.name.clone(), from, table));
+    let context = ResolutionContext {
+        from,
+        table,
+        own_fields: &own_fields,
+        lexical_name: named.map(|named| named.name),
+        lexical_type: named_type.as_ref(),
+        template_parent_alias,
+        template_parent_type: template_parent_type.as_ref(),
+    };
+    resolve(expr, &context).map_err(|failure| {
+        use crate::type_resolution::ResolutionFailure as Failure;
+        match failure {
+            Failure::UnknownOwnerType(owner) => (
+                ValidationDependency::RegistryDependent,
+                format!("cannot resolve collection owner type `{owner}`"),
+            ),
+            Failure::UnknownField { owner, field } => (
+                ValidationDependency::RegistryDependent,
+                format!("bindable owner `{owner}` has no collection `{field}`"),
+            ),
+            Failure::UnknownOwner(owner) => item_local(format!(
+                "collection owner `{owner}` is not a component field"
+            )),
+            Failure::UnknownOwnField(field) => {
+                item_local(format!("collection `{field}` is not a component field"))
+            }
+            Failure::UnsupportedPath(path) => item_local(format!(
+                "collection path `{path}` is not a direct component or bindable-owner field"
+            )),
+            Failure::NotStaticPath => {
+                item_local("collection is not a statically resolvable path".to_string())
+            }
+        }
     })
 }
 

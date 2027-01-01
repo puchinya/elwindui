@@ -1,0 +1,443 @@
+//! Issue #468: what reads the value of an `if let`/`match` arm follows it, wherever it stands in
+//! the arm, and an element of the arm may change that value while it enters or leaves.
+#![cfg(feature = "backend-appkit")]
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use elwindui::component;
+use elwindui::core::environment::EnvironmentContext;
+use elwindui::core::ui::{ControlTemplate, ControlTemplateContext, UIElementExt, ViewBuildContext};
+use elwindui::ui::TextBlock;
+
+#[elwindui::environment_key(name = arm_tag, value = String, default = "default".to_string())]
+struct ArmTag;
+
+#[elwindui::viewmodel]
+mod models {
+    use std::rc::Rc;
+    pub struct Node {
+        #[observable(default = String::new())]
+        name: String,
+        #[observable(default = None)]
+        child: Option<Rc<Node>>,
+    }
+}
+
+fn node(name: &str) -> Rc<Node> {
+    let node = Node::new();
+    node.set_name(name.to_string());
+    node
+}
+
+fn texts(element: &Rc<dyn UIElementExt>) -> Vec<String> {
+    if let Some(text) = element.as_any().downcast_ref::<TextBlock>() {
+        return vec![text.text.borrow().to_string()];
+    }
+    element.visual_children().iter().flat_map(texts).collect()
+}
+
+fn shown(view: &(impl UIElementExt + ?Sized)) -> Vec<String> {
+    view.visual_children().iter().flat_map(texts).collect()
+}
+
+type Hook = Rc<dyn Fn(&str)>;
+
+thread_local! {
+    static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+fn event(event: String) {
+    LOG.with_borrow_mut(|log| log.push(event.clone()));
+    let hook = HOOK.with_borrow(Clone::clone);
+    if let Some(hook) = hook {
+        hook(&event);
+    }
+}
+
+fn on_event(hook: impl Fn(&str) + 'static) {
+    LOG.take();
+    HOOK.set(Some(Rc::new(hook)));
+}
+
+/// Shows its label and the tag of the scope around it.
+#[component(inherits VerticalLayout)]
+struct Label {
+    #[prop(default = String::new())]
+    l: String,
+    #[environment(arm_tag)]
+    tag: String,
+    #[state(default = 0)]
+    kept: i32,
+    body: view! {
+        on_mount { event(format!("+{l}")); }
+        on_unmount { event(format!("-{l}")); }
+        TextBlock { text: format!("{l}@{tag}{kept}") }
+    },
+}
+
+#[component]
+impl Label {}
+
+/// Takes its label once.
+#[component(inherits VerticalLayout)]
+struct Fixed {
+    #[param]
+    l: String,
+    body: view! { TextBlock { text: format!("fixed {l}") } },
+}
+
+#[component]
+impl Fixed {}
+
+#[component(inherits VerticalLayout)]
+struct Nested {
+    #[prop(default = Some("q".to_string()))]
+    d: Option<String>,
+    #[prop(default = vec![1, 2])]
+    rows: Vec<i32>,
+    #[prop(default = true)]
+    b: bool,
+    body: view! {
+        if let Some(k) = d {
+            VerticalLayout {
+                Label { l: k }
+                TextBlock { text: format!("p{k}") }
+                TextBlock { text: k }
+                Fixed { l: format!("{k}!") }
+                HorizontalLayout { TextBlock { text: format!("h{k}") } Label { l: format!("{k}2") } }
+                for row in rows { TextBlock { text: format!("{k}{row}") } }
+                if b { VerticalLayout { Label { l: format!("{k}3") } } }
+            }
+        }
+        match d {
+            Some(j) => { ContentControl { VerticalLayout { TextBlock { text: format!("m{j}") } } } }
+            None => { TextBlock { text: "none" } }
+        }
+    },
+}
+
+#[component]
+impl Nested {}
+
+fn nested(d: Option<&str>, rows: usize, b: bool, kept: i32) -> Vec<String> {
+    let Some(k) = d else {
+        return vec!["none".to_string()];
+    };
+    let mut all = vec![
+        format!("{k}@default{kept}"),
+        format!("p{k}"),
+        k.to_string(),
+        format!("fixed {k}!"),
+        format!("h{k}"),
+        format!("{k}2@default0"),
+    ];
+    all.extend((1..=rows).map(|row| format!("{k}{row}")));
+    all.extend(b.then(|| format!("{k}3@default0")));
+    all.push(format!("m{k}"));
+    all
+}
+
+#[test]
+fn an_element_inside_another_follows_the_value_of_the_arm() {
+    let view = Nested::new();
+    assert_eq!(shown(&*view), nested(Some("q"), 2, true, 0));
+    // The elements that can take a new value stay, with their own state.
+    let layout = view.visual_children()[0].clone();
+    let label = layout.visual_children()[0].clone();
+    let label = label.as_any().downcast_ref::<Label>().expect("the label");
+    label.set_kept(5);
+    for k in ["w", "e"] {
+        view.set_d(Some(k.to_string()));
+        assert_eq!(shown(&*view), nested(Some(k), 2, true, 5));
+    }
+    assert!(Rc::ptr_eq(&layout, &view.visual_children()[0]));
+    view.set_rows(vec![1]);
+    view.set_b(false);
+    view.set_d(Some("r".to_string()));
+    assert_eq!(shown(&*view), nested(Some("r"), 1, false, 5));
+    view.set_d(None);
+    assert_eq!(shown(&*view), nested(None, 1, false, 0));
+    view.set_b(true);
+    view.set_d(Some("t".to_string()));
+    assert_eq!(shown(&*view), nested(Some("t"), 1, true, 0));
+}
+
+// --- scopes --------------------------------------------------------------------------------------
+
+#[component(inherits VerticalLayout)]
+struct Deferred {
+    #[prop(default = Some("q".to_string()))]
+    d: Option<String>,
+    body: view! {
+        VerticalLayout {
+            context_popup: view! {
+                VerticalLayout {
+                    if let Some(k) = d {
+                        EnvironmentScope { arm_tag: k, Label { l: "a" } }
+                        VerticalLayout { Label { l: k } }
+                    } else {
+                        TextBlock { text: "none" }
+                    }
+                    if let Some(j) = d { TextBlock { text: format!("{j}!") } } else { TextBlock { text: "no" } }
+                }
+            }
+        }
+    },
+}
+
+#[component]
+impl Deferred {}
+
+#[component(inherits Control)]
+struct Host {
+    #[prop(default = Some("q".to_string()))]
+    d: Option<String>,
+    template: template_view!(|t: Self| {
+        VerticalLayout {
+            if let Some(k) = t.d {
+                EnvironmentScope { arm_tag: k, Label { l: "a" } for x in vec![1] { Label { l: format!("{x}") } } }
+                VerticalLayout { Label { l: k } }
+            } else {
+                TextBlock { text: "none" }
+            }
+        }
+    }),
+}
+
+#[component]
+impl Host {}
+
+#[test]
+fn a_scope_of_an_arm_in_a_deferred_view_or_template_follows_it() {
+    let changes = [Some("q"), Some("w"), None, None, Some("e")];
+    let view = Deferred::new();
+    let owner = view.visual_children()[0].clone();
+    let popup = (owner.context_popup().expect("the popup"))
+        .build(ViewBuildContext {
+            owner: Rc::downgrade(&owner),
+            environment: EnvironmentContext::root(),
+        })
+        .expect("the owner is alive");
+    for d in changes {
+        view.set_d(d.map(String::from));
+        let expected = match d {
+            Some(k) => vec![format!("a@{k}0"), format!("{k}@default0"), format!("{k}!")],
+            None => vec!["none".to_string(), "no".to_string()],
+        };
+        assert_eq!(texts(&popup), expected);
+    }
+
+    let standalone: ControlTemplate<Host> = elwindui::template_view!(|t: Host| {
+        VerticalLayout {
+            if let Some(k) = t.d {
+                EnvironmentScope { arm_tag: k, Label { l: "a" } Label { l: "1" } }
+                VerticalLayout { Label { l: k } }
+            } else {
+                TextBlock { text: "none" }
+            }
+        }
+    });
+    let control = Host::new();
+    assert!(control.apply_template());
+    let root = standalone.__build(ControlTemplateContext {
+        control: control.clone(),
+        environment: EnvironmentContext::root(),
+    });
+    for d in changes {
+        control.set_d(d.map(String::from));
+        let expected = match d {
+            Some(k) => vec![
+                format!("a@{k}0"),
+                format!("1@{k}0"),
+                format!("{k}@default0"),
+            ],
+            None => vec!["none".to_string()],
+        };
+        assert_eq!(shown(&*control), expected);
+        assert_eq!(shown(&*root), expected);
+    }
+}
+
+// --- changes from inside the arm -----------------------------------------------------------------
+
+#[component(inherits VerticalLayout)]
+struct Entering {
+    #[bindable]
+    vm: Rc<Node>,
+    #[prop(default = None)]
+    d: Option<String>,
+    body: view! {
+        if let Some(c) = vm.child {
+            Label { l: "a" }
+            EnvironmentScope { arm_tag: c.name, Label { l: "b" } }
+            Label { l: c.name }
+            VerticalLayout { Label { l: "v" } Label { l: format!("{}!", c.name) } }
+        }
+        if let Some(k) = d { Label { l: "x" } Label { l: k } VerticalLayout { Label { l: format!("{k}{k}") } } }
+        TextBlock { text: "end" }
+    },
+}
+
+#[component]
+impl Entering {}
+
+/// Every element that entered has left, apart from those shown.
+fn left_over() -> Vec<String> {
+    let mut alive: Vec<String> = Vec::new();
+    for event in LOG.take() {
+        let name = event[1..].to_string();
+        if event.starts_with('+') {
+            alive.push(name);
+        } else {
+            let index = alive.iter().position(|entered| *entered == name);
+            alive.remove(index.unwrap_or_else(|| panic!("`{name}` left without entering")));
+        }
+    }
+    alive
+}
+
+#[test]
+fn an_arm_may_change_its_value_while_it_is_built() {
+    let vm = node("vm");
+    let view = Entering::new(vm.clone());
+    for closing in ["+a", "+b", "+n", "+v", "+n!"] {
+        let target = vm.clone();
+        on_event(move |event| {
+            if event == closing {
+                target.set_child(None);
+            }
+        });
+        vm.set_child(Some(node("n")));
+        assert_eq!(shown(&*view), ["end"], "{closing}");
+        assert_eq!(left_over(), Vec::<String>::new(), "{closing}");
+    }
+    for changing in ["+a", "+b", "+n", "+v", "+n!"] {
+        let target = vm.clone();
+        on_event(move |event| {
+            if event == changing {
+                target.set_child(Some(node("m")));
+            }
+        });
+        vm.set_child(Some(node("n")));
+        let expected = [
+            "a@default0",
+            "b@m0",
+            "m@default0",
+            "v@default0",
+            "m!@default0",
+            "end",
+        ];
+        assert_eq!(shown(&*view), expected, "{changing}");
+        on_event(|_| {});
+        vm.set_child(None);
+    }
+    for changing in ["+x", "+1", "+11"] {
+        for next in [None, Some("2")] {
+            let target = Rc::downgrade(&view);
+            on_event(move |event| {
+                if event == changing {
+                    let target = target.upgrade().expect("the view");
+                    target.set_d(next.map(String::from));
+                }
+            });
+            view.set_d(Some("1".to_string()));
+            let expected: &[&str] = match next {
+                Some(_) => &["x@default0", "2@default0", "22@default0", "end"],
+                None => &["end"],
+            };
+            assert_eq!(shown(&*view), expected, "{changing} {next:?}");
+            on_event(|_| {});
+            view.set_d(None);
+        }
+    }
+}
+
+#[component(inherits Control)]
+struct EnteringTemplate {
+    #[bindable]
+    vm: Rc<Node>,
+    template: template_view!(|t: Self| {
+        VerticalLayout {
+            if let Some(c) = t.vm.child {
+                Label { l: "a" }
+                EnvironmentScope { arm_tag: c.name, Label { l: "b" } }
+                VerticalLayout { Label { l: "v" } Label { l: c.name } }
+            }
+            ContentControl {
+                if let Some(d) = t.vm.child {
+                    VerticalLayout { Label { l: "w" } Label { l: format!("{}!", d.name) } }
+                } else {
+                    TextBlock { text: "off" }
+                }
+            }
+        }
+    }),
+}
+
+#[component]
+impl EnteringTemplate {}
+
+#[test]
+fn an_arm_of_a_template_may_change_its_value_while_it_is_built() {
+    let vm = node("vm");
+    let view = EnteringTemplate::new(vm.clone());
+    assert!(view.apply_template());
+    for changing in ["+a", "+b", "+v", "+n", "+w", "+n!"] {
+        for next in [None, Some("m")] {
+            let target = vm.clone();
+            on_event(move |event| {
+                if event == changing {
+                    target.set_child(next.map(node));
+                }
+            });
+            vm.set_child(Some(node("n")));
+            let expected: &[&str] = match next {
+                Some(_) => &[
+                    "a@default0",
+                    "b@m0",
+                    "v@default0",
+                    "m@default0",
+                    "w@default0",
+                    "m!@default0",
+                ],
+                None => &["off"],
+            };
+            assert_eq!(shown(&*view), expected, "{changing} {next:?}");
+            HOOK.set(None);
+            vm.set_child(None);
+            // A label may leave under another name than it entered with.
+            let log = LOG.take();
+            let entered = log.iter().filter(|event| event.starts_with('+')).count();
+            assert_eq!(entered * 2, log.len(), "{changing} {next:?}: {log:?}");
+        }
+    }
+}
+
+#[test]
+fn an_arm_may_change_its_value_while_it_is_left() {
+    let view = Entering::new(node("vm"));
+    for leaving in ["-x", "-1"] {
+        on_event(|_| {});
+        view.set_d(Some("1".to_string()));
+        let target = Rc::downgrade(&view);
+        on_event(move |event| {
+            if event == leaving {
+                HOOK.set(None);
+                let target = target.upgrade().expect("the view");
+                target.set_d(Some("2".to_string()));
+            }
+        });
+        view.set_d(None);
+        assert_eq!(
+            shown(&*view),
+            ["x@default0", "2@default0", "22@default0", "end"],
+            "{leaving}"
+        );
+        on_event(|_| {});
+        view.set_d(None);
+        assert_eq!(shown(&*view), ["end"]);
+    }
+}

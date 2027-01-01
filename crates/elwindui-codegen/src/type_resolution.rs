@@ -93,6 +93,38 @@ pub(crate) struct ResolvedExprType {
     pub(crate) generated_viewmodel_observable: bool,
 }
 
+impl ResolvedExprType {
+    /// The type behind an `Rc`, or the type itself.
+    fn target(&self, from: &Module, table: &SymbolTable) -> ResolvedTypeRef {
+        self.type_ref(strip_rc_wrapper(&self.declared_type), from, table)
+    }
+
+    fn type_ref(&self, ty: &str, from: &Module, table: &SymbolTable) -> ResolvedTypeRef {
+        match self.owner_type.as_ref().and_then(ResolvedTypeRef::key) {
+            Some(owner) => ResolvedTypeRef::from_defining_module(ty, owner, table),
+            None => ResolvedTypeRef::from_module(ty, from, table),
+        }
+    }
+
+    /// What `Some(name)` takes out of this type. Any other pattern takes out a field of an enum,
+    /// whose types are not recorded.
+    pub(crate) fn some_payload(
+        &self,
+        pattern: &str,
+        from: &Module,
+        table: &SymbolTable,
+    ) -> Option<ResolvedTypeRef> {
+        let payload = ["Option<", "std::option::Option<"]
+            .iter()
+            .find_map(|prefix| self.declared_type.trim().strip_prefix(prefix))?
+            .strip_suffix('>')?;
+        pattern
+            .trim_start()
+            .starts_with("Some")
+            .then(|| self.type_ref(strip_rc_wrapper(payload), from, table))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedCollection {
     pub(crate) expression: ResolvedExprType,
@@ -188,6 +220,11 @@ pub(crate) fn resolve_view_expr_type(
             };
 
             resolve_field_type(&owner_type, field, origin, context)
+        }
+        [owner @ .., field] if owner.len() > 1 => {
+            let owner = resolve_view_expr_type(&ViewExpr::Path(owner.to_vec()), context)?
+                .target(context.from, context.table);
+            resolve_field_type(&owner, field, ExprTypeOrigin::ResolvedField, context)
         }
         _ => Err(ResolutionFailure::UnsupportedPath(path.join("."))),
     }

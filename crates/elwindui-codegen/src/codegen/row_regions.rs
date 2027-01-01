@@ -261,7 +261,7 @@ impl RowBranchPlan {
     /// A `bool` expression: selects the arm for the current subject in `storage`, and tells whether
     /// the arm was built.
     fn select(&self, storage: &syn::Ident, ctx: &ViewCtx) -> TokenStream {
-        let subject = emit_expr(
+        let subject = emit_match_subject(
             &self.subject,
             ctx,
             &EmitMode::WithSelf(ctx.semantic_receiver()),

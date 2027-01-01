@@ -1044,7 +1044,8 @@ body: view! {
 - 束縛名は分岐内だけで有効なownerになる。payloadが`Rc<T>`なら、分岐内で`name.property`のOneWay・TwoWay・さらなるネスト・入れ子の`if`/`match`/`for`・子componentの`#[bindable]`への受け渡しに使える。payloadが`Rc`でない場合は値の読み取り(OneWay)だけに使え、`<=>`のtargetにはできない。束縛名は自componentのfield名・owner名・外側の束縛名・`for`の束縛名と衝突してはならない。
 - **identityは構造位置で決まる**: 分岐(arm)が切り替わるのは`None`⇔`Some`の変化、またはvariantの変化のときだけである。同じ分岐のまま値だけが別の`Rc`(または別の値)に変わった場合は、分岐内の要素を維持したまま束縛だけを張り替え、束縛に依存する属性・動的領域だけを再同期する。同一`Rc`(ポインタ同一)での再通知では何もしない。
 - 分岐内のclosure(`on_click`等)とTwoWayの書き戻しは、束縛を構築時の値で捕捉せず、**呼び出し時点の現在の束縛**に作用する。張り替え前の旧ownerのproperty変化はUIへ影響せず、旧ownerへ書き戻すこともない。
-- 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。受け手は分岐内のどの深さ(レイアウトの内側など)にあってもよく、受け手だけが作り直され、囲むレイアウト・兄弟要素はそのまま維持される(作り直される旧い受け手はunmountされる)。作り直された受け手自身が親の子要素として置かれる(包む要素は挟まらず、`Grid::row`等の付属プロパティ・modifierは受け手自身に付く)。受け手自身が子要素を持つ場合はその子要素ごと作り直され、子要素内の`if`/`match`/`for`は作り直した受け手の中で改めて構築される。子要素として置いた`let`要素は作り直されず、同じインスタンスが新しい受け手へ移る。`EnvironmentScope`の内側にある場合は作り直した受け手もscopeのEnvironmentでmountされ、単一の子要素しか持てない親(`ContentControl`の`content`等)の唯一の子である場合もその位置で置き換えられる。ControlTemplate内でも同じである。
+- 分岐の要素は、`on_mount`/`on_unmount`の中で、その分岐の対象の値を変えてよい。表示は最後の値に揃い、構築の途中で分岐が閉じた場合、それまでに作った要素はunmountされる。
+- 例外として、束縛そのものを子componentの`#[bindable]`/`#[param]`へ渡している子要素は、受け手が構築後に差し替えられない契約のため、束縛の`Rc` identityが変わったときにその子要素だけを作り直す(兄弟要素は維持される)。受け手は分岐内のどの深さ(レイアウトの内側など)にあってもよく、受け手だけが作り直され、囲むレイアウト・兄弟要素はそのまま維持される(作り直される旧い受け手はunmountされる)。組み込みの要素など、型の宣言をこの`view!`から参照できない要素では、`format!("{name}")`のように束縛そのものを読む式を渡した場合も同じ扱いになる。作り直された受け手自身が親の子要素として置かれる(包む要素は挟まらず、`Grid::row`等の付属プロパティ・modifierは受け手自身に付く)。受け手自身が子要素を持つ場合はその子要素ごと作り直され、子要素内の`if`/`match`/`for`は作り直した受け手の中で改めて構築される。子要素として置いた`let`要素は作り直されず、同じインスタンスが新しい受け手へ移る。`EnvironmentScope`の内側にある場合は作り直した受け手もscopeのEnvironmentでmountされ、単一の子要素しか持てない親(`ContentControl`の`content`等)の唯一の子である場合もその位置で置き換えられる。ControlTemplate内でも同じである。
 - 束縛名は同一`view!`内で一意でなければならない(`if let`/`match`ごとに別の名前を付ける)。
 - 同じ`view!`(または`template_view!`)が分岐の外で読む名前は、束縛名にできない(Issue #464)。自分のsubjectも分岐の外なので、`if let Some(vm) = vm.selected`はコンパイルエラーになる。祖先が宣言した`#[bindable]`や`#[prop]`、`template_view!`の外側の変数の名前にも当てはまる。分岐の中に置く`let`の要素は、その分岐の束縛を読める。
 
@@ -1295,7 +1296,7 @@ impl VolumeSlider {}
 
 - 同一componentの`#[prop]`/`#[state]`フィールド(`<=>`は`view`を持つcomponentの中でしか書けないため、§4のとおりこれらは常に書き込み可能)
 - 末端が書込み可能なproperty(`#[observable]`または`#[prop]`)であるowner path(`vm.count`、`CounterStore::instance().count`、`counter.count`、`doc.title`、`vm.document.title`)。式は不可。`#[computed]`/`#[async_computed]`等の読み取り専用propertyは書けない。owner pathに`?`を含むものは書けない(SwiftUIと同じく、`if let Some(doc) = ..`で外すか、子componentの`#[bindable]`へ渡してから書く)。書き戻しは書き込み時点のowner(張り替え後の現在の参照先)に対して行う
-- 安定した`for` itemの`item.property`——ただしitemの列が明示的な`Vec<Rc<T>>`または`#[observable] Vec<T>`として生成されるviewmodel collectionである場合に限る(§5の`for`要素再利用の仕組みが安定したidを提供できることが前提)。この場合`property`は対象の`#[prop]`または`#[observable]`でなければならない。`for`が入れ子のときは、外側の`for`のitemも書ける。`for`の中では、componentのフィールドと`vm.count`の形は書けない(コンパイルエラー)。storeと`vm.document.title`の形は書ける
+- 安定した`for` itemの`item.property`——ただしitemの列が明示的な`Vec<Rc<T>>`または`#[observable] Vec<T>`として生成されるviewmodel collectionである場合に限る(§5の`for`要素再利用の仕組みが安定したidを提供できることが前提)。この場合`property`は対象の`#[prop]`または`#[observable]`でなければならない。`for`が入れ子のときは、外側の`for`のitemも書ける。列には、fieldのほかに、外側の`for`のitemの列(`item.subs`)、`if let Some(c)`で取り出した値の列(`c.items`)、途中のownerの列(`vm.document.rows`)も使える。`Some`以外のpatternで取り出した値の列は使えない。`for`の中では、componentのフィールドと`vm.count`の形は書けない(コンパイルエラー)。storeと`vm.document.title`の形は書ける
 
 `<=>`の widget→model 方向(ユーザー操作で値が変わったときの書き戻し)は、`target`のsetterを1回呼ぶのと同じであり、そのpropertyに依存する箇所だけが再同期される。
 

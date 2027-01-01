@@ -902,6 +902,30 @@ pub trait DynamicRegionSlot {
 
 impl DynamicRegionSlot for () {}
 
+/// An element of a branch whose refresh ended before the element was placed in its view.
+#[doc(hidden)]
+pub struct UnplacedElement<'a, T>(pub &'a T);
+
+#[doc(hidden)]
+pub trait UnplacedUi {
+    fn leave(&self);
+}
+
+impl<T: UIElementExt> UnplacedUi for UnplacedElement<'_, Rc<T>> {
+    fn leave(&self) {
+        let element: Rc<dyn UIElementExt> = self.0.clone();
+        unmount_subtree(&element);
+    }
+}
+
+/// Anything else, such as an item of a menu, has no lifecycle.
+#[doc(hidden)]
+pub trait UnplacedOther {
+    fn leave(&self) {}
+}
+
+impl<T> UnplacedOther for &UnplacedElement<'_, T> {}
+
 impl<T: ?Sized + 'static> DynamicRegionSlot for DynamicChildSlot<T> {
     fn unmount_children(&self) {
         self.release_subscriptions();

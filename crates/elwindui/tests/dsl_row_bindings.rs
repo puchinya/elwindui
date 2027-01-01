@@ -15,9 +15,12 @@ struct RowTag;
 
 #[elwindui::viewmodel]
 mod leaves_of_items {
+    use std::rc::Rc;
     pub struct Leaf {
         #[observable(default = String::new())]
         name: String,
+        #[observable(default = Vec::new())]
+        leaves: Vec<Rc<Leaf>>,
     }
 }
 
@@ -182,6 +185,97 @@ fn two_way_in_a_row_writes_to_other_targets() {
     vm.set_inner(leaf("new"));
     type_into(&view, 1);
     assert_eq!(vm.inner().name(), "1");
+}
+
+#[component(inherits VerticalLayout)]
+struct ItemsOfOwners {
+    #[bindable]
+    vm: Rc<Item>,
+    #[prop(default = None)]
+    picked: Option<Rc<Item>>,
+    body: view! {
+        if let Some(c) = vm.child {
+            for it in c.items {
+                TextArea { text <=> it.name }
+                if let Some(g) = it.child { for q in g.items { TextArea { text <=> q.name } } }
+            }
+            if let Some(d) = c.child { for it in d.items { TextArea { text <=> it.name } } }
+        }
+        for it in vm.inner.leaves { TextArea { text <=> it.name } }
+        if let Some(p) = picked { for it in p.items { TextArea { text <=> it.name } } }
+    },
+}
+
+#[component]
+impl ItemsOfOwners {}
+
+#[component(inherits Control)]
+struct ItemsInTemplate {
+    #[bindable]
+    vm: Rc<Item>,
+    template: template_view!(|t: Self| {
+        VerticalLayout {
+            for it in t.vm.items { TextArea { text <=> it.name } }
+            if let Some(c) = t.vm.child { for it in c.items { TextArea { text <=> it.name } } }
+        }
+    }),
+}
+
+#[component]
+impl ItemsInTemplate {}
+
+/// The collection of a `for` may belong to the value of an arm, or to an owner further down.
+#[test]
+fn two_way_in_a_row_reaches_the_items_of_an_arm_value() {
+    let [vm, child, a, grandchild, b, c, d, picked, e, own] = [
+        "vm",
+        "child",
+        "a",
+        "grandchild",
+        "b",
+        "c",
+        "d",
+        "picked",
+        "e",
+        "own",
+    ]
+    .map(item);
+    grandchild.set_items(vec![b.clone()]);
+    a.set_child(Some(grandchild));
+    child.set_items(vec![a.clone()]);
+    c.set_items(vec![d.clone()]);
+    child.set_child(Some(c));
+    vm.set_child(Some(child.clone()));
+    vm.set_items(vec![own.clone()]);
+    picked.set_items(vec![e.clone()]);
+    let view = ItemsOfOwners::new(vm.clone());
+    view.set_picked(Some(picked));
+    let deep = leaf("deep");
+    vm.inner().set_leaves(vec![deep.clone()]);
+    for index in 0..5 {
+        type_into(&view, index);
+    }
+    assert_eq!(
+        [&a, &b, &d, &e].map(|item| item.name()),
+        ["0", "1", "2", "4"]
+    );
+    assert_eq!(deep.name(), "3");
+
+    let areas = |view: &Rc<ItemsOfOwners>| {
+        let mut found = Vec::new();
+        leaves::<TextArea>(&(view.clone() as Rc<dyn UIElementExt>), &mut found);
+        found
+    };
+    // The row of an item that stays is kept.
+    let first = areas(&view)[0].clone();
+    child.set_items(vec![a.clone(), item("late")]);
+    assert!(Rc::ptr_eq(&first, &areas(&view)[0]));
+
+    let control = ItemsInTemplate::new(vm);
+    assert!(control.apply_template());
+    type_into(&control, 0);
+    type_into(&control, 1);
+    assert_eq!([&own, &a].map(|item| item.name()), ["0", "1"]);
 }
 
 // --- leaks ---------------------------------------------------------------------------------------

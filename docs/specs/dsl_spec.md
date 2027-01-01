@@ -151,7 +151,7 @@ required fieldの欠落、未知field、getter-only/computed/stateなど書き�
 (builtinの`background`などを含む)である。同一クレートでも別クレートでも、何段の継承でも同じである。
 途中のclassが設定した任意の入力に渡した値は、使用箇所の値として優先される。
 継承した既定値付き`#[param]`の`Option<T>`には、`T`の値も`Option<T>`の値も書け、どちらかは値の型で決まる。
-`#[prop]`の`Option<T>`には、自身のものも継承したものも`Option<T>`の値を書く(`Some(4)`)。`Option<String>`だけは文字列も書ける。受け取る側が型を決める値
+`#[prop]`の`Option<T>`には、自身のものも継承したものも`Option<T>`の値を書く(`Some(4)`)。`Option<String>`だけは文字列も書け、継承した`Option<String>`への`x.into()`は文字列への変換とみなす。受け取る側が型を決める値
 (`x.into()`、`text.parse().unwrap()`と`try_into()`の同じ形、`xs.iter().sum()`のように標準のiteratorのメソッド、`clone()`、範囲に直接続く
 `sum()`/`product()`/`collect()`、`Rc::new(|x| ..)`)は、既定値付き`#[param]`では`T`、`#[prop]`では`Option<T>`とみなす。同じ名前の
 自作のメソッド(`shop.product()`)と区別できないので、変数やfieldに入れたiteratorや、iteratorを返す自作のメソッドに続けるときは型を書く
@@ -222,7 +222,7 @@ impl VolumeControl {}
 - 同じcomponentの`#[prop]`/`#[computed]`フィールドは`view`から裸の識別子で参照でき、依存値の変更時に該当する算出値とviewだけが再同期される。依存fieldは通常の式として直接参照するか、`format!("{volume}%")`のような`format!`/`format_args!`のインラインキャプチャ(Rustの`{field}`記法)として参照する——どちらも依存として追跡される。`volume.to_string() + "%"`のようにfield参照が通常の式として現れる形も引き続き使える。それ以外の(`format!`/`format_args!`ではない)任意のmacro token内だけに隠れた参照は、依然として依存として扱われない
 - フィールドの値は、何か所に、どの順序で渡してもよい(Issue #464)。渡すときは値を複製する(`Clone`)ので、`Card { vm: vm }`の後で`vm.label`を読むことも、もう一度`vm`を渡すこともできる。
 - `Option<String>`型の入力には、文字列も、自分の`Option<String>`型のフィールドも渡せる(Issue #464)。文字列は`Some(..)`になり、`Option<String>`はそのまま渡る。`to_string()`で文字列になる値(`LazyLock<String>`、自分で`to_string`を定義した型など)も文字列として渡せる。
-- `if`/`match`の条件式は裸のfield参照だけを受け付ける。`if orientation == Orientation::Horizontal`のような比較式は書けないため、enum分岐は`match`を使う
+- `if`の条件には、fieldの参照のほか、比較式や論理式も書ける(§5「条件分岐」)。`match`の対象はfieldの参照だけを受け付ける
 
 **呼び出し側:**
 
@@ -801,12 +801,16 @@ headerの`alias`がtemplate parentの名前、`Target`がexact target typeであ
 
 単独の`template_view!`は、外側のRustの変数を裸の名前で参照できる(例: `Listing { items: items }`)。templateは何度でも
 構築されるので、構築のたびに変数の値を複製する(Issue #464)。`Clone`でない値はコンパイルエラーになる。
-変数が参照なら、複製するのは参照であり、参照先の値ではない。`for`のitemやclosureの引数が変数と同じ名前でも、その
+変数が参照なら、複製するのは参照であり、参照先の値ではない。
+変数のフィールドも`if th.on`、`for line in th.lines`、`text: th.name`のように読め、構築のたびにフィールドの値を複製する(Issue #466)。
+普通のRustのフィールドの読み取りなので、変更には追従しない。捕捉したviewmodelのプロパティは`vm.name()`のようにgetterで読む。`for`のitemやclosureの引数が変数と同じ名前でも、その
 有効範囲の外では変数を指す。
 イベント処理と`on_mount`などのhookは、それぞれ変数の複製を持つので、同じ変数を要素の値や別のイベント処理でも読める。
 イベント処理は何度でも呼ばれるので、通常のRustの`Fn`のclosureと同じく、`Copy`でない変数を読めるが、所有権は移せない
 (`label.clone()`と書く)。複製するのは、式と`format!`・`vec!`の引数が読む変数と、`matches!(name, ..)`の`name`である。`Clone`でない
 値は、`template_view!`の外で調べた結果を変数に入れるか、`Rc`に入れる。`println!`など他のマクロの中だけで読む変数は複製しないので、`Copy`でなければ`let label = label.clone();`のように式で先に読む。変数に入れたclosureをイベント処理から呼ぶことはできない。
+
+イベント処理とhookでは、headerの`alias`を、`println!("{}", alias.title())`のようなマクロの引数の中でも読める。
 
 ```rust
 #[elwindui::component(inherits ContentControl)]
@@ -887,7 +891,7 @@ Rust標準の制御構文(`for`/`if`/`match`)をそのまま採用し、専用�
 | 構文 | 用途 | 条件/対象の書き方 | 生成されるUI要素 |
 |---|---|---|---|
 | `for item in collection` | コレクションの要素ごとに繰り返す | `collection`は裸のプロパティ参照 | 各itemごとに1組ずつ |
-| `if cond { .. } else { .. }` | 真偽値による条件分岐 | `cond`は真偽値のプロパティ参照またはowner path(比較式は不可) | 選択された1分岐のみ |
+| `if cond { .. } else { .. }` | 真偽値による条件分岐 | `cond`は真偽値のプロパティ参照、owner path、またはそれらを読む比較式・論理式 | 選択された1分岐のみ |
 | `if let Some(name) = path { .. } else { .. }` | `Option<Rc<T>>`の有無による分岐と束縛 | `path`はowner path(§9) | 選択された1分岐のみ |
 | `match value { .. }` | enumによる分岐(網羅性検査つき、単一フィールドvariantの束縛可) | `value`はenumのプロパティ参照またはowner path | 選択された1分岐のみ |
 
@@ -975,7 +979,17 @@ for it in items {
 
 `match`の腕は`パターン => { 子要素… }`のブロック形のほか、子が1つなら`パターン => 要素 { … },`・`パターン => let要素の名前,`のブロックなし形でも書ける(rustfmtはマクロ本体の`{ X {} }`/`{ pinned }`の腕をこの形に書き換えるため、どちらも同じ意味として受け付ける)。
 
-`if`/`match`の条件式はプロパティ参照またはowner path(§9)のみを受け付ける——`if is_admin`のような真偽値フィールドの参照や`match status`のような列挙体フィールドの参照はできるが、`if orientation == Orientation::Horizontal`のような比較式は書けない(§3参照)。enumによる分岐は常に`match`を使う。
+`if`の条件には、属性の値と同じく、読む値を静的に特定できる式を書ける(Issue #466)。プロパティ参照とowner path(§9)のほか、比較(`==`/`!=`/`<`/`<=`/`>`/`>=`)、`!`/`&&`/`||`、四則演算、かっこを使える。owner pathの値にはメソッドも呼べる。条件は、読んでいるどの値が変わっても評価し直され、結果が変わったときだけ分岐が差し替わる。
+
+```rust
+if vm.count > 0 && !busy { TextBlock { text: "ready" } }
+if mode == Mode::Edit { Editor {} } else { Viewer {} }
+if !vm.name.is_empty() { TextBlock { text: vm.name } }
+```
+
+自分のfieldに対するメソッド呼び出し(`name.len() > 0`)や関数呼び出しのように、読む値を静的に特定できない条件はコンパイルエラーになる。`#[computed]`に分解する。単独の`template_view!`は任意のRust式を受け付けるので、このエラーにはならない。Rustの`if`と同じく、条件の中に構造体リテラルを書くにはかっこで囲む。
+
+`match`の対象はプロパティ参照またはowner path(§9)のみを受け付ける。enumの値ごとの分岐には、網羅性が検査される`match`を使う。
 
 `if`/`match`の各分岐(`else if`チェーンを含む)には、さらに`if`/`match`/`for`を入れ子で書ける——`else if`は`else`ブロックの中にネストした`if`が1つある形として扱われる。
 
@@ -1228,7 +1242,7 @@ impl VolumeSlider {}
 
 ### 式の走査とマクロ
 
-依存解析は、式の中と、`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中を対象にする。それ以外のマクロ呼び出し(不透明マクロ)では、引数の中に書かれたowner path(`vm.count`、`vm.document?.title`、`型パス::instance().field`)だけを依存として追跡し、マクロにはその現在値が渡る。末尾が呼び出し(`vm.save()`)の場合は、呼び出しの手前までがowner pathである。owner pathが1つも見つからない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。§3の`#[computed(expr = ...)]`の依存検出にも同じ制約がある。解析の方式は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)を参照。
+依存解析は、式の中と、`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中を対象にする。それ以外のマクロ呼び出し(不透明マクロ)では、引数の中に書かれたowner path(`vm.count`、`vm.document?.title`、`型パス::instance().field`)だけを依存として追跡し、マクロにはその現在値が渡る。末尾が呼び出し(`vm.save()`)の場合は、呼び出しの手前までがowner pathである。owner pathが1つも見つからない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。イベント処理やhookの中の不透明マクロも、文として書いたもの(`println!("{}", vm.name);`)を含めて、引数のowner pathを現在値として読む。§3の`#[computed(expr = ...)]`の依存検出にも同じ制約がある。解析の方式は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)を参照。
 
 ### `once!(expr)`:明示的なOnce
 

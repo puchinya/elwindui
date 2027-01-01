@@ -43,6 +43,8 @@ backend-independent Rust token generation
 
 `component_frontend` と `attr_frontend` は `struct`、`mod`、`enum` を共通ASTへ変換する。`view!` fieldの内側だけは `parser` がDSL grammarとして解析する。この境界より後のvalidationとgenerationは、どの属性macroから入力されたかに依存しない。
 
+`parser`が読むのは`TokenStream::to_string()`の結果で、長い行は任意のtokenの間で折り返される。そのため、改行だけでは式の終わりとみなさない。そこまでが1つの式として完結し、次のtokenが式の続きになり得ないときだけ終わりとする(`expr_ends_here`、#466)。
+
 `template_view!(|alias: Target| { ... })`、componentの`template:` pseudo-field、通常のRust function
 returning `ControlTemplate<T>`は同じView ASTとtemplate compilation contextへlowerする。contextは宣言された
 parent alias、explicit target type、selected `ControlTemplateContext.environment`、template-root ownershipを
@@ -180,6 +182,12 @@ constructor ABI macroで構築する（`new_local_expression`の`derived`、#464
 `@new_inherited`から`@initial_named`へ渡し、宣言した祖先に設定させる(#464)。式の見た目で分かることは、使用箇所が値に
 付けて渡す。文字列は`@text`(自分の`Option<String>`が`Some(..)`にできる)、`Option`かもしれない値は`@typed`である。
 `@typed`の値は、宣言側が`T`と`Option<T>`を型で見分ける(`optional_value`)。受け取る側だけが型を決める値(closure、`Rc::new(|x| ..)`、`x.into()`など。`new_expr_takes_its_type_from_the_input`)には`@typed`を付けず、`Some(..)`の中と同じ位置で渡す。
+
+文字列の入力への変換は`.to_string()`を使うが、`x.into()`のように受け取る側だけが型を決める値は、先に`.to_string()`を
+呼ぶと型が決まらない。そこで、値を持つすべての分岐がそのような値のとき(`new_expr_is_destined`)は、先に`String`の変数で
+受ける(#466)。文字列リテラルの分岐が混ざるときは、リテラルが型を決めるので、そのまま渡す。入力の型が使用箇所から見えない
+とき(別クレートのcomponent、継承した入力)は、constructor ABI macroの`@if_text_input name, { 文字列のとき }, { それ以外 }`が
+選ぶ。自分の入力は`String`だけを文字列とし、継承した入力はshape macroが`String`と`Option<String>`を文字列とする。
 
 この境界はmacro processが外部crateの型metadataをregistryへ再構成するものではなく、pathと公開shape macroを
 rustcへ渡すものである。したがって、外部componentのunqualified imported shorthandを自動的に定義crateへ
@@ -373,7 +381,9 @@ mountの最後とテーマの変更で走る再同期は、generated component�
 
 view本体が外側から読む名前は、`free_names`が有効範囲をたどって求める(#464)。`for`のitem、`if let`/`match`の束縛、`let`、closureの引数、Rustの`let`は、それぞれの範囲の中だけで名前を隠す。`template_view!`が捕捉する値、deferred viewが継承したプロパティとして読む候補、分岐の外で読まれる束縛名のエラー(`binding_read_outside_its_arm`)が、この結果を使う。束縛は名前で引くので、分岐の外の読み取りを許すと、別の値を読むか、subjectの展開が終わらなくなる。このエラーは、codegenが実際に読み替える名前だけを数える。文法を知らないマクロの中では、式の位置にあるowner path(`doc.title`)の起点だけである。大文字で始まるpatternの名前(`None`、取り込んだvariant)は束縛ではない。
 
-単独の`template_view!`が外側の関数の値を読むとき、更新のclosureは複製を持つ。要素の構築が元の値を消費することがあるので、複製は構築より前に作る(`with_own_captures`)。
+単独の`template_view!`が外側の関数の値を読むとき、更新のclosureは複製を持つ。要素の構築が元の値を消費することがあるので、複製は構築より前に作る(`with_own_captures`)。捕捉した値のフィールド(`th.on`)は、読む場所で複製する(#466)。捕捉した値かどうかは`ViewCtx::is_captured_value`が決め、同じ名前のitemや束縛があればそちらを読む。
+
+ライフサイクルのhookがテンプレートの親を読むとき(`hook_reads_parent`)は、実行のたびに弱参照から親を得る。hookは親を延命しない。既定のテンプレートの`on_mount`はcomponent自身の上で動くので、別名は`self`になる。
 
 購読を作るのは、semantic brushのpropertyを持つ要素があるときだけである。どのpropertyがsemantic brushかは宣言元のclassに問い合わせる(`semantic_brush_query_for`)。リテラルと、変化する値を読む`once!`は対象にしない(`semantic_brush_attributes`)。
 

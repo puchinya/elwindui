@@ -1872,7 +1872,8 @@ thread_local! {
 /// asking the host for another layout pass. The changed elements are still invalidated.
 ///
 /// The caller must measure every element `update` changes before its own Measure returns, and each
-/// one whose drawing changes must also change its arranged size, which re-records it.
+/// one whose drawing changes must also change its arranged size, which re-records it. An ancestor
+/// that the same pass arranges afterwards may also have its Arrange alone invalidated.
 #[doc(hidden)]
 pub fn update_during_layout(update: impl FnOnce()) {
     struct Restore(bool);

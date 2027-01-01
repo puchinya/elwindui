@@ -6,7 +6,7 @@ use super::{
     ChromeIcon, CloseButtonPresentation, CustomTabCloseButton, CustomTabCloseButtonExt,
     CustomTabViewItem, TabStripPosition, TabWidthMode,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use std::rc::{Rc, Weak};
 
@@ -37,8 +37,8 @@ struct TabStripScroll {
     offset: Cell<f32>,
     overflowing: Cell<bool>,
     content_width: Cell<f32>,
-    /// Start and width of the selected header among the headers.
-    selected_extent: Cell<Option<(f32, f32)>>,
+    /// The header widths of the last Arrange.
+    header_widths: RefCell<Vec<f32>>,
     viewport_width: Cell<f32>,
     last_tabs_width: Cell<f32>,
     bring_selected_into_view: Cell<bool>,
@@ -926,19 +926,12 @@ impl CustomTabStripPresenter {
     fn measure_headers(&self, available: Size) -> Size {
         let size = self.measure_header_items(available);
         // Headers may change while their sum, and so every size the layout compares, stays the
-        // same: the strip still places its scroll position and its baseline by the selected one.
+        // same: the strip still places its scroll position and its baseline by each of them.
         let widths = self.header_widths(&self.items(), self.scroll().last_tabs_width.get());
-        if self.scroll().selected_extent.get() != self.selected_extent(&widths) {
+        if *self.scroll().header_widths.borrow() != widths {
             super::core::ui::update_during_layout(|| self.invalidate_arrange());
         }
         size
-    }
-
-    /// Where the selected header starts among headers of `widths`, and its width.
-    fn selected_extent(&self, widths: &[f32]) -> Option<(f32, f32)> {
-        let selected = self.selected_index();
-        let width = widths.get(selected)?;
-        Some((widths[..selected].iter().sum(), *width))
     }
 
     fn measure_header_items(&self, available: Size) -> Size {
@@ -1093,7 +1086,6 @@ impl CustomTabStripPresenter {
         let widths = self.header_widths(&items, scroll.last_tabs_width.get());
         let content_width: f32 = widths.iter().sum();
         let selected = self.selected_index();
-        let selected_extent = self.selected_extent(&widths);
         // Overflow follows the width actually allocated, which can differ from the measured one
         // (WinUI updates its buttons from the presenter's arranged size). The connected strip
         // never scrolls.
@@ -1111,23 +1103,24 @@ impl CustomTabStripPresenter {
         } else {
             (TAB_STRIP_FRAME_INSET, content_width)
         };
-        // WinUI `OnItemsPresenterSizeChanged` brings the selected tab into view. Two headers may
-        // change without changing their sum, so the selected one's own extent counts too.
-        if scroll.viewport_width.get() != viewport_width
-            || scroll.content_width.get() != content_width
-            || scroll.selected_extent.get() != selected_extent
+        // WinUI `OnItemsPresenterSizeChanged` brings the selected tab into view. Headers may
+        // change without changing their sum, so each one's width counts.
+        if scroll.viewport_width.get() != viewport_width || *scroll.header_widths.borrow() != widths
         {
             scroll.bring_selected_into_view.set(true);
         }
         scroll.viewport_width.set(viewport_width);
         scroll.content_width.set(content_width);
-        scroll.selected_extent.set(selected_extent);
+        scroll.header_widths.replace(widths.clone());
         let previous_offset = scroll.offset.get();
         let mut offset = if overflowing { previous_offset } else { 0.0 };
         if overflowing
             && scroll.bring_selected_into_view.get()
-            && let Some((start, width)) = selected_extent
+            && let Some(&width) = widths.get(selected)
+            // A collapsed header has nothing to show.
+            && width > 0.0
         {
+            let start: f32 = widths[..selected].iter().sum();
             // A header wider than the viewport shows its start.
             if start < offset || width > viewport_width {
                 offset = start;
@@ -2469,9 +2462,66 @@ mod tests {
         retitle(&presenter, &items, &[(0, "tsriF tab")]);
         assert_eq!(presenter.scroll_offset(), 0.0);
 
+        let changes: [(&str, usize, &[(usize, &str)]); 4] = [
+            ("before", 4, &[(0, "First tab, longer")]),
+            ("after", 0, &[(4, "5")]),
+            (
+                "two before, same sum",
+                4,
+                &[(0, "First tab, longer"), (1, "Se")],
+            ),
+            (
+                "two after, same sum",
+                0,
+                &[(3, "Fourth tab, longer"), (4, "F")],
+            ),
+        ];
+        for (name, selected, titles) in changes {
+            let (presenter, items) = overflowing_titles(&TITLES, selected);
+            let total = || {
+                let header = |item: &Rc<CustomTabViewItem>| item.arranged_width().unwrap();
+                items.iter().map(header).sum::<f32>()
+            };
+            let before = total();
+            presenter.scroll_by(if selected == 0 { 1000.0 } else { -1000.0 });
+            arrange_strip(&presenter, 300.0);
+            retitle(&presenter, &items, titles);
+            assert_eq!(total() == before, name.ends_with("same sum"), "{name}");
+            let (start, end) = in_viewport(&presenter, &items, selected);
+            assert!(start >= 0.0 && end <= 236.0, "{name}: {start}..{end}");
+        }
+    }
+
+    #[test]
+    fn a_collapsed_selected_header_does_not_move_the_scroll_position() {
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) = overflowing_titles(&TITLES, 4);
+        items[4].set_visibility(Visibility::Collapsed);
+        retitle(&presenter, &items, &[]);
+        presenter.scroll_by(-1000.0);
+        arrange_strip(&presenter, 300.0);
         retitle(&presenter, &items, &[(0, "First tab, longer")]);
-        let (start, end) = in_viewport(&presenter, &items, 4);
-        assert!(start >= 0.0 && end <= 236.0, "{start}..{end}");
+        assert!(presenter.is_overflowing());
+        assert_eq!(presenter.scroll_offset(), 0.0);
+    }
+
+    #[test]
+    fn an_explicit_item_width_matches_a_fresh_strip() {
+        let _probe = TextMeasureProbe::install();
+        let (presenter, items) = overflowing_titles(&TITLES, 4);
+        // The item's DesiredSize stays the same, so the strip is not measured again.
+        let width = items[0].measured_size().unwrap().width;
+        items[0].set_width(width);
+        retitle(&presenter, &items, &[]);
+
+        let (fresh, fresh_items) = titled_strip(&TITLES, TabWidthMode::SizeToContent);
+        fresh_items[0].set_width(width);
+        select(&fresh, 4, 300.0);
+        assert_eq!(
+            strip_geometry(&presenter, &items),
+            strip_geometry(&fresh, &fresh_items)
+        );
+        assert_eq!(presenter.scroll_offset(), fresh.scroll_offset());
     }
 
     #[test]

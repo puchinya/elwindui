@@ -201,6 +201,9 @@ pub struct TreeHostIvars {
     /// `request_relayout` calls within one runloop turn collapse into a single pass at the
     /// strongest kind any of them needed.
     pub(crate) pending_invalidation: Cell<Option<InvalidationKind>>,
+    /// `pending_invalidation` comes only from a native size that the last update gave up on. It
+    /// waits for the next update and is no reason to run one.
+    pub(crate) only_unsettled_pending: Cell<bool>,
     /// `self.frame().size` as of the last `relayout_inner` pass — compared against the current
     /// frame at the top of the next pass so a resize (which `layout` can trigger with no
     /// `request_relayout` call at all) is never treated as a `Render`-only pass.
@@ -278,6 +281,7 @@ impl RelayoutHost for AppKitRelayoutHost {
     fn request_relayout(&self, dirty_group_id: u64, kind: InvalidationKind) {
         let Some(view) = self.0.load() else { return };
         let previous = view.ivars().pending_invalidation.get();
+        view.ivars().only_unsettled_pending.set(false);
         view.ivars()
             .pending_invalidation
             .set(Some(previous.map_or(kind, |p| p.max(kind))));
@@ -309,7 +313,9 @@ impl RelayoutHost for AppKitRelayoutHost {
         // still follows once per event-loop turn.
         let laid_out = view.ivars().render_tree.borrow().is_some()
             && view.ivars().last_layout_size.get() == view.frame().size;
-        if laid_out && view.ivars().pending_invalidation.get().is_none() {
+        let pending = view.ivars().pending_invalidation.get().is_some()
+            && !view.ivars().only_unsettled_pending.get();
+        if laid_out && !pending {
             return;
         }
         view.relayout();
@@ -1116,6 +1122,7 @@ impl TreeHost {
             needs_another_pass: Cell::new(false),
             follow_up_due: Cell::new(false),
             pending_invalidation: Cell::new(None),
+            only_unsettled_pending: Cell::new(false),
             last_layout_size: Cell::new(objc2_foundation::NSSize::new(-1.0, -1.0)),
             active: Cell::new(true),
             active_popup: RefCell::new(None),
@@ -1471,6 +1478,7 @@ impl TreeHost {
     /// reentrant `request_relayout` (Issue #384). Touches only `Cell`s.
     pub(crate) fn request_appearance_repaint(&self) {
         let previous = self.ivars().pending_invalidation.get();
+        self.ivars().only_unsettled_pending.set(false);
         self.ivars().pending_invalidation.set(Some(
             previous.map_or(InvalidationKind::Render, |p| {
                 p.max(InvalidationKind::Render)
@@ -1824,6 +1832,8 @@ impl TreeHost {
     /// borrow held and `relaying_out` set.
     fn settle_native_measurements(&self) -> bool {
         let mut changed = false;
+        let requested = self.ivars().pending_invalidation.get().is_some()
+            && !self.ivars().only_unsettled_pending.get();
         for (owner, view) in self.hosted_native_views() {
             if view.measurement_settled_differently() {
                 // Whether this gets another pass is the caller's decision; a request that anything
@@ -1833,6 +1843,9 @@ impl TreeHost {
                 self.ivars().needs_another_pass.set(deferred);
                 changed = true;
             }
+        }
+        if changed {
+            self.ivars().only_unsettled_pending.set(!requested);
         }
         changed
     }

@@ -541,19 +541,28 @@ impl RuntimeRealization {
         // this is safer than allowing a stale wrapper to commit into the new registry.
         self.drag = None;
         self.restore_drag_hidden_tab();
-        if let Some(mut splitter) = self.splitter.take() {
-            splitter.cancel();
-        }
+        self.abandon_splitter();
         self.clear_previews();
         Ok(())
+    }
+
+    /// Ends a splitter drag before its split is rebuilt, on both sides: the splitter would
+    /// otherwise go on writing the old tracks.
+    fn abandon_splitter(&mut self) {
+        if self.splitter.take().is_none() {
+            return;
+        }
+        for (_, splitters) in self.splits_by_address.values() {
+            for host in splitters {
+                host.with_splitter(|splitter| splitter.abandon_resize());
+            }
+        }
     }
 
     pub(crate) fn cancel_transient(&mut self) {
         self.drag = None;
         self.restore_drag_hidden_tab();
-        if let Some(mut splitter) = self.splitter.take() {
-            splitter.cancel();
-        }
+        self.abandon_splitter();
         self.clear_previews();
     }
 
@@ -826,6 +835,7 @@ impl RuntimeRealization {
         for planned in planned_groups.values() {
             planned.host.title.set_text(&planned.title);
         }
+        self.abandon_splitter();
         self.detach_existing_tree();
         self.detach_before_attach(&desired_owners);
         let mut previous_floating = std::mem::take(&mut self.floating);
@@ -1582,28 +1592,28 @@ impl RuntimeRealization {
 
     pub(crate) fn begin_splitter(
         &mut self,
-        model: &DockLayoutModel,
         address: SplitAddress,
         boundary: usize,
         grid: Rc<Grid>,
         orientation: crate::Orientation,
     ) -> bool {
-        self.splitter = SplitterSession::begin(model, address, boundary, grid, orientation.into());
+        self.splitter = SplitterSession::begin(address, boundary, grid, orientation.into());
         self.splitter.is_some()
     }
 
     pub(crate) fn finish_splitter(
         &mut self,
+        model: &DockLayoutModel,
         canceled: bool,
         cumulative_delta: f32,
     ) -> Option<DockLayoutModel> {
-        let mut splitter = self.splitter.take()?;
-        if canceled {
-            splitter.cancel();
+        let splitter = self.splitter.take()?;
+        // A click chooses no size.
+        if canceled || cumulative_delta == 0.0 {
             return None;
         }
-        self.remember_fixed_tracks(&splitter.address().clone());
-        splitter.commit(cumulative_delta)
+        self.remember_fixed_tracks(splitter.address(), splitter.boundary());
+        splitter.commit(model, cumulative_delta)
     }
 
     /// Authored groups contained by a runtime node.
@@ -1709,8 +1719,9 @@ impl RuntimeRealization {
         Some(node)
     }
 
-    /// After a splitter drag, keeps each fixed-size child at its new pixel extent for this runtime.
-    fn remember_fixed_tracks(&mut self, address: &SplitAddress) {
+    /// After a splitter drag, keeps a fixed-size child beside it at its new pixel extent for this
+    /// runtime.
+    fn remember_fixed_tracks(&mut self, address: &SplitAddress, boundary: usize) {
         let Some(RuntimeNode::Split {
             children,
             grid,
@@ -1727,7 +1738,7 @@ impl RuntimeRealization {
             grid.rows.borrow().clone()
         };
         let mut remembered = Vec::new();
-        for (child, track) in children.iter().zip(tracks) {
+        for (child, track) in children.iter().zip(tracks).skip(boundary).take(2) {
             if let GridLength::Fixed(extent) = track
                 && self.node_fixed_extent(child, width).is_some()
             {
@@ -1926,7 +1937,7 @@ impl RuntimeRealization {
         self.surface_root.children().clear();
         self.drag = None;
         self.restore_drag_hidden_tab();
-        self.splitter = None;
+        self.abandon_splitter();
         self.clear_previews();
         self.main_surface.auto_hide.close();
         self.floating_hosts.close_empty();

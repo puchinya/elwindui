@@ -3599,6 +3599,15 @@ fn one_update_checks_its_corrected_native_sizes() {
         host.native_measurements_unsettled(),
         "reported as unsettled"
     );
+    // A flush before a read of geometry is not an update; one with another request is.
+    SCRIPTED_READS.set(0);
+    for _ in 0..3 {
+        button.flush_interactive_relayout();
+    }
+    assert_eq!(SCRIPTED_READS.get(), 0, "nothing new to flush");
+    button.invalidate_arrange();
+    button.flush_interactive_relayout();
+    assert_eq!(SCRIPTED_READS.get(), 8, "a new request is flushed");
     SCRIPTED_WIDTH.with(|width| *width.borrow_mut() = Box::new(|_| 77.0));
     update();
     assert_eq!(width(), 77.0, "the next update measures the control again");

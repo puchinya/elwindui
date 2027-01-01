@@ -794,6 +794,11 @@ impl CustomTabView {
     /// Forwards a pointer event from a selected-document surface through its tab header gesture.
     #[doc(hidden)]
     pub fn forward_selected_item_pointer_event(&self, event: TabItemPointerEvent) {
+        if matches!(&event, TabItemPointerEvent::Released(released) if released.button != Some(MouseButton::Left))
+        {
+            // Another button does not end the forwarded gesture.
+            return;
+        }
         let index = match &event {
             TabItemPointerEvent::Pressed(_) => {
                 let index = self.selected_index();
@@ -1427,6 +1432,9 @@ impl CustomTabView {
     }
 
     fn handle_pointer_released(&self, item: &Rc<CustomTabViewItem>, event: &PointerEventArgs) {
+        if event.button != Some(MouseButton::Left) {
+            return;
+        }
         let Some(gesture) = self.tab_gesture() else {
             return;
         };

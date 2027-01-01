@@ -86,6 +86,9 @@ fn resolve_pair(
     }
 }
 
+/// A smaller change of a track is no resize.
+const MIN_DELTA: f32 = 0.001;
+
 fn resize_definitions(
     original_tracks: &[GridLength],
     baseline_sizes: &[f32],
@@ -120,6 +123,11 @@ fn resize_definitions(
     let effective_delta = delta.clamp(lower, upper);
     if !effective_delta.is_finite() {
         return None;
+    }
+    // Back at the start, or held there by a limit whose arithmetic leaves a rounding remainder:
+    // the definitions stay as they were, because a star track may be at a limited size.
+    if effective_delta.abs() < MIN_DELTA {
+        return Some((original_tracks.to_vec(), 0.0));
     }
 
     let target_definition = *original_tracks.get(target_index)?;
@@ -506,12 +514,19 @@ impl CustomGridSplitter {
         let Some(grid) = grid else {
             return false;
         };
-        match session.direction {
-            GridResizeDirection::Columns => GridExt::set_columns(grid, tracks.clone()),
-            GridResizeDirection::Rows => GridExt::set_rows(grid, tracks),
+        let current = match session.direction {
+            GridResizeDirection::Columns => grid.columns.borrow().len(),
+            GridResizeDirection::Rows => grid.rows.borrow().len(),
             GridResizeDirection::Auto => return false,
+        };
+        if current != tracks.len() {
+            // The application gave the Grid other tracks during the resize.
+            return false;
         }
-        grid.flush_interactive_relayout();
+        match session.direction {
+            GridResizeDirection::Columns => GridExt::set_columns(grid, tracks),
+            _ => GridExt::set_rows(grid, tracks),
+        }
         true
     }
 
@@ -527,8 +542,13 @@ impl CustomGridSplitter {
             session.sibling_min,
             session.sibling_max,
         )?;
-        self.apply_tracks(session, tracks)
-            .then_some(effective_delta)
+        if !self.apply_tracks(session, tracks) {
+            return None;
+        }
+        if let Some(grid) = session.grid.upgrade() {
+            grid.flush_interactive_relayout();
+        }
+        Some(effective_delta)
     }
 
     fn started_args(session: &ResizeSession) -> GridSplitterResizeStartedEventArgs {
@@ -635,7 +655,23 @@ impl CustomGridSplitter {
         }
     }
 
+    /// Ends a resize whose Grid the caller is about to rebuild: the Grid gets its original tracks
+    /// back, and nothing is notified.
+    #[doc(hidden)]
+    pub fn abandon_resize(&self) {
+        let Some(session) = self.resize_session() else {
+            return;
+        };
+        self.set_pressed(false);
+        self.sync_visual(false);
+        self.set_resize_session(None);
+        self.apply_tracks(&session, session.original_tracks.clone());
+    }
+
     fn pointer_released(&self, event: PointerEventArgs) {
+        if event.button != Some(MouseButton::Left) {
+            return;
+        }
         let Some(mut session) = self.resize_session() else {
             return;
         };
@@ -681,6 +717,9 @@ impl CustomGridSplitter {
         self.sync_visual(false);
         self.set_resize_session(None);
         self.apply_tracks(&session, session.original_tracks.clone());
+        if let Some(grid) = session.grid.upgrade() {
+            grid.flush_interactive_relayout();
+        }
         self.emit_completed(&session, true);
     }
 

@@ -3934,3 +3934,53 @@ fn a_key_on_an_auto_splitter_follows_the_pending_layout() {
         }
     }
 }
+
+/// The right button pressed and released while the left one is held ends neither a tab drag nor a
+/// press on a close button.
+#[test]
+fn another_button_does_not_end_a_left_button_gesture() {
+    let size = Size {
+        width: 400.0,
+        height: 120.0,
+    };
+    let (view, _, _) = add_view(2);
+    view.set_close_button_presentation(CloseButtonPresentation::Always);
+    let (closed, completed) = (Rc::new(RefCell::new(0)), Rc::new(RefCell::new(0)));
+    let count = closed.clone();
+    view.set_on_close_request(Box::new(move |_| *count.borrow_mut() += 1));
+    let count = completed.clone();
+    view.set_on_tab_drag_completed(Box::new(move |_| *count.borrow_mut() += 1));
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(&root, size);
+    let tab: Rc<dyn UIElementExt> = view.tab_items()[1].clone();
+    let close: Rc<dyn UIElementExt> = view.tab_items()[1].close_button();
+    let dispatcher = elwindui_custom_controls::core::input::PointerDispatcher::new();
+    let focus = elwindui_custom_controls::core::focus::FocusTracker::new();
+    let down = RawPointerEventKind::Pressed;
+    let up = RawPointerEventKind::Released;
+    for (target, inset, distance, done) in
+        [(&tab, 12.0, 30.0, &completed), (&close, 8.0, 0.0, &closed)]
+    {
+        layout_root(&root, size);
+        let origin = absolute_offset(target);
+        let start = Point {
+            x: origin.x + inset,
+            y: origin.y + 12.0,
+        };
+        let end = Point {
+            x: start.x + distance,
+            ..start
+        };
+        for (kind, point) in [
+            (down(MouseButton::Left), start),
+            (RawPointerEventKind::Moved, end),
+            (down(MouseButton::Right), end),
+            (up(MouseButton::Right), end),
+        ] {
+            dispatcher.handle(&root, &focus, raw_pointer(kind, point, 0.0));
+        }
+        assert_eq!(*done.borrow(), 0);
+        dispatcher.handle(&root, &focus, raw_pointer(up(MouseButton::Left), end, 0.0));
+        assert_eq!(*done.borrow(), 1);
+    }
+}

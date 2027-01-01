@@ -4541,7 +4541,6 @@ fn splitter_resized_fixed_track_keeps_its_new_extent_for_the_runtime() {
         path: Vec::new(),
     };
     assert!(realization.borrow_mut().begin_splitter(
-        &docking.layout(),
         address,
         0,
         grid.clone(),
@@ -4551,7 +4550,7 @@ fn splitter_resized_fixed_track_keeps_its_new_extent_for_the_runtime() {
     grid.set_columns(vec![GridLength::Star(1.0), GridLength::Fixed(260.0)]);
     let next = realization
         .borrow_mut()
-        .finish_splitter(false, -60.0)
+        .finish_splitter(&docking.layout(), false, -60.0)
         .expect("a completed drag publishes a model");
     docking.set_layout(next);
     layout_root(&root, viewport);
@@ -8182,4 +8181,215 @@ fn an_auto_hide_resize_goes_on_through_a_model_update() {
     send(RawPointerEventKind::Moved, 250.0);
     send(RawPointerEventKind::Released(MouseButton::Left), 250.0);
     assert_eq!(pane().width, 450.0);
+}
+
+/// Sends events at distances from a start point, each after the layout the last one caused.
+fn drag_steps(
+    docking: &Rc<DockingControl>,
+    size: Size,
+    start: Point,
+) -> impl Fn(RawPointerEventKind, f32) {
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    let dispatcher = PointerDispatcher::new();
+    move |kind, delta| {
+        let point = Point {
+            x: start.x + delta,
+            ..start
+        };
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+        layout_root(&root, size);
+    }
+}
+
+const LEFT_DOWN: RawPointerEventKind = RawPointerEventKind::Pressed(MouseButton::Left);
+const LEFT_UP: RawPointerEventKind = RawPointerEventKind::Released(MouseButton::Left);
+const MOVED: RawPointerEventKind = RawPointerEventKind::Moved;
+
+/// The pane widths once the docking is laid out at `size`.
+fn split_widths(docking: &Rc<DockingControl>, size: Size) -> Vec<f32> {
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    first_split_grid(docking).resolved_column_sizes()
+}
+
+#[test]
+fn a_model_update_ends_a_splitter_drag() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    for close in [true, false] {
+        let docking = docking_of(&[DockSize::default(); 3]);
+        let start = Point {
+            x: split_widths(&docking, size)[0] + 6.0,
+            y: 210.0,
+        };
+        let send = drag_steps(&docking, size, start);
+        send(LEFT_DOWN, 0.0);
+        send(MOVED, 50.0);
+        let last = item("pane-2-item");
+        let layout = docking.layout();
+        let updated = if close {
+            layout.with_item_closed(&last)
+        } else {
+            layout.with_item_activated(&last)
+        };
+        docking.set_layout(updated.unwrap());
+        let (layout, widths) = (docking.layout(), split_widths(&docking, size));
+        assert_eq!(widths.len(), if close { 2 } else { 3 });
+        assert!(widths.iter().all(|width| (width - widths[0]).abs() < 0.1));
+        send(MOVED, 100.0);
+        send(LEFT_UP, 100.0);
+        assert_eq!(split_widths(&docking, size), widths);
+        assert_eq!(docking.layout(), layout);
+        // The next drag works.
+        drag_split(&docking, size, 0, 40.0);
+        assert_ne!(docking.layout(), layout);
+    }
+}
+
+#[test]
+fn a_splitter_back_at_its_start_leaves_the_split_as_it_was() {
+    let size = |width| Size {
+        width,
+        height: 420.0,
+    };
+    let star = DockSize::default();
+    let limited = DockSize {
+        min_width: Some(150.0),
+        ..star
+    };
+    for (panes, width) in [
+        (vec![star, star, limited], 300.0),
+        (vec![star, limited], 250.0),
+        (vec![DockSize::width(100.0), star, limited], 350.0),
+    ] {
+        let docking = docking_of(&panes);
+        let fresh = split_widths(&docking_of(&panes), size(1024.0));
+        let start = Point {
+            x: split_widths(&docking, size(width))[0] + 6.0,
+            y: 210.0,
+        };
+        let send = drag_steps(&docking, size(width), start);
+        send(LEFT_DOWN, 0.0);
+        send(MOVED, -10.0);
+        send(MOVED, 0.0);
+        send(LEFT_UP, 0.0);
+        assert_eq!(split_widths(&docking, size(1024.0)), fresh);
+    }
+
+    // A key at the limit.
+    let docking = docking_of(&[star, limited]);
+    let fresh = split_widths(&docking, size(1024.0));
+    split_widths(&docking, size(250.0));
+    let splitter: Rc<dyn UIElementExt> = find_all::<CustomGridSplitter>(docking.as_ref())
+        .into_iter()
+        .next()
+        .unwrap();
+    let event = super::core::input::KeyEventArgs {
+        key: super::core::input::Key::Right,
+        modifiers: KeyModifiers::default(),
+        is_repeat: false,
+    };
+    super::core::ui::dispatch_routed(&splitter, "on_key_down", &event, &Default::default());
+    assert_eq!(split_widths(&docking, size(1024.0)), fresh);
+}
+
+#[test]
+fn a_splitter_keeps_only_the_fixed_sizes_it_changed() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let fixed = DockSize::width(200.0);
+    for (delta, expected) in [(0.0, 300.0), (30.0, 230.0)] {
+        let first = sized_group("first");
+        let last = sized_group("last");
+        first.set_dock_size(fixed);
+        last.set_dock_size(fixed);
+        let split = DockSplitPanel::new_panel();
+        split.set_children(vec![
+            first.clone() as Rc<dyn UIElementExt>,
+            sized_group("middle") as Rc<dyn UIElementExt>,
+            last.clone() as Rc<dyn UIElementExt>,
+        ]);
+        let docking = DockingControl::__new_unmounted();
+        docking.set_content(split);
+        docking.mount(application_environment());
+        assert!(docking.apply_template());
+        drag_split(&docking, size, 0, delta);
+        first.set_dock_size(DockSize::width(300.0));
+        last.set_dock_size(DockSize::width(300.0));
+        let widths = split_widths(&docking, size);
+        assert!((widths[0] - expected).abs() < 0.1, "{widths:?}");
+        assert!((widths[2] - 300.0).abs() < 0.1, "{widths:?}");
+    }
+}
+
+#[test]
+fn another_button_does_not_end_a_left_button_drag() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let right_click = |send: &dyn Fn(RawPointerEventKind, f32), delta| {
+        send(RawPointerEventKind::Pressed(MouseButton::Right), delta);
+        send(RawPointerEventKind::Released(MouseButton::Right), delta);
+    };
+    let docking = docking_of(&[DockSize::default(); 2]);
+    let before = split_widths(&docking, size);
+    let start = Point {
+        x: before[0] + 6.0,
+        y: 210.0,
+    };
+    let send = drag_steps(&docking, size, start);
+    send(LEFT_DOWN, 0.0);
+    send(MOVED, 50.0);
+    right_click(&send, 50.0);
+    send(MOVED, 100.0);
+    send(LEFT_UP, 100.0);
+    let widths = split_widths(&docking, size);
+    assert!((widths[0] - before[0] - 100.0).abs() < 0.1, "{widths:?}");
+
+    // The auto-hide pane's strip entry, resize grip and header.
+    let (docking, root) = flushed(mounted_default_docking());
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let side = DockSide::Right;
+    let hidden = docking
+        .layout()
+        .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
+    docking.set_layout(hidden.unwrap());
+    layout_root(&root, size);
+    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    layout_root(&root, size);
+    let grip = Point {
+        x: 928.0 - 28.0 - 300.0 + 2.0,
+        y: 300.0,
+    };
+    let send = drag_steps(&docking, size, grip);
+    send(LEFT_DOWN, 0.0);
+    send(MOVED, -50.0);
+    right_click(&send, -50.0);
+    send(MOVED, -100.0);
+    send(LEFT_UP, -100.0);
+    let realization = docking.realization_for_test().unwrap();
+    let (pane, _) = realization
+        .borrow()
+        .auto_hide_parts_for_test(&RootKind::Main)
+        .unwrap();
+    assert_eq!(pane.arranged_width(), Some(400.0));
+
+    let header = Point { x: 560.0, y: 20.0 };
+    let send = drag_steps(&docking, size, header);
+    let layout = docking.layout();
+    send(LEFT_DOWN, 0.0);
+    send(MOVED, -40.0);
+    right_click(&send, -40.0);
+    let realization = docking.realization_for_test().unwrap();
+    assert!(realization.borrow().active_drag_for_test());
+    assert_eq!(docking.layout(), layout);
 }

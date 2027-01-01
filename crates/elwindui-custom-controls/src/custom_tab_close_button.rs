@@ -276,7 +276,7 @@ impl CustomTabCloseButton {
                 let Some(button) = button else {
                     return;
                 };
-                if !button.pressed() {
+                if !button.pressed() || event.button != Some(MouseButton::Left) {
                     return;
                 }
                 button.set_pressed(false);

@@ -6,17 +6,14 @@ use crate::model::{DockLayoutModel, SplitAddress};
 use std::rc::Rc;
 
 pub(crate) struct SplitterSession {
-    original: DockLayoutModel,
     address: SplitAddress,
     boundary: usize,
     /// Arranged size of every pane when the drag began.
     pane_sizes: Vec<f32>,
-    captured: bool,
 }
 
 impl SplitterSession {
     pub(crate) fn begin(
-        model: &DockLayoutModel,
         address: SplitAddress,
         boundary: usize,
         grid: Rc<Grid>,
@@ -30,11 +27,9 @@ impl SplitterSession {
             return None;
         }
         Some(Self {
-            original: model.clone(),
             address,
             boundary,
             pane_sizes,
-            captured: true,
         })
     }
 
@@ -42,23 +37,21 @@ impl SplitterSession {
         &self.address
     }
 
-    pub(crate) fn cancel(&mut self) {
-        self.captured = false;
+    pub(crate) fn boundary(&self) -> usize {
+        self.boundary
     }
 
-    pub(crate) fn commit(&mut self, cumulative_delta: f32) -> Option<DockLayoutModel> {
-        if !self.captured || !cumulative_delta.is_finite() {
+    /// `model` with the sizes the drag ended at.
+    pub(crate) fn commit(
+        mut self,
+        model: &DockLayoutModel,
+        cumulative_delta: f32,
+    ) -> Option<DockLayoutModel> {
+        if !cumulative_delta.is_finite() {
             return None;
         }
-        self.captured = false;
-        // A click chooses no size, and the arranged sizes may be limited ones. The splitter's own
-        // limiting leaves a rounding remainder at the end of the range.
-        if cumulative_delta.abs() < 0.01 {
-            return None;
-        }
-        let mut sizes = self.pane_sizes.clone();
-        *sizes.get_mut(self.boundary)? += cumulative_delta;
-        *sizes.get_mut(self.boundary + 1)? -= cumulative_delta;
-        self.original.with_split_sizes(&self.address, &sizes)
+        *self.pane_sizes.get_mut(self.boundary)? += cumulative_delta;
+        *self.pane_sizes.get_mut(self.boundary + 1)? -= cumulative_delta;
+        model.with_split_sizes(&self.address, &self.pane_sizes)
     }
 }

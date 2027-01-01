@@ -998,13 +998,9 @@ impl DockingControl {
             GridResizeDirection::Auto => return,
         };
         if let Some(realization) = self.runtime_realization() {
-            let _ = realization.borrow_mut().begin_splitter(
-                &self.layout(),
-                address,
-                boundary,
-                grid,
-                orientation,
-            );
+            let _ = realization
+                .borrow_mut()
+                .begin_splitter(address, boundary, grid, orientation);
         }
     }
 
@@ -1012,9 +1008,11 @@ impl DockingControl {
         let Some(realization) = self.runtime_realization() else {
             return;
         };
-        let next = realization
-            .borrow_mut()
-            .finish_splitter(args.canceled, args.cumulative_delta);
+        let next = realization.borrow_mut().finish_splitter(
+            &self.layout(),
+            args.canceled,
+            args.cumulative_delta,
+        );
         if args.canceled {
             return;
         }

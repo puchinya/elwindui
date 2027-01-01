@@ -901,7 +901,10 @@ impl AutoHideOverlay {
             );
             entry.register_routed_handler::<PointerEventArgs>(
                 "on_pointer_released",
-                Box::new(move |_, args| {
+                Box::new(move |event, args| {
+                    if event.button != Some(MouseButton::Left) {
+                        return;
+                    }
                     args.handled.set(true);
                     let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
                     if let Some(owner) = owner {
@@ -1306,7 +1309,10 @@ fn bind_resize_handlers(
     let wanted_release = wanted.clone();
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_released",
-        Box::new(move |_, args| {
+        Box::new(move |event, args| {
+            if event.button != Some(MouseButton::Left) {
+                return;
+            }
             if let Some(gesture) = gesture_release.take() {
                 if let Some(extent) = gesture.dragged
                     && let Some((item, _)) = context.borrow().as_ref()
@@ -1431,6 +1437,9 @@ fn bind_document_header_drag(
     header.register_routed_handler::<PointerEventArgs>(
         "on_pointer_released",
         Box::new(move |event, args| {
+            if event.button != Some(MouseButton::Left) {
+                return;
+            }
             let Some(gesture) = state_release.borrow_mut().take() else {
                 return;
             };

@@ -709,6 +709,7 @@ impl DockingControl {
                 if !realization.borrow().can_float(&item) {
                     return;
                 }
+                self.flush_pending_layout();
                 let Some(bounds) = realization.borrow().context_floating_bounds(&item) else {
                     return;
                 };
@@ -749,6 +750,7 @@ impl DockingControl {
     }
 
     pub(crate) fn handle_auto_hide_open(&self, root: RootKind, item: DockItemId) {
+        self.flush_pending_layout();
         let current = self.layout();
         let Ok(next) = current.with_item_activated(&item) else {
             return;
@@ -815,7 +817,7 @@ impl DockingControl {
     }
 
     pub(crate) fn handle_auto_hide_drag_started(&self, item: DockItemId, event: PointerEventArgs) {
-        self.flush_drop_surfaces();
+        self.flush_pending_layout();
         let Some(realization) = self.runtime_realization() else {
             return;
         };
@@ -841,12 +843,13 @@ impl DockingControl {
         self.complete_document_drag(event.position, event.screen_position, canceled);
     }
 
-    /// Runs the layout that is still pending on any surface. Every step of a drag reads arranged
-    /// geometry, and an input event may arrive before the layout that the last change asked for.
-    fn flush_drop_surfaces(&self) {
+    /// Runs the layout that is still pending on any surface. An input event may arrive before the
+    /// layout that the last change asked for, so every gesture that reads arranged geometry calls
+    /// this first.
+    fn flush_pending_layout(&self) {
         let surfaces: Vec<Rc<dyn UIElementExt>> = self
             .runtime_realization()
-            .map(|realization| realization.borrow().drop_surfaces())
+            .map(|realization| realization.borrow().live_surfaces())
             .unwrap_or_default();
         for surface in surfaces {
             surface.flush_interactive_relayout();
@@ -854,7 +857,7 @@ impl DockingControl {
     }
 
     fn handle_document_drag_started(&self, item: DockItemId, position: Point) {
-        self.flush_drop_surfaces();
+        self.flush_pending_layout();
         if let Some(realization) = self.runtime_realization() {
             let result = realization
                 .borrow_mut()
@@ -866,7 +869,7 @@ impl DockingControl {
     }
 
     fn update_document_drag_target(&self, screen_position: Option<Point>, position: Point) {
-        self.flush_drop_surfaces();
+        self.flush_pending_layout();
         if let Some(realization) = self.runtime_realization() {
             let mut realization = realization.borrow_mut();
             let resolution = realization.resolve_drop(screen_position, position);
@@ -908,7 +911,7 @@ impl DockingControl {
             realization.borrow_mut().finish_drag(false);
             return;
         }
-        self.flush_drop_surfaces();
+        self.flush_pending_layout();
         let target = realization
             .borrow()
             .target_for_drop(screen_position, position);
@@ -1165,6 +1168,7 @@ impl DockingControl {
     }
 
     fn commit_pin_gesture(&self, item: DockItemId) {
+        self.flush_pending_layout();
         let model = self.layout();
         let Some(realization) = self.runtime_realization() else {
             return;

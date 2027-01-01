@@ -305,7 +305,11 @@ impl RelayoutHost for AppKitRelayoutHost {
             return;
         }
         // With nothing pending the last pass still stands, so callers may flush before every read.
-        if view.ivars().pending_invalidation.get().is_none() && !view.needsLayout() {
+        // `needsLayout` cannot tell: it stays set after a flush until AppKit's own layout, which
+        // still follows once per event-loop turn.
+        let laid_out = view.ivars().render_tree.borrow().is_some()
+            && view.ivars().last_layout_size.get() == view.frame().size;
+        if laid_out && view.ivars().pending_invalidation.get().is_none() {
             return;
         }
         view.relayout();

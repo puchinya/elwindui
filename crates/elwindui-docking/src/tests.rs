@@ -6963,7 +6963,8 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
     assert!(realization.borrow().active_splitter_for_test());
     assert_eq!(docking.layout(), original);
     assert_ne!(*grid.columns.borrow(), original_tracks);
-    assert_eq!(relayout.flushes.get(), 30);
+    // One before the session reads the track sizes, and one for each move.
+    assert_eq!(relayout.flushes.get(), 1 + 30);
     let measure_requests = relayout
         .requests
         .borrow()
@@ -7722,4 +7723,121 @@ fn an_auto_hide_pane_dragged_before_the_next_layout_is_dropped() {
         ),
         Some(vec![item("hidden"), item("main")])
     );
+}
+
+/// The default docking or the bottom documents one, laid out and hosted by a [`FlushingHost`].
+fn flushed(docking: Rc<DockingControl>) -> (Rc<DockingControl>, Rc<dyn UIElementExt>) {
+    docking.install_floating_host_factory_for_test(individual_fake_factory(Rc::new(RefCell::new(
+        Vec::new(),
+    ))));
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    layout_root(&root, size);
+    root.set_invalidate_host(Some(Rc::new(FlushingHost {
+        root: Rc::downgrade(&root),
+        size,
+    })));
+    (docking, root)
+}
+
+#[test]
+fn a_tab_is_floated_and_pinned_while_layout_is_pending() {
+    let (docking, _root) = flushed(mounted_default_docking());
+    docking.invalidate_measure();
+    docking.handle_tab_context_action(item("first"), DockTabContextAction::Float);
+    assert_eq!(docking.layout().snapshot().floating_roots.len(), 1);
+
+    let (docking, _root) = flushed(mounted_default_docking());
+    docking.invalidate_measure();
+    docking.handle_tab_context_action(item("third"), DockTabContextAction::Pin);
+    assert!(docking.layout().is_item_auto_hidden(&item("third")));
+}
+
+#[test]
+fn an_auto_hide_pane_opens_and_stays_open_while_layout_is_pending() {
+    let (docking, root) = flushed(mounted_default_docking());
+    let side = DockSide::Right;
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("third"), DockPlacement::AutoHide { side })
+            .unwrap(),
+    );
+    root.flush_interactive_relayout();
+    let surface = docking
+        .realization_for_test()
+        .unwrap()
+        .borrow()
+        .live_surfaces()[0]
+        .clone();
+    surface.invalidate_measure();
+    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    root.flush_interactive_relayout();
+    let realization = docking.realization_for_test().unwrap();
+    let (pane, _) = realization
+        .borrow()
+        .auto_hide_parts_for_test(&RootKind::Main)
+        .unwrap();
+    let pane: Rc<dyn UIElementExt> = pane;
+    let bounds = SurfaceRegistry::bounds_in_host_root(&pane).unwrap();
+    assert!(
+        (bounds.width - (928.0 - 28.0) / 3.0).abs() < 1.0,
+        "{bounds:?}"
+    );
+
+    // A press inside the pane does not dismiss it.
+    let dispatcher = PointerDispatcher::new();
+    let focus = FocusTracker::new();
+    let inside = Point {
+        x: bounds.x + bounds.width * 0.5,
+        y: bounds.y + bounds.height * 0.5,
+    };
+    pane.invalidate_arrange();
+    dispatcher.handle(
+        &root,
+        &focus,
+        pointer_event(RawPointerEventKind::Pressed(MouseButton::Left), inside),
+    );
+    assert_eq!(pane.visibility(), Visibility::Visible);
+}
+
+#[test]
+fn a_splitter_dragged_while_layout_is_pending_uses_the_coming_sizes() {
+    let drag = |settled: bool| {
+        let (docking, root) = flushed(mounted_three_pane_docking());
+        let original = docking.layout();
+        let splitter: Rc<dyn UIElementExt> =
+            find_all::<CustomGridSplitter>(docking.as_ref())[0].clone();
+        let bounds = SurfaceRegistry::bounds_in_host_root(&splitter).unwrap();
+        let start = Point {
+            x: bounds.x
+                + splitter.presentation_visual_transform().translation.x
+                + bounds.width * 0.5,
+            y: bounds.y + bounds.height * 0.5,
+        };
+        let end = Point {
+            x: start.x + 40.0,
+            y: start.y,
+        };
+        let dispatcher = PointerDispatcher::new();
+        let focus = FocusTracker::new();
+        let send = |kind, point| dispatcher.handle(&root, &focus, pointer_event(kind, point));
+        // The application just narrowed the split, by less than the splitter's own hit area.
+        first_split_grid(&docking).set_width(922.0);
+        if settled {
+            root.flush_interactive_relayout();
+        }
+        send(RawPointerEventKind::Pressed(MouseButton::Left), start);
+        let split = docking.realization_for_test().unwrap();
+        assert!(split.borrow().active_splitter_for_test(), "{settled}");
+        send(RawPointerEventKind::Moved, end);
+        let preview = first_split_grid(&docking).columns.borrow().clone();
+        send(RawPointerEventKind::Released(MouseButton::Left), end);
+        assert_ne!(docking.layout(), original, "{settled}");
+        (preview, docking.layout())
+    };
+    assert_eq!(drag(false), drag(true));
 }

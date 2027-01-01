@@ -3817,6 +3817,13 @@ fn idle_relayout_measures_only_the_invalidated_path() {
     deep.flush_interactive_relayout();
     assert!(!host.ivars().follow_up_due.get(), "the pending pass ran");
     assert!(deep.arranged_width().is_some());
+    host.ivars().follow_up_due.set(true);
+    deep.flush_interactive_relayout();
+    assert!(host.ivars().follow_up_due.get(), "already flushed");
+    // A new host size is pending work too, though nothing was invalidated.
+    host.setFrameSize(NSSize::new(500.0, 320.0));
+    deep.flush_interactive_relayout();
+    assert!(!host.ivars().follow_up_due.get(), "the resized pass ran");
     window.close();
     eprintln!(
         "native_peer_runtime: PASS idle_relayout_measures_only_the_invalidated_path (measure, arrange: idle {idle:?}, leaf with the same size {same_size:?}, leaf with a new size {new_size:?}, idle {idle_again:?})"

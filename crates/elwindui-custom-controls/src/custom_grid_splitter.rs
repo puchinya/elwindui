@@ -421,6 +421,8 @@ impl CustomGridSplitter {
         let target = self.target_control()?;
         let grid = target.visual_parent()?;
         grid.as_any().downcast_ref::<Grid>()?;
+        // The session keeps the track sizes of this moment, so a pending layout runs first.
+        grid.flush_interactive_relayout();
         let direction = self.resolve_direction(&target)?;
         let placement = match direction {
             GridResizeDirection::Columns => target

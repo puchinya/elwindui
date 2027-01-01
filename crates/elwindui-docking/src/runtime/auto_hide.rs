@@ -974,10 +974,12 @@ impl AutoHideOverlay {
         surface_root.register_routed_handler::<PointerEventArgs>(
             "on_pointer_pressed",
             Box::new(move |event, args| {
-                if args.handled.get()
-                    || open.borrow().is_none()
-                    || element_contains(pane.as_ref(), event.position)
-                {
+                if args.handled.get() || open.borrow().is_none() {
+                    return;
+                }
+                // A pane with pending layout has no bounds and would count as pressed outside.
+                pane.flush_interactive_relayout();
+                if element_contains(pane.as_ref(), event.position) {
                     return;
                 }
                 remember_pane_extent(&open_context, &remembered, &current);

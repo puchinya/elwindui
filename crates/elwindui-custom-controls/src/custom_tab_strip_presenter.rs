@@ -486,7 +486,7 @@ impl CustomTabStripPresenter {
             return None;
         }
         let items = self.items();
-        if items.is_empty() {
+        if visible_count(&items) == 0 {
             return Some(0);
         }
         for (index, item) in items.iter().enumerate() {
@@ -514,7 +514,8 @@ impl CustomTabStripPresenter {
         if index > items.len() || !height.is_finite() || height < 0.0 {
             return None;
         }
-        if items.is_empty() {
+        // A strip whose only tab is being dragged takes it back like an empty one.
+        if visible_count(&items) == 0 {
             return (index == 0).then_some(Rect {
                 x: 0.0,
                 y: 0.0,
@@ -2648,7 +2649,12 @@ mod tests {
             item.set_visibility(Visibility::Collapsed);
         }
         lay_out();
-        assert_eq!(presenter.tab_insertion_boundary(0), None);
+        let edge = presenter.tab_insertion_boundary(0).unwrap();
+        assert_eq!((edge.x, edge.height), (0.0, TAB_STRIP_HEIGHT));
+        assert_eq!(
+            presenter.tab_insertion_index_at(Point { x: 800.0, y: 16.0 }),
+            Some(0)
+        );
 
         // Scrolled to its end, a strip has headers left of where a collapsed one is arranged.
         let (presenter, items) = overflowing_titles(&TITLES, 4);

@@ -1476,13 +1476,18 @@ impl RuntimeRealization {
                         y: surface_local_point.y - bounds.y,
                     };
                     let header = group_view.tab_insertion_boundary(0)?;
+                    let strip_start = header.x;
                     (local.y >= header.y
                         && local.y <= header.y + header.height
                         && local.x >= 0.0
                         && local.x <= bounds.width)
                         .then(|| {
                             group_view
-                                .tab_insertion_index_at(local)
+                                .tab_insertion_index_at(Point {
+                                    // The group's margin beside the strip belongs to its start.
+                                    x: local.x.max(strip_start),
+                                    y: local.y,
+                                })
                                 .map(|index| (group.clone(), *bounds, index))
                         })?
                 })
@@ -1529,8 +1534,10 @@ impl RuntimeRealization {
         let group_node: Rc<dyn UIElementExt> = group_view.clone();
         let group_bounds = SurfaceRegistry::bounds_in_surface_local(&group_node, &surface)?;
         let boundary = group_view.tab_insertion_boundary(index)?;
+        // An overflowing strip is clipped at its group, and so is the edge of a header beyond it.
+        let last = (group_bounds.width - TAB_INSERTION_MARKER_WIDTH).max(0.0);
         Some(Rect {
-            x: group_bounds.x + boundary.x,
+            x: group_bounds.x + boundary.x.clamp(0.0, last),
             y: group_bounds.y + boundary.y,
             width: TAB_INSERTION_MARKER_WIDTH,
             height: boundary.height,

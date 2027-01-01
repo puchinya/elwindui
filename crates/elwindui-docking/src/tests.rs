@@ -7488,3 +7488,112 @@ fn any_dragged_tab_can_be_dropped_on_its_own_strip() {
         assert!(end.x > 50.0 && end.height > 0.0, "{dragged}: {end:?}");
     }
 }
+
+/// Drags the tab `dragged` with the pointer to `x` on its own 600 px wide strip, and releases it.
+/// Returns the marker shown before the release and the item order after it.
+fn drag_along_own_strip(
+    names: &[&'static str],
+    dragged: &'static str,
+    compact: bool,
+    x: f32,
+) -> (Option<Rect>, Vec<DockItemId>, usize) {
+    let dock_group = DockGroup::new_group();
+    dock_group.set_id(group("main"));
+    dock_group.set_compact_tabs(compact);
+    dock_group.set_children(
+        names
+            .iter()
+            .map(|name| authored_item(name, name, true).0)
+            .collect(),
+    );
+    let docking = DockingControl::__new_unmounted();
+    docking.set_content(dock_group);
+    docking.mount(application_environment());
+    assert!(docking.apply_template());
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let size = Size {
+        width: 600.0,
+        height: 400.0,
+    };
+    layout_root(&root, size);
+    let index = names.iter().position(|name| *name == dragged).unwrap();
+    let tab: Rc<dyn UIElementExt> = find_all::<CustomTabViewItem>(docking.as_ref())[index].clone();
+    let bounds = SurfaceRegistry::bounds_in_host_root(&tab).unwrap();
+    let start = Point {
+        x: bounds.x + 24.0,
+        y: bounds.y + bounds.height * 0.5,
+    };
+    let target = Point { x, y: start.y };
+    let dispatcher = PointerDispatcher::new();
+    let focus = FocusTracker::new();
+    let send = |kind, point| dispatcher.handle(&root, &focus, pointer_event(kind, point));
+    send(RawPointerEventKind::Pressed(MouseButton::Left), start);
+    send(
+        RawPointerEventKind::Moved,
+        Point {
+            x: start.x + 20.0,
+            y: start.y,
+        },
+    );
+    // The dragged tab has left the strip.
+    layout_root(&root, size);
+    send(RawPointerEventKind::Moved, target);
+    let marker = docking
+        .realization_for_test()
+        .unwrap()
+        .borrow()
+        .insertion_marker_for_test(&RootKind::Main);
+    send(RawPointerEventKind::Released(MouseButton::Left), target);
+    layout_root(&root, size);
+    let snapshot = docking.layout().snapshot();
+    let mut items = Vec::new();
+    fn collect(node: &SnapshotNode, items: &mut Vec<DockItemId>) {
+        match node {
+            SnapshotNode::Split { children, .. } => {
+                children
+                    .iter()
+                    .for_each(|child| collect(&child.node, items));
+            }
+            SnapshotNode::Group { items: own, .. } => items.extend(own.iter().cloned()),
+        }
+    }
+    collect(snapshot.main_root.as_ref().unwrap(), &mut items);
+    (marker, items, snapshot.floating_roots.len())
+}
+
+#[test]
+fn a_lone_tab_released_on_its_own_strip_stays() {
+    for x in [40.0, 300.0, 500.0] {
+        let (marker, items, floating) = drag_along_own_strip(&["only"], "only", false, x);
+        assert!(marker.is_some_and(|marker| marker.height > 0.0), "{x}");
+        assert_eq!((items, floating), (vec![item("only")], 0), "{x}");
+    }
+}
+
+#[test]
+fn a_tab_released_beside_the_strips_ends_is_inserted_there() {
+    let names = ["first", "second", "third"];
+    for x in [1.0, 8.0] {
+        let (_, items, floating) = drag_along_own_strip(&names, "second", false, x);
+        let order = vec![item("second"), item("first"), item("third")];
+        assert_eq!((items, floating), (order, 0), "{x}");
+    }
+    for x in [592.0, 599.0] {
+        let (_, items, floating) = drag_along_own_strip(&names, "second", false, x);
+        let order = vec![item("first"), item("third"), item("second")];
+        assert_eq!((items, floating), (order, 0), "{x}");
+    }
+}
+
+#[test]
+fn the_insertion_marker_stays_inside_an_overflowing_group() {
+    let names = [
+        "the first document with a long title",
+        "the second document with a long title",
+        "the third document with a long title",
+        "the fourth document with a long title",
+    ];
+    // The last header is cut by the group's end, and the pointer is right of its middle.
+    let (marker, ..) = drag_along_own_strip(&names, names[0], true, 590.0);
+    assert_eq!(marker.map(|marker| marker.x), Some(598.0));
+}

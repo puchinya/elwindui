@@ -38,9 +38,9 @@ root端の4つの対象（`DockLeft`、`DockTop`、`DockRight`、`DockBottom`）
 
 個々のDocumentのドラッグでは、対象groupの配置済みのtab headerの矩形の内側にポインタがあると、そのgroupのCenterへの挿入に決まる。これにより、Centerへの挿入と同じgroup内の並べ替えで、実際のheaderの中点を使える。同じドラッグでも、コンパスの対象はセルの内側でだけ決まる。
 
-Centerへのドロップは、tabの挿入位置も持てる。挿入位置は、表示中のheaderの中点から決まる。中点の左側ならそのheaderの前に挿入し、右側なら次のheaderへ進む。content本体の点には挿入位置がない。空のstripでは位置0になる。ドラッグ中に隠れているtabは、この判定に加わらず、隣の表示中のheaderの端を境界に使う。同じgroup内の移動では、決まった位置を適用する前に、移動元を1回取り除く。プレビュー、強調、挿入marker、離したときの確定は、すべて同じ位置を使う。
+Centerへのドロップは、tabの挿入位置も持てる。挿入位置は、表示中のheaderの中点から決まる。中点の左側ならそのheaderの前に挿入し、右側なら次のheaderへ進む。content本体の点には挿入位置がない。空のstripでは位置0になる。groupの唯一のtabをドラッグしている間の、そのgroupのstripも同じで、そこで離すとtabは元の場所に残る。stripの端とgroupの端の間の余白は、stripの端として扱う。ドラッグ中に隠れているtabは、この判定に加わらず、隣の表示中のheaderの端を境界に使う。同じgroup内の移動では、決まった位置を適用する前に、移動元を1回取り除く。プレビュー、強調、挿入marker、離したときの確定は、すべて同じ位置を使う。
 
-Centerへのtabの挿入では、決まった境界の正確な位置に、2論理ピクセルの意味的なaccentのmarkerを1つ表示する。markerは、対象が変わったとき、またドラッグがどのように終わったときも消える。layoutやhit testingには参加しない。
+Centerへのtabの挿入では、決まった境界の正確な位置に、2論理ピクセルの意味的なaccentのmarkerを1つ表示する。markerは、対象が変わったとき、またドラッグがどのように終わったときも消える。はみ出したheaderの境界がgroupの外にあるときは、groupの端に表示する。layoutやhit testingには参加しない。
 
 ## Auto-hideとフローティング
 

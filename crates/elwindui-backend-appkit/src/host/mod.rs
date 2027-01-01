@@ -281,7 +281,10 @@ impl RelayoutHost for AppKitRelayoutHost {
     fn request_relayout(&self, dirty_group_id: u64, kind: InvalidationKind) {
         let Some(view) = self.0.load() else { return };
         let previous = view.ivars().pending_invalidation.get();
-        view.ivars().only_unsettled_pending.set(false);
+        // Painting moves nothing, so it gives no reason to read an unsettled size again.
+        if kind > InvalidationKind::Render {
+            view.ivars().only_unsettled_pending.set(false);
+        }
         view.ivars()
             .pending_invalidation
             .set(Some(previous.map_or(kind, |p| p.max(kind))));
@@ -1479,7 +1482,6 @@ impl TreeHost {
     /// reentrant `request_relayout` (Issue #384). Touches only `Cell`s.
     pub(crate) fn request_appearance_repaint(&self) {
         let previous = self.ivars().pending_invalidation.get();
-        self.ivars().only_unsettled_pending.set(false);
         self.ivars().pending_invalidation.set(Some(
             previous.map_or(InvalidationKind::Render, |p| {
                 p.max(InvalidationKind::Render)
@@ -1833,7 +1835,7 @@ impl TreeHost {
     /// borrow held and `relaying_out` set.
     fn settle_native_measurements(&self) -> bool {
         let mut changed = false;
-        let requested = self.ivars().pending_invalidation.get().is_some()
+        let requested = self.ivars().pending_invalidation.get() > Some(InvalidationKind::Render)
             && !self.ivars().only_unsettled_pending.get();
         for (owner, view) in self.hosted_native_views() {
             if view.measurement_settled_differently() {

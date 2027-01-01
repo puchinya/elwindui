@@ -788,13 +788,14 @@ impl DockingControl {
     }
 
     pub(crate) fn handle_selected_item_pin(&self, group: SnapshotGroupKey) {
-        let Some(item) = self
-            .runtime_realization()
-            .and_then(|realization| realization.borrow().selected_group_item(&group))
-        else {
-            return;
-        };
-        self.commit_pin_gesture(item);
+        if let Some(item) = self.selected_item_of(&group) {
+            self.commit_pin_gesture(item);
+        }
+    }
+
+    pub(crate) fn selected_item_of(&self, group: &SnapshotGroupKey) -> Option<DockItemId> {
+        let realization = self.runtime_realization()?;
+        realization.borrow().selected_group_item(group)
     }
 
     pub(crate) fn handle_tab_drag_started(

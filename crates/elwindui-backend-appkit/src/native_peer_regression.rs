@@ -1173,6 +1173,24 @@ fn native_islands_follow_culling_and_paint_reorder() {
     );
 }
 
+/// Runs the event loop until everything queued on the main queue so far has run.
+fn drain_main_queue() {
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let reached = std::sync::Arc::new(AtomicBool::new(false));
+    let marker = std::sync::Arc::clone(&reached);
+    dispatch2::DispatchQueue::main().exec_async(move || marker.store(true, Ordering::Release));
+    let started = std::time::Instant::now();
+    loop {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+        if reached.load(Ordering::Acquire) {
+            return;
+        }
+        assert!(started.elapsed().as_secs() < 10, "the main queue is stuck");
+    }
+}
+
 /// Issue #337: focus that passes through the window itself and straight back to the same native
 /// field (AppKit's end-and-re-begin editing on Return) fires neither `on_lost_focus` nor
 /// `on_got_focus`; focus that stays on the window fires `on_lost_focus` once; moving to another
@@ -1180,11 +1198,7 @@ fn native_islands_follow_culling_and_paint_reorder() {
 fn focus_bounce_through_the_window_is_not_a_focus_change() {
     use crate::host::TreeHost;
     use objc2_app_kit::{NSTextField, NSView};
-    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 
-    fn drain_main_queue() {
-        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
-    }
     let counted = |text_box: &Rc<TextBox>| {
         let (got, lost) = (Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)));
         let got_cb = Rc::clone(&got);
@@ -1616,7 +1630,6 @@ fn removing_a_focused_native_field_does_not_panic() {
     use crate::host::TreeHost;
     use elwindui_core::input::FocusState;
     use objc2_app_kit::{NSResponder, NSTextField, NSView};
-    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 
     fn host_of(view: &NSView) -> Retained<TreeHost> {
         let mut current: Option<Retained<NSView>> = unsafe { view.superview() };
@@ -1633,9 +1646,6 @@ fn removing_a_focused_native_field_does_not_panic() {
             host.setNeedsLayout(true);
             host.layoutSubtreeIfNeeded();
         }
-    }
-    fn drain_main_queue() {
-        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
     }
     fn counted(text_box: &Rc<TextBox>) -> Rc<Cell<u32>> {
         let lost = Rc::new(Cell::new(0_u32));
@@ -3605,6 +3615,11 @@ fn one_update_checks_its_corrected_native_sizes() {
         button.flush_interactive_relayout();
     }
     assert_eq!(SCRIPTED_READS.get(), 0, "nothing new to flush");
+    button.invalidate_render();
+    button.flush_interactive_relayout();
+    host.request_appearance_repaint();
+    button.flush_interactive_relayout();
+    assert_eq!(SCRIPTED_READS.get(), 0, "painting moves nothing");
     button.invalidate_arrange();
     button.flush_interactive_relayout();
     assert_eq!(SCRIPTED_READS.get(), 8, "a new request is flushed");

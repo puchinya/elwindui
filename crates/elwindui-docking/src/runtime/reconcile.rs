@@ -2221,7 +2221,8 @@ impl RuntimeRealization {
         pin_button.children().add(Self::private_icon(true));
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let pin_group = group.clone();
-        on_click(&pin_button, move || {
+        let target = self.selected_item_of(pin_group.clone());
+        on_click(&pin_button, target, move |_| {
             let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
             if let Some(owner) = owner {
                 owner.handle_selected_item_pin(pin_group.clone());
@@ -2242,7 +2243,8 @@ impl RuntimeRealization {
         close_button.children().add(Self::private_icon(false));
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let close_group = group.clone();
-        on_click(&close_button, move || {
+        let target = self.selected_item_of(close_group.clone());
+        on_click(&close_button, target, move |_| {
             let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
             if let Some(owner) = owner {
                 owner.handle_selected_item_close(close_group.clone());
@@ -2607,6 +2609,18 @@ impl RuntimeRealization {
                 }
                 grid.clone()
             }
+        }
+    }
+
+    /// Reads the group's selected item, for a handler on the group's own elements.
+    fn selected_item_of(
+        &self,
+        group: SnapshotGroupKey,
+    ) -> impl Fn() -> Option<DockItemId> + 'static {
+        let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
+        move || {
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            owner?.selected_item_of(&group)
         }
     }
 

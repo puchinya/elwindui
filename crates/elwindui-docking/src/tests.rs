@@ -8808,6 +8808,74 @@ fn a_drop_keeps_a_change_made_during_the_drag() {
 }
 
 #[test]
+fn a_button_acts_only_on_the_item_it_was_pressed_for() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let documents = SnapshotGroupKey::Authored(group("documents"));
+    for in_pane in [true, false] {
+        // The pin button, then the close button.
+        for index in [1, 2] {
+            let (docking, pressed) = if in_pane {
+                let (docking, _) = docking_with_open_pane(size);
+                let side = DockPlacement::AutoHide {
+                    side: DockSide::Right,
+                };
+                let both = docking.layout().with_item_moved(&item("second"), side);
+                let both = both.unwrap().with_item_activated(&item("third"));
+                docking.set_layout(both.unwrap());
+                (docking, item("third"))
+            } else {
+                let docking = mounted_bottom_documents_docking();
+                activate_first_document(&docking);
+                (docking, item("first"))
+            };
+            let root: Rc<dyn UIElementExt> = docking.clone();
+            layout_root(&root, size);
+            let realization = docking.realization_for_test().unwrap();
+            let header = if in_pane {
+                let parts = realization
+                    .borrow()
+                    .auto_hide_parts_for_test(&RootKind::Main);
+                parts.unwrap().0.visual_children()[0].visual_children()[0].clone()
+            } else {
+                let header = realization
+                    .borrow()
+                    .group_content_header_for_test(&documents);
+                header.unwrap() as Rc<dyn UIElementExt>
+            };
+            let bounds =
+                SurfaceRegistry::bounds_in_host_root(&header.visual_children()[index]).unwrap();
+            let point = Point {
+                x: bounds.x + bounds.width / 2.0,
+                y: bounds.y + bounds.height / 2.0,
+            };
+            let dispatcher = PointerDispatcher::new();
+            let send = |kind| {
+                dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+                layout_root(&root, size);
+            };
+            send(LEFT_DOWN);
+            let other = docking.layout().with_item_activated(&item("second"));
+            docking.set_layout(other.unwrap());
+            layout_root(&root, size);
+            let changed = docking.layout();
+            send(LEFT_UP);
+            assert_eq!(docking.layout(), changed, "pane {in_pane}, button {index}");
+
+            // A whole click still acts on the item shown now.
+            send(LEFT_DOWN);
+            send(LEFT_UP);
+            let layout = docking.layout();
+            assert_ne!(layout, changed, "pane {in_pane}, button {index}");
+            assert_eq!(layout.is_item_closed(&item("second")), index == 2);
+            assert!(!layout.is_item_closed(&pressed));
+        }
+    }
+}
+
+#[test]
 fn a_button_released_elsewhere_does_nothing() {
     let size = Size {
         width: 928.0,

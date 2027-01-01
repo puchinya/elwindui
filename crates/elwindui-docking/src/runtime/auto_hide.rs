@@ -883,10 +883,12 @@ impl AutoHideOverlay {
                     label_exit.set_foreground(themed_brush(BrushStyle::Foreground));
                 }),
             );
-            on_click(&entry, move || {
+            let clicked = entry_item.clone();
+            let target = move || Some(clicked.clone());
+            on_click(&entry, target, move |entry_item| {
                 let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
                 if let Some(owner) = owner {
-                    owner.handle_auto_hide_open(entry_root.clone(), entry_item.clone());
+                    owner.handle_auto_hide_open(entry_root.clone(), entry_item);
                 }
             });
         }
@@ -990,23 +992,25 @@ impl AutoHideOverlay {
         );
         let weak_owner = owner.clone();
         let root_context = self.root_context.clone();
-        on_click(&self.pin_button, move || {
+        on_click(&self.pin_button, self.shown_item(), move |_| {
             let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
             if let Some(owner) = owner {
                 owner.handle_pin_gesture(root_context.borrow().clone());
             }
         });
         let weak_owner = owner.clone();
-        let open_context = self.open_context.clone();
-        on_click(&self.close_button, move || {
-            let Some(item) = open_context.borrow().as_ref().map(|(item, _)| item.clone()) else {
-                return;
-            };
+        on_click(&self.close_button, self.shown_item(), move |item| {
             let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
             if let Some(owner) = owner {
                 owner.handle_auto_hide_close(item);
             }
         });
+    }
+
+    /// Reads the item that the pane shows, for a handler that must not own the overlay.
+    fn shown_item(&self) -> impl Fn() -> Option<DockItemId> + 'static {
+        let open_context = self.open_context.clone();
+        move || open_context.borrow().as_ref().map(|(item, _)| item.clone())
     }
 
     pub(crate) fn bind_light_dismiss(&self, surface_root: &Rc<Grid>, owner: &Weak<DockingControl>) {
@@ -1323,16 +1327,23 @@ fn set_pane_extent(
     }
 }
 
-/// Calls `click` when the left button is pressed and released on `element`. Releasing elsewhere
-/// takes the press back, as on a WinUI Button.
-pub(super) fn on_click(element: &Rc<Grid>, click: impl Fn() + 'static) {
-    let pressed = Rc::new(Cell::new(false));
+/// Calls `click` with the item `target` names when the left button is pressed and released on
+/// `element`. Releasing elsewhere takes the press back, as on a WinUI Button. So does another item
+/// taking the button over in between: one button serves every item its pane or header shows.
+pub(super) fn on_click(
+    element: &Rc<Grid>,
+    target: impl Fn() -> Option<DockItemId> + 'static,
+    click: impl Fn(DockItemId) + 'static,
+) {
+    let pressed = Rc::new(RefCell::new(None::<DockItemId>));
+    let target = Rc::new(target);
     let press = pressed.clone();
+    let press_target = target.clone();
     element.register_routed_handler::<PointerEventArgs>(
         "on_pointer_pressed",
         Box::new(move |event, args| {
             if event.button == Some(MouseButton::Left) {
-                press.set(true);
+                *press.borrow_mut() = press_target();
                 args.handled.set(true);
             }
         }),
@@ -1340,7 +1351,7 @@ pub(super) fn on_click(element: &Rc<Grid>, click: impl Fn() + 'static) {
     let cancel = pressed.clone();
     element.register_routed_handler::<PointerEventArgs>(
         "on_pointer_canceled",
-        Box::new(move |_, _| cancel.set(false)),
+        Box::new(move |_, _| *cancel.borrow_mut() = None),
     );
     let weak = Rc::downgrade(element);
     element.register_routed_handler::<PointerEventArgs>(
@@ -1351,12 +1362,15 @@ pub(super) fn on_click(element: &Rc<Grid>, click: impl Fn() + 'static) {
             }
             args.handled.set(true);
             let element: Option<Rc<Grid>> = weak.upgrade();
-            let Some(element) = element.filter(|_| pressed.take()) else {
+            let Some((element, item)) = element.zip(pressed.take()) else {
                 return;
             };
             let element: Rc<dyn UIElementExt> = element;
             element.flush_interactive_relayout();
             let point = event.position;
+            if target().as_ref() != Some(&item) {
+                return;
+            }
             if super::surface_registry::SurfaceRegistry::bounds_in_host_root(&element).is_some_and(
                 |bounds| {
                     point.x >= bounds.x
@@ -1365,7 +1379,7 @@ pub(super) fn on_click(element: &Rc<Grid>, click: impl Fn() + 'static) {
                         && point.y < bounds.y + bounds.height
                 },
             ) {
-                click();
+                click(item);
             }
         }),
     );

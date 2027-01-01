@@ -925,7 +925,6 @@ impl RuntimeRealization {
                 &self.owner,
             );
         }
-        let drag = self.drag_item();
         for (root, side, item) in open_auto_hide {
             let Some(authored) = self.registry.items.get(&item) else {
                 continue;
@@ -940,9 +939,6 @@ impl RuntimeRealization {
                     floating.get_mut(*index).map(|runtime| &mut runtime.surface)
                 }
             } {
-                if surface.auto_hide.dragged_by_header(drag.as_ref()).as_ref() == Some(&item) {
-                    continue;
-                }
                 let size = surface_extent(&surface.surface);
                 surface.auto_hide.open(item.clone(), side, size);
                 if surface.auto_hide.current().as_ref() == Some(&item) {
@@ -952,9 +948,9 @@ impl RuntimeRealization {
                 }
             }
         }
-        self.main_surface.auto_hide.end_suspended(drag.as_ref());
+        self.main_surface.auto_hide.end_suspended_resize();
         for runtime in &mut floating {
-            runtime.surface.auto_hide.end_suspended(drag.as_ref());
+            runtime.surface.auto_hide.end_suspended_resize();
         }
 
         self.groups = planned_groups
@@ -1067,13 +1063,13 @@ impl RuntimeRealization {
             let index = items.iter().position(|candidate| candidate == &item)?;
             Some((self.groups.get(group)?.clone(), index, items.len()))
         });
+        self.end_drag();
         self.drag = Some(DragSession::begin(
             model,
             item,
             source_root,
             source_geometry,
         )?);
-        self.clear_previews();
         // Like the reference, the dragged tab leaves its strip while the drag is active. This is
         // presentation only: the model and the page wrapper's ownership are unchanged.
         if from_group

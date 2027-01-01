@@ -421,7 +421,16 @@ impl DockingControl {
         }
     }
 
+    /// Ends the drag in progress. Every change of the layout's structure, selection or open pane
+    /// calls this first, whoever made it: what the drag hid is rebuilt from the changed model.
+    fn end_document_drag(&self) {
+        if let Some(realization) = self.runtime_realization() {
+            realization.borrow_mut().end_drag();
+        }
+    }
+
     fn commit_user_model(&self, model: DockLayoutModel) -> Result<(), DockLayoutError> {
+        self.end_document_drag();
         let (runtime_before, host_sync) = self.apply_model(model.clone())?;
         if let Some(callback) = self.layout_change_callback() {
             callback(model.clone());
@@ -616,6 +625,7 @@ impl DockingControl {
             return;
         };
         if next != current {
+            self.end_document_drag();
             let fast_path = self.runtime_realization().is_some_and(|realization| {
                 realization
                     .borrow_mut()
@@ -754,6 +764,7 @@ impl DockingControl {
         let Ok(next) = current.with_item_activated(&item) else {
             return;
         };
+        self.end_document_drag();
         if next != current {
             let _ = self.commit_user_model(next);
         }

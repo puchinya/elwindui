@@ -2945,36 +2945,63 @@ fn a_layout_set_during_a_header_drag_decides_whether_the_pane_shows() {
 }
 
 #[test]
-fn a_header_drag_goes_on_through_another_change() {
+fn a_change_by_the_user_ends_a_drag() {
     let size = Size {
         width: 928.0,
         height: 549.0,
     };
-    for dragging in [false, true] {
-        let (docking, root) = docking_with_open_pane(size);
-        let Point { x, y } = pane_header_point(&docking);
-        let dispatcher = PointerDispatcher::new();
-        let send = |kind, point| {
-            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+    let documents = || SnapshotGroupKey::Authored(group("documents"));
+    for change in ["close", "select", "open"] {
+        for source in ["pane header", "tab"] {
+            let (docking, root) = docking_with_open_pane(size);
+            let dispatcher = PointerDispatcher::new();
+            let send = |kind, point| {
+                dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+                layout_root(&root, size);
+            };
+            let start = match source {
+                "tab" => {
+                    // An open pane would take the press.
+                    docking.handle_auto_hide_dismissed(item("third"));
+                    layout_root(&root, size);
+                    Point { x: 25.0, y: 16.0 }
+                }
+                _ => pane_header_point(&docking),
+            };
+            send(LEFT_DOWN, start);
+            let x = start.x + 20.0;
+            send(MOVED, Point { x, ..start });
+            let realization = docking.realization_for_test().unwrap();
+            let case = format!("{change} during a {source} drag");
+            assert!(realization.borrow().drag_item().is_some(), "{case}");
+            match change {
+                "close" => docking.handle_group_close(documents(), 1),
+                "select" => docking.handle_group_selected(documents(), 1),
+                _ => docking.handle_auto_hide_open(RootKind::Main, item("third")),
+            }
             layout_root(&root, size);
-        };
-        send(LEFT_DOWN, Point { x, y });
-        if dragging {
-            send(MOVED, Point { x: x - 60.0, y });
+            let changed = docking.layout();
+            // The rest of the gesture does nothing, whatever it passes.
+            for point in [Point { x: 300.0, y: 200.0 }, Point { x: 60.0, y: 16.0 }] {
+                send(MOVED, point);
+            }
+            send(LEFT_UP, Point { x: 60.0, y: 16.0 });
+            assert_eq!(docking.layout(), changed, "{case}");
+            let realization = realization.borrow();
+            assert!(realization.drag_item().is_none(), "{case}");
+            assert!(
+                realization.preview_for_test(&RootKind::Main).is_none(),
+                "{case}"
+            );
+            let view = realization.group_for_test(&documents()).unwrap();
+            for tab in CustomTabViewExt::children(&*view) {
+                assert_eq!(tab.visibility(), Visibility::Visible, "{case}");
+            }
+            assert_eq!(view.selected_index(), usize::from(change == "select"));
+            let open = changed.is_auto_hide_open(&item("third"));
+            drop(realization);
+            assert_eq!(shown_pane(&docking).is_some(), open, "{case}");
         }
-        let documents = SnapshotGroupKey::Authored(group("documents"));
-        docking.handle_group_close(documents, 1);
-        layout_root(&root, size);
-        assert!(docking.layout().is_item_closed(&item("second")));
-        assert_eq!(shown_pane(&docking).is_none(), dragging);
-
-        // Dropped on the strip of the remaining group.
-        let strip = Point { x: 60.0, y: 16.0 };
-        send(MOVED, strip);
-        assert_eq!(shown_pane(&docking), None);
-        send(LEFT_UP, strip);
-        assert!(!docking.layout().is_item_auto_hidden(&item("third")));
-        assert!(docking.layout().is_item_closed(&item("second")));
     }
 }
 
@@ -3084,17 +3111,17 @@ fn another_button_does_not_close_the_pane_a_press_began_in() {
         send(right_down, outside);
         assert_eq!(shown_pane(&docking), None, "{part}");
     }
-    // The strip is not outside either.
-    let (docking, root) = docking_with_open_pane(size);
-    for y in [20.0, 400.0] {
+    // The strip is outside, apart from a click on its entry.
+    for (kind, y, closes) in [
+        (right_down, 20.0, true),
+        (LEFT_DOWN, 400.0, true),
+        (LEFT_DOWN, 20.0, false),
+    ] {
+        let (docking, root) = docking_with_open_pane(size);
         let dispatcher = PointerDispatcher::new();
         let strip = Point { x: 914.0, y };
-        dispatcher.handle(
-            &root,
-            &FocusTracker::new(),
-            pointer_event(right_down, strip),
-        );
-        assert_eq!(shown_pane(&docking), Some(item("third")), "strip {y}");
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, strip));
+        assert_eq!(shown_pane(&docking).is_none(), closes, "strip {y}");
     }
 }
 

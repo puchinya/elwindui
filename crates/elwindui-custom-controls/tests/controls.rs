@@ -1204,6 +1204,29 @@ fn removing_a_tab_during_drag_cancels_the_gesture() {
 }
 
 #[test]
+fn a_forwarded_gesture_stays_with_its_item_when_an_earlier_one_leaves() {
+    use elwindui_custom_controls::TabItemPointerEvent;
+    let items: Vec<_> = (0..3).map(|_| CustomTabViewItem::new_item()).collect();
+    let view = CustomTabView::new_view();
+    view.set_children(items.clone());
+    view.set_selected_index(1);
+    let completed = Rc::new(RefCell::new(Vec::<TabDragCompleted>::new()));
+    let completed_for_callback = completed.clone();
+    view.set_on_tab_drag_completed(Box::new(move |payload| {
+        completed_for_callback.borrow_mut().push(payload);
+    }));
+    let left = Some(MouseButton::Left);
+    let at = |x, button| pointer(Point { x, y: 1.0 }, button);
+    view.forward_selected_item_pointer_event(TabItemPointerEvent::Pressed(at(1.0, left)));
+    view.forward_selected_item_pointer_event(TabItemPointerEvent::Moved(at(9.0, None)));
+    view.set_children(items[1..].to_vec());
+    view.forward_selected_item_pointer_event(TabItemPointerEvent::Released(at(9.0, left)));
+    let completed = completed.borrow();
+    assert_eq!(completed.len(), 1);
+    assert_eq!((completed[0].index, completed[0].canceled), (0, false));
+}
+
+#[test]
 fn tab_icon_realization_uses_core_icon_source_element() {
     let item = CustomTabViewItem::new_item();
     item.set_icon(Some(IconSource::System(SystemIcon::Add)));

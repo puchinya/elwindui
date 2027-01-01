@@ -371,7 +371,7 @@ pub struct CustomTabView {
     // The item that received a forwarded press keeps the rest of that gesture, even if the
     // presented selection changes while it is active (Docking shows a neighbour during a drag).
     #[state(default = None)]
-    forwarded_gesture_index: Option<usize>,
+    forwarded_gesture_item: Option<std::rc::Weak<CustomTabViewItem>>,
     #[state(default = None)]
     last_presented_tab_strip_position: Option<TabStripPosition>,
     #[state(default = None)]
@@ -800,25 +800,23 @@ impl CustomTabView {
             // Another button neither starts nor ends a forwarded gesture.
             return;
         }
-        let index = match &event {
-            TabItemPointerEvent::Pressed(_) => {
-                let index = self.selected_index();
-                self.set_forwarded_gesture_index(Some(index));
-                index
-            }
-            TabItemPointerEvent::Moved(_) => self
-                .forwarded_gesture_index()
-                .unwrap_or_else(|| self.selected_index()),
-            TabItemPointerEvent::Released(_) | TabItemPointerEvent::Canceled(_) => {
-                let index = self
-                    .forwarded_gesture_index()
-                    .unwrap_or_else(|| self.selected_index());
-                self.set_forwarded_gesture_index(None);
-                index
-            }
-            TabItemPointerEvent::Entered | TabItemPointerEvent::Exited => self.selected_index(),
+        let item = match self.forwarded_gesture_item() {
+            // The gesture belongs to the item it began on, also after that moved or left.
+            Some(item) if !matches!(event, TabItemPointerEvent::Pressed(_)) => item.upgrade(),
+            _ => self.children_values().get(self.selected_index()).cloned(),
         };
-        self.forward_item_pointer_event(index, event);
+        match &event {
+            TabItemPointerEvent::Pressed(_) => {
+                self.set_forwarded_gesture_item(item.as_ref().map(Rc::downgrade));
+            }
+            TabItemPointerEvent::Released(_) | TabItemPointerEvent::Canceled(_) => {
+                self.set_forwarded_gesture_item(None);
+            }
+            _ => {}
+        }
+        if let Some(item) = item.filter(|item| self.index_of(item).is_some()) {
+            self.handle_item_pointer(&item, event);
+        }
     }
 
     /// Appearance-only refresh after the effective platform appearance changed (Issue #370).

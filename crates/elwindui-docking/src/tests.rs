@@ -7841,3 +7841,79 @@ fn a_splitter_dragged_while_layout_is_pending_uses_the_coming_sizes() {
     };
     assert_eq!(drag(false), drag(true));
 }
+
+#[test]
+fn an_auto_hide_pane_restored_before_the_first_layout_gets_its_size() {
+    let docking = mounted_default_docking();
+    let side = DockSide::Right;
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("third"), DockPlacement::AutoHide { side })
+            .and_then(|model| model.with_item_activated(&item("third")))
+            .unwrap(),
+    );
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let height = 549.0;
+    let pane_bounds = |width: f32| {
+        layout_root(&root, Size { width, height });
+        let realization = docking.realization_for_test().unwrap();
+        let (pane, _) = realization
+            .borrow()
+            .auto_hide_parts_for_test(&RootKind::Main)
+            .unwrap();
+        let pane: Rc<dyn UIElementExt> = pane;
+        SurfaceRegistry::bounds_in_host_root(&pane).unwrap()
+    };
+    let expected = |width: f32| Rect {
+        x: (width - 28.0) * 2.0 / 3.0,
+        y: 0.0,
+        width: (width - 28.0) / 3.0,
+        height,
+    };
+    let assert_near = |actual: Rect, expected: Rect| {
+        assert!(
+            (actual.x - expected.x).abs() < 1.0 && (actual.width - expected.width).abs() < 1.0,
+            "{actual:?} {expected:?}"
+        );
+        assert_eq!(actual.height, expected.height);
+    };
+    assert_near(pane_bounds(928.0), expected(928.0));
+    // The open pane follows the surface.
+    assert_near(pane_bounds(628.0), expected(628.0));
+    assert_near(pane_bounds(928.0), expected(928.0));
+    // A model update while the surface's layout is pending does not lose the size either.
+    docking
+        .realization_for_test()
+        .unwrap()
+        .borrow()
+        .live_surfaces()[0]
+        .invalidate_measure();
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_activated(&item("first"))
+            .unwrap(),
+    );
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_activated(&item("third"))
+            .unwrap(),
+    );
+    assert_near(pane_bounds(928.0), expected(928.0));
+}
+
+#[test]
+fn an_auto_hide_pane_closed_before_the_first_layout_remembers_no_size() {
+    let mut overlay = AutoHideOverlay::new();
+    overlay.open(item("right"), DockSide::Right, Size::default());
+    overlay.close();
+    let size = Size {
+        width: 900.0,
+        height: 600.0,
+    };
+    overlay.open(item("right"), DockSide::Right, size);
+    layout_root(&overlay.visual(), size);
+    assert_eq!(overlay.pane_for_test().arranged_width(), Some(300.0));
+}

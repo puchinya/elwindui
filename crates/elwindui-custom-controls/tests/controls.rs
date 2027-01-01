@@ -3836,3 +3836,57 @@ fn overflow_scroll_buttons_are_accessible_buttons() {
         Some(false)
     );
 }
+
+/// An application that turns columns into rows before the next layout: the key acts on the coming
+/// axis, as it does once that layout has run.
+#[test]
+fn a_key_on_an_auto_splitter_follows_the_pending_layout() {
+    struct FlushingHost(std::rc::Weak<dyn UIElementExt>);
+    impl elwindui_core::ui::RelayoutHost for FlushingHost {
+        fn request_relayout(&self, _: u64, _: elwindui_core::ui::InvalidationKind) {}
+        fn flush_interactive_relayout(&self) {
+            if let Some(root) = self.0.upgrade() {
+                layout_root(&root, SIZE);
+            }
+        }
+    }
+    const SIZE: Size = Size {
+        width: 300.0,
+        height: 300.0,
+    };
+    let star = || GridLength::Star(1.0);
+    for (key, resizes) in [(Key::Down, true), (Key::Right, false)] {
+        for settled in [true, false] {
+            let grid = Grid::new();
+            grid.set_rows(vec![star()]);
+            grid.set_columns(vec![star(), GridLength::Fixed(8.0), star()]);
+            let splitter = CustomGridSplitter::new_splitter();
+            splitter.set_resize_direction(GridResizeDirection::Auto);
+            splitter.set_resize_behavior(GridResizeBehavior::PreviousAndNext);
+            splitter.set_keyboard_increment(10.0);
+            splitter.set_attached("Grid", "column", 1i32);
+            grid.children().add(splitter.clone());
+            let root: Rc<dyn UIElementExt> = grid.clone();
+            layout_root(&root, SIZE);
+            root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root)))));
+
+            let rows = vec![star(), GridLength::Fixed(8.0), star()];
+            grid.set_columns(vec![star()]);
+            grid.set_rows(rows.clone());
+            splitter.set_attached("Grid", "column", 0i32);
+            splitter.set_attached("Grid", "row", 1i32);
+            splitter.invalidate_measure();
+            if settled {
+                layout_root(&root, SIZE);
+            }
+            let target: Rc<dyn UIElementExt> = splitter;
+            let event = KeyEventArgs {
+                key,
+                modifiers: KeyModifiers::default(),
+                is_repeat: false,
+            };
+            dispatch_routed(&target, "on_key_down", &event, &RoutedEventArgs::default());
+            assert_eq!(*grid.rows.borrow() != rows, resizes, "{key:?} {settled}");
+        }
+    }
+}

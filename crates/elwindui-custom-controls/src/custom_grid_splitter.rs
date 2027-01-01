@@ -421,8 +421,6 @@ impl CustomGridSplitter {
         let target = self.target_control()?;
         let grid = target.visual_parent()?;
         grid.as_any().downcast_ref::<Grid>()?;
-        // The session keeps the track sizes of this moment, so a pending layout runs first.
-        grid.flush_interactive_relayout();
         let direction = self.resolve_direction(&target)?;
         let placement = match direction {
             GridResizeDirection::Columns => target
@@ -584,6 +582,8 @@ impl CustomGridSplitter {
         if event.button != Some(MouseButton::Left) || self.resize_session().is_some() {
             return;
         }
+        // The session keeps the track sizes of this moment, so a pending layout runs first.
+        self.flush_interactive_relayout();
         let Some(session) = self.begin_session(
             GridSplitterInputKind::Pointer,
             Some(event.position),
@@ -699,6 +699,8 @@ impl CustomGridSplitter {
         if self.resize_session().is_some() {
             return false;
         }
+        // The direction and the track sizes come from arranged geometry.
+        self.flush_interactive_relayout();
         let Some(target) = self.target_control() else {
             return false;
         };

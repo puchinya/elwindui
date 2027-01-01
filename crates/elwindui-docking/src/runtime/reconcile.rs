@@ -3077,19 +3077,12 @@ pub(crate) struct DropResolution {
     pub(crate) target: Option<ResolvedDockTarget>,
 }
 
-/// Last arranged size of a surface for sizing its auto-hide pane. The retained surface view keeps
-/// its arrangement while reconciliation rebuilds (and re-invalidates) its content root.
+/// Arranged size of a surface for sizing its auto-hide pane, or zero while its layout is pending:
+/// the surface then sizes the pane itself when it is arranged.
 fn surface_extent(surface: &Rc<DockSurfaceView>) -> Size {
-    let content = surface.content_root();
     Size {
-        width: surface
-            .arranged_width()
-            .or_else(|| content.arranged_width())
-            .unwrap_or(1.0),
-        height: surface
-            .arranged_height()
-            .or_else(|| content.arranged_height())
-            .unwrap_or(1.0),
+        width: surface.arranged_width().unwrap_or(0.0),
+        height: surface.arranged_height().unwrap_or(0.0),
     }
 }
 

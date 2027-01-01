@@ -750,7 +750,6 @@ impl DockingControl {
     }
 
     pub(crate) fn handle_auto_hide_open(&self, root: RootKind, item: DockItemId) {
-        self.flush_pending_layout();
         let current = self.layout();
         let Ok(next) = current.with_item_activated(&item) else {
             return;

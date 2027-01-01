@@ -170,6 +170,8 @@ pub(crate) struct AutoHideOverlay {
     remembered_extents: AutoHideExtentCache,
     current_extent: Rc<Cell<f32>>,
     extent_limit: Rc<Cell<f32>>,
+    /// The surface size the open pane is sized for, or `None` while that size is unknown.
+    sized_for: Rc<Cell<Option<Size>>>,
     resize_gesture: Rc<Cell<Option<(Point, f32, DockSide)>>>,
     header_gesture: Rc<RefCell<Option<HeaderDragGesture>>>,
     markers: Rc<RefCell<BTreeMap<DockItemId, (Rc<Rectangle>, Rc<Cell<bool>>, Rc<TextBlock>)>>>,
@@ -192,6 +194,186 @@ pub(crate) struct AutoHideOverlay {
     pin_available: Rc<Cell<bool>>,
     close_available: Rc<Cell<bool>>,
     root_context: Rc<RefCell<RootKind>>,
+}
+
+/// The parts of an [`AutoHideOverlay`] that size its open pane from the surface's size.
+#[derive(Clone)]
+pub(crate) struct PaneLayout {
+    open_context: Rc<RefCell<Option<(DockItemId, DockSide)>>>,
+    remembered_extents: AutoHideExtentCache,
+    current_extent: Rc<Cell<f32>>,
+    extent_limit: Rc<Cell<f32>>,
+    sized_for: Rc<Cell<Option<Size>>>,
+    resize_gesture: Rc<Cell<Option<(Point, f32, DockSide)>>>,
+    strips: [Rc<Grid>; 4],
+    pane: Rc<Grid>,
+    backplate: Rc<Rectangle>,
+    frame: Rc<Rectangle>,
+    resize_grip: Rc<Grid>,
+}
+
+impl PaneLayout {
+    /// Sizes the open pane again after the surface was arranged at another size.
+    pub(crate) fn fit(&self, surface_size: Size) {
+        if self.sized_for.get() == Some(surface_size) {
+            return;
+        }
+        let open = self.open_context.borrow().clone();
+        if let Some((item, side)) = open {
+            self.configure(&item, side, surface_size);
+        }
+    }
+
+    fn configure(&self, item: &DockItemId, side: DockSide, surface_size: Size) {
+        let Size { width, height } = surface_size;
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            // The surface has no size yet. `fit` sizes the pane once it has one, and until then
+            // there is no extent to remember.
+            self.sized_for.set(None);
+            self.current_extent.set(0.0);
+            return;
+        }
+        self.sized_for.set(Some(surface_size));
+        let left_visible = self.strips[DockSide::Left.index()].visibility() == Visibility::Visible;
+        let right_visible =
+            self.strips[DockSide::Right.index()].visibility() == Visibility::Visible;
+        let top_visible = self.strips[DockSide::Top.index()].visibility() == Visibility::Visible;
+        let bottom_visible =
+            self.strips[DockSide::Bottom.index()].visibility() == Visibility::Visible;
+        let center_width = (width
+            - if left_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            }
+            - if right_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            })
+        .max(1.0);
+        let center_height = (height
+            - if top_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            }
+            - if bottom_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            })
+        .max(1.0);
+        let axis = axis_for_side(side);
+        let available_extent = match axis {
+            ExtentAxis::Horizontal => center_width,
+            ExtentAxis::Vertical => center_height,
+        };
+        let limit = (available_extent - 160.0).max(1.0);
+        let default_extent = (available_extent / 3.0).clamp(1.0, limit);
+        let remembered = || {
+            let extents = self.remembered_extents.borrow();
+            extents.get(&(item.clone(), axis)).copied()
+        };
+        let extent = if self.resize_gesture.get().is_some() {
+            self.current_extent.get()
+        } else {
+            remembered().unwrap_or(default_extent)
+        }
+        .clamp(1.0, limit);
+        self.current_extent.set(extent);
+        self.extent_limit.set(limit);
+        let pane_width = match axis {
+            ExtentAxis::Horizontal => extent,
+            ExtentAxis::Vertical => center_width,
+        };
+        let pane_height = match axis {
+            ExtentAxis::Horizontal => center_height,
+            ExtentAxis::Vertical => extent,
+        };
+        self.pane.set_min_width(pane_width);
+        self.pane.set_max_width(pane_width);
+        self.pane.set_min_height(pane_height);
+        self.pane.set_max_height(pane_height);
+        self.pane.set_horizontal_alignment(match side {
+            DockSide::Left => HorizontalAlignment::Left,
+            DockSide::Right => HorizontalAlignment::Right,
+            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
+        });
+        self.pane.set_vertical_alignment(match side {
+            DockSide::Top => VerticalAlignment::Top,
+            DockSide::Bottom => VerticalAlignment::Bottom,
+            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
+        });
+        self.frame.set_min_width(pane_width);
+        self.frame.set_max_width(pane_width);
+        self.backplate.set_min_width(pane_width);
+        self.backplate.set_max_width(pane_width);
+        self.frame.set_min_height(pane_height);
+        self.frame.set_max_height(pane_height);
+        self.backplate.set_min_height(pane_height);
+        self.backplate.set_max_height(pane_height);
+        self.frame.set_horizontal_alignment(match side {
+            DockSide::Left => HorizontalAlignment::Left,
+            DockSide::Right => HorizontalAlignment::Right,
+            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
+        });
+        self.frame.set_vertical_alignment(match side {
+            DockSide::Top => VerticalAlignment::Top,
+            DockSide::Bottom => VerticalAlignment::Bottom,
+            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
+        });
+        self.backplate.set_horizontal_alignment(match side {
+            DockSide::Left => HorizontalAlignment::Left,
+            DockSide::Right => HorizontalAlignment::Right,
+            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
+        });
+        self.backplate.set_vertical_alignment(match side {
+            DockSide::Top => VerticalAlignment::Top,
+            DockSide::Bottom => VerticalAlignment::Bottom,
+            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
+        });
+        self.configure_resize_grip(side, center_width, center_height);
+    }
+
+    fn configure_resize_grip(&self, side: DockSide, width: f32, height: f32) {
+        self.resize_grip.set_attached("Grid", "row", 0i32);
+        self.resize_grip.set_attached("Grid", "column", 0i32);
+        match side {
+            DockSide::Left => {
+                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip.set_height(height);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Right);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Stretch);
+            }
+            DockSide::Right => {
+                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip.set_height(height);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Left);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Stretch);
+            }
+            DockSide::Top => {
+                self.resize_grip.set_width(width);
+                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Bottom);
+            }
+            DockSide::Bottom => {
+                self.resize_grip.set_width(width);
+                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Top);
+            }
+        }
+    }
 }
 
 impl AutoHideOverlay {
@@ -352,6 +534,7 @@ impl AutoHideOverlay {
         let dismissed = Rc::new(RefCell::new(None));
         let current_extent = Rc::new(Cell::new(0.0));
         let extent_limit = Rc::new(Cell::new(0.0));
+        let sized_for = Rc::new(Cell::new(None));
         let resize_gesture = Rc::new(Cell::new(None));
         let header_gesture = Rc::new(RefCell::new(None));
         let markers = Rc::new(RefCell::new(BTreeMap::new()));
@@ -377,6 +560,7 @@ impl AutoHideOverlay {
             remembered_extents,
             current_extent,
             extent_limit,
+            sized_for,
             resize_gesture,
             header_gesture,
             markers,
@@ -445,7 +629,7 @@ impl AutoHideOverlay {
                 &self.current_extent,
             );
         }
-        self.configure_pane(&item, side, surface_size);
+        self.pane_layout().configure(&item, side, surface_size);
         let previous = self.open.replace(Some(item.clone()));
         *self.open_context.borrow_mut() = Some((item.clone(), side));
         self.pane.set_visibility(Visibility::Visible);
@@ -468,144 +652,20 @@ impl AutoHideOverlay {
         })
     }
 
-    fn configure_pane(&self, item: &DockItemId, side: DockSide, surface_size: Size) {
-        let width = finite_extent(surface_size.width);
-        let height = finite_extent(surface_size.height);
-        let left_visible = self.strips[DockSide::Left.index()].visibility() == Visibility::Visible;
-        let right_visible =
-            self.strips[DockSide::Right.index()].visibility() == Visibility::Visible;
-        let top_visible = self.strips[DockSide::Top.index()].visibility() == Visibility::Visible;
-        let bottom_visible =
-            self.strips[DockSide::Bottom.index()].visibility() == Visibility::Visible;
-        let center_width = (width
-            - if left_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            }
-            - if right_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            })
-        .max(1.0);
-        let center_height = (height
-            - if top_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            }
-            - if bottom_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            })
-        .max(1.0);
-        let axis = axis_for_side(side);
-        let available_extent = match axis {
-            ExtentAxis::Horizontal => center_width,
-            ExtentAxis::Vertical => center_height,
-        };
-        let limit = (available_extent - 160.0).max(1.0);
-        let default_extent = (available_extent / 3.0).clamp(1.0, limit);
-        let extent = self
-            .remembered_extents
-            .borrow()
-            .get(&(item.clone(), axis))
-            .copied()
-            .unwrap_or(default_extent)
-            .clamp(1.0, limit);
-        self.current_extent.set(extent);
-        self.extent_limit.set(limit);
-        let pane_width = match axis {
-            ExtentAxis::Horizontal => extent,
-            ExtentAxis::Vertical => center_width,
-        };
-        let pane_height = match axis {
-            ExtentAxis::Horizontal => center_height,
-            ExtentAxis::Vertical => extent,
-        };
-        self.pane.set_min_width(pane_width);
-        self.pane.set_max_width(pane_width);
-        self.pane.set_min_height(pane_height);
-        self.pane.set_max_height(pane_height);
-        self.pane.set_horizontal_alignment(match side {
-            DockSide::Left => HorizontalAlignment::Left,
-            DockSide::Right => HorizontalAlignment::Right,
-            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
-        });
-        self.pane.set_vertical_alignment(match side {
-            DockSide::Top => VerticalAlignment::Top,
-            DockSide::Bottom => VerticalAlignment::Bottom,
-            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
-        });
-        self.frame.set_min_width(pane_width);
-        self.frame.set_max_width(pane_width);
-        self.backplate.set_min_width(pane_width);
-        self.backplate.set_max_width(pane_width);
-        self.frame.set_min_height(pane_height);
-        self.frame.set_max_height(pane_height);
-        self.backplate.set_min_height(pane_height);
-        self.backplate.set_max_height(pane_height);
-        self.frame.set_horizontal_alignment(match side {
-            DockSide::Left => HorizontalAlignment::Left,
-            DockSide::Right => HorizontalAlignment::Right,
-            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
-        });
-        self.frame.set_vertical_alignment(match side {
-            DockSide::Top => VerticalAlignment::Top,
-            DockSide::Bottom => VerticalAlignment::Bottom,
-            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
-        });
-        self.backplate.set_horizontal_alignment(match side {
-            DockSide::Left => HorizontalAlignment::Left,
-            DockSide::Right => HorizontalAlignment::Right,
-            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
-        });
-        self.backplate.set_vertical_alignment(match side {
-            DockSide::Top => VerticalAlignment::Top,
-            DockSide::Bottom => VerticalAlignment::Bottom,
-            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
-        });
-        self.configure_resize_grip(side, center_width, center_height);
-    }
-
-    fn configure_resize_grip(&self, side: DockSide, width: f32, height: f32) {
-        self.resize_grip.set_attached("Grid", "row", 0i32);
-        self.resize_grip.set_attached("Grid", "column", 0i32);
-        match side {
-            DockSide::Left => {
-                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip.set_height(height);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Right);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Stretch);
-            }
-            DockSide::Right => {
-                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip.set_height(height);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Left);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Stretch);
-            }
-            DockSide::Top => {
-                self.resize_grip.set_width(width);
-                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Bottom);
-            }
-            DockSide::Bottom => {
-                self.resize_grip.set_width(width);
-                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Top);
-            }
+    /// Shares the pane's size rules with the surface, which applies them when it is arranged.
+    pub(crate) fn pane_layout(&self) -> PaneLayout {
+        PaneLayout {
+            open_context: self.open_context.clone(),
+            remembered_extents: self.remembered_extents.clone(),
+            current_extent: self.current_extent.clone(),
+            extent_limit: self.extent_limit.clone(),
+            sized_for: self.sized_for.clone(),
+            resize_gesture: self.resize_gesture.clone(),
+            strips: self.strips.clone(),
+            pane: self.pane.clone(),
+            backplate: self.backplate.clone(),
+            frame: self.frame.clone(),
+            resize_grip: self.resize_grip.clone(),
         }
     }
 
@@ -1386,7 +1446,10 @@ fn remember_pane_extent(
     remembered: &RefCell<BTreeMap<(DockItemId, ExtentAxis), f32>>,
     current: &Cell<f32>,
 ) {
-    if let Some((item, side)) = context.borrow().as_ref() {
+    // A pane closed before its surface was laid out never had an extent.
+    if let Some((item, side)) = context.borrow().as_ref()
+        && current.get() > 0.0
+    {
         remembered
             .borrow_mut()
             .insert((item.clone(), axis_for_side(*side)), current.get());
@@ -1446,14 +1509,6 @@ fn axis_for_side(side: DockSide) -> ExtentAxis {
     match side {
         DockSide::Left | DockSide::Right => ExtentAxis::Horizontal,
         DockSide::Top | DockSide::Bottom => ExtentAxis::Vertical,
-    }
-}
-
-fn finite_extent(value: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        1.0
     }
 }
 

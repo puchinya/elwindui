@@ -2304,9 +2304,7 @@ fn floating_surface_renders_and_presents_its_own_auto_hide_entries() {
     let left_strip = auto_hide.children().to_vec()[0].clone();
     assert_eq!(left_strip.visual_children().len(), 1);
 
-    realization
-        .borrow_mut()
-        .open_auto_hide_on(RootKind::Floating(0), item("hidden"));
+    realization.borrow_mut().open_auto_hide(item("hidden"));
     assert_eq!(
         realization
             .borrow()
@@ -2462,7 +2460,6 @@ fn auto_hide_strip_markers_follow_the_four_side_orientations() {
         ]
         .into_iter(),
         &owner,
-        RootKind::Main,
     );
     let visual = overlay.visual();
     layout_root(
@@ -2535,7 +2532,6 @@ fn auto_hide_entries_measure_titles_only_in_normal_layout() {
         ]
         .into_iter(),
         &owner,
-        RootKind::Main,
     );
     // Building the entries measures nothing; the rail extent comes from the layout pass.
     assert_eq!(calls.get(), 0);
@@ -2831,7 +2827,7 @@ fn with_open_pane(
         .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
     docking.set_layout(hidden.unwrap());
     layout_root(&root, size);
-    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    docking.handle_auto_hide_open(item("third"));
     layout_root(&root, size);
     (docking, root)
 }
@@ -2977,7 +2973,7 @@ fn a_change_by_the_user_ends_a_drag() {
             match change {
                 "close" => docking.handle_group_close(documents(), 1),
                 "select" => docking.handle_group_selected(documents(), 1),
-                _ => docking.handle_auto_hide_open(RootKind::Main, item("third")),
+                _ => docking.handle_auto_hide_open(item("third")),
             }
             layout_root(&root, size);
             let changed = docking.layout();
@@ -3049,10 +3045,50 @@ fn a_strip_click_the_application_takes_back_shows_no_pane() {
     docking.set_on_layout_change(Box::new(move |_| {
         weak.upgrade().unwrap().set_layout(back.clone());
     }));
-    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    docking.handle_auto_hide_open(item("third"));
     layout_root(&root, size);
     assert_eq!(docking.layout(), before);
     assert_eq!(shown_pane(&docking), None);
+}
+
+#[test]
+fn a_strip_click_shows_the_pane_on_the_surface_that_holds_the_item_afterwards() {
+    let names = ["main", "first", "stay", "hidden"];
+    let items = names.map(|name| authored_item(name, name, true).0);
+    let docking = mounted_docking_with_items(items.to_vec());
+    let hosts = Rc::new(RefCell::new(Vec::new()));
+    docking.install_floating_host_factory_for_test(fake_factory(hosts, FakeHostLog::new()));
+    // Two floating surfaces; the entry is on the second.
+    let mut snapshot = floating_auto_hide_snapshot_model().snapshot();
+    let mut first = snapshot.floating_roots[0].clone();
+    first.root = SnapshotNode::Group {
+        group: SnapshotGroupKey::Generated(99),
+        items: vec![item("first")],
+        selected: Some(item("first")),
+    };
+    snapshot.floating_roots.insert(0, first);
+    for entry in snapshot.auto_hide.iter_mut().flatten() {
+        entry.return_state.floating_root = Some(1);
+    }
+    docking.set_layout(DockLayoutModel::from_snapshot(snapshot).unwrap());
+
+    // The application closes the first surface's only item while the click is being applied.
+    let weak = Rc::downgrade(&docking);
+    docking.set_on_layout_change(Box::new(move |_| {
+        let docking = weak.upgrade().unwrap();
+        let closed = docking.layout().with_item_closed(&item("first"));
+        docking.set_layout(closed.unwrap());
+    }));
+    docking.handle_auto_hide_open(item("hidden"));
+
+    assert!(docking.layout().is_auto_hide_open(&item("hidden")));
+    let realization = docking.realization_for_test().unwrap();
+    let surface = RootKind::Floating(0);
+    let shown = realization.borrow().open_auto_hide_item_on(&surface);
+    assert_eq!(shown, Some(item("hidden")));
+    docking.handle_auto_hide_dismissed(item("hidden"));
+    let parts = realization.borrow().auto_hide_parts_for_test(&surface);
+    assert_eq!(parts.unwrap().0.visibility(), Visibility::Collapsed);
 }
 
 #[test]
@@ -6143,13 +6179,13 @@ fn auto_hide_dismissal_clears_activity_and_unpin_docks_to_the_same_root_edge() {
     docking.set_layout(auto_hidden);
     layout_root(&root, viewport);
 
-    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    docking.handle_auto_hide_open(item("hidden"));
     assert_eq!(docking.layout().active_item(), Some(item("hidden")));
     docking.handle_auto_hide_dismissed(item("hidden"));
     assert_eq!(docking.layout().active_item(), None);
     assert!(docking.layout().is_item_auto_hidden(&item("hidden")));
 
-    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    docking.handle_auto_hide_open(item("hidden"));
     layout_root(&root, viewport);
     // Reopening after a light dismissal presents the pane again.
     assert_eq!(
@@ -6202,7 +6238,7 @@ fn auto_hide_pane_opened_through_the_control_uses_one_third_of_the_center() {
         .unwrap();
     docking.set_layout(auto_hidden);
     layout_root(&root, viewport);
-    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    docking.handle_auto_hide_open(item("hidden"));
     layout_root(&root, viewport);
     let (pane, _) = docking
         .realization_for_test()
@@ -7934,7 +7970,7 @@ fn an_auto_hide_pane_dragged_before_the_next_layout_is_dropped() {
             .unwrap(),
     );
     layout_root(&root, size);
-    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    docking.handle_auto_hide_open(item("hidden"));
     layout_root(&root, size);
     root.set_invalidate_host(Some(Rc::new(FlushingHost {
         root: Rc::downgrade(&root),
@@ -8010,7 +8046,7 @@ fn an_auto_hide_pane_opens_and_stays_open_while_layout_is_pending() {
         .live_surfaces()[0]
         .clone();
     surface.invalidate_measure();
-    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    docking.handle_auto_hide_open(item("third"));
     root.flush_interactive_relayout();
     let realization = docking.realization_for_test().unwrap();
     let (pane, _) = realization
@@ -8383,7 +8419,7 @@ fn an_auto_hide_resize_goes_on_through_a_model_update() {
         .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
     docking.set_layout(moved.unwrap());
     root.flush_interactive_relayout();
-    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    docking.handle_auto_hide_open(item("third"));
     root.flush_interactive_relayout();
     let pane = || {
         root.flush_interactive_relayout();
@@ -8610,7 +8646,7 @@ fn another_button_does_not_end_a_left_button_drag() {
         .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
     docking.set_layout(hidden.unwrap());
     layout_root(&root, size);
-    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    docking.handle_auto_hide_open(item("third"));
     layout_root(&root, size);
     let grip = Point {
         x: 928.0 - 28.0 - 300.0 + 2.0,
@@ -8914,7 +8950,7 @@ fn a_button_released_elsewhere_does_nothing() {
             click(&docking, entry, name);
             continue;
         }
-        docking.handle_auto_hide_open(RootKind::Main, item("third"));
+        docking.handle_auto_hide_open(item("third"));
         layout_root(&root, size);
         let realization = docking.realization_for_test().unwrap();
         let (pane, _) = realization

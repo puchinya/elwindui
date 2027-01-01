@@ -1754,21 +1754,6 @@ impl RuntimeRealization {
         self.fixed_overrides.extend(remembered);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn open_auto_hide(&mut self, item: DockItemId) -> Option<DockItemId> {
-        let root = self.auto_hide_roots.get(&item)?.0.clone();
-        self.open_auto_hide_on(root, item)
-    }
-
-    pub(crate) fn present_auto_hide(&self, item: &DockItemId) {
-        let Some((root, _side)) = self.auto_hide_roots.get(item) else {
-            return;
-        };
-        if let Some(surface) = self.surface_runtime(root) {
-            self.present_auto_hide_item(surface, item);
-        }
-    }
-
     /// Whether a surface shows the item's auto-hide pane.
     pub(crate) fn shows_auto_hide(&self, item: &DockItemId) -> bool {
         std::iter::once(&self.main_surface)
@@ -1797,28 +1782,17 @@ impl RuntimeRealization {
         );
     }
 
-    pub(crate) fn open_auto_hide_on(
-        &mut self,
-        root: RootKind,
-        item: DockItemId,
-    ) -> Option<DockItemId> {
+    /// Shows the item's pane on the surface that holds the item now, and no other pane.
+    pub(crate) fn open_auto_hide(&mut self, item: DockItemId) -> Option<DockItemId> {
         self.clear_auto_hide_presentations();
-        let wrapper = self.registry.wrapper(&item);
-        let side = self.auto_hide_roots.get(&item)?.1;
+        let (root, side) = self.auto_hide_roots.get(&item)?.clone();
         let size = surface_extent(&self.surface_runtime(&root)?.surface);
-        let authored = self.registry.items.get(&item)?;
-        let title = authored.title_value();
-        let can_pin = authored.can_pin_value();
-        let can_close = authored.can_close_value();
+        self.registry.items.get(&item)?;
         let previous = self
             .surface_runtime_mut(&root)?
             .auto_hide
-            .open(item, side, size);
-        if let Some(surface) = self.surface_runtime(&root) {
-            surface
-                .auto_hide
-                .present_open_item(wrapper, &title, can_pin, can_close);
-        }
+            .open(item.clone(), side, size);
+        self.present_auto_hide_item(self.surface_runtime(&root)?, &item);
         previous
     }
 

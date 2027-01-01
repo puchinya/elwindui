@@ -759,7 +759,7 @@ impl DockingControl {
         }
     }
 
-    pub(crate) fn handle_auto_hide_open(&self, root: RootKind, item: DockItemId) {
+    pub(crate) fn handle_auto_hide_open(&self, item: DockItemId) {
         let current = self.layout();
         let Ok(next) = current.with_item_activated(&item) else {
             return;
@@ -773,9 +773,7 @@ impl DockingControl {
         if self.layout().is_auto_hide_open(&item)
             && let Some(realization) = self.runtime_realization()
         {
-            let mut realization = realization.borrow_mut();
-            realization.open_auto_hide_on(root, item.clone());
-            realization.present_auto_hide(&item);
+            realization.borrow_mut().open_auto_hide(item);
         }
     }
 

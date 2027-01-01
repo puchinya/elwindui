@@ -828,7 +828,6 @@ impl AutoHideOverlay {
             ),
         >,
         owner: &Weak<DockingControl>,
-        root: RootKind,
     ) {
         for (index, panel) in self.panels.iter().enumerate() {
             panel.clear();
@@ -852,7 +851,6 @@ impl AutoHideOverlay {
             );
 
             let weak_owner = owner.clone();
-            let entry_root = root.clone();
             let entry_item = item.clone();
             // WinUI.Dock's strip button: the mark and title turn to the accent color only while
             // the pointer is over (or pressing) the entry; otherwise the mark stays gray.
@@ -888,7 +886,7 @@ impl AutoHideOverlay {
             on_click(&entry, target, move |entry_item| {
                 let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
                 if let Some(owner) = owner {
-                    owner.handle_auto_hide_open(entry_root.clone(), entry_item);
+                    owner.handle_auto_hide_open(entry_item);
                 }
             });
         }

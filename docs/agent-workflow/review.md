@@ -46,6 +46,7 @@ Give the reviewer:
 - the PR and Issue numbers, the checkout path, and at most a neutral summary of the change; do not pass your own conclusions or suspected weak points;
 - the authority to read: this file, the Issue, and the affected specs and designs; PR-body and self-review claims are unproven until checked;
 - the boundary: read-only, no edits, commits, branch switches, GUI runs, or further delegation; the only GitHub write is the review comment below;
+- the tests: the implementing agent runs the repository's existing tests once on the reviewed commit and gives the reviewer the result, as the implementer's report. The reviewer reads the existing tests to judge what they cover but does not run them; it runs only small tests of its own for what it suspects;
 - the output: findings by severity with `file:line`, a concrete failure scenario, and confirmed or suspected; then what was and was not verified, and a verdict;
 - the publication: the reviewer itself posts the result of every round as its own PR comment (`gh pr comment --body-file`): the reviewed HEAD, the reviewer model and effort, that it is an agent review, the verdict, every finding, and what was not verified. It reads the comment back and reports its URL.
 

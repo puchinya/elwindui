@@ -172,8 +172,7 @@ impl SurfaceRuntime {
         titles: impl Iterator<Item = (usize, DockItemId, String, Option<IconSource>)>,
         owner: &std::rc::Weak<DockingControl>,
     ) {
-        self.auto_hide
-            .render_strips(titles, owner, self.root.clone());
+        self.auto_hide.render_strips(titles, owner);
         self.update_strip_reservation();
     }
 }

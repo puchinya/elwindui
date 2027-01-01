@@ -84,7 +84,7 @@ stripは、先頭の線、compactなtab header、末尾の基線をこの順に�
 
 対象のGrid、影響を受けるtrackの組、方向は、リサイズのたびに開始時に決まり、終わるまで変わらない。`Auto` は、水平方向のalignmentが `Stretch` でなければ列、垂直方向のalignmentが `Stretch` でなければ行、配置後の幅が高さ以下なら列、それ以外は行を選ぶ。`BasedOnAlignment` は、stretchでない端を隣接する組に対応させ、中央・stretchのalignmentを前後の組に対応させる。祖先、Grid、解決したサイズ、組の添字が不正な場合、transactionは作られない。
 
-Gridの実際の変更はsplitterが所有する。ポインタの変化量は最初の押下からの累積であり、有効なdrag incrementの単位に切り捨て、影響を受ける両trackのGridが持つmin/max制約で制限し、元のtrackのsnapshotから計算する。Fixed/Autoの組はリサイズするとFixedになる。Starを含む混合の組はStar側を保つ。Star/Starの組はStar定義を保ち、開始時に解決したサイズを重みの基準に使う。ポインタを取り消すと、完了通知の前に元の定義を正確に復元する。通常の完了では、リサイズ後の定義を保つ。
+Gridの実際の変更はsplitterが所有する。ポインタの変化量は最初の押下からの累積であり、有効なdrag incrementの単位に切り捨て、影響を受ける両trackのGridが持つmin/max制約で制限し、元のtrackのsnapshotから計算する。Fixed/Autoの組はリサイズするとFixedになる。Starを含む混合の組はStar側を保つ。Starを含む組でGridにStarのtrackが2つ以上あれば、開始時に解決したサイズをすべてのStarの重みの基準に使うので、組の外のtrackのサイズは変わらない。ポインタを取り消すと、完了通知の前に元の定義を正確に復元する。通常の完了では、リサイズ後の定義を保つ。
 
 `CustomGridSplitter` はフォーカス可能である。対応する矢印キーは、同じ解決・制約・変更の仕組みを使って、分割できないキーボードtransactionを1つ作る。キーボードの位置は `None` であり、ポインタのtransactionが有効な間はキーボード入力を無視する。不正なincrementは `1.0` と `8.0` に置き換える。
 

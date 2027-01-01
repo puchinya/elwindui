@@ -128,32 +128,32 @@ fn resize_definitions(
     let sibling_star = matches!(sibling_definition, GridLength::Star(_));
     let mut tracks = original_tracks.to_vec();
 
-    match (target_star, sibling_star) {
-        (false, false) => {
-            tracks[target_index] = GridLength::Fixed(target_baseline + effective_delta);
-            tracks[sibling_index] = GridLength::Fixed(sibling_baseline - effective_delta);
-        }
-        (false, true) => {
-            tracks[target_index] = GridLength::Fixed(target_baseline + effective_delta);
-        }
-        (true, false) => {
-            tracks[sibling_index] = GridLength::Fixed(sibling_baseline - effective_delta);
-        }
-        (true, true) => {
-            const EPSILON: f32 = 0.0001;
-            for (index, definition) in original_tracks.iter().enumerate() {
-                if let GridLength::Star(_) = definition {
-                    let mut basis = baseline_sizes.get(index).copied()?;
-                    if index == target_index {
-                        basis += effective_delta;
-                    } else if index == sibling_index {
-                        basis -= effective_delta;
-                    }
-                    if !basis.is_finite() {
-                        return None;
-                    }
-                    tracks[index] = GridLength::Star(basis.max(EPSILON));
+    if !target_star {
+        tracks[target_index] = GridLength::Fixed(target_baseline + effective_delta);
+    }
+    if !sibling_star {
+        tracks[sibling_index] = GridLength::Fixed(sibling_baseline - effective_delta);
+    }
+    // Star tracks share what is left, so a resized one needs every star track weighted by its
+    // size: the tracks outside the pair then keep theirs. A lone star track takes all of it.
+    let stars = original_tracks
+        .iter()
+        .filter(|track| matches!(track, GridLength::Star(_)))
+        .count();
+    if (target_star || sibling_star) && stars > 1 {
+        const EPSILON: f32 = 0.0001;
+        for (index, definition) in original_tracks.iter().enumerate() {
+            if let GridLength::Star(_) = definition {
+                let mut basis = baseline_sizes.get(index).copied()?;
+                if index == target_index {
+                    basis += effective_delta;
+                } else if index == sibling_index {
+                    basis -= effective_delta;
                 }
+                if !basis.is_finite() {
+                    return None;
+                }
+                tracks[index] = GridLength::Star(basis.max(EPSILON));
             }
         }
     }

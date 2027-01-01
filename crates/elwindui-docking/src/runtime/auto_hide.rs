@@ -175,6 +175,7 @@ pub(crate) struct AutoHideOverlay {
     /// The surface size the open pane is sized for, or `None` while that size is unknown.
     sized_for: Rc<Cell<Option<Size>>>,
     resize_gesture: Rc<Cell<Option<ResizeGesture>>>,
+    suspended_resize: Option<(DockItemId, DockSide, ResizeGesture)>,
     header_gesture: Rc<RefCell<Option<HeaderDragGesture>>>,
     markers: Rc<RefCell<BTreeMap<DockItemId, (Rc<Rectangle>, Rc<Cell<bool>>, Rc<TextBlock>)>>>,
     visual: Rc<Grid>,
@@ -198,7 +199,7 @@ pub(crate) struct AutoHideOverlay {
     root_context: Rc<RefCell<RootKind>>,
 }
 
-/// The parts of an [`AutoHideOverlay`] that size its open pane from the surface's size.
+/// A drag of the open pane's resize grip.
 #[derive(Clone, Copy)]
 struct ResizeGesture {
     start: Point,
@@ -209,6 +210,7 @@ struct ResizeGesture {
     dragged: Option<f32>,
 }
 
+/// The parts of an [`AutoHideOverlay`] that size its open pane from the surface's size.
 #[derive(Clone)]
 pub(crate) struct PaneLayout {
     open_context: Rc<RefCell<Option<(DockItemId, DockSide)>>>,
@@ -583,6 +585,7 @@ impl AutoHideOverlay {
             extent_limit,
             sized_for,
             resize_gesture,
+            suspended_resize: None,
             header_gesture,
             markers,
             visual,
@@ -642,6 +645,11 @@ impl AutoHideOverlay {
             // A resize belongs to the item it started on.
             self.resize_gesture.set(None);
         }
+        if let Some((resized, resized_side, gesture)) = self.suspended_resize.take()
+            && (&resized, resized_side) == (&item, side)
+        {
+            self.resize_gesture.set(Some(gesture));
+        }
         self.pane_layout().configure(&item, side, surface_size);
         let previous = self.open.replace(Some(item.clone()));
         *self.open_context.borrow_mut() = Some((item.clone(), side));
@@ -683,7 +691,27 @@ impl AutoHideOverlay {
         }
     }
 
+    /// Closes the pane for a model update that may open the same item again. A resize in progress
+    /// then goes on; [`Self::end_suspended_resize`] ends it otherwise.
+    pub(crate) fn suspend(&mut self) {
+        if let Some(gesture) = self.resize_gesture.take()
+            && let Some((item, side)) = self.open_context.borrow().clone()
+        {
+            self.suspended_resize = Some((item, side, gesture));
+        }
+        self.close_presentation();
+    }
+
+    pub(crate) fn end_suspended_resize(&mut self) {
+        self.suspended_resize = None;
+    }
+
     pub(crate) fn close(&mut self) -> Option<DockItemId> {
+        self.end_suspended_resize();
+        self.close_presentation()
+    }
+
+    fn close_presentation(&mut self) -> Option<DockItemId> {
         let previous = self.open.replace(None);
         *self.open_context.borrow_mut() = None;
         self.pane.set_visibility(Visibility::Collapsed);

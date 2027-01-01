@@ -8026,22 +8026,32 @@ fn an_auto_hide_resize_ends_when_another_item_opens() {
     assert_eq!(layout(900.0), 300.0);
 }
 
-#[test]
-fn a_dragged_split_has_the_same_sizes_after_it_is_restored() {
-    let size = Size {
-        width: 720.0,
-        height: 420.0,
-    };
-    let (docking, _probes) = mounted_three_pane_probed_docking();
+fn docking_of(groups: &[DockSize]) -> Rc<DockingControl> {
+    let split = DockSplitPanel::new_panel();
+    let groups = groups.iter().enumerate().map(|(index, size)| {
+        let group = sized_group(&format!("pane-{index}"));
+        group.set_dock_size(*size);
+        group as Rc<dyn UIElementExt>
+    });
+    split.set_children(groups.collect());
+    let docking = DockingControl::__new_unmounted();
+    docking.set_content(split);
+    docking.mount(application_environment());
+    assert!(docking.apply_template());
+    docking
+}
+
+/// Lays the docking out, drags the splitter after pane `boundary`, and returns the pane widths.
+fn drag_split(docking: &Rc<DockingControl>, size: Size, boundary: usize, delta: f32) -> Vec<f32> {
     let root: Rc<dyn UIElementExt> = docking.clone();
     layout_root(&root, size);
-    let before = first_split_grid(&docking).resolved_column_sizes();
+    let before = first_split_grid(docking).resolved_column_sizes();
     let start = Point {
-        x: before[0] + 6.0,
-        y: 210.0,
+        x: before[..=boundary].iter().sum::<f32>() + 12.0 * boundary as f32 + 6.0,
+        y: size.height / 2.0,
     };
     let end = Point {
-        x: start.x + 90.0,
+        x: start.x + delta,
         ..start
     };
     let dispatcher = PointerDispatcher::new();
@@ -8053,16 +8063,123 @@ fn a_dragged_split_has_the_same_sizes_after_it_is_restored() {
         dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
         layout_root(&root, size);
     }
-    let dragged = first_split_grid(&docking).resolved_column_sizes();
-    assert!((dragged[0] - before[0] - 90.0).abs() < 0.1, "{dragged:?}");
-
-    let (restored, _probes) = mounted_three_pane_probed_docking();
-    restored.set_layout(docking.layout());
-    let root: Rc<dyn UIElementExt> = restored.clone();
-    layout_root(&root, size);
-    let sizes = first_split_grid(&restored).resolved_column_sizes();
-    assert_eq!(sizes.len(), 3);
-    for (size, dragged) in sizes.iter().zip(&dragged) {
-        assert!((size - dragged).abs() < 0.1, "{sizes:?} {dragged:?}");
+    let after = first_split_grid(docking).resolved_column_sizes();
+    for (index, (before, after)) in before.iter().zip(&after).enumerate() {
+        let expected = match index {
+            _ if index == boundary => before + delta,
+            _ if index == boundary + 1 => before - delta,
+            _ => *before,
+        };
+        assert!((after - expected).abs() < 0.1, "{boundary}: {after:?}");
     }
+    after
+}
+
+#[test]
+fn a_dragged_split_has_the_same_sizes_after_it_is_rebuilt() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let star = DockSize::default();
+    let fixed = DockSize::width(200.0);
+    for (panes, boundary) in [
+        ([star, star, star], 0),
+        ([fixed, star, star], 0),
+        ([star, star, fixed], 1),
+        ([star, fixed, star], 0),
+        ([star, fixed, star], 1),
+    ] {
+        let docking = docking_of(&panes);
+        let dragged = drag_split(&docking, size, boundary, 60.0);
+        let realization = docking.realization_for_test().unwrap();
+        let reconciles = realization.borrow().full_reconcile_count_for_test();
+        for name in ["pane-1-item", "pane-2-item"] {
+            docking.set_layout(docking.layout().with_item_activated(&item(name)).unwrap());
+        }
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        assert!(realization.borrow().full_reconcile_count_for_test() > reconciles);
+        let rebuilt = first_split_grid(&docking).resolved_column_sizes();
+        for (rebuilt, dragged) in rebuilt.iter().zip(&dragged) {
+            assert!((rebuilt - dragged).abs() < 0.1, "{boundary}");
+        }
+    }
+}
+
+#[test]
+fn a_click_on_a_splitter_changes_no_weight() {
+    for (width, min_width) in [(701.0, None), (300.0, Some(150.0))] {
+        let limited = DockSize {
+            min_width,
+            ..DockSize::default()
+        };
+        let docking = docking_of(&[DockSize::default(), DockSize::default(), limited]);
+        let changes = Rc::new(Cell::new(0));
+        let count = changes.clone();
+        docking.set_on_layout_change(Box::new(move |_| count.set(count.get() + 1)));
+        let before = docking.layout();
+        let size = Size {
+            width,
+            height: 420.0,
+        };
+        drag_split(&docking, size, 0, 0.0);
+        assert_eq!(docking.layout(), before);
+        assert_eq!(changes.get(), 0);
+    }
+}
+
+#[test]
+fn an_auto_hide_resize_goes_on_through_a_model_update() {
+    let (docking, root) = flushed(mounted_default_docking());
+    let side = DockSide::Right;
+    let moved = docking
+        .layout()
+        .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
+    docking.set_layout(moved.unwrap());
+    root.flush_interactive_relayout();
+    docking.handle_auto_hide_open(RootKind::Main, item("third"));
+    root.flush_interactive_relayout();
+    let pane = || {
+        root.flush_interactive_relayout();
+        let realization = docking.realization_for_test().unwrap();
+        let (pane, _) = realization
+            .borrow()
+            .auto_hide_parts_for_test(&RootKind::Main)
+            .unwrap();
+        let pane: Rc<dyn UIElementExt> = pane;
+        SurfaceRegistry::bounds_in_host_root(&pane).unwrap()
+    };
+    assert_eq!(pane().width, 300.0);
+    let start = Point {
+        x: pane().x + 2.0,
+        y: 300.0,
+    };
+    let dispatcher = PointerDispatcher::new();
+    let focus = FocusTracker::new();
+    let send = |kind, delta: f32| {
+        let point = Point {
+            x: start.x - delta,
+            ..start
+        };
+        dispatcher.handle(&root, &focus, pointer_event(kind, point));
+    };
+    send(RawPointerEventKind::Pressed(MouseButton::Left), 0.0);
+    send(RawPointerEventKind::Moved, 100.0);
+    assert_eq!(pane().width, 400.0);
+    docking.set_layout(docking.layout().with_item_closed(&item("second")).unwrap());
+    assert_eq!(pane().width, 400.0);
+    send(RawPointerEventKind::Moved, 150.0);
+    send(RawPointerEventKind::Released(MouseButton::Left), 150.0);
+    assert_eq!(pane().width, 450.0);
+
+    // An update that closes the item ends the resize.
+    send(RawPointerEventKind::Pressed(MouseButton::Left), 150.0);
+    send(RawPointerEventKind::Moved, 200.0);
+    let open = docking.layout();
+    docking.set_layout(open.with_item_activated(&item("first")).unwrap());
+    docking.set_layout(open);
+    send(RawPointerEventKind::Moved, 250.0);
+    send(RawPointerEventKind::Released(MouseButton::Left), 250.0);
+    assert_eq!(pane().width, 450.0);
 }

@@ -51,6 +51,11 @@ impl SplitterSession {
             return None;
         }
         self.captured = false;
+        // A click chooses no size, and the arranged sizes may be limited ones. The splitter's own
+        // limiting leaves a rounding remainder at the end of the range.
+        if cumulative_delta.abs() < 0.01 {
+            return None;
+        }
         let mut sizes = self.pane_sizes.clone();
         *sizes.get_mut(self.boundary)? += cumulative_delta;
         *sizes.get_mut(self.boundary + 1)? -= cumulative_delta;

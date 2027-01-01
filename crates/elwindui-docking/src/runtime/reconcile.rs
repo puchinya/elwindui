@@ -843,7 +843,7 @@ impl RuntimeRealization {
         if let Some(root_node) = root.as_ref() {
             let _ = self.apply_planned_node(root_node, RootKind::Main, &[], &planned_splits);
         }
-        self.main_surface.auto_hide.close();
+        self.main_surface.auto_hide.suspend();
         self.main_surface.preview.clear();
         self.main_surface.targets.clear();
         self.main_surface.insertion_marker.clear();
@@ -868,7 +868,7 @@ impl RuntimeRealization {
                     )
                 });
             surface.set_root(root.clone());
-            surface.auto_hide.close();
+            surface.auto_hide.suspend();
             surface.preview.clear();
             surface.targets.clear();
             surface.insertion_marker.clear();
@@ -936,6 +936,10 @@ impl RuntimeRealization {
                         .present_open_item(wrapper, &title, can_pin, can_close);
                 }
             }
+        }
+        self.main_surface.auto_hide.end_suspended_resize();
+        for runtime in &mut floating {
+            runtime.surface.auto_hide.end_suspended_resize();
         }
 
         self.groups = planned_groups
@@ -2909,12 +2913,12 @@ impl RuntimeRealization {
         if let Some(root) = self.root.as_ref() {
             detach_runtime_node(root);
         }
-        self.main_surface.auto_hide.close();
+        self.main_surface.auto_hide.suspend();
         self.main_surface.preview.clear();
         self.main_surface.targets.clear();
         self.main_surface.insertion_marker.clear();
         for runtime in &mut self.floating {
-            runtime.surface.auto_hide.close();
+            runtime.surface.auto_hide.suspend();
             runtime.surface.preview.clear();
             runtime.surface.targets.clear();
             runtime.surface.insertion_marker.clear();

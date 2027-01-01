@@ -927,3 +927,50 @@ fn a_fixed_input_of_an_else_arm_follows_the_arm_around_it() {
         assert_eq!(shown(&*view), vec![format!("fixed {name}"); 3]);
     }
 }
+
+#[component(inherits VerticalLayout)]
+struct LeavingContents {
+    #[prop(default = None)]
+    d: Option<String>,
+    #[prop(default = true)]
+    b: bool,
+    #[prop(default = vec![1, 2])]
+    xs: Vec<i32>,
+    body: view! {
+        for x in xs {
+            if b {
+                ContentControl {
+                    if let Some(k) = d { Label { l: k } } else { Label { l: format!("{x}") } }
+                }
+            } else {
+                Label { l: "n" }
+            }
+        }
+    },
+}
+
+#[component]
+impl LeavingContents {}
+
+/// The collection may change while an arm of a row is built and the arm it replaces is updated.
+#[test]
+fn a_row_removed_during_its_own_update_unmounts_everything() {
+    let view = LeavingContents::new();
+    let weak = Rc::downgrade(&view);
+    let built = std::cell::Cell::new(0);
+    on_event(move |event| {
+        let view = weak.upgrade().unwrap();
+        if event == "+n" && built.replace(built.get() + 1) == 1 {
+            view.set_d(Some("d".to_string()));
+        } else if event == "-2" {
+            view.set_xs(vec![5, 6]);
+        }
+    });
+    view.set_b(false);
+    HOOK.set(None);
+    let log = LOG.take();
+    assert_eq!(shown(&*view), ["n@default0", "n@default0"]);
+    let entered = log.iter().filter(|event| event.starts_with('+')).count();
+    // The labels "1" and "2" entered before the log was started.
+    assert_eq!(2 + entered - (log.len() - entered), 2, "{log:?}");
+}

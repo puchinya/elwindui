@@ -863,3 +863,46 @@ fn a_row_shows_the_theme_its_own_element_sets() {
     environment.set::<PrimaryBrushEnvironment>(gray(30));
     assert_eq!(row(), [30, 30]);
 }
+
+#[elwindui::viewmodel]
+mod models {
+    use elwindui::core::theme::BrushStyle;
+    pub struct TintItem {
+        #[observable(default = BrushStyle::Primary)]
+        tint: BrushStyle,
+    }
+}
+
+#[component(inherits VerticalLayout)]
+struct ScopedRows {
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<TintItem>>,
+    body: view! {
+        for item in items {
+            EnvironmentScope {
+                primary: item.tint
+                VerticalLayout { background: BrushStyle::Primary }
+                Entering {}
+            }
+        }
+    },
+}
+
+#[component]
+impl ScopedRows {}
+
+/// The brush a row's own scope sets may change while the row is built (Issue #468).
+#[test]
+fn a_row_shows_the_brush_its_own_scope_gets_while_it_is_built() {
+    let view = ScopedRows::new();
+    let item = TintItem::new();
+    item.set_tint(gray(10));
+    let target = item.clone();
+    ON_ENTER.set(Some(Rc::new(move || target.set_tint(gray(20)))));
+    view.set_items(vec![item.clone()]);
+    ON_ENTER.set(None);
+    let shown = || levels(&[view.children().to_vec()[0].clone()]);
+    assert_eq!(shown(), [20]);
+    item.set_tint(gray(30));
+    assert_eq!(shown(), [30]);
+}

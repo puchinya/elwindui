@@ -630,8 +630,8 @@ pub(super) fn emit_row_body(
         #set_up
         #region_subscriptions
         #subscriptions
-        #outside_subscriptions
         #brush_subscriptions
+        #outside_subscriptions
         #dynamic_item
     }
 }

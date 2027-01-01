@@ -849,6 +849,10 @@ impl<T: ?Sized + 'static> RowBranch<T> {
     /// Ends the branch together with the row whose element has it as its single content.
     pub fn close(&self) {
         self.closed.set(true);
+        let shown = self.shown();
+        if let Some(shown) = shown {
+            shown.release_subscriptions();
+        }
     }
 
     /// `child` was written into its host. An element that left for it may have removed the row,
@@ -926,11 +930,17 @@ impl<T: ?Sized> RowList<T> {
         self.items.borrow().iter().all(|row| row.is_complete())
     }
 
-    /// The previous rows are dropped after the borrows end: they own application values.
+    /// The previous rows end here, even if an update of one of them is what changed the rows and
+    /// still holds it. They are dropped after the borrows end: they own application values.
     fn set(&self, keys: Vec<usize>, items: Vec<Rc<DynamicChild<T>>>) {
         *self.keys.borrow_mut() = keys;
+        let kept: HashSet<_> = items.iter().map(Rc::as_ptr).collect();
         let previous = self.items.replace(items);
-        drop(previous);
+        for row in &previous {
+            if !kept.contains(&Rc::as_ptr(row)) {
+                row.release_subscriptions();
+            }
+        }
     }
 
     fn present(&self, outer: Option<&crate::ui::Transition>, out: &mut Vec<Presented<T>>) {
@@ -976,6 +986,7 @@ impl RowSlot for () {
 impl<T: ?Sized> RowSlot for DynamicChildSlot<T> {
     fn close(&self) {
         self.closed.set(true);
+        self.rows.release_subscriptions();
     }
 }
 

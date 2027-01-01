@@ -445,7 +445,8 @@ impl CustomTabStripPresenter {
     }
 
     /// The logical width of each header, from its DesiredSize: a compact header keeps its content
-    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width. Headers
+    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width, one with an
+    /// explicit `width` that width. Headers
     /// are never reduced to fit; overflow is clipped (connected, like WinUI.Dock). A collapsed
     /// header (Docking hides a dragged tab) takes no width, so the others close up.
     fn header_widths(&self, items: &[Rc<CustomTabViewItem>], tabs_width: f32) -> Vec<f32> {
@@ -457,7 +458,7 @@ impl CustomTabStripPresenter {
             .map(|item| {
                 if item.visibility() != Visibility::Visible {
                     0.0
-                } else if compact {
+                } else if compact || item.width().is_some() {
                     item.measured_intrinsic_header_width(ceiling).unwrap_or(0.0)
                 } else {
                     equal
@@ -1133,7 +1134,8 @@ impl CustomTabStripPresenter {
         scroll.offset.set(offset);
         if let Some(viewport) = self.viewport() {
             if offset != previous_offset {
-                viewport.invalidate_arrange();
+                // Arranged right below; a moved header is drawn without being recorded again.
+                super::core::ui::update_during_layout(|| viewport.invalidate_arrange());
             }
             viewport.arrange(Rect {
                 x: viewport_x - VIEWPORT_PAD,
@@ -2489,6 +2491,78 @@ mod tests {
             assert_eq!(total() == before, name.ends_with("same sum"), "{name}");
             let (start, end) = in_viewport(&presenter, &items, selected);
             assert!(start >= 0.0 && end <= 236.0, "{name}: {start}..{end}");
+        }
+    }
+
+    #[test]
+    fn a_width_change_settles_in_one_pass_of_the_layout_root() {
+        use crate::core::ui::{InvalidationKind, RelayoutHost, layout_root};
+        struct CountingHost(Cell<usize>);
+        impl RelayoutHost for CountingHost {
+            fn request_relayout(&self, _group: u64, _kind: InvalidationKind) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let _probe = TextMeasureProbe::install();
+        let size = Size {
+            width: 308.0,
+            height: 200.0,
+        };
+        let cases: [&[(usize, &str)]; 3] = [
+            &[(0, "First tab, longer")],
+            &[(0, "First tab, longer"), (4, "5")],
+            &[(0, "First tab, longer"), (1, "Se")],
+        ];
+        for titles in cases {
+            let (presenter, items) = titled_strip(&TITLES, TabWidthMode::SizeToContent);
+            let root: Rc<dyn UIElementExt> = presenter.clone();
+            layout_root(&root, size);
+            presenter.set_selected_index(2);
+            presenter.reconcile_items();
+            layout_root(&root, size);
+            for (index, title) in titles {
+                items[*index].set_header((*title).to_owned());
+            }
+            let host = Rc::new(CountingHost(Cell::new(0)));
+            root.as_ui_element().set_invalidate_host(Some(host.clone()));
+            layout_root(&root, size);
+            root.as_ui_element().set_invalidate_host(None);
+            assert_eq!(host.0.get(), 0, "{titles:?}");
+
+            let (fresh, fresh_items) = titled_strip(&TITLES, TabWidthMode::SizeToContent);
+            for (index, title) in titles {
+                fresh_items[*index].set_header((*title).to_owned());
+            }
+            let fresh_root: Rc<dyn UIElementExt> = fresh.clone();
+            layout_root(&fresh_root, size);
+            fresh.set_selected_index(2);
+            fresh.reconcile_items();
+            layout_root(&fresh_root, size);
+            let (start, end) = in_viewport(&presenter, &items, 2);
+            assert!(start >= 0.0 && end <= 244.0, "{titles:?}: {start}..{end}");
+            assert_eq!(baseline(&presenter), baseline(&fresh), "{titles:?}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_item_width_is_the_headers_whole_width_in_every_mode() {
+        let _probe = TextMeasureProbe::install();
+        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
+            for width in [60.0, 150.0, 300.0] {
+                let (presenter, items) = titled_strip(&TITLES[..3], mode);
+                items[1].set_width(width);
+                presenter.measure(strip(900.0));
+                arrange_strip(&presenter, 900.0);
+                select(&presenter, 1, 900.0);
+                let start = strip_x(&presenter, &items[1]);
+                assert_eq!(items[1].arranged_width(), Some(width));
+                assert_eq!(drawn_outline(&items[1])[0].0, width);
+                // The next header's own overhang reaches back under this one's.
+                let next = strip_x(&presenter, &items[2]) + 2.0 * items[1].header_overhang();
+                assert_eq!(next, start + width, "{mode:?} {width}");
+                let rules = baseline(&presenter);
+                assert_eq!((rules[0].1, rules[1].0), (start, start + width));
+            }
         }
     }
 

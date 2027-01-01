@@ -271,12 +271,8 @@ pub enum Attr {
     /// change callback back into it generically (no per-type `codegen.rs` logic needed). See
     /// the builtin `#[class]` shape declarations (e.g. `TextArea`'s `text` field).
     TwoWay,
-    /// `#[length(start..=end)]` / `#[length(start..end)]`. See §7.
-    Length {
-        start: i64,
-        end: i64,
-        inclusive: bool,
-    },
+    /// `#[range(..)]`, `#[step(..)]` or `#[length(..)]`. See docs/specs/dsl_spec.md §6.
+    Constraint(crate::constraints::Constraint),
     /// `#[routed]`: marks a callback-typed field (`fn()`, `fn(usize)`, ...) as a WinUI3-style
     /// routed event — dispatched via `elwindui_core::ui::dispatch_routed` (bubbling from the
     /// element it's declared on up through ancestors' own handlers for the same field name,

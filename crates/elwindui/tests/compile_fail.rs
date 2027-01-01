@@ -129,3 +129,21 @@ fn computed_rules_are_reported() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/computed_rules.rs");
 }
+
+#[test]
+fn constraints_that_mean_nothing_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/dsl_constraints.rs");
+}
+
+#[test]
+fn literals_that_are_wrong_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/dsl_literal_values.rs");
+}
+
+#[test]
+fn misused_enum_labels_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/dsl_enum_labels.rs");
+}

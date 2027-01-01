@@ -633,7 +633,6 @@ impl Templated {}
 
 #[test]
 fn rows_of_a_default_template() {
-    use elwindui::core::ui::ControlExt as _;
     let (_, items) = tree(&["a", "b"]);
     let control = Templated::new();
     control.set_items(items.clone());
@@ -683,4 +682,64 @@ fn check_template(control: &Rc<Templated>, items: &[Rc<Item>]) {
     control.set_items(vec![items[1].clone()]);
     assert_eq!(texts(&**control), ["b", "n"]);
     assert_eq!(Rc::strong_count(&items[0]), 2);
+}
+
+#[component(inherits VerticalLayout)]
+struct ComparedItems {
+    #[prop(default = 2)]
+    limit: i32,
+    #[prop(default = 1)]
+    t: i32,
+    #[prop(default = vec![1, 2, 3])]
+    numbers: Vec<i32>,
+    #[prop(default = vec![true, false])]
+    flags: Vec<bool>,
+    #[prop(default = vec!["a", "b"])]
+    words: Vec<&'static str>,
+    #[prop(default = vec!["a".to_string(), "b".to_string()])]
+    texts: Vec<String>,
+    #[prop(default = "b".to_string())]
+    chosen: String,
+    body: view! {
+        // `name != value` is a comparison, whatever the name, and not the call of a macro.
+        TextBlock { text: if t != limit { "N" } else { "E" } }
+        for i in numbers {
+            if i > limit { TextBlock { text: format!("{}", i) } }
+            TextBlock { text: if i == limit { "=" } else { "-" } }
+            for j in numbers {
+                if i == j && !(j < limit) { TextBlock { text: "d" } }
+            }
+        }
+        for flag in flags {
+            if flag { TextBlock { text: "t" } }
+            if !flag { TextBlock { text: "f" } }
+            if flag && limit > 1 { TextBlock { text: "&" } }
+        }
+        for word in words {
+            if word == "a" { TextBlock { text: word } }
+        }
+        for text in texts {
+            if text == chosen { TextBlock { text: text } }
+            if text != "a" { TextBlock { text: text } }
+        }
+    },
+}
+
+#[component]
+impl ComparedItems {}
+
+#[test]
+fn an_item_is_compared_as_the_value_it_is() {
+    let view = ComparedItems::new();
+    let shown = || {
+        let mut out = Vec::new();
+        for child in view.visual_children() {
+            let text = child.as_any().downcast_ref::<TextBlock>().expect("a text");
+            out.push(text.text.borrow().clone());
+        }
+        out.concat()
+    };
+    assert_eq!(shown(), "N-=d3-dt&fabb");
+    view.set_limit(1);
+    assert_eq!(shown(), "E=d2-d3-dtfabb");
 }

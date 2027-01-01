@@ -403,7 +403,11 @@ generatorは検証済みASTから次を組み立てる。
 
 フィールドの型の扱いは2つに分ける（#468）。`Cell` に格納するのは、型名から `Copy` とわかるRustの基本型だけである。それ以外は `RefCell` に格納し、getterが複製を返す。setterへ値で渡すか参照で渡すかは、格納とは別に決める。
 
-値制約は、setterが値を書く前に検査する。違反した代入は書き込まず、標準エラー出力に出し、そのフィールドの通知だけを送る。通知によって、結び付いた入力欄が元の値へ戻る（#468）。
+値制約は、setterが値を書く前に検査する。違反した代入は書き込まず、標準エラー出力に出し、そのフィールドの通知だけを送る。通知によって、結び付いた入力欄が元の値へ戻る（#468）。mount前のsetterと `__set_initial_*`、コンストラクタの引数と既定値は、最初の値なのでpanicにする。宣言とリテラルの検査は `constraints.rs`、実行時の比較と警告は `elwindui_core::constraint` が持つ。
+
+`view!` のリテラルの検査は `codegen/literal_checks.rs` が、書いたcomponentの要素を1回だけたどって行う（#468）。属性が色かどうかは宣言したclassだけが知っているので、props macroに `@if_color` で尋ねる。`impl` の展開に届くDSLの文字列は位置を失っているため、`struct` の展開が、不正な文字列ごとに元の位置でエラーを出すmacro（`__elwindui_literal_span_<Name>`）を生成しておく。
+
+`view` を持たないcomponentの継承は、内部にbaseを持たず、祖先のフィールドとメソッドを1つの型へ並べる（#468）。上書きされた本体は `__base_<name>` として残り、さらに上書きされるたびに `__base_` が1つ増える。`#[overrides] #[computed]` は、並べたフィールドの式を差し替える。
 
 event名とpayload型は宣言metadataから導出する。特定event名をcode generatorへ追加して意味を決める方式は採らない。
 

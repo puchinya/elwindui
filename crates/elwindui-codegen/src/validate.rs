@@ -2136,13 +2136,26 @@ fn check_child_vm_references(
         }
         ChildEntry::Match { value, arms } => {
             check_vm_expr(value, from, component_name, vm_fields, table, errors);
+            let in_row = vm_fields.values().any(|ty| *ty == FOR_ITEM);
             for arm in arms {
+                // Issue #468: what the arm of a row takes out is an item of the row.
+                let binding = codegen::arm_pattern_binding(&arm.pattern);
+                let mut arm_fields = vm_fields.clone();
+                match &binding {
+                    Some(binding) if in_row => {
+                        arm_fields.insert(binding, FOR_ITEM);
+                    }
+                    Some(binding) => {
+                        arm_fields.remove(binding.as_str());
+                    }
+                    None => {}
+                }
                 for child in &arm.body {
                     check_child_vm_references(
                         child,
                         from,
                         component_name,
-                        vm_fields,
+                        &arm_fields,
                         table,
                         true,
                         errors,
@@ -2155,7 +2168,9 @@ fn check_child_vm_references(
             collection,
             body,
         } => {
-            check_vm_expr(collection, from, component_name, vm_fields, table, errors);
+            if !matches!(collection, ViewExpr::Expr(values) if is_enum_values(values)) {
+                check_vm_expr(collection, from, component_name, vm_fields, table, errors);
+            }
             // Issue #422: in a row, the item hides a field of the same name.
             let mut row_fields = vm_fields.clone();
             row_fields.insert(binding.as_str(), FOR_ITEM);
@@ -2223,7 +2238,7 @@ fn check_vm_expr(
             }
             _ => {}
         },
-        ViewExpr::Expr(expr) => check_static_view_expr(expr, component_name, errors),
+        ViewExpr::Expr(expr) => check_static_view_expr(expr, component_name, vm_fields, errors),
         ViewExpr::TFluent(_, args) => {
             for (_, arg) in args {
                 check_vm_expr(arg, from, component_name, vm_fields, table, errors);
@@ -2302,7 +2317,57 @@ fn check_vm_expr(
 /// View attributes must remain statically inspectable.  This deliberately accepts the concrete
 /// value forms the DSL already parses (literals, arrays, enum paths and enum constructors), while
 /// refusing arbitrary Rust code whose dependencies cannot be subscribed to safely.
-fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut ValidationErrors) {
+fn check_static_view_expr(
+    expr: &syn::Expr,
+    component_name: &str,
+    vm_fields: &HashMap<&str, &str>,
+    errors: &mut ValidationErrors,
+) {
+    /// Replaces `m.label(..)`, in the row of `m`, by its arguments: the row observes the item
+    /// whatever its methods read, so only the arguments are left to check.
+    struct ItemCalls<'a>(&'a HashMap<&'a str, &'a str>);
+    impl ItemCalls<'_> {
+        /// The arguments of a chain of calls that starts at an item.
+        fn arguments(&self, value: &syn::Expr) -> Option<Vec<syn::Expr>> {
+            match value {
+                syn::Expr::MethodCall(call) => {
+                    let mut arguments = self.arguments(&call.receiver)?;
+                    let own = call.args.iter();
+                    arguments.extend(
+                        own.filter(|argument| !matches!(argument, syn::Expr::Closure(_)))
+                            .cloned(),
+                    );
+                    Some(arguments)
+                }
+                syn::Expr::Path(path) => {
+                    let name = path.path.get_ident()?.to_string();
+                    (self.0.get(name.as_str()) == Some(&FOR_ITEM)).then(Vec::new)
+                }
+                _ => None,
+            }
+        }
+    }
+    impl syn::visit_mut::VisitMut for ItemCalls<'_> {
+        fn visit_expr_mut(&mut self, value: &mut syn::Expr) {
+            if matches!(value, syn::Expr::MethodCall(_))
+                && let Some(arguments) = self.arguments(value)
+            {
+                *value = syn::parse_quote! { (#(#arguments,)*) };
+            }
+            // The arguments of a standard macro are values like any other.
+            if let syn::Expr::Macro(expression) = value
+                && crate::owner_path::owner_paths_in_tokens(&expression.mac.tokens).is_empty()
+                && let Some(arguments) = crate::std_macros::arguments(&expression.mac)
+            {
+                let arguments = arguments.into_iter().map(|argument| match argument {
+                    syn::Expr::Assign(named) => *named.right,
+                    argument => argument,
+                });
+                *value = syn::parse_quote! { (#(#arguments,)*) };
+            }
+            syn::visit_mut::visit_expr_mut(self, value);
+        }
+    }
     /// Issue #138: whether `expr` reads an owner path (`crate::owner_path` marker) — its
     /// dependencies are then the marker's, so ordinary method calls on it stay analyzable.
     fn reads_owner_path(expr: &syn::Expr) -> bool {
@@ -2360,12 +2425,8 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
             syn::Expr::Macro(constant) if constant.mac.path.is_ident("cfg") => true,
             syn::Expr::Macro(expression) => match crate::std_macros::as_match(&expression.mac) {
                 Some(choice) => allowed(&choice),
-                None => crate::std_macros::arguments(&expression.mac).is_some_and(|arguments| {
-                    arguments.iter().all(|argument| match argument {
-                        syn::Expr::Assign(named) => allowed(&named.right),
-                        argument => allowed(argument),
-                    })
-                }),
+                // `ItemCalls` replaced a macro that is known by its arguments.
+                None => false,
             },
             // Optional shape fields in the builtin declarations use this pure normalization
             // before constructing their enum value.
@@ -2395,12 +2456,32 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
         }
     }
 
-    if !allowed(expr) {
+    let mut checked = expr.clone();
+    syn::visit_mut::VisitMut::visit_expr_mut(&mut ItemCalls(vm_fields), &mut checked);
+    if !allowed(&checked) {
         errors.item_local(format!(
             "{component_name}: view expression `{}` is not statically analyzable — use #[computed], an explicit prop, or split it into literal/enum/path expressions",
             quote::ToTokens::to_token_stream(expr)
         ));
     }
+}
+
+/// `ThemeMode::values()` as the collection of a `for`: the members of an enum never change, so
+/// there is nothing to observe (`docs/specs/dsl_spec.md` §7).
+fn is_enum_values(collection: &syn::Expr) -> bool {
+    let syn::Expr::Call(call) = collection else {
+        return false;
+    };
+    let syn::Expr::Path(function) = &*call.func else {
+        return false;
+    };
+    call.args.is_empty()
+        && function.path.segments.len() > 1
+        && function
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "values")
 }
 
 /// The entry of a `for` item in `vm_fields`: a name that is in scope, of a type that validation
@@ -3171,11 +3252,13 @@ fn validate_inherits(
     // body is always implicitly `base`'s own attributes/children directly (no wrapper element to
     // check the shape of anymore); a virtual-builtin base has no `view` of its own to fall back to
     // as a template, so `X` must still declare one.
+    // A component that has no view either is not a shape: there is nothing to compose over.
+    let is_component_without_view = !base_info.is_virtual_builtin && !base_info.is_native;
     let has_own_view = modules
         .iter()
         .flat_map(|m| &m.items)
         .any(|item| matches!(item, Item::View(v) if v.target == c.name));
-    if !has_own_view {
+    if !has_own_view && !is_component_without_view {
         errors.item_local(format!(
             "{}: inherits `{base}`, but has no `view {}` — a component inheriting a shape \
              primitive with no `view` of its own must declare one composing over `{base}`",
@@ -3231,7 +3314,8 @@ fn validate_field_overrides(
     let base_virtual_methods: HashMap<&str, &crate::ast::MethodDef> = base_info
         .effective_methods
         .iter()
-        .filter(|m| m.is_virtual)
+        // An override can be overridden again.
+        .filter(|m| m.is_virtual || m.is_override)
         .map(|m| (m.name.as_str(), m))
         .collect();
     for m in &c.methods {

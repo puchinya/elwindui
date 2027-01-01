@@ -779,3 +779,61 @@ fn emit_direct_regions(
     }
     (storages, builds, subscriptions)
 }
+
+/// An item of a row is a reference to it. An expression compares it, or uses it as a condition,
+/// like the value it stands for: `m == picked`, `if flag && ready`.
+pub(super) fn compare_items_by_value(value: &syn::Expr, ctx: &ViewCtx) -> syn::Expr {
+    struct Items<'a>(&'a [RowItem]);
+    impl Items<'_> {
+        fn deref(&self, value: &mut syn::Expr) {
+            match value {
+                syn::Expr::Paren(paren) => self.deref(&mut paren.expr),
+                syn::Expr::Group(group) => self.deref(&mut group.expr),
+                syn::Expr::Path(path) => {
+                    let is_item = path
+                        .path
+                        .get_ident()
+                        .is_some_and(|name| self.0.iter().any(|row| name == row.name.as_str()));
+                    if is_item {
+                        *value = syn::parse_quote! { (*#path) };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    impl syn::visit_mut::VisitMut for Items<'_> {
+        fn visit_expr_binary_mut(&mut self, binary: &mut syn::ExprBinary) {
+            syn::visit_mut::visit_expr_binary_mut(self, binary);
+            use syn::BinOp;
+            let is_reference = |operand: &syn::Expr| matches!(operand, syn::Expr::Reference(_));
+            let applies = match binary.op {
+                BinOp::And(_) | BinOp::Or(_) => true,
+                BinOp::Eq(_)
+                | BinOp::Ne(_)
+                | BinOp::Lt(_)
+                | BinOp::Le(_)
+                | BinOp::Gt(_)
+                | BinOp::Ge(_) => !is_reference(&binary.left) && !is_reference(&binary.right),
+                _ => false,
+            };
+            if applies {
+                self.deref(&mut binary.left);
+                self.deref(&mut binary.right);
+            }
+        }
+
+        fn visit_expr_if_mut(&mut self, branch: &mut syn::ExprIf) {
+            syn::visit_mut::visit_expr_if_mut(self, branch);
+            self.deref(&mut branch.cond);
+        }
+
+        // A closure is ordinary Rust, with names of its own.
+        fn visit_expr_closure_mut(&mut self, _: &mut syn::ExprClosure) {}
+    }
+    let mut value = value.clone();
+    if !ctx.rows.is_empty() {
+        syn::visit_mut::VisitMut::visit_expr_mut(&mut Items(&ctx.rows), &mut value);
+    }
+    value
+}

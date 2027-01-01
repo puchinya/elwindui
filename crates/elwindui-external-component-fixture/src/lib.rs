@@ -523,3 +523,11 @@ pub struct ExternalComputedMiddle {
 
 #[component]
 impl ExternalComputedMiddle {}
+
+/// An enum whose members a `view!` of another crate lists (Issue #468).
+#[elwindui::dsl_enum]
+pub enum ExternalMode {
+    First,
+    #[label("the second")]
+    Second,
+}

@@ -4,6 +4,7 @@
 //! 依存関係グラフに基づくCell/RefCellベースの更新関数生成は`docs/design/runtime/state_management_design.md`に対応する。
 
 pub(crate) mod computed;
+pub(crate) mod literal_checks;
 mod row_regions;
 
 use crate::ast::{
@@ -1177,6 +1178,19 @@ fn new_local_expression(
         })
         .map(|field| field.name.as_str())
         .collect();
+    for (name, value) in args {
+        let violation = info
+            .effective_fields
+            .iter()
+            .find(|field| name == field.name.as_str())
+            .and_then(|field| crate::constraints::literal_violation(field, value));
+        if let Some(violation) = violation {
+            return Err(format!(
+                "`{name}` of `{}`: {violation}",
+                source_component.name
+            ));
+        }
+    }
     let supplied: HashMap<String, &syn::Expr> = args
         .iter()
         .map(|(name, value)| (name.to_string(), value))
@@ -3592,6 +3606,21 @@ pub(crate) fn resolve_effective_fields<'m>(
                 })
                 .collect()
         }
+        // Issue #468: without a view anywhere in the chain there is no base object that could take
+        // another expression (`codegen/computed.rs`); the copied field is computed with it instead.
+        None if resolve_view_for(from, c, modules).is_none() => base_fields
+            .into_iter()
+            .map(|mut field| {
+                let replaced = c
+                    .computed_overrides
+                    .iter()
+                    .find(|replaced| replaced.name == field.name);
+                if let Some(replaced) = replaced {
+                    field.initializer = replaced.initializer.clone();
+                }
+                field
+            })
+            .collect(),
         None => base_fields,
     };
     let own_names: HashSet<&str> = c.fields.iter().map(|f| f.name.as_str()).collect();
@@ -4316,6 +4345,39 @@ fn resolve_content_field(module: &Module, c: &ComponentDef, modules: &[Module]) 
     resolve_content_field(base_module, base_c, modules)
 }
 
+/// Before the name of the private copy of a base's method, once for each override of it.
+const BASE_SHADOW: &str = "__base_";
+
+/// `body`, which now belongs to the next derived class: what it called `__base_<name>` is called
+/// `__base___base_<name>` there.
+fn shift_base_shadow_calls(body: syn::Block, name: &str) -> syn::Block {
+    fn shift(tokens: TokenStream, name: &str) -> TokenStream {
+        tokens
+            .into_iter()
+            .map(|tree| match tree {
+                proc_macro2::TokenTree::Ident(ident) => {
+                    let text = ident.to_string();
+                    let is_shadow = text != name && text.trim_start_matches(BASE_SHADOW) == name;
+                    let ident = match is_shadow {
+                        true => syn::Ident::new(&format!("{BASE_SHADOW}{text}"), ident.span()),
+                        false => ident,
+                    };
+                    proc_macro2::TokenTree::Ident(ident)
+                }
+                proc_macro2::TokenTree::Group(group) => {
+                    let mut shifted =
+                        proc_macro2::Group::new(group.delimiter(), shift(group.stream(), name));
+                    shifted.set_span(group.span());
+                    proc_macro2::TokenTree::Group(shifted)
+                }
+                other => other,
+            })
+            .collect()
+    }
+    let shifted = shift(quote! { #body }, name);
+    syn::parse2(shifted).expect("only names of methods were replaced")
+}
+
 pub(crate) fn resolve_effective_methods<'m>(
     from: &'m Module,
     c: &ComponentDef,
@@ -4332,18 +4394,19 @@ pub(crate) fn resolve_effective_methods<'m>(
                     .filter(|m| m.is_override)
                     .map(|m| m.name.as_str())
                     .collect();
-                for bm in base_methods {
-                    if overridden.contains(bm.name.as_str()) {
-                        // Keep the base body reachable as a private `__base_<name>` shadow (what a
-                        // `base::<name>(..)` call is rewritten onto), but do *not* also keep the
-                        // original under its own name: `c`'s own override is appended below under
-                        // that exact name, and two inherent methods with one name don't compile.
-                        let mut shadow = bm.clone();
-                        shadow.name = format!("__base_{}", bm.name);
-                        shadow.is_virtual = false;
-                        shadow.is_override = false;
-                        result.push(shadow);
-                        continue;
+                for mut bm in base_methods {
+                    // Keep the base body reachable as a private `__base_<name>` shadow (what a
+                    // `base::<name>(..)` call is rewritten onto), but do *not* also keep the
+                    // original under its own name: `c`'s own override is appended below under
+                    // that exact name, and two inherent methods with one name don't compile. The
+                    // shadow an intermediate override already made of its own base moves one
+                    // further, `__base___base_<name>`, together with the calls to it.
+                    let original = bm.name.trim_start_matches(BASE_SHADOW);
+                    if overridden.contains(original) {
+                        bm.body = shift_base_shadow_calls(bm.body, original);
+                        bm.name = format!("{BASE_SHADOW}{}", bm.name);
+                        bm.is_virtual = false;
+                        bm.is_override = false;
                     }
                     result.push(bm);
                 }
@@ -4986,10 +5049,12 @@ pub fn generate_module(module: &Module, table: &SymbolTable) -> TokenStream {
                     content_field: None,
                     content_lazy: false,
                 };
-                match &info.effective_view {
+                let generated = match &info.effective_view {
                     Some(view) => generate_view(view, c, &synthetic, module, table),
                     None => generate_component(c, &synthetic, table),
-                }
+                };
+                let colors = literal_checks::component_checks(c, module, table);
+                quote! { #generated #colors }
             }
             // Always handled above, via the paired `Item::Component`'s effective view (own or
             // inherited) — see `resolve_view_for`.
@@ -5403,6 +5468,8 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                     };
 
                 struct_fields.extend(quote! { #field_ident: #cell_ty, });
+                let init_expr =
+                    crate::constraints::initial_value(&v.name, f, quote! { #init_expr });
                 let cell_ctor = if is_primitive_type(&f.ty) {
                     quote! { std::cell::Cell::<#ty>::new(#init_expr) }
                 } else {
@@ -5416,10 +5483,16 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                 let getter = format_ident!("{}", f.name);
                 let setter = format_ident!("set_{}", f.name);
                 let update_dependents = dependents.update_stmts(&f.name, &property_enum);
+                let guard = crate::constraints::setter_guard(
+                    &v.name,
+                    f,
+                    &quote! { self.on_property_changed(#property_enum::#field_ident); },
+                );
 
                 accessors.extend(quote! {
                     pub fn #getter(&self) -> #ty { #get_body }
                     pub fn #setter(&self, value: #ty) {
+                        #guard
                         #set_body
                         #update_dependents
                         self.on_property_changed(#property_enum::#field_ident);
@@ -6157,6 +6230,23 @@ fn expand_t_call(tokens: &TokenStream, mut visit: impl FnMut(&mut syn::Expr)) ->
     quote! { elwindui::i18n::t(#key, &[ #(#arg_pairs),* ]) }
 }
 
+/// The text of `#[label(..)]` on an enum member: a string or a `t!(..)`.
+pub(crate) fn enum_label(attribute: &syn::Attribute) -> Result<TokenStream, String> {
+    const EXPECTED: &str = "`#[label(..)]` takes a string or `t!(\"key\")`";
+    let value: syn::Expr = attribute.parse_args().map_err(|_| EXPECTED.to_string())?;
+    match &value {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => Ok(quote! { ::std::string::String::from(#text) }),
+        syn::Expr::Macro(t) if t.mac.path.is_ident("t") => {
+            parse_t_macro_tokens(&t.mac.tokens).map_err(|error| error.to_string())?;
+            Ok(expand_t_call(&t.mac.tokens, |_| {}))
+        }
+        _ => Err(EXPECTED.to_string()),
+    }
+}
+
 /// Rewrites a viewmodel action's `impl` fn body: assignments to a sibling field (`state = expr`)
 /// become setter calls, bare reads of a sibling field become getter calls, and the whole thing
 /// becomes a method body (`fn f(&self) { ... }`). See [`FieldRefRewriter`]. `params` are the
@@ -6481,7 +6571,9 @@ fn generate_component(
                 // `#[param]`/`#[bindable]`. Its declared type is stored and exposed as-is,
                 // including `Option<T>`; omission is diagnosed by the construction planner.
                 struct_fields.extend(quote! { #field_ident: #ty, });
-                ctor_field_inits.extend(quote! { #field_ident, });
+                let initial =
+                    crate::constraints::initial_value(&c.name, f, quote! { #field_ident });
+                ctor_field_inits.extend(quote! { #field_ident: #initial, });
                 if is_own {
                     if own_constructor_params.contains_key(f.name.as_str()) {
                         ctor_params.extend(quote! { #field_ident: #ty, });
@@ -6520,8 +6612,15 @@ fn generate_component(
                     quote! { std::cell::RefCell }
                 };
                 struct_fields.extend(quote! { #field_ident: #cell_ty<#ty>, });
-                ctor_field_inits
-                    .extend(quote! { #field_ident: <#cell_ty<#ty>>::new(#field_ident), });
+                let initial =
+                    crate::constraints::initial_value(&c.name, f, quote! { #field_ident });
+                let initial_guard = crate::constraints::initial_guard(&c.name, f);
+                let guard = crate::constraints::setter_guard(
+                    &c.name,
+                    f,
+                    &quote! { self.on_property_changed(#component_property_enum::#field_ident); },
+                );
+                ctor_field_inits.extend(quote! { #field_ident: <#cell_ty<#ty>>::new(#initial), });
                 let get_body = if is_primitive_type(&f.ty) {
                     quote! { self.#field_ident.get() }
                 } else {
@@ -6539,6 +6638,7 @@ fn generate_component(
                     initial_setters.extend(quote! {
                         #[doc(hidden)]
                         pub fn #initial_name(&self, value: #ty) {
+                            #initial_guard
                             #set_body
                             #initial_recompute_calls
                         }
@@ -6548,6 +6648,7 @@ fn generate_component(
                     initial_setters.extend(quote! {
                         #[doc(hidden)]
                         pub fn #initial_name(&self, value: #ty) {
+                            #initial_guard
                             #set_body
                             #initial_recompute_calls
                         }
@@ -6580,6 +6681,7 @@ fn generate_component(
                         let vis = crate::rust_analyzer_shadow::shadow_vis_tokens(*visibility);
                         accessors.extend(quote! {
                             #vis fn #set_name(&self, value: #setter_ty) {
+                                #guard
                                 #set_body
                                 #update_dependents
                                 self.on_property_changed(#component_property_enum::#field_ident);
@@ -6599,6 +6701,7 @@ fn generate_component(
                     accessors.extend(quote! {
                         #visibility fn #field_ident(&self) -> #ty { #get_body }
                         #visibility fn #set_name(&self, value: #ty) {
+                            #guard
                             #set_body
                             #update_dependents
                             self.on_property_changed(#component_property_enum::#field_ident);
@@ -8108,11 +8211,25 @@ fn generate_view(
         .zip(own_default_cell_types.iter())
         .map(|((name, ty), cell_ty)| quote! { #name: #cell_ty<#ty>, })
         .collect();
+    let constrained_field = |name: &syn::Ident| {
+        component
+            .fields
+            .iter()
+            .find(|field| name == field.name.as_str())
+    };
+    // The first value of a field, checked against its constraints.
+    let checked_initial = |name: &syn::Ident| match constrained_field(name) {
+        Some(field) => crate::constraints::initial_value(&component.name, field, quote! { #name }),
+        None => quote! { #name },
+    };
     let own_default_field_inits: TokenStream = own_default_names
         .iter()
         .zip(own_default_types.iter())
         .zip(own_default_cell_types.iter())
-        .map(|((name, ty), cell_ty)| quote! { #name: <#cell_ty<#ty>>::new(#name), })
+        .map(|((name, ty), cell_ty)| {
+            let initial = checked_initial(name);
+            quote! { #name: <#cell_ty<#ty>>::new(#initial), }
+        })
         .collect();
     let own_mutable_names: Vec<syn::Ident> = own_mutable_stored_fields
         .iter()
@@ -8471,7 +8588,10 @@ fn generate_view(
         .iter()
         .zip(cell_required_types.iter())
         .zip(cell_required_cell_types.iter())
-        .map(|((name, ty), cell_ty)| quote! { #name: <#cell_ty<#ty>>::new(#name), })
+        .map(|((name, ty), cell_ty)| {
+            let initial = checked_initial(name);
+            quote! { #name: <#cell_ty<#ty>>::new(#initial), }
+        })
         .collect();
     // The plain (bare-storage, `Self { #name, .. }`-shorthand-eligible) subset of `required_own_names`
     // — everything not promoted to Cell/RefCell storage above.
@@ -8479,6 +8599,13 @@ fn generate_view(
         .iter()
         .filter(|n| !cell_required_names_set.contains(&n.to_string()))
         .cloned()
+        .collect();
+    let plain_required_inits: Vec<TokenStream> = plain_required_names
+        .iter()
+        .map(|name| {
+            let initial = checked_initial(name);
+            quote! { #name: #initial }
+        })
         .collect();
     let plain_required_types: Vec<syn::Type> = required_own_names
         .iter()
@@ -8709,6 +8836,26 @@ fn generate_view(
     // `set_<name>(&self, value: T)` for every mutable-required own field (`mutable_required_names`'s
     // own doc comment). It re-runs `self.resync()` afterward, since this field — being required — is
     // guaranteed to actually feed into this component's own view.
+    // Before the mount, a derived class or a caller gives the field its first value.
+    let setter_guard = |name: &syn::Ident| {
+        let field = constrained_field(name)?;
+        let initial = crate::constraints::initial_guard(&component.name, field);
+        let later = crate::constraints::setter_guard(
+            &component.name,
+            field,
+            &quote! { self.on_property_changed(#component_property_enum::#name); },
+        );
+        (!later.is_empty()).then(|| {
+            quote! {
+                if self.__lifecycle_state.get()
+                    == elwindui::core::ui::ComponentLifecycleState::Created
+                {
+                    #initial
+                }
+                #later
+            }
+        })
+    };
     for (name, ty) in mutable_required_names
         .iter()
         .zip(mutable_required_types.iter())
@@ -8720,6 +8867,7 @@ fn generate_view(
         } else {
             quote! { *self.#name.borrow_mut() = value; }
         };
+        let guard = setter_guard(name);
         let post_mutation = generated_content_commit_field
             .as_ref()
             .zip(generated_content_commit_method.as_ref())
@@ -8731,6 +8879,7 @@ fn generate_view(
         if is_composed {
             own_class_methods.extend(quote! {
                 fn #set_name(&self, value: #ty) {
+                    #guard
                     #set_body
                     #post_mutation
                 }
@@ -8738,6 +8887,7 @@ fn generate_view(
         } else {
             named_accessors.extend(quote! {
                 pub fn #set_name(&self, value: #ty) {
+                    #guard
                     #set_body
                     #post_mutation
                 }
@@ -8787,6 +8937,7 @@ fn generate_view(
                 }
             }
         });
+        let guard = setter_guard(name);
         let post_mutation = generated_content_commit_field
             .as_ref()
             .zip(generated_content_commit_method.as_ref())
@@ -8803,6 +8954,7 @@ fn generate_view(
             named_accessors.extend(quote! {
                 fn #name(&self) -> #ty { #get_body }
                 fn #set_name(&self, value: #ty) {
+                    #guard
                     #set_body
                     #post_mutation
                 }
@@ -8811,6 +8963,7 @@ fn generate_view(
             own_class_methods.extend(quote! {
                 fn #name(&self) -> #ty { #get_body }
                 fn #set_name(&self, value: #ty) {
+                    #guard
                     #set_body
                     #post_mutation
                 }
@@ -8819,6 +8972,7 @@ fn generate_view(
             named_accessors.extend(quote! {
                 pub fn #name(&self) -> #ty { #get_body }
                 pub fn #set_name(&self, value: #ty) {
+                    #guard
                     #set_body
                     #post_mutation
                 }
@@ -8857,6 +9011,7 @@ fn generate_view(
         } else {
             quote! { *self.#name.borrow_mut() = value; }
         };
+        let guard = crate::constraints::initial_guard(&component.name, field);
         let initial_recompute_calls = own_dependents.recompute_stmts(&field.name);
         let setter_name = if field.kind == FieldKind::Param {
             format_ident!("__set_initial_param_{}", field.name)
@@ -8875,6 +9030,7 @@ fn generate_view(
                 {
                     panic!("{}: initial value can only be set before mount", stringify!(#name));
                 }
+                #guard
                 #set_body
                 #initial_recompute_calls
                 #apply_settings
@@ -12322,7 +12478,7 @@ fn generate_view(
             std::rc::Rc<std::cell::Cell<bool>>,
             std::rc::Rc<dyn Fn(#component_property_enum)>,
         )>::new()));
-        let __elwindui_constructed = Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __elwindui_build_changes: ::std::default::Default::default(), __elwindui_region_refresh: ::std::default::Default::default(), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None), #claimed_values_init };
+        let __elwindui_constructed = Self { #(#plain_required_inits,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __elwindui_build_changes: ::std::default::Default::default(), __elwindui_region_refresh: ::std::default::Default::default(), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created), __closed: std::cell::Cell::new(false), __elwindui_embedded_self: std::cell::RefCell::new(None), #claimed_values_init };
         #template_control_initial
         __elwindui_constructed
     };
@@ -12766,7 +12922,7 @@ fn generate_view(
                             std::rc::Rc<std::cell::Cell<bool>>,
                             std::rc::Rc<dyn Fn(#component_property_enum)>,
                         )>::new()));
-                        std::rc::Rc::<Self>::new(Self { #(#plain_required_names,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __elwindui_build_changes: ::std::default::Default::default(), __elwindui_region_refresh: ::std::default::Default::default(), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created) })
+                        std::rc::Rc::<Self>::new(Self { #(#plain_required_inits,)* #cell_required_field_inits #own_default_field_inits #own_computed_field_inits #own_environment_field_inits #field_inits __property_changed_subscriptions: std::cell::RefCell::new(Vec::new()), __elwindui_build_changes: ::std::default::Default::default(), __elwindui_region_refresh: ::std::default::Default::default(), __property_changed_handlers, __self_weak: std::cell::RefCell::new(__self_weak_erased), __mount_environment: std::cell::OnceCell::new(), __lifecycle_state: std::cell::Cell::new(elwindui::core::ui::ComponentLifecycleState::Created) })
                     }
                 }
 
@@ -19548,11 +19704,15 @@ fn is_brush_type(ty: &str) -> bool {
 /// depending on `elwindui-core` from this crate just for this) since it's a tiny, stable parsing
 /// rule and `elwindui-codegen` otherwise has zero runtime dependency on the crate whose code it
 /// generates calls into.
-fn parse_hex_color_literal(s: &str) -> Result<(u8, u8, u8, u8), String> {
-    let s = s.trim_start_matches('#');
-    let byte = |slice: &str| {
-        u8::from_str_radix(slice, 16).map_err(|_| format!("invalid hex color literal `#{s}`"))
+fn parse_hex_color_literal(source: &str) -> Result<(u8, u8, u8, u8), String> {
+    let s = source.trim_start_matches('#');
+    let error = || {
+        format!("`{source}` is not a color; write `#RRGGBB` or `#RRGGBBAA` with hexadecimal digits")
     };
+    if !s.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return Err(error());
+    }
+    let byte = |slice: &str| u8::from_str_radix(slice, 16).map_err(|_| error());
     match s.len() {
         6 => Ok((byte(&s[0..2])?, byte(&s[2..4])?, byte(&s[4..6])?, 0xff)),
         8 => Ok((
@@ -19561,9 +19721,7 @@ fn parse_hex_color_literal(s: &str) -> Result<(u8, u8, u8, u8), String> {
             byte(&s[4..6])?,
             byte(&s[6..8])?,
         )),
-        _ => Err(format!(
-            "invalid hex color literal `#{s}`: expected 6 or 8 hex digits"
-        )),
+        _ => Err(error()),
     }
 }
 
@@ -19571,13 +19729,13 @@ fn parse_hex_color_literal(s: &str) -> Result<(u8, u8, u8, u8), String> {
 /// `Rectangle { fill: "#3a3a3c" }`, `TextBlock { color: "#ffffff" }`) is validated and converted
 /// to `Brush::Solid(Color::rgba(..))`/`Color::rgba(..)` **at codegen time** rather than spliced
 /// through as a raw string — the generated code never calls a fallible/panicking hex parser at
-/// runtime, and a malformed literal becomes a codegen-time error (this function `panic!`s, which
-/// surfaces as a proc-macro/build-script failure — a compile error in every practical sense) since
-/// the literal's well-formedness is fully knowable at compile time. Returns `None` (leaving the
+/// runtime. Returns `None` (leaving the
 /// caller to fall through to its normal expression-emission path) for anything that isn't a bare
 /// string literal against one of these two target types — a dynamic (non-literal) `Brush`/`Color`-
 /// typed expression is out of scope for this coercion; the caller is expected to already produce a
 /// correctly-typed `Brush`/`Color` value itself.
+///
+/// A malformed string is reported by `literal_checks`; here it only has to keep the types right.
 fn coerce_color_literal(inner_ty: &str, value: &ViewExpr) -> Option<TokenStream> {
     let ViewExpr::Expr(expr) = value else {
         return None;
@@ -19603,7 +19761,7 @@ fn coerce_color_literal(inner_ty: &str, value: &ViewExpr) -> Option<TokenStream>
         return None;
     }
     let hex = lit_str.value();
-    let (r, g, b, a) = parse_hex_color_literal(&hex).unwrap_or_else(|e| panic!("{e}"));
+    let (r, g, b, a) = parse_hex_color_literal(&hex).unwrap_or_default();
     Some(if is_brush {
         quote! { elwindui::core::graphics::Brush::Solid(elwindui::core::graphics::Color::rgba(#r, #g, #b, #a)) }
     } else {
@@ -26260,7 +26418,9 @@ fn virtual_builtin_resync_value(ty: &str, value: TokenStream) -> TokenStream {
 
 fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
     match expr {
-        ViewExpr::Expr(e) => rewrite_view_closure_expr(e.clone(), &[], ctx, mode),
+        ViewExpr::Expr(e) => {
+            rewrite_view_closure_expr(row_regions::compare_items_by_value(e, ctx), &[], ctx, mode)
+        }
         ViewExpr::Path(path) => {
             let path: &[String] = path.as_slice();
             if let [root, fields @ ..] = path

@@ -385,7 +385,7 @@ impl ContentControl {
 - `#[overridable] fn name(&self, ...) -> T { ... }` — 派生componentがオーバーライド可能なメソッドを宣言する
 - `#[overrides] fn name(...) { ... }` — 基底の同名`#[overridable]`メソッドと同じシグネチャで上書きする(シグネチャ不一致は静的エラー)
 - `base::name(...)` — オーバーライドした本体から基底実装を呼び出す(C#の`base.Method()`相当)。同じ書き方で`on_mount`/`on_unmount`(`docs/design/runtime/ui_tree_design.md`)内から基底のライフサイクルフックを呼ぶこともできる
-- 継承・オーバーライドは1階層(直接の`inherits`先)のみ保証される。2階層以上に渡る`base::`連鎖は対象外
+- `#[overrides]`したメソッドは、さらに派生したcomponentでも`#[overrides]`できる。`base::name(...)`はいつも直接の`inherits`先の実装を呼ぶ(Issue #468)
 - `impl`側の`#[elwindui::component]`は**引数なし**で書く。`#[class]`と同じく、対応する`struct`が同一ソース上で先に宣言されている必要がある
 - **`impl`ブロックはメソッドが無くても必須**。型を生成するのは`impl`側であり、`struct`側は宣言を登録するだけである(`#[class]`が`struct`側で引数を保存し`impl`側で生成するのと同じ分担)。メソッドを持たないコンポーネントも`#[elwindui::component] impl Name {}`を書く
 - `fn`には`#[overridable]`か`#[overrides]`のいずれかが必須。`&self`レシーバ・プレーンな識別子引数のみで、ジェネリクス・`where`句・`async`/`unsafe`・トレイト`impl`は受け付けない(通常の`impl`ブロックに書く)
@@ -959,6 +959,8 @@ bodyの属性値は、itemのほかに次の値を読める。`format!`等の引
 
 itemの名前はcomponentのフィールドより優先される。外側と内側のitemが同名なら内側が優先される。
 
+条件と属性の式では、itemはその値として比べられる(`if item == selected`、`if flag`)。itemに続くメソッド呼び出し(`item.label()`)も書ける。
+
 `item.name`はitemの`name()`を呼ぶ。viewmodelとcomponentはこの関数を持つ。普通の構造体には`#[elwindui::dsl_struct]`を付けると、各フィールドの値を複製して返す`name()`が、フィールドと同じ公開範囲で生成される(Issue #468)。付けられるのは名前付きフィールドの構造体だけで、フィールドの型は`Clone`でなければならない。
 
 これらの値が変わると、表示中の行のうち、その値を読む属性だけが更新され、行は作り直されない。これはitemの`Rc` identityの有無によらない。itemのpropertyが変わったときも、そのpropertyを読む属性だけが更新される(itemそのものを使う式やitemのメソッドを呼ぶ式は、itemのどのpropertyの変更でも更新される)。行が破棄されると、行の外の値に対する購読も破棄される。`<=>`の書き込み先にできるのは、その行のitemのpropertyだけである(§9)。
@@ -1103,6 +1105,7 @@ body: view! {
 ```rust
 #[elwindui::component]
 struct LoginForm {
+    #[prop(default = "guest")]
     #[length(3..=16)]
     #[pattern(r"^[a-zA-Z0-9_]+$")]
     username: String,
@@ -1125,12 +1128,13 @@ impl LoginForm {}
 - `#[range]`と`#[step]`は数値型に付ける。`#[step]`は`#[range]`と組で使い、値が区間の始まりから刻み幅の倍数だけ離れていることを求める。小数は丸めの誤差を許す。
 - `#[length]`は`String`に付け、文字数(`chars().count()`)で数える。
 - `Option<T>`では、`None`は違反にならない。
+- 区間は両端を、刻み幅とともに数値リテラルで書く。整数型と`#[length]`では整数で書く。満たせる値がない区間、`#[range]`のない`#[step]`、型に合わない制約は、コンパイルエラーになる。
 
 **検証タイミング:**
 
-- リテラル値による制約違反 → ビルド時静的エラー。既定値、同じcrateのcomponentへの属性値、`new!`の値が対象である
-- 構築時の最初の値が違反している場合 → panic。保つべき元の値がないため
-- 実行中の代入(setter、属性の再評価、`<=>`の書き戻し)が違反している場合 → 代入を無視して元の値を保ち、型名・フィールド名・値・制約を標準エラー出力へ出す。そのフィールドに結び付いた表示は元の値へ戻る
+- リテラル値による制約違反 → ビルド時静的エラー。既定値、同じcrateのcomponentへの属性値、`new!`の値が対象である。`if`/`match`の枝、`once!(..)`、`Some(..)`の中のリテラルも調べる。既定値を書かない`#[prop]`は型の既定値(`0`、`""`、`None`)から始まるので、それが違反になる型では、満たす既定値を書くか`#[param]`にする
+- 構築時の最初の値が違反している場合 → panic。保つべき元の値がないため。既定値は、使用箇所が別の値を与えても検査する
+- 実行中の代入(setter、属性の再評価、`<=>`の書き戻し)が違反している場合 → 代入を無視して元の値を保ち、型名・フィールド名・値(長い文字列は省略する)・制約を標準エラー出力へ出す。そのフィールドの変更通知だけは送り、結び付いた表示は元の値へ戻る
 
 ---
 
@@ -1147,9 +1151,9 @@ enum Orientation {
 
 #[elwindui::dsl_enum]
 enum ThemeMode {
-    #[label(t!("enum.theme.light"))]
+    #[label(t!("enum-theme-light"))]
     Light,
-    #[label(t!("enum.theme.dark"))]
+    #[label(t!("enum-theme-dark"))]
     Dark,
     Auto,
 }
@@ -1163,8 +1167,8 @@ enum LogLevel {
 }
 ```
 
-- 値の参照は `EnumName::Member` というパス形式で書く(裸の文字列リテラルの直書きは型不一致として静的エラー)。**パスの綴り方は通常のRustの`use`と同じ**——`use`で導入した短い名前をそのまま`Member`側に使ってよく、クレートを跨いだフルパスを書く必要はない。`#[elwindui::dsl_enum]`は本体を変更しない通常のRust `enum`であり、名前解決は通常のRustコンパイラ規則に従う(§11参照)
-- `EnumName::values()` は全メンバーを宣言順に並べた配列を返す(`for`との組み合わせで選択UIを自動生成できる)
+- 値の参照は `EnumName::Member` というパス形式で書く(裸の文字列リテラルの直書きは型不一致として静的エラー)。**パスの綴り方は通常のRustの`use`と同じ**——`use`で導入した短い名前をそのまま`Member`側に使ってよく、クレートを跨いだフルパスを書く必要はない。`#[elwindui::dsl_enum]`が付くのは通常のRust `enum`であり(下の2つの関数を加え、`#[label(..)]`を取り除くだけである)、名前解決は通常のRustコンパイラ規則に従う(§11参照)
+- `EnumName::values()` は全メンバーを宣言順に並べた配列を返す(`for`との組み合わせで選択UIを自動生成できる)。`for`の対象に書ける呼び出しは、この`型パス::values()`だけである
 - `#[label(...)]` アトリビュートで表示名(文字列か`t!(..)`)を付与でき、`member.label()` で文字列を取得する。付けなければメンバー名を返す
 - `match` と組み合わせることで、全メンバーを処理しているかどうかの網羅性検査が働く。**別クレートから`use`したenumも含め、非網羅的な`match`は必ずコンパイルエラーになる**(検査の方式は`docs/design/tools/codegen_design.md`§3.3参照)
 
@@ -1577,7 +1581,7 @@ Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣
 3. `#[computed]` フィールドへの外部代入 → エラー
 4. enum値の裸文字列直書き(完全修飾でない参照) → エラー
 5. `match` におけるenumメンバーの網羅漏れ(`_ =>` なし) → エラー
-6. 制約(`#[range]`, `#[length]`, `#[pattern]` 等)付きフィールドへのリテラル値代入が制約違反 → ビルド時エラー。動的値の扱いは§6を参照
+6. 制約(`#[range]`, `#[step]`, `#[length]` 等)付きフィールドへのリテラル値代入が制約違反 → ビルド時エラー。動的値の扱いは§6を参照
 7. (欠番 — `once` 宣言の廃止に伴い、`external::*` を許可する場所自体が無くなったため)
 8. importの循環・未解決パス → エラー
 9. (欠番 — `native!` / `target::backend()` 構文の廃止に伴い不要)
@@ -1605,7 +1609,7 @@ Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣
 32. `#[shortcut(...)]` が `#[routed]` でない属性に付与されている → エラー(12章「`#[shortcut(...)]`」参照。`on_click`等のコールバック属性以外に付けても意味を持たない)
 32. `#[shortcut(...)]` がイベント引数を持つイベント(`on_tapped`/`on_key_down`等、宣言型が`fn(T)`、またはハンドラーが引数を取るクロージャ)に付与されている → エラー(ショートカットはイベント引数なしでイベントを発生させるため)
 32. `#[shortcut(...)]` に指定されたキー表記(修飾キー名/キー名)が不正 → エラー(`docs/design/runtime/input_focus_design.md`参照)
-33. `elwindui::core::graphics::Brush`/`Color`(または`Option<..>`)型のフィールドへ文字列リテラルを代入する場合(例: `Rectangle { fill: "#3a3a3c" }`)、その文字列が`"#rrggbb"`/`"#rrggbbaa"`(`#`省略可)のいずれの形式にも一致しない → エラー(動的な`String`式には適用されない——`Brush`/`Color`型の値を直接渡す必要がある)。`foreground`/`background`/`fill`/`stroke`は`BrushStyle`も受け付け、effective Environmentから解決する。
+33. `elwindui::core::graphics::Brush`/`Color`(または`Option<..>`)型のフィールドへ文字列リテラルを代入する場合(例: `Rectangle { fill: "#3a3a3c" }`)、その文字列が`"#rrggbb"`/`"#rrggbbaa"`(`#`省略可)のいずれの形式にも一致しない → エラー。`if`/`match`の枝、`once!(..)`、`Some(..)`の中の文字列も調べ、エラーはその文字列の位置に出る(動的な`String`式には適用されない——`Brush`/`Color`型の値を直接渡す必要がある)。`foreground`/`background`/`fill`/`stroke`は`BrushStyle`も受け付け、effective Environmentから解決する。
 34. `#[environment(...)]` が同一フィールドの `#[param]`/`#[prop]`/`#[state]`/`#[bindable]` と併用されている → エラー(4章「`#[environment(name)]`」参照)
 34. `#[environment(name)]` の `name` が、解決可能な `#[elwindui::environment_key]` 定義または組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、`appearance`、同spec§6a、または`popup_dismiss`、同spec§2)を持たない → エラー。bare識別子(同一crate内解決または組み込みKey fallback)の場合はElwindUIの`compile_error!`、完全修飾クレートパス(Issue #129、クレート境界を越えた解決)の場合は`rustc`の「マクロが見つからない」エラーになる(`docs/design/tools/environment_key_macro_design.md`参照)。
 35. `EnvironmentScope { key: value .. }` の `key` が、解決可能な `#[elwindui::environment_key]` 定義または**書き込み可能な**組み込みEnvironment Key名(Semantic Style Key、`theme_environment_spec.md`§7、および`appearance`、同spec§6a——ルール34の読み取り専用集合とは別で、`popup_dismiss`を含まない。4章「`#[environment(name)]`」の書き込み側解決規則を参照)を持たない、または `value` の型がそのKeyの `Value` 型と一致しない → エラー(5章「`EnvironmentScope`」参照)。名前解決エラーの種類はルール34と同じく、bare/完全修飾の別で決まる。`value`の型不一致はどちらの形式でも常に通常の`rustc`型エラー。`popup_dismiss`を`EnvironmentScope`で上書きしようとした場合は、書き込み可能な集合に含まれないため、bare識別子の「未解決」と同じ`compile_error!`となる。

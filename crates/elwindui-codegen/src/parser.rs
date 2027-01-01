@@ -1282,7 +1282,8 @@ impl<'a> Parser<'a> {
         let checkpoint = self.pos;
         let result = self.parse_ident().is_ok() && {
             self.skip_trivia();
-            self.peek_char() == Some('!')
+            // `name != other` is a comparison.
+            self.rest().starts_with('!') && !self.rest().starts_with("!=")
         };
         self.pos = checkpoint;
         result
@@ -1401,7 +1402,9 @@ impl<'a> Parser<'a> {
     /// rust-analyzer" step exists to catch.
     fn eat_keyword_bang(&mut self, kw: &str) -> bool {
         let checkpoint = self.pos;
-        if self.eat_keyword(kw) && self.eat_char('!') {
+        // `t != other` compares a field named `t`.
+        if self.eat_keyword(kw) && !self.rest().trim_start().starts_with("!=") && self.eat_char('!')
+        {
             true
         } else {
             self.pos = checkpoint;
@@ -1857,11 +1860,7 @@ mod tests {
         assert_eq!(vm.fields[0].kind, FieldKind::Observable);
         assert!(matches!(
             vm.fields[0].attrs.as_slice(),
-            [Attr::Length {
-                start: 0,
-                end: 100000,
-                inclusive: true
-            }]
+            [Attr::Constraint(constraint)] if constraint.to_string() == "#[length(0..=100000)]"
         ));
 
         assert_eq!(vm.fields[3].name, "char_count");

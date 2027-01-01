@@ -217,6 +217,8 @@ const DECLARATIVE_FIELD_ATTRS: &[&str] = &[
     "routed",
     "attached",
     "onetime",
+    "range",
+    "step",
     "length",
     "semantic_brush",
     "overrides",

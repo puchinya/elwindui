@@ -137,7 +137,7 @@ pub fn store_def_from_item_mod(item_mod: &syn::ItemMod) -> Result<StoreDef, Stri
 /// Builds `FieldDef`s from a `syn::ItemStruct`'s named fields, recognizing the field-attribute
 /// vocabulary `docs/specs/dsl_spec.md` §3/§4 documents — `param`/`prop`/
 /// `state`/`observable`/`computed`/`attached`/`environment`/`inject`/`two_way`/`routed`/`overrides`/
-/// `onetime`/`length` plus the builtin-only `semantic_brush` marker — uniformly whether the caller is a `viewmodel` (`default_kind:
+/// `onetime`/the value constraints plus the builtin-only `semantic_brush` marker — uniformly whether the caller is a `viewmodel` (`default_kind:
 /// FieldKind::Observable`, via `viewmodel_def_from_item_mod`) or a `component` (`default_kind:
 /// FieldKind::Prop`, via `component_frontend.rs`), exactly mirroring `parse_module`'s two
 /// `parse_fields_block` call sites. Whether a particular kind/attribute combination is actually
@@ -275,21 +275,18 @@ pub(crate) fn fields_from_item_struct(
                 "overrides" => attrs.push(Attr::Override),
                 "onetime" => attrs.push(Attr::Onetime),
                 "semantic_brush" => attrs.push(Attr::SemanticBrush),
-                "length" => {
-                    let (start, end, inclusive) = parse_length_range(attr)?;
-                    attrs.push(Attr::Length {
-                        start,
-                        end,
-                        inclusive,
-                    });
-                }
-                other => return Err(format!("field `{name}`: unknown attribute #[{other}]")),
+                other => match crate::constraints::parse(attr) {
+                    Some(constraint) => attrs.push(Attr::Constraint(
+                        constraint.map_err(|error| format!("field `{name}`: {error}"))?,
+                    )),
+                    None => return Err(format!("field `{name}`: unknown attribute #[{other}]")),
+                },
             }
         }
 
         if kind == FieldKind::State && !attrs.is_empty() {
             return Err(format!(
-                "field `{name}`: #[state] cannot be combined with inject, bindable, two_way, routed, overrides, onetime, or length"
+                "field `{name}`: #[state] cannot be combined with inject, bindable, two_way, routed, overrides, onetime, or a value constraint"
             ));
         }
 
@@ -313,13 +310,15 @@ pub(crate) fn fields_from_item_struct(
             ));
         }
 
-        out.push(FieldDef {
+        let field = FieldDef {
             name,
             ty,
             kind,
             attrs,
             initializer,
-        });
+        };
+        crate::constraints::check_declaration(&field)?;
+        out.push(field);
     }
     Ok(out)
 }
@@ -550,34 +549,6 @@ fn parse_name_value_tokens(
         Ok(Some(tokens))
     } else {
         Err(format!("expected `{name} = ...`, found `{ident} = ...`"))
-    }
-}
-
-fn parse_length_range(attr: &syn::Attribute) -> Result<(i64, i64, bool), String> {
-    let range: syn::ExprRange = attr
-        .parse_args()
-        .map_err(|e| format!("invalid #[length(...)] argument: {e}"))?;
-    let start = range
-        .start
-        .as_ref()
-        .ok_or_else(|| "#[length(...)] needs a start bound".to_string())?;
-    let end = range
-        .end
-        .as_ref()
-        .ok_or_else(|| "#[length(...)] needs an end bound".to_string())?;
-    let start = expr_to_i64(start)?;
-    let end = expr_to_i64(end)?;
-    let inclusive = matches!(range.limits, syn::RangeLimits::Closed(_));
-    Ok((start, end, inclusive))
-}
-
-fn expr_to_i64(expr: &syn::Expr) -> Result<i64, String> {
-    match expr {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Int(lit_int),
-            ..
-        }) => lit_int.base10_parse().map_err(|e| e.to_string()),
-        _ => Err("expected an integer literal".to_string()),
     }
 }
 

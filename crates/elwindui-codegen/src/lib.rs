@@ -23,6 +23,7 @@ pub mod ast;
 pub mod attr_frontend;
 pub mod codegen;
 pub mod component_frontend;
+pub mod constraints;
 pub mod environment_frontend;
 mod free_names;
 mod macro_scope;
@@ -238,16 +239,12 @@ pub fn generate_store_from_item_mod(
     Ok(generated)
 }
 
-/// `#[elwindui::dsl_enum] enum Name { A, B, C }` — the opt-in that makes a plain Rust `enum`
-/// visible to `validate::validate`'s `match`-exhaustiveness checking the same way the DSL's own
-/// `enum Name { .. }` syntax always was (§14's user-enum rule; see
-/// `component_frontend::same_crate_enums`'s own doc comment for why an opt-in is needed at all —
-/// unlike a `#[elwindui::component]` struct or `#[elwindui::viewmodel]` mod, nothing about a bare
-/// `enum` item marks it as DSL-relevant to any proc-macro). Transparent passthrough: the enum body
-/// is emitted completely unchanged (it's real Rust, matched with real Rust `match`/`if let`) — the
-/// only effect is registering it via `component_frontend::register_same_crate_enum` so a later
-/// same-crate `#[elwindui::component]`'s `view!` can be checked against it. Same
-/// declared-before-use ordering constraint as the component/viewmodel registries.
+/// `#[elwindui::dsl_enum] enum Name { A, B, C }` — makes a plain Rust `enum` visible to
+/// `validate::validate`'s `match`-exhaustiveness checking (nothing about a bare `enum` item marks
+/// it as DSL-relevant to any proc-macro; see `component_frontend::same_crate_enums`), and generates
+/// `Name::values()` and `member.label()` (`docs/specs/dsl_spec.md` §7). The enum itself is emitted
+/// unchanged but for its `#[label(..)]` attributes: it is matched with real Rust `match`/`if let`.
+/// Same declared-before-use ordering constraint as the component/viewmodel registries.
 pub fn generate_dsl_enum_from_item_enum(
     item_enum: &syn::ItemEnum,
 ) -> Result<proc_macro2::TokenStream, String> {
@@ -256,8 +253,64 @@ pub fn generate_dsl_enum_from_item_enum(
     // `EnumDef` a `view!` elsewhere gets checked against is rebuilt fresh, from the registered
     // source text, by `sibling_enum_modules` itself.
     component_frontend::enum_def_from_item_enum(item_enum)?;
-    component_frontend::register_same_crate_enum(&name, item_enum);
-    Ok(quote::quote! { #item_enum })
+    let mut item_enum = item_enum.clone();
+    let mut members = Vec::new();
+    for variant in &mut item_enum.variants {
+        let (labels, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut variant.attrs)
+            .into_iter()
+            .partition(|attribute| attribute.path().is_ident("label"));
+        variant.attrs = kept;
+        let member = &variant.ident;
+        let label = match labels.as_slice() {
+            [] => {
+                let name = member.to_string();
+                quote! { ::std::string::String::from(#name) }
+            }
+            [label] => codegen::enum_label(label)
+                .map_err(|error| format!("enum `{name}`: variant `{member}`: {error}"))?,
+            _ => {
+                return Err(format!(
+                    "enum `{name}`: variant `{member}` has more than one `#[label(..)]`"
+                ));
+            }
+        };
+        let cfgs: Vec<_> = variant
+            .attrs
+            .iter()
+            .filter(|attribute| attribute.path().is_ident("cfg"))
+            .collect();
+        members.push((
+            quote! { #(#cfgs)* Self::#member },
+            quote! { #(#cfgs)* () },
+            quote! { #(#cfgs)* Self::#member => #label, },
+        ));
+    }
+    component_frontend::register_same_crate_enum(&name, &item_enum);
+    let values = members.iter().map(|(value, _, _)| value);
+    let units = members.iter().map(|(_, unit, _)| unit);
+    let labels = members.iter().map(|(_, _, label)| label);
+    let ident = &item_enum.ident;
+    let visibility = &item_enum.vis;
+    let cfgs = item_enum
+        .attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("cfg"));
+    Ok(quote::quote! {
+        #item_enum
+        #(#cfgs)*
+        #[allow(dead_code)]
+        impl #ident {
+            /// Every member, in the order of the declaration.
+            #visibility fn values() -> [Self; { const MEMBERS: &[()] = &[#(#units),*]; MEMBERS.len() }] {
+                [#(#values),*]
+            }
+
+            /// The name to show for this member.
+            #visibility fn label(&self) -> ::std::string::String {
+                match *self { #(#labels)* }
+            }
+        }
+    })
 }
 
 /// `#[elwindui::dsl_struct] struct Row { name: String }` — lets a `view!` read the fields of a plain
@@ -367,6 +420,13 @@ pub fn generate_template_view_expression(input: TokenStream) -> Result<TokenStre
         .chain(component_frontend::sibling_enum_modules())
         .collect();
     let table = codegen::build_symbol_table(&modules);
+    let colors = codegen::literal_checks::template_checks(
+        &lets,
+        &parsed_root,
+        invocation.body.clone(),
+        &from,
+        &table,
+    );
     let compiled = compile_template_body(
         &parsed_root,
         &lets,
@@ -381,7 +441,7 @@ pub fn generate_template_view_expression(input: TokenStream) -> Result<TokenStre
         true,
     )?;
     let factory = emit_compiled_template_factory(&compiled, target_type, true);
-    Ok(quote! { { #factory } })
+    Ok(quote! { { #colors #factory } })
 }
 
 /// The semantic result of compiling a template body.  Component defaults and expression-form
@@ -1798,7 +1858,8 @@ pub fn generate_component_from_item_struct(
 
     // Issue #360: carries the fields' spans to the `impl` expansion's shadowing probe.
     let accessor_spans = codegen::accessor_span_macro(item_struct);
-    let shadow = quote::quote! { #accessor_spans #shadow };
+    let literal_spans = codegen::literal_checks::literal_span_macro(item_struct);
+    let shadow = quote::quote! { #accessor_spans #literal_spans #shadow };
 
     match register_component_struct_real(base, item_struct, component_def, view_def) {
         Ok(()) => Ok(shadow),

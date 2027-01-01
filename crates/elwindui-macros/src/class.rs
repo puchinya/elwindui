@@ -1708,7 +1708,8 @@ fn build_props_macro(
         .map(|p| (&p.name, &p.ty));
     let typed_inputs = shape.fixed_types.iter().map(|(name, ty)| (name, ty));
     let text_input_arms: Vec<TokenStream2> = settable_props
-        .chain(typed_inputs)
+        .clone()
+        .chain(typed_inputs.clone())
         .filter(|(_, ty)| {
             let ty = quote! { #ty }.to_string().replace(' ', "");
             let inner = ty
@@ -1720,6 +1721,26 @@ fn build_props_macro(
         .map(|(name, _)| {
             quote! {
                 (@if_text_input_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
+            }
+        })
+        .collect();
+
+    // Issue #468: whether a property takes a color, so that a string that is none can be reported.
+    let color_arms: Vec<TokenStream2> = settable_props
+        .chain(typed_inputs)
+        .filter(|(_, ty)| {
+            let target = option_inner(ty).unwrap_or(ty);
+            last_type_segment(target).is_some_and(|segment| {
+                ["Color", "Brush", "BrushStyle"]
+                    .iter()
+                    .any(|name| segment.ident == name)
+            })
+        })
+        .map(|(name, _)| name.clone())
+        .chain(shape.text_style.then(|| format_ident!("foreground")))
+        .map(|name| {
+            quote! {
+                (@if_color_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
             }
         })
         .collect();
@@ -1965,6 +1986,9 @@ fn build_props_macro(
                 (@if_text_input_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
                     #parent_macro!(@if_text_input_from $name, { $($yes)* }, { $($no)* })
                 };
+                (@if_color_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                    #parent_macro!{ @if_color_from $name, { $($yes)* }, { $($no)* } }
+                };
             }
         }
         // The construct-time walk reports an undeclared name; the mount-time one only looks for
@@ -1983,6 +2007,7 @@ fn build_props_macro(
             };
             (@if_option_param_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
             (@if_text_input_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
+            (@if_color_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
             (@check_initial_name_from $origin:ident, $name:ident) => {
                 compile_error!(concat!(
                     "`",
@@ -3122,6 +3147,11 @@ fn build_props_macro(
                 $crate::#macro_ident!(@if_text_input_from $name, { $($yes)* }, { $($no)* })
             };
             #(#text_input_arms)*
+            // Whether `name` takes a color or a brush: `{ yes }, { no }`, as items.
+            (@if_color $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                $crate::#macro_ident!{ @if_color_from $name, { $($yes)* }, { $($no)* } }
+            };
+            #(#color_arms)*
             (@check_initial_name $name:ident) => {
                 $crate::#macro_ident!(@check_initial_name_from #bare_ident, $name);
             };

@@ -1,0 +1,47 @@
+error: MethodOfAField: view expression `name.len() > 0` is not statically analyzable — use #[computed], an explicit prop, or split it into literal/enum/path expressions
+  --> tests/ui/condition_unknown_inputs.rs:10:1
+   |
+10 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: MethodOfAField: no `#[elwindui::component] struct MethodOfAField { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/condition_unknown_inputs.rs:19:1
+   |
+19 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: FunctionCall: view expression `ready(n) && n > 0` is not statically analyzable — use #[computed], an explicit prop, or split it into literal/enum/path expressions
+  --> tests/ui/condition_unknown_inputs.rs:22:1
+   |
+22 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: FunctionCall: no `#[elwindui::component] struct FunctionCall { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/condition_unknown_inputs.rs:31:1
+   |
+31 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: `NotAnExpression`: invalid authored presentation body: parse error at line 1: invalid `if` condition `n >`: unexpected end of input, expected an expression (near: "if n > " <|> "{ TextBlock { text: \"?\" } }\n}")
+  --> tests/ui/condition_unknown_inputs.rs:34:1
+   |
+34 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: NotAnExpression: no `#[elwindui::component] struct NotAnExpression { .. }` was expanded before this `impl` block — declare the struct first
+  --> tests/ui/condition_unknown_inputs.rs:43:1
+   |
+43 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

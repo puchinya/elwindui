@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod component_frontend;
 pub mod environment_frontend;
 mod free_names;
+mod macro_scope;
 pub mod owner_path;
 pub mod parser;
 mod rust_analyzer_shadow;
@@ -928,6 +929,12 @@ fn template_hook_captures(names: &[syn::Ident], hook: &TokenStream) -> TokenStre
     template_capture_clones(&read)
 }
 
+/// Whether a lowered lifecycle hook names the template's parent, which is then bound from a weak
+/// reference for each run (Issue #466).
+fn hook_reads_parent(hook: &TokenStream) -> bool {
+    codegen::contains_ident(hook, "__elwindui_template_parent")
+}
+
 fn template_body_uses_ident(body: &TokenStream, wanted: &str) -> bool {
     struct IdentUse<'a> {
         wanted: &'a str,
@@ -944,6 +951,10 @@ fn template_body_uses_ident(body: &TokenStream, wanted: &str) -> bool {
                 self.found = true;
             }
             syn::visit::visit_expr_path(self, expression);
+        }
+
+        fn visit_macro(&mut self, call: &syn::Macro) {
+            self.found |= codegen::contains_ident(&call.tokens, self.wanted);
         }
     }
 
@@ -1053,7 +1064,9 @@ pub(crate) fn emit_compiled_template_factory(
         || !body.lifecycle_keys.is_empty()
         || !body.writable_properties.is_empty()
         || body.has_deferred_views
-        || body.requires_parent;
+        || body.requires_parent
+        || body.on_mount.as_ref().is_some_and(hook_reads_parent)
+        || body.on_unmount.as_ref().is_some_and(hook_reads_parent);
     if allow_environment_only && !parent_dependent {
         let root = &body.root;
         let let_statements = &body.let_statements;
@@ -1152,13 +1165,14 @@ pub(crate) fn emit_compiled_template_factory(
         .on_mount
         .clone()
         .map(|_body| {
-            let uses_parent = template_body_uses_ident(&_body, "this");
+            let uses_this = template_body_uses_ident(&_body, "this");
+            let uses_parent = uses_this || hook_reads_parent(&_body);
             let uses_environment = template_body_uses_ident(&_body, "__environment");
             let uses_subscriptions = template_body_uses_ident(&_body, "__subscriptions");
             let weak_parent = format_ident!("__elwindui_template_mount_weak");
             let parent = format_ident!("__elwindui_template_parent");
             let mut mount_body = TokenStream::new();
-            if uses_parent {
+            if uses_this {
                 mount_body.extend(quote! {
                     let this: std::rc::Rc<#target_type> = #parent.clone();
                 });
@@ -1433,13 +1447,14 @@ fn emit_view_factory(
         .on_mount
         .clone()
         .map(|_body| {
-            let uses_parent = template_body_uses_ident(&_body, "this");
+            let uses_this = template_body_uses_ident(&_body, "this");
+            let uses_parent = uses_this || hook_reads_parent(&_body);
             let uses_environment = template_body_uses_ident(&_body, "__environment");
             let uses_subscriptions = template_body_uses_ident(&_body, "__subscriptions");
             let weak_parent = format_ident!("__elwindui_deferred_mount_weak");
             let parent = format_ident!("__elwindui_template_parent");
             let mut mount_body = TokenStream::new();
-            if uses_parent {
+            if uses_this {
                 mount_body.extend(quote! {
                     let this: std::rc::Rc<#target_type> = #parent.clone();
                 });

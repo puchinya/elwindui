@@ -1682,6 +1682,29 @@ fn build_props_macro(
         })
         .collect();
 
+    let settable_props = shape
+        .props
+        .iter()
+        .filter(|p| takes_set_arm(p) && !p.routed)
+        .map(|p| (&p.name, &p.ty));
+    let typed_inputs = shape.fixed_types.iter().map(|(name, ty)| (name, ty));
+    let text_input_arms: Vec<TokenStream2> = settable_props
+        .chain(typed_inputs)
+        .filter(|(_, ty)| {
+            let ty = quote! { #ty }.to_string().replace(' ', "");
+            let inner = ty
+                .strip_suffix('>')
+                .and_then(|ty| ty.rsplit_once("Option<"))
+                .map_or(&*ty, |(_, inner)| inner);
+            inner == "String" || inner.ends_with("::String")
+        })
+        .map(|(name, _)| {
+            quote! {
+                (@if_text_input_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
+            }
+        })
+        .collect();
+
     // Issue #166: `@inherited_get`/`@inherited_set` let a derived generated Component's raw Rust
     // (`on_*` handler bodies, `format!` arguments, lifecycle hooks) address an ancestor-declared
     // writable property by its bare name without the consumer macro having to know the ancestor's
@@ -1911,6 +1934,9 @@ fn build_props_macro(
                 (@if_option_param_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
                     #parent_macro!(@if_option_param_from $name, { $($yes)* }, { $($no)* })
                 };
+                (@if_text_input_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                    #parent_macro!(@if_text_input_from $name, { $($yes)* }, { $($no)* })
+                };
             }
         }
         // The construct-time walk reports an undeclared name; the mount-time one only looks for
@@ -1928,6 +1954,7 @@ fn build_props_macro(
                 ));
             };
             (@if_option_param_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
+            (@if_text_input_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
             (@check_initial_name_from $origin:ident, $name:ident) => {
                 compile_error!(concat!(
                     "`",
@@ -3046,6 +3073,11 @@ fn build_props_macro(
             (@if_option_param $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
                 $crate::#macro_ident!(@if_option_param_from $name, { $($yes)* }, { $($no)* });
             };
+            // Whether `name` is an input declared `String` or `Option<String>`: `{ yes }, { no }`.
+            (@if_text_input $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                $crate::#macro_ident!(@if_text_input_from $name, { $($yes)* }, { $($no)* })
+            };
+            #(#text_input_arms)*
             (@check_initial_name $name:ident) => {
                 $crate::#macro_ident!(@check_initial_name_from #bare_ident, $name);
             };

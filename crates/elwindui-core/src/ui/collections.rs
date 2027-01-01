@@ -4,7 +4,7 @@
 //! [`DynamicChild`] machinery the generated `if`/`for` view code drives.
 
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The Visual tree's actual child storage (the low-level
 /// counterpart to `Panel.Children`'s `UIElementCollection` below) — a plain, runtime-mutable
@@ -588,6 +588,8 @@ pub struct DynamicChildSlot<T: ?Sized> {
     reconcile_again: Cell<bool>,
     /// The revision of the collection the items were built from (`Self::set_revision`).
     revision: Cell<Option<u64>>,
+    /// The row that owns the slot is gone.
+    closed: Cell<bool>,
 }
 
 /// A dynamic child together with subscriptions that must live exactly as long as that child.
@@ -858,7 +860,8 @@ impl<T: ?Sized> Default for RowList<T> {
 }
 
 impl<T: ?Sized> RowList<T> {
-    /// The rows of `items`, which keep the row of an item that was there before.
+    /// The rows of `items`, which keep the row of an item that was there before. An item that is
+    /// there twice has two rows.
     pub fn set_rc_items<U: ?Sized + 'static>(
         &self,
         items: &[Rc<U>],
@@ -868,15 +871,19 @@ impl<T: ?Sized> RowList<T> {
         let previous_items = self.items.borrow().clone();
         let mut previous_indices = HashMap::with_capacity(previous_keys.len());
         for (index, key) in previous_keys.iter().enumerate() {
-            previous_indices.entry(*key).or_insert(index);
+            previous_indices
+                .entry(*key)
+                .or_insert_with(VecDeque::new)
+                .push_back(index);
         }
         let mut next_keys = Vec::with_capacity(items.len());
         let mut next_items = Vec::with_capacity(items.len());
         for item in items {
             let key = Rc::as_ptr(item) as *const () as usize;
             let rendered = previous_indices
-                .get(&key)
-                .map(|index| Rc::clone(&previous_items[*index]))
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+                .map(|index| Rc::clone(&previous_items[index]))
                 .filter(|row| row.is_complete())
                 .unwrap_or_else(|| Rc::new(render(item)));
             next_keys.push(key);
@@ -932,7 +939,26 @@ impl<T: ?Sized> Default for DynamicChildSlot<T> {
             reconciling: Cell::new(false),
             reconcile_again: Cell::new(false),
             revision: Cell::new(None),
+            closed: Cell::new(false),
         }
+    }
+}
+
+/// The slot of an element in a row. A host with a single content has none (`()`).
+#[doc(hidden)]
+pub trait RowSlot {
+    /// Ends the slot together with its row. Application code that runs while the slot is written
+    /// may remove the row: nothing enters the element any more.
+    fn close(&self);
+}
+
+impl RowSlot for () {
+    fn close(&self) {}
+}
+
+impl<T: ?Sized> RowSlot for DynamicChildSlot<T> {
+    fn close(&self) {
+        self.closed.set(true);
     }
 }
 
@@ -1014,6 +1040,16 @@ impl<T: ?Sized + 'static> DynamicRegionSlot for DynamicChildSlot<T> {
 }
 
 impl<T: ?Sized + 'static> DynamicChildSlot<T> {
+    /// Ends the children that did not enter the host before the slot was closed.
+    fn abandon(&self, next_children: &[Presented<T>]) {
+        let applied = self.applied.borrow().clone();
+        for (child, _) in next_children {
+            if !applied.iter().any(|(hosted, _)| same_child(hosted, child)) {
+                teardown_dynamic_child(child);
+            }
+        }
+    }
+
     /// Whether the slot still holds the items built from `revision` of their collection. A `for`
     /// over items without `Rc` identity is rebuilt only when this is false.
     #[doc(hidden)]
@@ -1145,6 +1181,10 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
         let previous_children = self.applied.borrow().clone();
         let mut next_children = Vec::new();
         self.rows.present(None, &mut next_children);
+        if self.closed.get() {
+            self.abandon(&next_children);
+            return;
+        }
         let host_changed = previous_children.len() != next_children.len()
             || previous_children
                 .iter()
@@ -1205,6 +1245,16 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
                     host.insert(start + index, moved);
                     let moved = current.remove(from);
                     current.insert(index, moved);
+                }
+                None if self.closed.get() => {
+                    let entered = next_children
+                        .iter()
+                        .filter(|(child, _)| current.iter().any(|hosted| same_child(hosted, child)))
+                        .cloned()
+                        .collect();
+                    *self.applied.borrow_mut() = entered;
+                    self.abandon(&next_children);
+                    return;
                 }
                 None => {
                     host.insert(start + index, Rc::clone(child));

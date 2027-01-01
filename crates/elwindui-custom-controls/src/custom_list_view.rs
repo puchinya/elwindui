@@ -220,6 +220,8 @@ pub struct ListState {
     last_desired: Cell<Size>,
     measuring: Cell<bool>,
     measure_again: Cell<bool>,
+    /// The control was unmounted.
+    released: Cell<bool>,
 }
 
 /// Leaves the measuring state, also when a row builder panics.
@@ -513,6 +515,9 @@ impl CustomListView {
             return Some(built);
         }
         let state = self.list_state();
+        if state.released.get() {
+            return None;
+        }
         let list: Rc<CustomListView> = weak_self_from_visual_owner(self).upgrade()?;
         let viewport = state.viewport.borrow().clone()?;
         let (key, element) = state.segments.borrow().key(row)?;
@@ -568,6 +573,11 @@ impl CustomListView {
                 _built: built,
             }
         };
+        if state.released.get() {
+            // The item's elements removed the list while they were built.
+            self.discard(item);
+            return None;
+        }
         let container = item.rows.get(element).cloned();
         state.built.borrow_mut().insert(first, item);
         container
@@ -1198,6 +1208,7 @@ impl CustomListView {
     fn release_with_control(&self) {
         let state = self.list_state();
         self.add_unmount_hook(Box::new(move || {
+            state.released.set(true);
             // The rows themselves are in the tree and were unmounted with it.
             drop(state.built.take());
             for item in state.parked.take() {

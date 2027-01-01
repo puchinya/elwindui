@@ -210,6 +210,65 @@ fn with_region_updates(notify: impl FnOnce()) {
     }
 }
 
+/// The update of one region or attribute of a `for` row (Issue #468). The row observes what the
+/// update reads before it builds any element, because an element may change that. A change that
+/// arrives while the row is being built, or while the update runs, waits until that is done.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct RowUpdate(std::rc::Rc<RowUpdateState>);
+
+#[derive(Default)]
+struct RowUpdateState {
+    update: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
+    running: std::cell::Cell<bool>,
+    again: std::cell::Cell<bool>,
+}
+
+impl RowUpdate {
+    /// What the row's observers call.
+    pub fn listener(&self) -> std::rc::Rc<dyn Fn()> {
+        let this = self.clone();
+        std::rc::Rc::new(move || this.run())
+    }
+
+    /// The row is ready for `update`, which builds the first content.
+    pub fn start(&self, update: std::rc::Rc<dyn Fn()>) {
+        *self.0.update.borrow_mut() = Some(update);
+        self.run();
+    }
+
+    /// The row is ready for `update`, and already shows what it read when it was built.
+    pub fn ready(&self, update: std::rc::Rc<dyn Fn()>) {
+        *self.0.update.borrow_mut() = Some(update);
+        if self.0.again.get() {
+            self.run();
+        }
+    }
+
+    fn run(&self) {
+        struct Done<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.0.again.set(true);
+        let update = self.0.update.borrow().clone();
+        let Some(update) = update else { return };
+        if self.0.running.replace(true) {
+            return;
+        }
+        let _done = Done(&self.0.running);
+        for _ in 0..RegionRefresh::MAX_PASSES {
+            if !self.0.again.replace(false) {
+                return;
+            }
+            update();
+        }
+        RegionRefresh::unsettled();
+    }
+}
+
 /// Writes the elements of a region's rows into its host again, after an `if`/`match` in a row
 /// selected another arm (Issue #468). The view, or the row, that owns the region owns this; what
 /// is inside the region only holds a [`RegionUpdater`].

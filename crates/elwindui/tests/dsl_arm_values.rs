@@ -665,3 +665,149 @@ fn a_fixed_input_takes_the_new_value_of_the_arm_anywhere() {
         }
     }
 }
+
+// --- rows that change what they are built from ------------------------------------------------------
+
+#[component(inherits VerticalLayout)]
+struct ChangingRows {
+    #[prop(default = None)]
+    d: Option<String>,
+    #[prop(default = true)]
+    b: bool,
+    #[prop(default = Vec::new())]
+    xs: Vec<String>,
+    #[prop(default = Vec::new())]
+    items: Vec<Rc<Node>>,
+    body: view! {
+        for x in xs {
+            if let Some(k) = d { Label { l: k } Label { l: x } }
+            VerticalLayout { if b { Label { l: "b" } Label { l: x } } else { Label { l: "n" } } }
+            VerticalLayout { for y in xs { Label { l: format!("{x}{y}") } } }
+        }
+        for it in items {
+            if let Some(g) = it.child { Label { l: g.name } } else { Label { l: "none" } }
+            TextBlock { text: format!("{}", it.child.is_some()) }
+            EnvironmentScope { arm_tag: it.name, Label { l: "i" } }
+        }
+    },
+}
+
+#[component]
+impl ChangingRows {}
+
+type Change = fn(&ChangingRows, &Rc<Node>);
+
+/// What a row reads may change while the row, or an arm in it, is built.
+#[test]
+fn a_row_shows_what_its_own_elements_change() {
+    let changes: [Change; 6] = [
+        |view, _| view.set_d(None),
+        |view, _| view.set_d(Some("q".to_string())),
+        |view, _| view.set_b(!view.b()),
+        |view, _| view.set_xs(vec!["3".to_string()]),
+        |_, item| item.set_child(Some(node("new"))),
+        |_, item| {
+            item.set_child(None);
+            item.set_name("renamed".to_string());
+        },
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        for at in 0..24 {
+            LOG.take();
+            let view = ChangingRows::new();
+            let item = node("item");
+            item.set_child(Some(node("old")));
+            let (weak, target) = (Rc::downgrade(&view), item.clone());
+            let count = std::cell::Cell::new(0);
+            on_event(move |_| {
+                if count.replace(count.get() + 1) == at {
+                    let Some(view) = weak.upgrade() else { return };
+                    change(&view, &target);
+                }
+            });
+            view.set_xs(vec!["1".to_string(), "2".to_string()]);
+            view.set_items(vec![item.clone()]);
+            view.set_d(Some("a".to_string()));
+            view.set_b(false);
+            HOOK.set(None);
+            let log = LOG.take();
+            let entered = log.iter().filter(|event| event.starts_with('+')).count();
+            let left = log.len() - entered;
+
+            let fresh = ChangingRows::new();
+            fresh.set_xs(view.xs());
+            fresh.set_d(view.d());
+            fresh.set_b(view.b());
+            fresh.set_items(view.items());
+            let what = format!("change {number} at {at}: {log:?}");
+            assert_eq!(shown(&*view), shown(&*fresh), "{what}");
+            let labels = shown(&*view)
+                .iter()
+                .filter(|text| text.contains('@'))
+                .count();
+            assert_eq!(entered - left, labels, "{what}");
+        }
+    }
+    LOG.take();
+}
+
+#[component(inherits VerticalLayout)]
+struct TwoBindings {
+    #[bindable]
+    vm: Rc<Node>,
+    #[prop(default = None)]
+    d: Option<String>,
+    #[prop(default = None)]
+    e: Option<String>,
+    body: view! {
+        if let Some(c) = vm.child {
+            if let Some(g) = c.child { Fixed { l: format!("{}{}", c.name, g.name) } }
+        }
+        for x in vec![1, 2] {
+            if let Some(h) = vm.child { if let Some(i) = h.child { Fixed { l: format!("{x}{}{}", h.name, i.name) } } }
+        }
+        if let Some(j) = d { for y in vec![1] { if let Some(k) = e { Fixed { l: format!("{y}{j}{k}") } } } }
+    },
+}
+
+#[component]
+impl TwoBindings {}
+
+#[test]
+fn a_fixed_input_follows_every_binding_it_reads() {
+    let shared = node("s");
+    let parent = |name: &str| {
+        let parent = node(name);
+        parent.set_child(Some(shared.clone()));
+        parent
+    };
+    let vm = node("vm");
+    let view = TwoBindings::new(vm.clone());
+    view.set_e(Some("e".to_string()));
+    for name in ["a", "b"] {
+        vm.set_child(Some(parent(name)));
+        view.set_d(Some(name.to_string()));
+        let expected = [
+            format!("fixed {name}s"),
+            format!("fixed 1{name}s"),
+            format!("fixed 2{name}s"),
+            format!("fixed 1{name}e"),
+        ];
+        assert_eq!(shown(&*view), expected);
+    }
+}
+
+/// An item that is in the collection twice has two rows.
+#[test]
+fn an_item_may_be_there_twice() {
+    let view = ChangingRows::new();
+    let (a, b) = (node("a"), node("b"));
+    view.set_items(vec![a.clone(), b.clone()]);
+    view.set_items(vec![a.clone(), a.clone(), b, a]);
+    let scopes: Vec<_> = shown(&*view)
+        .into_iter()
+        .filter(|text| text.starts_with("i@"))
+        .collect();
+    assert_eq!(scopes, ["i@a0", "i@a0", "i@b0", "i@a0"]);
+    LOG.take();
+}

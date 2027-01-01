@@ -7378,6 +7378,7 @@ fn generate_view(
         rows: Vec::new(),
         outside_rows: None,
         region_updater: None,
+        row_builds_components: false,
         row_serial: Default::default(),
         row_reads: Default::default(),
         own_fields,
@@ -13191,6 +13192,9 @@ struct ViewCtx {
     /// Issue #468: the `RegionUpdater` of the region whose elements the current row, or branch in a
     /// row, is a part of.
     region_updater: Option<syn::Ident>,
+    /// Issue #468: whether the current row, or branch in a row, builds an element that runs
+    /// application code. That code may change what the row reads.
+    row_builds_components: bool,
     /// Issue #422: numbers `for` regions and row reads, shared like `binding_serial`.
     row_serial: Rc<std::cell::Cell<usize>>,
     /// Issue #422: what this view's rows read from outside themselves, filled while planning.
@@ -13972,6 +13976,7 @@ pub(crate) fn lower_template_body(
         rows: Vec::new(),
         outside_rows: None,
         region_updater: None,
+        row_builds_components: false,
         row_serial: Default::default(),
         row_reads: Default::default(),
         own_fields: HashMap::new(),
@@ -16853,13 +16858,15 @@ impl RowDependencies {
     }
 
     /// Whether it reads anything but the row's own item (`emit_for_item_subscriptions` observes
-    /// that one). Items of a type unknown here are observed like outer ones.
+    /// that one). Items of a type unknown here are observed like outer ones, and so is the item of
+    /// a row that builds components (`ViewCtx::row_builds_components`).
     fn reach_outside(&self, ctx: &ViewCtx) -> bool {
         self.view
-            || self
-                .items
-                .iter()
-                .any(|index| index + 1 != ctx.rows.len() || ctx.rows[*index].may_be_owner())
+            || self.items.iter().any(|index| {
+                ctx.row_builds_components
+                    || index + 1 != ctx.rows.len()
+                    || ctx.rows[*index].may_be_owner()
+            })
     }
 }
 
@@ -16967,6 +16974,22 @@ fn emit_row_subscriptions(expr: &ViewExpr, update: &syn::Ident, ctx: &ViewCtx) -
     out
 }
 
+/// Declares the `RowUpdate` called `own_update` and runs `observers`, which call `update`. This
+/// comes before the elements of the row (`RowUpdate`).
+fn emit_row_update_observers(
+    own_update: &syn::Ident,
+    observers: &TokenStream,
+    update: &syn::Ident,
+) -> TokenStream {
+    quote! {
+        let #own_update = elwindui::core::reactive::RowUpdate::default();
+        {
+            let #update = #own_update.listener();
+            #observers
+        }
+    }
+}
+
 /// Issue #422: keeps the attributes of a row up to date that read a value from outside it — the
 /// view's own or an outer `for` item. Each such attribute is written again on its own; the row is
 /// not rebuilt. The view and the element are held weakly.
@@ -16976,8 +16999,10 @@ fn emit_row_outside_observers(
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
-) -> TokenStream {
+) -> (TokenStream, TokenStream) {
+    let mut observe = TokenStream::new();
     let mut out = TokenStream::new();
+    let mut count = 0;
     let update = format_ident!("__elwindui_row_update");
     for node in plan {
         let is_scope = node.type_path == ENVIRONMENT_SCOPE_MARKER;
@@ -17062,16 +17087,22 @@ fn emit_row_outside_observers(
                 (quote! { let #widget = &#binding; }, vec![widget])
             };
             let action = emit_row_update(&set, ctx, row_locals, &weak_nodes);
+            let own_update = format_ident!("__elwindui_row_update_{count}");
+            count += 1;
+            observe.extend(emit_row_update_observers(
+                &own_update,
+                &subscriptions,
+                &update,
+            ));
             out.extend(quote! {
                 {
                     #widget_binding
-                    let #update = #action;
-                    #subscriptions
+                    #own_update.ready(#action);
                 }
             });
         }
     }
-    out
+    (observe, out)
 }
 
 /// The properties of `item` that `expr` reads, or `None` if it may read any of them: it uses the
@@ -17377,7 +17408,8 @@ fn emit_renderer_local_dynamic_regions(
     ctx: &ViewCtx,
     from: &Module,
     table: &SymbolTable,
-) -> (TokenStream, TokenStream) {
+) -> (TokenStream, TokenStream, TokenStream) {
+    let mut observe = TokenStream::new();
     let mut refreshes = TokenStream::new();
     let mut out = TokenStream::new();
     let region_locals = plan
@@ -17417,7 +17449,7 @@ fn emit_renderer_local_dynamic_regions(
             out.extend(quote! {
                 __dynamic_item_subscriptions.push(elwindui::core::reactive::Subscription::new({
                     let slot = std::rc::Rc::clone(&#slot);
-                    move || drop(slot)
+                    move || elwindui::core::ui::RowSlot::close(&*slot)
                 }));
             });
         }
@@ -17437,18 +17469,10 @@ fn emit_renderer_local_dynamic_regions(
         let refresh = emit_renderer_local_dynamic_refresh(plan, node, parent, ctx, from, table);
         let action = emit_row_update(&refresh, ctx, &locals, weak_nodes);
         let own_update = format_ident!("{}_update", slot);
-        refreshes.extend(quote! {
-            let #own_update = #action;
-            #own_update();
-        });
-        out.extend(quote! {
-            {
-                let #update = #own_update;
-                #observers
-            }
-        });
+        observe.extend(emit_row_update_observers(&own_update, &observers, &update));
+        refreshes.extend(quote! { #own_update.start(#action); });
     }
-    (refreshes, out)
+    (observe, refreshes, out)
 }
 
 /// Wires every `on_*` event attribute declared on an element inside a `for` loop's own item
@@ -27762,24 +27786,32 @@ fn isolate_binding_receivers(
         match entry {
             ChildEntry::Literal(node) => {
                 isolate_binding_receivers(&mut node.children, scope, in_row, from, table);
-                let receiver = scope.iter().rev().find(|(name, _, _)| {
-                    element_receives_binding_as_fixed_input(
-                        &node.type_path,
-                        &node.attributes,
-                        name,
-                        in_row,
-                        from,
-                        table,
-                    )
-                });
-                if let Some((_, subject, pattern)) = receiver {
-                    let element = node.clone();
+                // A view rebuilds the receiver for every binding it reads (`binding_lazy_rebuilds`).
+                // An arm in a row is rebuilt for its own binding: the receiver is put in an arm for
+                // each, the innermost binding in the innermost arm.
+                let receivers: Vec<_> = scope
+                    .iter()
+                    .rev()
+                    .filter(|(name, _, _)| {
+                        element_receives_binding_as_fixed_input(
+                            &node.type_path,
+                            &node.attributes,
+                            name,
+                            in_row,
+                            from,
+                            table,
+                        )
+                    })
+                    .take(if in_row { usize::MAX } else { 1 })
+                    .collect();
+                for (_, subject, pattern) in receivers {
+                    let inner = entry.clone();
                     *entry = ChildEntry::Match {
                         value: subject.clone(),
                         arms: vec![
                             crate::ast::MatchArm {
                                 pattern: pattern.clone(),
-                                body: vec![ChildEntry::Literal(element)],
+                                body: vec![inner],
                             },
                             crate::ast::MatchArm {
                                 pattern: GONE_RECEIVER_PATTERN.to_string(),
@@ -27803,13 +27835,23 @@ fn isolate_binding_receivers(
                     if let Some(name) = arm_pattern_binding(&arm.pattern) {
                         inner.push((name, value.clone(), arm.pattern.clone()));
                     }
+                    let receives = |node: &ElementNode, name: &str| {
+                        element_receives_binding_as_fixed_input(
+                            &node.type_path,
+                            &node.attributes,
+                            name,
+                            in_row,
+                            from,
+                            table,
+                        )
+                    };
                     // An arm that is already exactly one receiver is its own rebuildable leaf.
                     let already_isolated = matches!(
                         arm.body.as_slice(),
                         [ChildEntry::Literal(node)]
-                            if inner.last().is_some_and(|(name, _, _)| {
-                                    element_receives_binding_as_fixed_input(&node.type_path, &node.attributes, name, in_row, from, table)
-                                })
+                            if inner.last().is_some_and(|(name, _, _)| receives(node, name))
+                                && !(in_row
+                                    && scope.iter().any(|(name, _, _)| receives(node, name)))
                     );
                     if already_isolated {
                         continue;
@@ -28120,16 +28162,19 @@ fn binding_lazy_rebuilds(
                             attached_property(&attribute.name).is_none()
                                 && view_expr_bare_bindings(&attribute.value, ctx).contains(&binding)
                         });
-                        if reads_binding
-                            || element_receives_binding_as_fixed_input(
-                                &leaf.type_path,
-                                &leaf.attributes,
-                                &binding,
-                                false,
-                                from,
-                                table,
-                            )
-                        {
+                        // The fixed inputs may read the binding of an arm around this one too.
+                        let bindings = ctx.bindings.keys().filter(|name| {
+                            (reads_binding && **name == binding)
+                                || element_receives_binding_as_fixed_input(
+                                    &leaf.type_path,
+                                    &leaf.attributes,
+                                    name,
+                                    false,
+                                    from,
+                                    table,
+                                )
+                        });
+                        for binding in bindings {
                             let caches = out.entry(binding.clone()).or_default();
                             if whole_unit {
                                 unit_cache_idents(leaves, caches);
@@ -29156,6 +29201,7 @@ pub(crate) fn emit_template_event_closure_body_for_target_with_fields(
         rows: Vec::new(),
         outside_rows: None,
         region_updater: None,
+        row_builds_components: false,
         row_serial: Default::default(),
         row_reads: Default::default(),
         own_fields: HashMap::new(),
@@ -32594,8 +32640,17 @@ struct NotepadWindow {
         assert!(window_str.contains("__refresh_dynamic_regions"));
         assert!(window_str.contains("DynamicChild :: with_children"));
         assert!(window_str.contains("__dynamic_item_subscriptions"));
-        assert!(window_str.contains("ItemObservation (& * source)) . observe_item"));
-        assert!(window_str.contains("__elwindui_item_widget . set_header"));
+        // The row builds a component, which may change the item: the header is observed first.
+        let position = |text: &str| window_str.find(text).unwrap_or_else(|| panic!("no {text}"));
+        assert!(
+            position("RowUpdate :: default ()") < position("TabViewItem :: new ()"),
+            "{window_str}"
+        );
+        assert!(
+            window_str.contains("__elwindui_item_widget . set_header")
+                || window_str.contains("@ resync_item_set __elwindui_item_widget , header"),
+            "{window_str}"
+        );
         assert!(!window_str.contains("set_items_source"));
     }
 

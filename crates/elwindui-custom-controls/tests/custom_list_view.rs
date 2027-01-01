@@ -1249,3 +1249,65 @@ fn the_selection_follows_unsized_items() {
     );
     assert_eq!(find_list(&view).unwrap().selected_index(), Some(0));
 }
+
+thread_local! {
+    static ON_ENTER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct RemovingRow {
+    body: view! {
+        on_mount {
+            LIVE.with(|count| count.set(count.get() + 1));
+            let on_enter = ON_ENTER.with(|hook| hook.borrow().clone());
+            if let Some(on_enter) = on_enter { on_enter(); }
+        }
+        on_unmount { LIVE.with(|count| count.set(count.get() - 1)); }
+        TextBlock { text: "row" }
+    },
+}
+
+#[elwindui::component]
+impl RemovingRow {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct RemovedList {
+    #[prop(default = true)]
+    shown: bool,
+    body: view! {
+        if shown {
+            elwindui_custom_controls::CustomListView {
+                for n in vec![1, 2, 3] { RemovingRow {} TextBlock { text: format!("{n}") } }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl RemovedList {}
+
+/// A row may remove the list while the list builds it (Issue #468).
+#[test]
+fn a_row_that_removes_the_list_is_unmounted() {
+    reset_counts();
+    let list = RemovedList::new();
+    let target = Rc::downgrade(&list);
+    ON_ENTER.set(Some(Rc::new(move || {
+        if live() == 2
+            && let Some(list) = target.upgrade()
+        {
+            list.set_shown(false);
+        }
+    })));
+    let view: Rc<dyn UIElementExt> = list;
+    layout_root(
+        &view,
+        Size {
+            width: 100.0,
+            height: 100.0,
+        },
+    );
+    assert!(find_list(&view).is_none());
+    assert_eq!(live(), 0);
+    ON_ENTER.set(None);
+}

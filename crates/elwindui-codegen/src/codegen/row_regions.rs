@@ -454,8 +454,42 @@ pub(super) fn emit_region_update(
     )
 }
 
+/// Whether `entries` have an element that may run application code while it is built.
+fn builds_components(entries: &[ChildEntry], from: &Module, table: &SymbolTable) -> bool {
+    let element = |node: &ElementNode| {
+        let info = table.resolve(from, &node.type_path);
+        let is_builtin = is_environment_scope(node)
+            || matches!(
+                dsl_type_origin(&node.type_path, info),
+                DslTypeOrigin::Builtin
+            );
+        !is_builtin
+            || builds_components(&node.children, from, table)
+            || node
+                .attributes
+                .iter()
+                .any(|attribute| matches!(attribute.value, ViewExpr::Element(_)))
+    };
+    entries.iter().any(|entry| match entry {
+        ChildEntry::Literal(node) => element(node),
+        ChildEntry::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            builds_components(then_branch, from, table)
+                || builds_components(else_branch, from, table)
+        }
+        ChildEntry::Match { arms, .. } => arms
+            .iter()
+            .any(|arm| builds_components(&arm.body, from, table)),
+        ChildEntry::For { body, .. } => builds_components(body, from, table),
+        ChildEntry::Ref(_) => false,
+    })
+}
+
 /// The statements that build one row, or one arm inside a row, ending in its `DynamicChild`. `ctx`
-/// has the items in scope, and `set_up` runs once `__dynamic_item_subscriptions` exists.
+/// has the items in scope, and `set_up` runs once the elements exist.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_row_body(
     body: &[ChildEntry],
@@ -467,6 +501,10 @@ pub(super) fn emit_row_body(
     environment_scope: Option<&syn::Ident>,
     set_up: &TokenStream,
 ) -> TokenStream {
+    let ctx = &ViewCtx {
+        row_builds_components: builds_components(body, from, table),
+        ..ctx.clone()
+    };
     let mut plan = Vec::new();
     let mut contents = Vec::new();
     let mut regions = Vec::new();
@@ -505,14 +543,15 @@ pub(super) fn emit_row_body(
     }
     let slots = emit_renderer_local_dynamic_slot_declarations(&plan, from, table);
     let wiring = emit_for_item_wiring(&plan, ctx, from, table);
-    let (refreshes, region_subscriptions) =
+    let (observe_regions, refreshes, region_subscriptions) =
         emit_renderer_local_dynamic_regions(&plan, &row_locals, ctx, from, table);
     let subscriptions = ctx
         .rows
         .last()
         .filter(|row| row.rc)
         .map(|row| emit_for_item_subscriptions(&plan, &row.name, ctx, from, table));
-    let outside_subscriptions = emit_row_outside_observers(&plan, &row_locals, ctx, from, table);
+    let (observe_outside, outside_subscriptions) =
+        emit_row_outside_observers(&plan, &row_locals, ctx, from, table);
     let brush_subscriptions = emit_semantic_brush_observers(
         &plan,
         &[],
@@ -522,7 +561,7 @@ pub(super) fn emit_row_body(
         table,
         &quote! { __dynamic_item_subscriptions },
     );
-    let (direct_storage, direct_build, direct_subscriptions) =
+    let (direct_storage, observe_direct, direct_build) =
         emit_direct_regions(&regions, &row_locals, ctx, item_trait);
     let transition = plan.iter().find_map(|node| {
         node.modifiers.iter().find_map(|modifier| match modifier {
@@ -570,21 +609,23 @@ pub(super) fn emit_row_body(
         use elwindui::core::ui::{UnplacedOther as _, UnplacedUi as _};
         #[allow(unused_mut)]
         let mut __elwindui_row_elements = elwindui::core::ui::UnplacedElements::default();
+        #[allow(unused_mut)]
+        let mut __dynamic_item_subscriptions: Vec<elwindui::core::reactive::Subscription> =
+            Vec::new();
+        #observe_regions
+        #observe_direct
+        #observe_outside
         #slots
         #direct_storage
         #construct
         #refreshes
         #wiring
         #direct_build
-        #[allow(unused_mut)]
-        let mut __dynamic_item_subscriptions: Vec<elwindui::core::reactive::Subscription> =
-            Vec::new();
         #set_up
         #region_subscriptions
         #subscriptions
         #outside_subscriptions
         #brush_subscriptions
-        #direct_subscriptions
         #dynamic_item
     }
 }
@@ -737,7 +778,7 @@ pub(super) fn plan_rows(
     (renderer, rc_identity)
 }
 
-/// The storage, the first content and the observers of the regions directly in a row or an arm.
+/// The storage, the observers and the first content of the regions directly in a row or an arm.
 fn emit_direct_regions(
     regions: &[DirectRegion],
     row_locals: &[syn::Ident],
@@ -792,18 +833,10 @@ fn emit_direct_regions(
         let locals: Vec<syn::Ident> = row_locals.iter().chain([storage]).cloned().collect();
         let action = emit_row_update(&change, ctx, &locals, &[]);
         let own_update = format_ident!("{}_update", storage);
-        builds.extend(quote! {
-            let #own_update = #action;
-            #own_update();
-        });
-        subscriptions.extend(quote! {
-            {
-                let #update = #own_update;
-                #observers
-            }
-        });
+        subscriptions.extend(emit_row_update_observers(&own_update, &observers, &update));
+        builds.extend(quote! { #own_update.start(#action); });
     }
-    (storages, builds, subscriptions)
+    (storages, subscriptions, builds)
 }
 
 /// An item of a row is a reference to it. An expression compares it, or uses it as a condition,

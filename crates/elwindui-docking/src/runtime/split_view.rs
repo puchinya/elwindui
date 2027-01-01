@@ -1,7 +1,7 @@
 //! Retained split-grid state and one-shot model persistence transactions.
 
 use crate::core::layout::Orientation;
-use crate::core::ui::{Grid, UIElementExt};
+use crate::core::ui::{Grid, GridExt};
 use crate::model::{DockLayoutModel, SplitAddress};
 use std::rc::Rc;
 
@@ -9,7 +9,8 @@ pub(crate) struct SplitterSession {
     original: DockLayoutModel,
     address: SplitAddress,
     boundary: usize,
-    extent: f32,
+    /// Arranged size of every pane when the drag began.
+    pane_sizes: Vec<f32>,
     captured: bool,
 }
 
@@ -21,18 +22,18 @@ impl SplitterSession {
         grid: Rc<Grid>,
         orientation: Orientation,
     ) -> Option<Self> {
-        let extent = match orientation {
-            Orientation::Horizontal => grid.arranged_width(),
-            Orientation::Vertical => grid.arranged_height(),
-        }?;
-        if !extent.is_finite() || extent <= 0.0 {
+        let pane_sizes = match orientation {
+            Orientation::Horizontal => grid.resolved_column_sizes(),
+            Orientation::Vertical => grid.resolved_row_sizes(),
+        };
+        if pane_sizes.is_empty() {
             return None;
         }
         Some(Self {
             original: model.clone(),
             address,
             boundary,
-            extent,
+            pane_sizes,
             captured: true,
         })
     }
@@ -50,11 +51,9 @@ impl SplitterSession {
             return None;
         }
         self.captured = false;
-        self.original.with_adjacent_split_weights(
-            &self.address,
-            self.boundary,
-            cumulative_delta,
-            self.extent,
-        )
+        let mut sizes = self.pane_sizes.clone();
+        *sizes.get_mut(self.boundary)? += cumulative_delta;
+        *sizes.get_mut(self.boundary + 1)? -= cumulative_delta;
+        self.original.with_split_sizes(&self.address, &sizes)
     }
 }

@@ -3649,7 +3649,7 @@ fn removed_authored_groups_relocate_live_and_return_state_to_current_defaults() 
 }
 
 #[test]
-fn adjacent_split_resize_changes_only_the_two_boundary_weights() {
+fn split_sizes_become_weights_of_the_same_total() {
     let root = Node::Split {
         orientation: Orientation::Horizontal,
         children: vec![
@@ -3685,15 +3685,15 @@ fn adjacent_split_resize_changes_only_the_two_boundary_weights() {
         path: Vec::new(),
     };
     let resized = model
-        .with_adjacent_split_weights(&address, 1, 30.0, 300.0)
+        .with_split_sizes(&address, &[50.0, 130.0, 120.0])
         .expect("split boundary");
     let snapshot = resized.snapshot();
     let SnapshotNode::Split { children, .. } = snapshot.main_root.unwrap() else {
         panic!("expected split");
     };
     assert!((children[0].weight - (1.0 / 6.0)).abs() < 0.001);
-    assert!((children[1].weight - (5.0 / 12.0)).abs() < 0.001);
-    assert!((children[2].weight - (5.0 / 12.0)).abs() < 0.001);
+    assert!((children[1].weight - (13.0 / 30.0)).abs() < 0.001);
+    assert!((children[2].weight - (12.0 / 30.0)).abs() < 0.001);
 }
 
 #[test]
@@ -6963,9 +6963,9 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
     assert!(realization.borrow().active_splitter_for_test());
     assert_eq!(docking.layout(), original);
     assert_ne!(*grid.columns.borrow(), original_tracks);
-    // One before the press is hit-tested, one before the session reads the track sizes, and one
-    // for each move.
-    assert_eq!(relayout.flushes.get(), 2 + 30);
+    // One before each event is hit-tested, one before the session reads the track sizes, and one
+    // after each move changed the tracks.
+    assert_eq!(relayout.flushes.get(), 31 + 1 + 30);
     let measure_requests = relayout
         .requests
         .borrow()
@@ -7980,4 +7980,89 @@ fn a_canceled_auto_hide_resize_stays_inside_a_smaller_surface() {
     send_to_grip(&runtime, "on_pointer_canceled", 400.0);
     assert_eq!(layout(400.0), 240.0);
     assert_eq!(layout(900.0), 300.0);
+}
+
+#[test]
+fn an_auto_hide_pane_first_shown_on_a_small_surface_gets_its_third_later() {
+    for first in [40.0, 190.0, 239.0] {
+        let (_runtime, layout) = opened_right_pane();
+        assert_eq!(layout(first), (first - 160.0).max(1.0));
+        assert_eq!(layout(900.0), 300.0, "first {first}");
+    }
+}
+
+#[test]
+fn an_auto_hide_grip_held_while_the_surface_changes_chooses_no_size() {
+    let (runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    assert_eq!(layout(400.0), 240.0);
+    send_to_grip(&runtime, "on_pointer_moved", 600.0);
+    send_to_grip(&runtime, "on_pointer_released", 600.0);
+    assert_eq!(layout(900.0), 300.0);
+
+    // A drag that began on a limited pane, canceled after the surface grew.
+    assert_eq!(layout(400.0), 240.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+    send_to_grip(&runtime, "on_pointer_moved", 200.0);
+    assert_eq!(layout(900.0), 200.0);
+    send_to_grip(&runtime, "on_pointer_canceled", 200.0);
+    assert_eq!(layout(900.0), 300.0);
+}
+
+#[test]
+fn an_auto_hide_resize_ends_when_another_item_opens() {
+    let (mut runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    send_to_grip(&runtime, "on_pointer_moved", 400.0);
+    let size = Size {
+        width: 900.0,
+        height: 600.0,
+    };
+    runtime.auto_hide.open(item("other"), DockSide::Right, size);
+    send_to_grip(&runtime, "on_pointer_moved", 300.0);
+    send_to_grip(&runtime, "on_pointer_released", 300.0);
+    assert_eq!(layout(900.0), 300.0);
+}
+
+#[test]
+fn a_dragged_split_has_the_same_sizes_after_it_is_restored() {
+    let size = Size {
+        width: 720.0,
+        height: 420.0,
+    };
+    let (docking, _probes) = mounted_three_pane_probed_docking();
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    let before = first_split_grid(&docking).resolved_column_sizes();
+    let start = Point {
+        x: before[0] + 6.0,
+        y: 210.0,
+    };
+    let end = Point {
+        x: start.x + 90.0,
+        ..start
+    };
+    let dispatcher = PointerDispatcher::new();
+    for (kind, point) in [
+        (RawPointerEventKind::Pressed(MouseButton::Left), start),
+        (RawPointerEventKind::Moved, end),
+        (RawPointerEventKind::Released(MouseButton::Left), end),
+    ] {
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+        layout_root(&root, size);
+    }
+    let dragged = first_split_grid(&docking).resolved_column_sizes();
+    assert!((dragged[0] - before[0] - 90.0).abs() < 0.1, "{dragged:?}");
+
+    let (restored, _probes) = mounted_three_pane_probed_docking();
+    restored.set_layout(docking.layout());
+    let root: Rc<dyn UIElementExt> = restored.clone();
+    layout_root(&root, size);
+    let sizes = first_split_grid(&restored).resolved_column_sizes();
+    assert_eq!(sizes.len(), 3);
+    for (size, dragged) in sizes.iter().zip(&dragged) {
+        assert!((size - dragged).abs() < 0.1, "{sizes:?} {dragged:?}");
+    }
 }

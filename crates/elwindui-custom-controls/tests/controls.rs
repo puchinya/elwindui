@@ -3837,19 +3837,63 @@ fn overflow_scroll_buttons_are_accessible_buttons() {
     );
 }
 
+/// Runs the pending layout only when it is flushed.
+struct FlushingHost(std::rc::Weak<dyn UIElementExt>, Size);
+
+impl elwindui_core::ui::RelayoutHost for FlushingHost {
+    fn request_relayout(&self, _: u64, _: elwindui_core::ui::InvalidationKind) {}
+    fn flush_interactive_relayout(&self) {
+        if let Some(root) = self.0.upgrade() {
+            layout_root(&root, self.1);
+        }
+    }
+}
+
+/// The release that closes a tab may come before the layout an application change asked for.
+#[test]
+fn a_tab_is_closed_while_layout_is_pending() {
+    let size = Size {
+        width: 400.0,
+        height: 120.0,
+    };
+    for from_right in [9.0, 1.0] {
+        let (view, _, _) = add_view(2);
+        view.set_close_button_presentation(CloseButtonPresentation::Always);
+        let closed = Rc::new(RefCell::new(0));
+        let count = closed.clone();
+        view.set_on_close_request(Box::new(move |_| *count.borrow_mut() += 1));
+        let root: Rc<dyn UIElementExt> = view.clone();
+        layout_root(&root, size);
+        root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root), size))));
+        let close: Rc<dyn UIElementExt> = view.tab_items()[1].close_button();
+        let origin = absolute_offset(&close);
+        let position = Point {
+            x: origin.x + close.arranged_width().unwrap() - from_right,
+            y: origin.y + close.arranged_height().unwrap() / 2.0,
+        };
+        let event = PointerEventArgs {
+            position,
+            screen_position: None,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+        };
+        for name in ["on_pointer_pressed", "on_pointer_released"] {
+            // Every offset up to the root is gone until the next layout.
+            let mut node = Some(close.clone());
+            while let Some(element) = node {
+                element.invalidate_measure();
+                node = element.visual_parent();
+            }
+            dispatch_routed(&close, name, &event, &RoutedEventArgs::default());
+        }
+        assert_eq!(*closed.borrow(), 1, "{from_right}");
+    }
+}
+
 /// An application that turns columns into rows before the next layout: the key acts on the coming
 /// axis, as it does once that layout has run.
 #[test]
 fn a_key_on_an_auto_splitter_follows_the_pending_layout() {
-    struct FlushingHost(std::rc::Weak<dyn UIElementExt>);
-    impl elwindui_core::ui::RelayoutHost for FlushingHost {
-        fn request_relayout(&self, _: u64, _: elwindui_core::ui::InvalidationKind) {}
-        fn flush_interactive_relayout(&self) {
-            if let Some(root) = self.0.upgrade() {
-                layout_root(&root, SIZE);
-            }
-        }
-    }
     const SIZE: Size = Size {
         width: 300.0,
         height: 300.0,
@@ -3868,7 +3912,7 @@ fn a_key_on_an_auto_splitter_follows_the_pending_layout() {
             grid.children().add(splitter.clone());
             let root: Rc<dyn UIElementExt> = grid.clone();
             layout_root(&root, SIZE);
-            root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root)))));
+            root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root), SIZE))));
 
             let rows = vec![star(), GridLength::Fixed(8.0), star()];
             grid.set_columns(vec![star()]);

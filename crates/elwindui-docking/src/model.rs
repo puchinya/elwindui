@@ -719,17 +719,9 @@ impl DockLayoutModel {
         next
     }
 
-    /// Returns a transient model with only the adjacent panes at a retained split resized.
-    pub(crate) fn with_adjacent_split_weights(
-        &self,
-        address: &SplitAddress,
-        boundary: usize,
-        cumulative_delta: f32,
-        arranged_extent: f32,
-    ) -> Option<Self> {
-        if !arranged_extent.is_finite() || arranged_extent <= 0.0 || !cumulative_delta.is_finite() {
-            return None;
-        }
+    /// Returns this model with the panes of a split weighted by their arranged sizes, so that
+    /// rebuilding the split gives those sizes again. The total weight is kept.
+    pub(crate) fn with_split_sizes(&self, address: &SplitAddress, sizes: &[f32]) -> Option<Self> {
         let mut next = self.clone();
         let root = match address.root {
             RootKind::Main => next.workspace.main_root.as_mut(),
@@ -743,17 +735,17 @@ impl DockLayoutModel {
         let Node::Split { children, .. } = node else {
             return None;
         };
-        let (left, right) = (children.get(boundary)?, children.get(boundary + 1)?);
-        let total = left.weight + right.weight;
-        if !total.is_finite() || total <= 0.0 {
+        // A pane keeps some weight even when it was dragged shut.
+        let sizes: Vec<_> = sizes.iter().map(|size| size.max(0.01)).collect();
+        let weight: f32 = children.iter().map(|child| child.weight).sum();
+        let size: f32 = sizes.iter().sum();
+        let scale = weight / size;
+        if sizes.len() != children.len() || !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let shift = cumulative_delta / arranged_extent * total;
-        let left_weight = (left.weight + shift).max(0.0001);
-        let right_weight = (right.weight - shift).max(0.0001);
-        let pair_total = left_weight + right_weight;
-        children[boundary].weight = left_weight / pair_total * total;
-        children[boundary + 1].weight = right_weight / pair_total * total;
+        for (child, size) in children.iter_mut().zip(sizes) {
+            child.weight = size * scale;
+        }
         Some(next)
     }
 

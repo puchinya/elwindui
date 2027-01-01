@@ -233,6 +233,11 @@ impl PointerDispatcher {
         event: RawPointerEvent,
     ) -> bool {
         let routed = RoutedEventArgs::default();
+        // An element with pending layout has no bounds to hit, so an event that arrives before the
+        // layout an earlier one caused would miss it. A cancellation is not hit-tested.
+        if !matches!(event.kind, RawPointerEventKind::Canceled) {
+            root.flush_interactive_relayout();
+        }
         match event.kind {
             RawPointerEventKind::Moved => {
                 let hit = crate::ui::hit_test(root, event.position);
@@ -259,9 +264,6 @@ impl PointerDispatcher {
                 }
             }
             RawPointerEventKind::Pressed(button) => {
-                // An element with pending layout has no bounds to hit. A press chooses the target
-                // of a whole gesture, so it must not miss one that is about to be arranged.
-                root.flush_interactive_relayout();
                 let hit = crate::ui::hit_test(root, event.position);
                 self.update_hover(
                     hit.clone(),
@@ -907,7 +909,7 @@ mod pending_layout_tests {
     }
 
     #[test]
-    fn a_press_reaches_an_element_that_was_still_to_be_arranged() {
+    fn a_pointer_event_reaches_an_element_that_was_still_to_be_arranged() {
         let root = VerticalLayout::new();
         let target = VerticalLayout::new();
         target.set_background(Some(crate::graphics::Color::TRANSPARENT.into()));
@@ -917,26 +919,54 @@ mod pending_layout_tests {
         let root: Rc<dyn UIElementExt> = root;
         layout_root(&root, SIZE);
         root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root)))));
-        let pressed = Rc::new(Cell::new(0));
-        let count = pressed.clone();
-        target.register_routed_handler::<PointerEventArgs>(
+        let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+        for name in [
+            "on_pointer_moved",
             "on_pointer_pressed",
-            Box::new(move |_, _| count.set(count.get() + 1)),
+            "on_pointer_released",
+        ] {
+            let calls = calls.clone();
+            target.register_routed_handler::<PointerEventArgs>(
+                name,
+                Box::new(move |_, _| calls.borrow_mut().push(name)),
+            );
+        }
+        let wheel_calls = calls.clone();
+        target.register_routed_handler::<PointerWheelEventArgs>(
+            "on_pointer_wheel_changed",
+            Box::new(move |_, _| wheel_calls.borrow_mut().push("wheel")),
         );
 
-        target.invalidate_arrange();
-        PointerDispatcher::new().handle(
-            &root,
-            &crate::focus::FocusTracker::new(),
-            RawPointerEvent {
-                kind: RawPointerEventKind::Pressed(MouseButton::Left),
-                position: Point { x: 50.0, y: 50.0 },
-                screen_position: None,
-                modifiers: KeyModifiers::default(),
-                timestamp_ms: 0.0,
+        for kind in [
+            RawPointerEventKind::Moved,
+            RawPointerEventKind::Pressed(MouseButton::Left),
+            RawPointerEventKind::Released(MouseButton::Left),
+            RawPointerEventKind::WheelChanged {
+                delta_x: 0.0,
+                delta_y: 1.0,
             },
-        );
-        assert_eq!(pressed.get(), 1);
+        ] {
+            target.invalidate_arrange();
+            // A dispatcher of its own, so that no earlier press captures the event.
+            PointerDispatcher::new().handle(
+                &root,
+                &crate::focus::FocusTracker::new(),
+                RawPointerEvent {
+                    kind,
+                    position: Point { x: 50.0, y: 50.0 },
+                    screen_position: None,
+                    modifiers: KeyModifiers::default(),
+                    timestamp_ms: 0.0,
+                },
+            );
+        }
+        let expected = [
+            "on_pointer_moved",
+            "on_pointer_pressed",
+            "on_pointer_released",
+            "wheel",
+        ];
+        assert_eq!(*calls.borrow(), expected);
     }
 }
 

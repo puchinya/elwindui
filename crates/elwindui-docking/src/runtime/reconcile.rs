@@ -402,7 +402,6 @@ pub struct RuntimeRealization {
     surfaces: SurfaceRegistry,
     main_surface: SurfaceRuntime,
     surface_root: Rc<Grid>,
-    main_surface_child: Option<Rc<dyn UIElementExt>>,
     /// Runtime-only preferred auto-hide side per item: the side of its last root-edge drop or of
     /// the strip it was last unpinned from (`docking_spec.md`). Not persisted in snapshots.
     preferred_sides: BTreeMap<DockItemId, DockSide>,
@@ -512,7 +511,6 @@ impl RuntimeRealization {
             surfaces,
             main_surface,
             surface_root,
-            main_surface_child: None,
             preferred_sides: BTreeMap::new(),
             fixed_overrides: BTreeMap::new(),
             generated_group_options: std::cell::RefCell::new(BTreeMap::new()),
@@ -859,7 +857,7 @@ impl RuntimeRealization {
         self.main_surface.targets.clear();
         self.main_surface.insertion_marker.clear();
         self.main_surface.reset_visual_children();
-        if let Some(element) = main_surface_child.clone() {
+        if let Some(element) = main_surface_child {
             self.main_surface.add_main_child(element);
         }
 
@@ -968,7 +966,6 @@ impl RuntimeRealization {
         self.owners = desired_owners;
         self.root = root;
         self.floating = floating;
-        self.main_surface_child = main_surface_child;
         self.surfaces = surfaces;
         self.splits_by_address = planned_splits
             .into_iter()
@@ -2892,9 +2889,9 @@ impl RuntimeRealization {
 
 impl RuntimeRealization {
     fn detach_existing_tree(&mut self) {
-        if let Some(old_main) = self.main_surface_child.take() {
-            self.surface_root.children().remove(&old_main);
-        }
+        // Every surface lets go of its old content before any new parent takes it: removing an
+        // element from its old parent afterwards would cut it off from the new one.
+        self.main_surface.detach_main_child();
         if let Some(root) = self.root.as_ref() {
             detach_runtime_node(root);
         }
@@ -2907,6 +2904,7 @@ impl RuntimeRealization {
             runtime.surface.preview.clear();
             runtime.surface.targets.clear();
             runtime.surface.insertion_marker.clear();
+            runtime.surface.detach_main_child();
             runtime.surface.surface.content_root().children().clear();
             detach_runtime_node(&runtime.node);
         }

@@ -126,6 +126,10 @@ impl SurfaceRuntime {
         root.children().add(self.insertion_marker.visual());
     }
 
+    pub(crate) fn detach_main_child(&self) {
+        self.main_host.children().clear();
+    }
+
     pub(crate) fn add_main_child(&self, child: Rc<dyn UIElementExt>) {
         child
             .as_ui_element()

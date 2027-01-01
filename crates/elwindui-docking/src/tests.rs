@@ -3091,6 +3091,58 @@ fn a_strip_click_shows_the_pane_on_the_surface_that_holds_the_item_afterwards() 
     assert_eq!(parts.unwrap().0.visibility(), Visibility::Collapsed);
 }
 
+fn reaches(from: Rc<dyn UIElementExt>, root: &Rc<dyn UIElementExt>) -> bool {
+    std::iter::successors(Some(from), |element| element.visual_parent())
+        .any(|element| Rc::ptr_eq(&element, root))
+}
+
+#[test]
+fn splitting_the_only_group_keeps_its_tabs_working() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let names = ["first", "second", "third", "hidden"];
+    let items = names.map(|name| authored_item(name, name, true).0);
+    let docking = mounted_docking_with_items(items.to_vec());
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let side = DockSide::Top;
+    let strip = docking
+        .layout()
+        .with_item_moved(&item("hidden"), DockPlacement::AutoHide { side });
+    docking.set_layout(strip.unwrap());
+    layout_root(&root, size);
+    let split = DockPlacement::SplitGroup {
+        group: group("main"),
+        side: DockSide::Right,
+        weight: 1.0,
+    };
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("third"), split)
+            .unwrap(),
+    );
+    layout_root(&root, size);
+
+    let realization = docking.realization_for_test().unwrap();
+    let key = SnapshotGroupKey::Authored(group("main"));
+    let view = realization.borrow().group_for_test(&key).unwrap();
+    assert!(reaches(view.clone(), &root));
+    let element: Rc<dyn UIElementExt> = view.clone();
+    let top = SurfaceRegistry::bounds_in_host_root(&element).unwrap().y;
+    assert_eq!(top, 28.0, "below the strip");
+    let dispatcher = PointerDispatcher::new();
+    for (x, selected) in [(130.0, 1), (20.0, 0), (130.0, 1)] {
+        for kind in [LEFT_DOWN, LEFT_UP] {
+            let point = Point { x, y: top + 16.0 };
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        }
+        assert_eq!(view.selected_index(), selected, "{x}");
+    }
+}
+
 #[test]
 fn another_button_does_not_close_the_pane_a_press_began_in() {
     let size = Size {

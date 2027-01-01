@@ -24207,13 +24207,20 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         syn::visit_mut::visit_expr_mut(self, node);
     }
 
-    /// An item (a local function, `macro_rules!`) reads nothing of the view, and stays as written.
-    /// A macro's body may still name a row's item.
+    /// An item (a local function, `macro_rules!`) reads nothing of the view, and stays as written
+    /// but for the stores it reads. A macro's body may still name a row's item.
     fn visit_item_mut(&mut self, item: &mut syn::Item) {
         if let syn::Item::Macro(item) = item {
             self.record_row_items_in_tokens(&item.mac.tokens);
         }
-        crate::owner_path::restore_owner_paths(item);
+        let (ctx, mode) = (self.ctx, self.mode);
+        crate::owner_path::restore_owner_paths(item, &mut |path| {
+            Some(emit_owner_path_get(
+                &resolve_owner_path(path, ctx)?,
+                ctx,
+                mode,
+            ))
+        });
     }
 
     /// A macro in statement position (`println!("{}", vm.name);`).

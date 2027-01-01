@@ -363,49 +363,66 @@ pub fn lower_owner_paths(expr: &mut syn::Expr) {
 }
 
 /// Turns every marker in an item back into the field access it was: an item reads nothing from the
-/// view around it.
-pub fn restore_owner_paths(item: &mut syn::Item) {
-    struct Restorer;
-    impl VisitMut for Restorer {
+/// view around it. A store is not a part of the view, so `read_store` gives the value of its path,
+/// also in the arguments of a macro.
+pub fn restore_owner_paths(
+    item: &mut syn::Item,
+    read_store: &mut dyn FnMut(&OwnerPath) -> Option<TokenStream>,
+) {
+    struct Restorer<'a>(&'a mut dyn FnMut(&OwnerPath) -> Option<TokenStream>);
+    impl Restorer<'_> {
+        fn store(&mut self, path: &OwnerPath) -> Option<TokenStream> {
+            matches!(path.root, OwnerRoot::Store(_)).then(|| (self.0)(path))?
+        }
+    }
+    impl VisitMut for Restorer<'_> {
         fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
             if let syn::Expr::Macro(mac) = node
                 && let Some(path) = OwnerPath::from_marker(mac)
             {
-                let root = match &path.root {
-                    OwnerRoot::Name(name) => {
-                        let name = format_ident!("{name}");
-                        quote! { #name }
-                    }
-                    OwnerRoot::Store(type_path) => {
-                        let type_path: syn::Path =
-                            syn::parse_str(type_path).expect("a store path parses");
-                        quote! { #type_path::instance() }
-                    }
+                let restored = match self.store(&path) {
+                    Some(value) => quote! { (#value) },
+                    None => path.original_rust(match &path.root {
+                        OwnerRoot::Name(name) => {
+                            let name = format_ident!("{name}");
+                            quote! { #name }
+                        }
+                        OwnerRoot::Store(type_path) => {
+                            let type_path: syn::Path =
+                                syn::parse_str(type_path).expect("a store path parses");
+                            quote! { #type_path::instance() }
+                        }
+                    }),
                 };
-                *node = syn::parse2(path.original_rust(root))
-                    .expect("restored owner-path expression parses");
+                *node = syn::parse2(restored).expect("restored owner-path expression parses");
                 return;
             }
             syn::visit_mut::visit_expr_mut(self, node);
         }
 
-        fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
+        /// A definition (`macro_rules!`) stays as written.
+        fn visit_item_macro_mut(&mut self, _: &mut syn::ItemMacro) {}
+
+        fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
             use syn::parse::Parser as _;
-            if !format_or_vec(&node.mac) {
-                return;
-            }
-            let arguments =
-                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                    .parse2(node.mac.tokens.clone());
-            if let Ok(mut arguments) = arguments {
-                for argument in arguments.iter_mut() {
-                    self.visit_expr_mut(argument);
+            if format_or_vec(mac) {
+                let arguments =
+                    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                        .parse2(mac.tokens.clone());
+                if let Ok(mut arguments) = arguments {
+                    for argument in arguments.iter_mut() {
+                        self.visit_expr_mut(argument);
+                    }
+                    mac.tokens = quote! { #arguments };
+                    return;
                 }
-                node.mac.tokens = quote! { #arguments };
             }
+            let tokens = mac.tokens.clone();
+            mac.tokens =
+                rewrite_owner_paths_in_tokens(tokens, &mut |path| self.store(path), &mut vec![]);
         }
     }
-    Restorer.visit_item_mut(item);
+    Restorer(read_store).visit_item_mut(item);
 }
 
 fn format_or_vec(mac: &syn::Macro) -> bool {
@@ -554,15 +571,14 @@ fn match_token_chain(trees: &[TokenTree], start: usize) -> Option<(OwnerPath, us
     if first == "self" {
         return None;
     }
-    // Not a field/path continuation of something before it.
-    if start > 0 {
-        let preceded = match &trees[start - 1] {
-            TokenTree::Punct(punct) => punct.as_char() == '.' || punct.as_char() == ':',
-            _ => false,
-        };
-        if preceded {
-            return None;
-        }
+    // Not a field/path continuation of something before it. `label: vm.a` and `0..vm.a` are not.
+    let before = |offset: usize, ch: char| {
+        start
+            .checked_sub(offset)
+            .is_some_and(|at| is_punct(&trees[at], ch))
+    };
+    if before(1, '.') && !before(2, '.') || before(1, ':') && before(2, ':') {
+        return None;
     }
     let mut index = start + 1;
     let root = if is_joint_colon_pair(trees, index) {

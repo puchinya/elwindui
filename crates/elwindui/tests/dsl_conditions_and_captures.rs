@@ -696,6 +696,81 @@ fn a_macro_keeps_the_names_it_binds() {
     );
 }
 
+#[derive(Clone)]
+struct Row {
+    count: i32,
+}
+
+/// Arguments that are not plain Rust.
+macro_rules! table {
+    ($($key:expr => $value:expr),* $(,)?) => { vec![$(format!("{}={}", $key, $value)),*].join(" ") };
+}
+macro_rules! check {
+    ($value:expr, $pattern:pat if $guard:expr) => {
+        match $value {
+            $pattern => $guard,
+            _ => false,
+        }
+    };
+}
+macro_rules! object {
+    ({ $($key:literal : $value:expr),* }) => { vec![$(format!("{}={}", $key, $value)),*].join(" ") };
+}
+
+fn same(value: i32) -> i32 {
+    value
+}
+
+#[component(inherits VerticalLayout)]
+struct OwnGrammar {
+    #[bindable]
+    vm: Rc<Model>,
+    body: view! {
+        TextBlock {
+            text: "t",
+            on_tapped: |_| {
+                let rows = [Row { count: 9 }, Row { count: 9 }];
+                log!(table!(1 => rows.iter().fold(0, |acc, vm| acc + vm.count), 2 => vm.count));
+                log!(check!(rows.first(), Some(vm) if vm.count == 9));
+                log!(table!(1 => { let (a, vm) = (1, rows[0].clone()); a + vm.count }, 2 => vm.count));
+                log!(table!(1 => vm.count > 5 || vm.count > 0, 2 => 1 | vm.count));
+                log!(table!(same(vm.count) => vm.name, format!("{}", vm.name) => vm.count));
+                log!(object!({ "k": vm.count, "r": rows.iter().map(|vm| vm.count).sum::<i32>() }));
+                log!((0..vm.count).len(), Row { count: vm.count }.count);
+                fn limit() -> i32 { std::convert::identity(dbg!(Limits::instance().max)) + Limits::instance().max() }
+                log!(limit() == Limits::instance().max() * 2);
+            }
+        }
+        if let Some(acc) = Some(5) { TextBlock { text: format!("{acc}") } }
+    },
+}
+
+#[component]
+impl OwnGrammar {}
+
+#[test]
+fn a_macro_with_its_own_grammar_keeps_the_scopes() {
+    let model = Model::new();
+    model.set_count(1);
+    let view = OwnGrammar::new(model);
+    logged();
+    tap(&view.visual_children()[0]);
+    assert_eq!(
+        logged(),
+        [
+            "1=18 2=1",
+            "true",
+            "1=10 2=1",
+            "1=true 2=1",
+            "1=N N=1",
+            "k=1 r=18",
+            "1",
+            "1",
+            "true"
+        ]
+    );
+}
+
 #[test]
 fn a_macro_keeps_its_own_name_of_the_template_parent() {
     let control = Logging::new(Model::new());

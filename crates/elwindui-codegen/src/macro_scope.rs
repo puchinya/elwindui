@@ -4,9 +4,10 @@
 //! macro whose grammar it does not know. `assert!(rows.iter().all(|vm| vm.count == 9))` binds a `vm`
 //! of its own there, so each bound name is renamed out of the way first and restored afterwards.
 
-use proc_macro2::{Delimiter, Group, Ident, TokenStream, TokenTree};
+use proc_macro2::{Group, Ident, TokenStream, TokenTree};
 use quote::{ToTokens, format_ident};
-use syn::parse::{ParseStream, Parser as _};
+use syn::ext::IdentExt as _;
+use syn::parse::{Parse as _, ParseStream, Parser as _};
 use syn::visit_mut::{self, VisitMut};
 
 const HIDDEN: &str = "__elwindui_bound_";
@@ -51,43 +52,15 @@ fn rename(tokens: TokenStream, new_name: &dyn Fn(&Ident) -> Option<Ident>) -> To
 enum Arguments {
     Expressions(syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>),
     Statements(Vec<syn::Stmt>),
-    /// `matches!(value, pattern if guard)`
-    Matches(Box<syn::Expr>, syn::Token![,], Box<MatchesPattern>),
 }
 
-struct MatchesPattern {
-    pattern: syn::Pat,
-    guard: Option<(syn::Token![if], syn::Expr)>,
-    comma: Option<syn::Token![,]>,
-}
-
-fn parse(call: &syn::Macro) -> Option<Arguments> {
-    let tokens = || call.tokens.clone();
-    let last = call.path.segments.last();
-    if last.is_some_and(|name| name.ident == "matches") {
-        let matches = |input: ParseStream<'_>| {
-            let value = input.parse()?;
-            let comma = input.parse()?;
-            let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
-            let guard = match input.parse::<Option<syn::Token![if]>>()? {
-                Some(token) => Some((token, input.parse()?)),
-                None => None,
-            };
-            let pattern = MatchesPattern {
-                pattern,
-                guard,
-                comma: input.parse()?,
-            };
-            Ok(Arguments::Matches(value, comma, Box::new(pattern)))
-        };
-        return matches.parse2(tokens()).ok();
-    }
+fn parse_arguments(tokens: &TokenStream) -> Option<Arguments> {
     syn::punctuated::Punctuated::parse_terminated
-        .parse2(tokens())
+        .parse2(tokens.clone())
         .map(Arguments::Expressions)
         .or_else(|_| {
             syn::Block::parse_within
-                .parse2(tokens())
+                .parse2(tokens.clone())
                 .map(Arguments::Statements)
         })
         .ok()
@@ -98,44 +71,23 @@ fn hide(call: &syn::Macro, scope: &[String]) -> TokenStream {
         scope: scope.to_vec(),
         changed: false,
     };
-    let Some(mut arguments) = parse(call) else {
-        let mut names = scope.to_vec();
-        collect_binders(&call.tokens, &mut names);
-        names.retain(|name| !name.starts_with("r#"));
-        return rename(call.tokens.clone(), &|ident| {
-            names
-                .iter()
-                .any(|name| ident == name)
-                .then(|| hidden(ident))
-        });
+    // `matches!(value, Some(name))` and `assert_matches!`: the pattern also reads as an expression.
+    let last = call.path.segments.last();
+    let matches = last.is_some_and(|name| name.ident.to_string().ends_with("matches"));
+    let read_matches = |input: ParseStream<'_>| {
+        let mut value: syn::Expr = input.parse()?;
+        let comma: syn::Token![,] = input.parse()?;
+        let header = Header::read(input)?;
+        hider.visit_expr_mut(&mut value);
+        let mut tokens = value.to_token_stream();
+        comma.to_tokens(&mut tokens);
+        hider.scoped(|hider| hider.header(header, input, &mut tokens));
+        tokens.extend(hider.own_grammar(input));
+        Ok(tokens)
     };
-    let tokens = match &mut arguments {
-        Arguments::Expressions(expressions) => {
-            for expression in expressions.iter_mut() {
-                hider.visit_expr_mut(expression);
-            }
-            expressions.to_token_stream()
-        }
-        Arguments::Statements(statements) => {
-            for statement in statements.iter_mut() {
-                hider.visit_stmt_mut(statement);
-            }
-            statements.iter().map(ToTokens::to_token_stream).collect()
-        }
-        Arguments::Matches(value, comma, rest) => {
-            hider.visit_expr_mut(value);
-            hider.visit_pat_mut(&mut rest.pattern);
-            let mut tokens = value.to_token_stream();
-            comma.to_tokens(&mut tokens);
-            rest.pattern.to_tokens(&mut tokens);
-            if let Some((token, guard)) = &mut rest.guard {
-                hider.visit_expr_mut(guard);
-                token.to_tokens(&mut tokens);
-                guard.to_tokens(&mut tokens);
-            }
-            rest.comma.to_tokens(&mut tokens);
-            tokens
-        }
+    let tokens = match matches.then(|| read_matches.parse2(call.tokens.clone())) {
+        Some(Ok(tokens)) => tokens,
+        _ => hider.arguments(parse_arguments(&call.tokens), &call.tokens),
     };
     if hider.changed {
         tokens
@@ -144,40 +96,130 @@ fn hide(call: &syn::Macro, scope: &[String]) -> TokenStream {
     }
 }
 
-/// The names that arguments in a grammar of their own appear to bind: `$name`, `name => ..`,
-/// `let name`, `for name` and `|name|`. Codegen leaves such a name alone in the whole call.
-fn collect_binders(tokens: &TokenStream, names: &mut Vec<String>) {
-    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+/// What may bind names in front of a `=>`, or stand as a pattern with a guard:
+/// `pattern`, `pattern if guard`, `pattern = value` and `pattern = value, if guard`.
+struct Header {
+    pattern: syn::Pat,
+    value: Option<(syn::Token![=], syn::Expr)>,
+    comma: Option<syn::Token![,]>,
+    guard: Option<(syn::Token![if], syn::Expr)>,
+}
+
+impl Header {
+    fn read(input: ParseStream<'_>) -> syn::Result<Self> {
+        let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
+        let value = if input.peek(syn::Token![=]) && !input.peek(syn::Token![=>]) {
+            Some((input.parse()?, input.parse()?))
+        } else {
+            None
+        };
+        let comma = if input.peek(syn::Token![,]) && input.peek2(syn::Token![if]) {
+            Some(input.parse()?)
+        } else {
+            None
+        };
+        let guard = match input.parse::<Option<syn::Token![if]>>()? {
+            Some(token) => Some((token, input.parse()?)),
+            None => None,
+        };
+        Ok(Self {
+            pattern,
+            value,
+            comma,
+            guard,
+        })
+    }
+
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let header = Self::read(input)?;
+        let guarded = header.guard.is_some() && header.comma.is_none();
+        let ends = input.is_empty() || input.peek(syn::Token![,]) || input.peek(syn::Token![;]);
+        if (input.peek(syn::Token![=>]) || guarded && ends) && binds(&header.pattern) {
+            Ok(header)
+        } else {
+            Err(input.error("not a pattern"))
+        }
+    }
+}
+
+/// Whether `pattern` binds a name, and is not a call or a macro that also reads as a pattern
+/// (`key(vm) => ..`).
+fn binds(pattern: &syn::Pat) -> bool {
+    #[derive(Default)]
+    struct Binds {
+        name: bool,
+        expression: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Binds {
+        fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+            self.name |= !pattern.ident.to_string().starts_with(char::is_uppercase);
+            syn::visit::visit_pat_ident(self, pattern);
+        }
+        fn visit_pat_tuple_struct(&mut self, pattern: &'ast syn::PatTupleStruct) {
+            let callee = pattern.path.segments.last();
+            self.expression |=
+                callee.is_some_and(|name| !name.ident.to_string().starts_with(char::is_uppercase));
+            syn::visit::visit_pat_tuple_struct(self, pattern);
+        }
+        fn visit_macro(&mut self, _: &'ast syn::Macro) {
+            self.expression = true;
+        }
+    }
+    let mut found = Binds::default();
+    syn::visit::Visit::visit_pat(&mut found, pattern);
+    found.name && !found.expression
+}
+
+/// Parses a `T` at the front of `input`, and consumes nothing if there is none.
+fn take<T>(
+    input: ParseStream<'_>,
+    parse: impl FnOnce(ParseStream<'_>) -> syn::Result<T>,
+) -> Option<T> {
+    use syn::parse::discouraged::Speculative as _;
+    let fork = input.fork();
+    let parsed = parse(&fork).ok()?;
+    input.advance_to(&fork);
+    Some(parsed)
+}
+
+/// An item with a body of its own. A macro call also parses as an item.
+fn parse_item(input: ParseStream<'_>) -> syn::Result<syn::Item> {
+    match input.parse()? {
+        syn::Item::Verbatim(_) => Err(input.error("not an item")),
+        syn::Item::Macro(call) if call.ident.is_none() => Err(input.error("not an item")),
+        item => Ok(item),
+    }
+}
+
+/// Hides every name that is not a field, a method or a part of a longer path.
+fn hide_values(tokens: TokenStream) -> TokenStream {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let punct = |at: Option<usize>, ch: char| {
         let tree = at.and_then(|at| trees.get(at));
         matches!(tree, Some(TokenTree::Punct(punct)) if punct.as_char() == ch)
     };
-    for (index, tree) in trees.iter().enumerate() {
-        match tree {
-            TokenTree::Ident(ident) => {
-                let before = index.checked_sub(1);
-                let keyword = before.and_then(|at| trees.get(at)).is_some_and(
-                    |tree| matches!(tree, TokenTree::Ident(word) if word == "let" || word == "for" || word == "mut"),
-                );
-                let arrow = punct(Some(index + 1), '=') && punct(Some(index + 2), '>');
-                if keyword || arrow || punct(before, '$') || punct(before, '|') {
-                    names.push(ident.to_string());
-                }
+    let hide_tree = |index: usize| match &trees[index] {
+        TokenTree::Ident(ident) => {
+            let (before, next) = (index.checked_sub(1), Some(index + 1));
+            let field = punct(before, '.') && !punct(index.checked_sub(2), '.');
+            let segment = punct(before, ':') && punct(index.checked_sub(2), ':')
+                || punct(next, ':') && punct(Some(index + 2), ':');
+            let name = ident.to_string();
+            let value = syn::parse_str::<Ident>(&name).is_ok() && !name.starts_with("r#");
+            if field || segment || !value {
+                ident.clone().into()
+            } else {
+                hidden(ident).into()
             }
-            TokenTree::Group(group) => {
-                let arrow = punct(Some(index + 1), '=') && punct(Some(index + 2), '>');
-                if arrow && group.delimiter() != Delimiter::Brace {
-                    // `Some(name) => ..`
-                    names.extend(group.stream().into_iter().filter_map(|tree| match tree {
-                        TokenTree::Ident(ident) => Some(ident.to_string()),
-                        _ => None,
-                    }));
-                }
-                collect_binders(&group.stream(), names);
-            }
-            _ => {}
         }
-    }
+        TokenTree::Group(group) => {
+            let mut inner = Group::new(group.delimiter(), hide_values(group.stream()));
+            inner.set_span(group.span());
+            inner.into()
+        }
+        other => other.clone(),
+    };
+    (0..trees.len()).map(hide_tree).collect()
 }
 
 struct Hider {
@@ -186,10 +228,130 @@ struct Hider {
 }
 
 impl Hider {
-    fn scoped(&mut self, visit: impl FnOnce(&mut Self)) {
+    /// `parsed` is what `tokens` were read as, if they are plain Rust.
+    fn arguments(&mut self, parsed: Option<Arguments>, tokens: &TokenStream) -> TokenStream {
+        match parsed {
+            Some(Arguments::Expressions(mut expressions)) => {
+                for expression in expressions.iter_mut() {
+                    self.visit_expr_mut(expression);
+                }
+                expressions.to_token_stream()
+            }
+            Some(Arguments::Statements(mut statements)) => {
+                for statement in statements.iter_mut() {
+                    self.visit_stmt_mut(statement);
+                }
+                statements.iter().map(ToTokens::to_token_stream).collect()
+            }
+            None => {
+                let grammar = |input: ParseStream<'_>| Ok(self.own_grammar(input));
+                grammar
+                    .parse2(tokens.clone())
+                    .unwrap_or_else(|_| tokens.clone())
+            }
+        }
+    }
+
+    /// Arguments in a grammar of their own: every part that reads as Rust is taken as such, from
+    /// the front, and every other token stays. A pattern in front of a `=>` binds its names up to
+    /// the next `,` or `;`.
+    fn own_grammar(&mut self, input: ParseStream<'_>) -> TokenStream {
+        let mut tokens = TokenStream::new();
+        while !input.is_empty() {
+            if let Some(header) = take(input, Header::parse) {
+                self.scoped(|this| this.header(header, input, &mut tokens));
+            } else if let Some(mut item) = take(input, parse_item) {
+                self.visit_item_mut(&mut item);
+                item.to_tokens(&mut tokens);
+            } else if let Some(mut expression) = take(input, syn::Expr::parse) {
+                self.visit_expr_mut(&mut expression);
+                expression.to_tokens(&mut tokens);
+            } else if let Ok(tree) = input.parse::<TokenTree>() {
+                self.token(tree, input, &mut tokens);
+            }
+        }
+        tokens
+    }
+
+    fn header(&mut self, header: Header, input: ParseStream<'_>, tokens: &mut TokenStream) {
+        let Header {
+            mut pattern,
+            mut value,
+            comma,
+            mut guard,
+        } = header;
+        if let Some((_, value)) = &mut value {
+            self.visit_expr_mut(value);
+        }
+        self.visit_pat_mut(&mut pattern);
+        pattern.to_tokens(tokens);
+        if let Some((equals, value)) = value {
+            equals.to_tokens(tokens);
+            value.to_tokens(tokens);
+        }
+        comma.to_tokens(tokens);
+        if let Some((token, guard)) = &mut guard {
+            self.visit_expr_mut(guard);
+            token.to_tokens(tokens);
+            guard.to_tokens(tokens);
+        }
+        let Some(arrow) = take(input, |input| input.parse::<syn::Token![=>]>()) else {
+            return;
+        };
+        arrow.to_tokens(tokens);
+        if let Some(mut body) = take(input, syn::Expr::parse) {
+            self.visit_expr_mut(&mut body);
+            body.to_tokens(tokens);
+            return;
+        }
+        let mut body = TokenStream::new();
+        while !(input.is_empty() || input.peek(syn::Token![,]) || input.peek(syn::Token![;])) {
+            let Ok(tree) = input.parse::<TokenTree>() else {
+                break;
+            };
+            body.extend([tree]);
+        }
+        tokens.extend(self.arguments(None, &body));
+    }
+
+    /// A token that no Rust starts with here.
+    fn token(&mut self, tree: TokenTree, input: ParseStream<'_>, tokens: &mut TokenStream) {
+        match tree {
+            TokenTree::Group(group) => {
+                let inner = self.scoped(|this| {
+                    this.arguments(parse_arguments(&group.stream()), &group.stream())
+                });
+                let mut rebuilt = Group::new(group.delimiter(), inner);
+                rebuilt.set_span(group.span());
+                tokens.extend([TokenTree::Group(rebuilt)]);
+            }
+            // `$name` is a fragment of a macro definition.
+            TokenTree::Punct(punct) if punct.as_char() == '$' => {
+                tokens.extend([TokenTree::Punct(punct)]);
+                if let Some(ident) = take(input, syn::Ident::parse_any) {
+                    let raw = ident.to_string().starts_with("r#");
+                    self.changed |= !raw;
+                    tokens.extend([if raw { ident } else { hidden(&ident) }]);
+                }
+            }
+            TokenTree::Ident(mut word) => {
+                let binds = word == "let" || word == "for";
+                self.hide(&mut word);
+                tokens.extend([word]);
+                if binds && let Some(mut pattern) = take(input, syn::Pat::parse_single) {
+                    self.visit_pat_mut(&mut pattern);
+                    pattern.to_tokens(tokens);
+                }
+            }
+            other => tokens.extend([other]),
+        }
+    }
+
+    fn scoped<T>(&mut self, visit: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.scope.len();
-        visit(self);
+        let result = visit(self);
         self.scope.truncate(outer);
+        result
     }
 
     fn hide(&mut self, ident: &mut Ident) {
@@ -238,14 +400,10 @@ impl VisitMut for Hider {
         }
     }
 
-    /// An item reads nothing from around it, so nothing in it is for codegen.
+    /// An item reads nothing from the view around it, so every value in it is its own. A store
+    /// (`Store::instance()`) is not a value of the view.
     fn visit_item_mut(&mut self, item: &mut syn::Item) {
-        let tokens = rename(item.to_token_stream(), &|ident| {
-            let name = ident.to_string();
-            syn::parse_str::<Ident>(&name).ok()?;
-            (!name.starts_with("r#")).then(|| hidden(ident))
-        });
-        *item = syn::Item::Verbatim(tokens);
+        *item = syn::Item::Verbatim(hide_values(item.to_token_stream()));
         self.changed = true;
     }
 
@@ -328,7 +486,9 @@ mod tests {
 
     fn check(name: &str, source: &str, expected: &str) {
         let expected: TokenStream = syn::parse_str(expected).unwrap();
-        assert_eq!(rewritten(name, source), expected.to_string());
+        // Only the spacing of a token stream differs between a parsed part and the source.
+        let text = |tokens: String| tokens.replace(' ', "");
+        assert_eq!(text(rewritten(name, source)), text(expected.to_string()));
     }
 
     #[test]
@@ -381,7 +541,86 @@ mod tests {
     fn a_grammar_of_its_own_keeps_the_names_it_binds() {
         check("m", "vm => vm + 1", "vm => vm + 1");
         check("m", "Some(vm) => vm.a; x", "Some(vm) => vm.a; x");
-        check("m", "$vm.a ; vm", "$vm.a ; vm");
+        check("m", "$vm.a ; vm.a", "$vm.a ; FREE.a");
         check("m", "x => vm.a", "x => FREE.a");
+        check(
+            "m",
+            "1 => r.fold(0, |a, vm| a + vm.c), 2 => vm.c",
+            "1 => r.fold(0, |a, vm| a + vm.c), 2 => FREE.c",
+        );
+        check(
+            "m",
+            "1 => |a, vm| a + vm.c, 2 => vm.c",
+            "1 => |a, vm| a + vm.c, 2 => FREE.c",
+        );
+        check(
+            "m",
+            "r.first(), Some(vm) if vm.c == 9, vm.c",
+            "r.first(), Some(vm) if vm.c == 9, FREE.c",
+        );
+        check(
+            "m",
+            "1 => { let (a, vm) = (1, p(vm)); vm.c }, 2 => vm.c",
+            "1 => { let (a, vm) = (1, p(FREE)); vm.c }, 2 => FREE.c",
+        );
+        check(
+            "m",
+            "r => r.map(|&P { c: ref vm, .. }| *vm), vm => 1, 2 => vm",
+            "r => r.map(|&P { c: ref vm, .. }| *vm), vm => 1, 2 => FREE",
+        );
+        check(
+            "m",
+            "vm = vm.next(), if vm.ok => vm.a, x = vm.b => vm.c",
+            "vm = FREE.next(), if vm.ok => vm.a, x = FREE.b => FREE.c",
+        );
+        check(
+            "m",
+            "Some(vm) => { vm.a } None => { vm.b }",
+            "Some(vm) => { vm.a } None => { FREE.b }",
+        );
+        check("m", "vm => %vm.a, %vm.b", "vm => %vm.a, %FREE.b");
+        check(
+            "m",
+            "1 => 2, fn f(vm: &T) { vm.a }",
+            "1 => 2, fn f(vm: &T) { vm.a }",
+        );
+        check("m", "for vm in r => vm.a", "for vm in r => vm.a");
+        check("matches", "vm.a, vm", "FREE.a, vm");
+        check(
+            "matches",
+            "vm.a, Some(vm) | Ok(vm)",
+            "FREE.a, Some(vm) | Ok(vm)",
+        );
+        check(
+            "assert_matches",
+            "vm.a, Some(vm), \"{}\", vm.b",
+            "FREE.a, Some(vm), \"{}\", FREE.b",
+        );
+    }
+
+    #[test]
+    fn a_grammar_of_its_own_reads_the_names_it_does_not_bind() {
+        check("m", "1 => vm.a || vm.b > 0", "1 => FREE.a || FREE.b > 0");
+        check(
+            "m",
+            "1 => vm.a | vm.b, 2 => 1 | vm.c",
+            "1 => FREE.a | FREE.b, 2 => 1 | FREE.c",
+        );
+        check(
+            "m",
+            "f(vm.a) => vm.b, f(vm) => vm.c",
+            "f(FREE.a) => FREE.b, f(FREE) => FREE.c",
+        );
+        check(
+            "m",
+            "format!(\"{}\", vm.a) => vm.b",
+            "format!(\"{}\", FREE.a) => FREE.b",
+        );
+        check("m", "1 => &mut vm.a", "1 => &mut FREE.a");
+        check(
+            "m",
+            "{ \"k\": vm.a, \"r\": r.map(|vm| vm.a) }",
+            "{ \"k\": FREE.a, \"r\": r.map(|vm| vm.a) }",
+        );
     }
 }

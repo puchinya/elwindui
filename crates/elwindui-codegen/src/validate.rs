@@ -406,6 +406,32 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                         validate_field_overrides(module, c, base, &table, &mut errors);
                     }
 
+                    if c.base.is_none() {
+                        for field in &c.computed_overrides {
+                            errors.item_local(format!(
+                                "{}.{}: #[overrides] needs `inherits`; there is no ancestor whose \
+                                 #[computed] field it could replace",
+                                c.name, field.name
+                            ));
+                        }
+                    }
+                    // A base in another crate brings its view; rustc reports one that has none.
+                    let subscribes = c.base.is_some()
+                        || modules
+                            .iter()
+                            .flat_map(|m| &m.items)
+                            .any(|item| matches!(item, Item::View(v) if v.target == c.name));
+                    let bindables = codegen::ancestor_bindables(c, module, &table);
+                    for error in codegen::computed::rule_errors(
+                        &c.name,
+                        &c.fields,
+                        &c.computed_overrides,
+                        Some(bindables.into_iter().collect()),
+                        subscribes,
+                    ) {
+                        errors.item_local(error);
+                    }
+
                     // `vm.field` / `vm.command.execute()` / `vm.command.can_execute` references
                     // inside this component's `view { ... }` tree, checked against whichever
                     // `#[param]` field's type names a component/viewmodel that's actually in scope
@@ -593,6 +619,15 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                             ));
                         }
                     }
+                    for error in codegen::computed::rule_errors(
+                        &viewmodel.name,
+                        &viewmodel.fields,
+                        &[],
+                        None,
+                        true,
+                    ) {
+                        errors.item_local(error);
+                    }
                 }
                 Item::Store(store) => {
                     // Rule 19 holds by construction here too: `StoreDef` has no `view` body in
@@ -605,6 +640,11 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                                 store.name, field.name
                             ));
                         }
+                    }
+                    for error in
+                        codegen::computed::rule_errors(&store.name, &store.fields, &[], None, true)
+                    {
+                        errors.item_local(error);
                     }
                 }
                 Item::Enum(_) | Item::View(_) => {}
@@ -1388,19 +1428,11 @@ fn unsupported_dependency_macro(expr: &ViewExpr, component: &ComponentDef) -> Op
                     if names_an_owner {
                         return;
                     }
-                    if matches!(name.as_str(), "format" | "format_args" | "vec") {
-                        use syn::parse::Parser as _;
-                        if let Ok(arguments) = syn::punctuated::Punctuated::<
-                            syn::Expr,
-                            syn::Token![,],
-                        >::parse_terminated
-                            .parse2(node.mac.tokens.clone())
-                        {
-                            for argument in &arguments {
-                                self.visit_expr(argument);
-                            }
-                            return;
+                    if let Some(arguments) = crate::std_macros::arguments(&node.mac) {
+                        for argument in &arguments {
+                            self.visit_expr(argument);
                         }
+                        return;
                     }
                     self.unsupported.get_or_insert(name);
                 }
@@ -2344,19 +2376,15 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
                     })
             }
             syn::Expr::Macro(constant) if constant.mac.path.is_ident("cfg") => true,
-            syn::Expr::Macro(expression)
-                if expression.mac.path.segments.last().is_some_and(|segment| {
-                    matches!(
-                        segment.ident.to_string().as_str(),
-                        "format" | "format_args" | "vec"
-                    )
-                }) =>
-            {
-                use syn::parse::Parser as _;
-                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                    .parse2(expression.mac.tokens.clone())
-                    .is_ok_and(|arguments| arguments.iter().all(allowed))
-            }
+            syn::Expr::Macro(expression) => match crate::std_macros::as_match(&expression.mac) {
+                Some(choice) => allowed(&choice),
+                None => crate::std_macros::arguments(&expression.mac).is_some_and(|arguments| {
+                    arguments.iter().all(|argument| match argument {
+                        syn::Expr::Assign(named) => allowed(&named.right),
+                        argument => allowed(argument),
+                    })
+                }),
+            },
             // Optional shape fields in the builtin declarations use this pure normalization
             // before constructing their enum value.
             syn::Expr::MethodCall(call) if call.method == "unwrap_or" => {
@@ -3199,7 +3227,6 @@ fn validate_field_overrides(
         let Some(&base_kind) = base_info.fields.get(f.name.as_str()) else {
             continue;
         };
-        let is_override = f.attrs.iter().any(|a| matches!(a, Attr::Override));
         if base_kind != f.kind {
             errors.registry_dependent(format!(
                 "{}.{}: redeclares a field already inherited from `{base}` with a different kind \
@@ -3211,9 +3238,9 @@ fn validate_field_overrides(
                 "{}.{}: is already inherited from `{base}` — remove the redeclaration",
                 c.name, f.name
             ));
-        } else if !is_override {
+        } else {
             errors.registry_dependent(format!(
-                "{}.{}: is inherited as #[computed] from `{base}` — add #[override] to intentionally override it",
+                "{}.{}: is inherited as #[computed] from `{base}` — add #[overrides] to intentionally override it",
                 c.name, f.name
             ));
         }
@@ -4225,6 +4252,7 @@ mod tests {
             base: Some("NativeControl".to_string()),
             base_path: None,
             fields: Vec::new(),
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4254,6 +4282,7 @@ mod tests {
             base: None,
             base_path: None,
             fields: Vec::new(),
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4342,6 +4371,7 @@ mod tests {
             base: None,
             base_path: None,
             fields: Vec::new(),
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4400,6 +4430,7 @@ mod tests {
             base: None,
             base_path: None,
             fields,
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4540,7 +4571,7 @@ mod tests {
         let modules = vec![module];
         let errs = validate(&modules).unwrap_err();
         assert!(
-            errs.iter().any(|e| e.contains("add #[override]")),
+            errs.iter().any(|e| e.contains("add #[overrides]")),
             "errors: {errs:?}"
         );
     }

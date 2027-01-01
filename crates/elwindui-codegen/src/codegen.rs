@@ -3,18 +3,21 @@
 //! (今回はelwindui-backend-appkitのAPIを直接呼ぶ)。
 //! 依存関係グラフに基づくCell/RefCellベースの更新関数生成は`docs/design/runtime/state_management_design.md`に対応する。
 
+pub(crate) mod computed;
+
 use crate::ast::{
     AssignmentKind, Attr, ChildEntry, ClosureBody, ComponentDef, DeferredViewExpr, ElementNode,
     EnumDef, FieldDef, FieldKind, Initializer, Item, MethodDef, Module, ShortcutScope, StoreDef,
     UseDecl, ViewAttribute, ViewBody, ViewDef, ViewExpr, ViewModelDef, ViewModifier,
 };
 use crate::owner_path::{OwnerPath, OwnerRoot, OwnerSegment};
+use crate::std_macros::{self, captured_names};
 use crate::type_resolution::{
     CollectionIdentity, ResolutionContext, ResolvedCollection, ResolvedTypeRef,
     nested_vec_item_type,
 };
 use proc_macro2::TokenStream;
-use quote::{ToTokens, format_ident, quote};
+use quote::{ToTokens, quote};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -4967,6 +4970,7 @@ pub fn generate_module(module: &Module, table: &SymbolTable) -> TokenStream {
                     // this off the *synthetic* def they're actually passed, not the original `c`.
                     base_path: c.base_path.clone(),
                     fields: info.effective_fields.clone(),
+                    computed_overrides: Vec::new(),
                     methods: info.effective_methods.clone(),
                     // Irrelevant downstream: `generate_component`/`generate_view` never consult
                     // `embedded`/`sealed`/`native`/`is_abstract`/`text_style`/`content_field` (only
@@ -5019,15 +5023,32 @@ fn coerce_to_owned_string(ty: &str, expr: syn::Expr) -> syn::Expr {
     expr
 }
 
-/// The types known to be `Copy`, where `is_copy_type` also guesses.
+/// The types of Rust itself that copy themselves. A field of one is stored in a `Cell<T>`, every
+/// other field in a `RefCell<T>`: whether any other type is `Copy` cannot be known from its name
+/// (docs/design/runtime/state_management_design.md).
 fn is_primitive_type(ty: &str) -> bool {
     matches!(
         ty,
-        "i32" | "i64" | "f32" | "f64" | "bool" | "u32" | "u64" | "usize"
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
     )
 }
 
-/// Copy-able field types get `Cell<T>`, everything else gets `RefCell<T>` (docs/design/runtime/state_management_design.md).
+/// Whether a setter of a property of this type takes the value itself, by the naming convention of
+/// the builtin declarations. Decides no storage.
 fn is_copy_type(ty: &str) -> bool {
     is_primitive_type(ty) || {
         // A bare, capitalized single-*word* type (no generic `<..>`/`::` of its own — `Vec<T>`/
@@ -5054,19 +5075,31 @@ struct ComputedDependents {
     /// dependent ends its chain: its own value changes only when the spawned future completes,
     /// and that completion is a change of its own, with the field as the source.
     by_source: HashMap<String, Vec<(String, FieldKind)>>,
+    /// The `#[overrides]` fields, which an ancestor recomputes and notifies.
+    overrides: HashSet<String>,
 }
 
 impl ComputedDependents {
     fn new<'f>(
         derived_fields: impl IntoIterator<Item = &'f FieldDef>,
         field_names: &HashSet<&str>,
+        scope: Option<&computed::ComputedScope>,
     ) -> Self {
         let mut derived: Vec<(&FieldDef, Vec<String>)> = Vec::new();
         for field in derived_fields {
             if let Some(Initializer::Expr(expr)) = &field.initializer {
-                derived.push((field, referenced_fields(expr, field_names)));
+                let reads = computed::reads(expr, field_names, scope);
+                derived.push((field, reads.fields.into_iter().collect()));
             }
         }
+        let overrides = derived
+            .iter()
+            .filter(|(field, _)| {
+                let mut attrs = field.attrs.iter();
+                attrs.any(|attr| matches!(attr, Attr::Override))
+            })
+            .map(|(field, _)| field.name.clone())
+            .collect();
 
         // Depth-first post-order. Marking a field before its dependencies are visited also stops
         // at a dependency cycle, whose members then keep their visiting order.
@@ -5123,6 +5156,7 @@ impl ComputedDependents {
                 .map(|index| (derived[index].0.name.clone(), derived[index].0.kind))
                 .collect(),
             by_source,
+            overrides,
         }
     }
 
@@ -5137,16 +5171,38 @@ impl ComputedDependents {
 
     /// [`Self::recompute_stmts`] for several sources changed together: each field runs once.
     fn recompute_stmts_for(&self, sources: &[&str], receiver: &syn::Ident) -> TokenStream {
-        self.order
+        let affected: Vec<(String, FieldKind)> = self
+            .order
             .iter()
             .filter(|dependent| {
-                dependent.1 != FieldKind::AsyncComputed
-                    && sources
-                        .iter()
-                        .any(|source| self.of(source).contains(dependent))
+                sources
+                    .iter()
+                    .any(|source| self.of(source).contains(dependent))
             })
-            .map(|(dep, _)| {
-                let recompute = format_ident!("recompute_{}", dep);
+            .cloned()
+            .collect();
+        self.recompute(&affected, receiver)
+    }
+
+    /// The derived fields `changed` and everything that follows them, in dependency order.
+    fn following(&self, changed: &[&str]) -> Vec<(String, FieldKind)> {
+        self.order
+            .iter()
+            .filter(|field| {
+                changed
+                    .iter()
+                    .any(|name| *name == field.0 || self.of(name).contains(field))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn recompute(&self, fields: &[(String, FieldKind)], receiver: &syn::Ident) -> TokenStream {
+        fields
+            .iter()
+            .filter(|(_, kind)| *kind != FieldKind::AsyncComputed)
+            .map(|(field, _)| {
+                let recompute = format_ident!("recompute_{}", field);
                 quote! { #receiver.#recompute(); }
             })
             .collect()
@@ -5161,12 +5217,24 @@ impl ComputedDependents {
         property_enum: &syn::Ident,
         receiver: &syn::Ident,
     ) -> TokenStream {
-        self.of(source)
+        self.notify(self.of(source), property_enum, receiver)
+    }
+
+    fn notify(
+        &self,
+        fields: &[(String, FieldKind)],
+        property_enum: &syn::Ident,
+        receiver: &syn::Ident,
+    ) -> TokenStream {
+        fields
             .iter()
             .map(|(dep, kind)| {
                 if *kind == FieldKind::AsyncComputed {
                     let spawn = format_ident!("__spawn_recompute_{}", dep);
                     quote! { #receiver.#spawn(); }
+                } else if self.overrides.contains(dep) {
+                    let notify = format_ident!("__elwindui_notify_{}", dep);
+                    quote! { #receiver.#notify(); }
                 } else {
                     let property = format_ident!("{}", dep);
                     quote! { #receiver.on_property_changed(#property_enum::#property); }
@@ -5238,6 +5306,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
             .iter()
             .filter(|f| matches!(f.kind, FieldKind::Computed | FieldKind::AsyncComputed)),
         &field_names,
+        None,
     );
 
     let mut struct_fields = TokenStream::new();
@@ -5318,7 +5387,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                 };
 
                 let (cell_ty, get_body, set_body): (TokenStream, TokenStream, TokenStream) =
-                    if is_copy_type(&f.ty) {
+                    if is_primitive_type(&f.ty) {
                         (
                             quote! { std::cell::Cell<#ty> },
                             quote! { self.#field_ident.get() },
@@ -5333,7 +5402,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                     };
 
                 struct_fields.extend(quote! { #field_ident: #cell_ty, });
-                let cell_ctor = if is_copy_type(&f.ty) {
+                let cell_ctor = if is_primitive_type(&f.ty) {
                     quote! { std::cell::Cell::<#ty>::new(#init_expr) }
                 } else {
                     quote! { std::cell::RefCell::<#ty>::new(#init_expr) }
@@ -5367,7 +5436,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                     rewrite_field_refs(raw_expr.clone(), &field_names, &format_ident!("self"));
 
                 let (cell_ty, get_body, set_cache): (TokenStream, TokenStream, TokenStream) =
-                    if is_copy_type(&f.ty) {
+                    if is_primitive_type(&f.ty) {
                         (
                             quote! { std::cell::Cell<#ty> },
                             quote! { self.#cache_ident.get() },
@@ -5380,7 +5449,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                             quote! { *self.#cache_ident.borrow_mut() = value; },
                         )
                     };
-                let default_ctor = if is_copy_type(&f.ty) {
+                let default_ctor = if is_primitive_type(&f.ty) {
                     quote! {
                         std::cell::Cell::<#ty>::new(<#ty as ::std::default::Default>::default())
                     }
@@ -5486,6 +5555,7 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                 let Some(Initializer::Action {
                     params,
                     is_async,
+                    return_ty,
                     body: block,
                 }) = &f.initializer
                 else {
@@ -5518,8 +5588,9 @@ pub fn generate_viewmodel(v: &ViewModelDef, from: &Module, table: &SymbolTable) 
                     let self_ident = format_ident!("self");
                     let rewritten_block =
                         rewrite_action_body(block.clone(), params, &field_names, &self_ident);
+                    let output = return_ty.as_ref().map(|ty| quote! { -> #ty });
                     accessors.extend(quote! {
-                        pub fn #action_ident(&self, #(#param_decls),*) #rewritten_block
+                        pub fn #action_ident(&self, #(#param_decls),*) #output #rewritten_block
                     });
                 }
             }
@@ -5744,22 +5815,30 @@ pub fn generate_store(s: &StoreDef, from: &Module, table: &SymbolTable) -> Token
 /// binding (closure parameter, `let`, match arm, ...) hides a field of the same name.
 struct FieldRefRewriter<'a> {
     field_names: &'a HashSet<&'a str>,
-    receiver: &'a syn::Ident,
+    access: computed::Access<'a>,
+    /// What else a component's `#[computed]` may read; `None` for every other expression.
+    scope: Option<&'a computed::ComputedScope>,
     /// Names bound by the enclosing lexical scopes, innermost last.
     scopes: Vec<HashSet<String>>,
-    found: BTreeSet<String>,
-    /// Action bodies only: also rewrites `field = value` and `field.push(..)`/`field.remove(..)`.
-    rewrites_mutations: bool,
+    reads: computed::Reads,
+    /// Action bodies only: also rewrites `field = value`, `field += value` and the other compound
+    /// assignments, and `field.push(..)`/`field.remove(..)`, on this receiver.
+    mutates: Option<&'a syn::Ident>,
 }
 
 impl<'a> FieldRefRewriter<'a> {
-    fn new(field_names: &'a HashSet<&'a str>, receiver: &'a syn::Ident) -> Self {
+    fn new(
+        field_names: &'a HashSet<&'a str>,
+        access: computed::Access<'a>,
+        scope: Option<&'a computed::ComputedScope>,
+    ) -> Self {
         Self {
             field_names,
-            receiver,
+            access,
+            scope,
             scopes: vec![HashSet::new()],
-            found: BTreeSet::new(),
-            rewrites_mutations: false,
+            reads: computed::Reads::default(),
+            mutates: None,
         }
     }
 
@@ -5775,21 +5854,31 @@ impl<'a> FieldRefRewriter<'a> {
         }
     }
 
+    fn is_bound(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains(name))
+    }
+
     /// Whether `ident` names a field here, rather than nothing known or a local binding.
     fn names_field(&self, ident: &syn::Ident) -> bool {
         let name = ident.to_string();
-        self.field_names.contains(name.as_str())
-            && !self.scopes.iter().any(|scope| scope.contains(&name))
+        self.field_names.contains(name.as_str()) && !self.is_bound(&name)
     }
 
-    /// The accessor call for `ident`, recorded as a dependency, if it reads a field here.
+    /// The value of the field `ident` names here, recorded as a dependency.
     fn field_read(&mut self, ident: &syn::Ident) -> Option<syn::Expr> {
         if !self.names_field(ident) {
             return None;
         }
-        self.found.insert(ident.to_string());
-        let receiver = self.receiver;
-        Some(syn::parse_quote! { #receiver.#ident() })
+        let name = ident.to_string();
+        let read = match &self.access {
+            computed::Access::Getters(receiver) => syn::parse_quote! { #receiver.#ident() },
+            computed::Access::Locals { copied, .. } if copied.contains(&name) => {
+                syn::parse_quote! { #ident }
+            }
+            computed::Access::Locals { .. } => syn::parse_quote! { #ident.clone() },
+        };
+        self.reads.fields.insert(name);
+        Some(read)
     }
 
     /// The field `expr` names, if it is a bare reference to one.
@@ -5808,7 +5897,7 @@ impl<'a> FieldRefRewriter<'a> {
     /// may hold a `Ref` temporary until its statement ends, and the generated method's own
     /// `borrow_mut()` would panic with `BorrowMutError` while it lives.
     fn field_mutation(&mut self, node: &syn::Expr) -> Option<syn::Expr> {
-        let receiver = self.receiver;
+        let receiver = self.mutates?;
         match node {
             syn::Expr::Assign(assign) => {
                 let setter = format_ident!("set_{}", self.as_field(&assign.left)?);
@@ -5816,6 +5905,18 @@ impl<'a> FieldRefRewriter<'a> {
                 self.visit_expr_mut(&mut value);
                 Some(syn::parse_quote! {{
                     let __elwindui_value = #value;
+                    #receiver.#setter(__elwindui_value)
+                }})
+            }
+            syn::Expr::Binary(update) if is_compound_assign_op(&update.op) => {
+                let field = self.as_field(&update.left)?.clone();
+                let setter = format_ident!("set_{}", field);
+                let op = update.op;
+                let mut value = (*update.right).clone();
+                self.visit_expr_mut(&mut value);
+                Some(syn::parse_quote! {{
+                    let mut __elwindui_value = #receiver.#field();
+                    __elwindui_value #op #value;
                     #receiver.#setter(__elwindui_value)
                 }})
             }
@@ -5843,11 +5944,15 @@ impl<'a> FieldRefRewriter<'a> {
 
 impl VisitMut for FieldRefRewriter<'_> {
     fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
-        if self.rewrites_mutations {
-            if let Some(mutation) = self.field_mutation(node) {
-                *node = mutation;
-                return;
-            }
+        expand_matches(node);
+        if let Some(mutation) = self.field_mutation(node) {
+            *node = mutation;
+            return;
+        }
+        self.record_owner_call(node);
+        if let Some(read) = self.owner_path_read(node) {
+            *node = read;
+            return;
         }
         if let syn::Expr::Macro(call) = node {
             if call.mac.path.is_ident("t") {
@@ -5858,13 +5963,32 @@ impl VisitMut for FieldRefRewriter<'_> {
         }
         if let syn::Expr::Path(path) = node {
             if let Some(ident) = path.path.get_ident() {
-                if let Some(read) = self.field_read(ident) {
+                let read = self
+                    .field_read(ident)
+                    .or_else(|| self.inherited_read(ident));
+                if let Some(read) = read {
                     *node = read;
                     return;
                 }
             }
         }
         syn::visit_mut::visit_expr_mut(self, node);
+    }
+
+    /// The name of a called function is no property of an ancestor.
+    fn visit_expr_call_mut(&mut self, call: &mut syn::ExprCall) {
+        if self.as_field(&call.func).is_some() || !matches!(*call.func, syn::Expr::Path(_)) {
+            self.visit_expr_mut(&mut call.func);
+        }
+        for argument in &mut call.args {
+            self.visit_expr_mut(argument);
+        }
+    }
+
+    /// `Point { x }` reads `x` as `Point { x: x }` does.
+    fn visit_field_value_mut(&mut self, field: &mut syn::FieldValue) {
+        field.colon_token.get_or_insert_with(Default::default);
+        self.visit_expr_mut(&mut field.expr);
     }
 
     fn visit_block_mut(&mut self, block: &mut syn::Block) {
@@ -5930,39 +6054,37 @@ impl VisitMut for FieldRefRewriter<'_> {
     }
 
     fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
-        let Some(mut arguments) = supported_macro_arguments(node) else {
+        let Some(mut arguments) = std_macros::arguments(node) else {
             return;
         };
-        let mut named = HashSet::new();
         for argument in &mut arguments {
-            if let syn::Expr::Assign(assign) = argument {
-                if let syn::Expr::Path(name) = assign.left.as_ref() {
-                    named.extend(name.path.get_ident().map(|ident| ident.to_string()));
-                }
-                self.visit_expr_mut(&mut assign.right);
+            if let syn::Expr::Assign(named) = argument {
+                self.visit_expr_mut(&mut named.right);
             } else {
                 self.visit_expr_mut(argument);
             }
         }
         // An inline capture reads a local of that name, which a field is not. An explicit named
         // argument satisfies the placeholder without touching the format string.
-        if is_format_macro(node) {
-            let captures = arguments
-                .first()
-                .and_then(expr_as_lit_str)
-                .map(|format| format_str_inline_idents(&format.value()))
-                .unwrap_or_default();
-            for name in captures {
-                if named.contains(&name) {
-                    continue;
-                }
-                let ident = format_ident!("{}", name);
-                if let Some(read) = self.field_read(&ident) {
-                    arguments.push(syn::parse_quote! { #ident = #read });
-                }
+        for name in captured_names(node, &arguments) {
+            let ident = format_ident!("{}", name);
+            let read = self
+                .field_read(&ident)
+                .or_else(|| self.inherited_read(&ident));
+            if let Some(read) = read {
+                arguments.push(syn::parse_quote! { #ident = #read });
             }
         }
         node.tokens = quote! { #(#arguments),* };
+    }
+}
+
+/// Turns a `matches!(..)` into the `match` it stands for (`std_macros::as_match`).
+fn expand_matches(node: &mut syn::Expr) {
+    if let syn::Expr::Macro(call) = node
+        && let Some(choice) = std_macros::as_match(&call.mac)
+    {
+        *node = choice;
     }
 }
 
@@ -5984,37 +6106,17 @@ fn pattern_bound_names(pattern: &syn::Pat) -> HashSet<String> {
     collector.found
 }
 
-/// The sibling fields `expr` reads, sorted and deduplicated. See [`FieldRefRewriter`].
-fn referenced_fields(expr: &syn::Expr, field_names: &HashSet<&str>) -> Vec<String> {
-    let receiver = format_ident!("self");
-    let mut rewriter = FieldRefRewriter::new(field_names, &receiver);
-    rewriter.visit_expr_mut(&mut expr.clone());
-    rewriter.found.into_iter().collect()
-}
-
 /// Rewrites every sibling-field read in `expr` into `<receiver>.<field>()`. See
 /// [`FieldRefRewriter`]. Does not touch assignment targets — action bodies use
 /// [`rewrite_action_body`] for that.
 fn rewrite_field_refs(
-    mut expr: syn::Expr,
+    expr: syn::Expr,
     field_names: &HashSet<&str>,
     receiver: &syn::Ident,
 ) -> TokenStream {
-    FieldRefRewriter::new(field_names, receiver).visit_expr_mut(&mut expr);
+    let access = computed::Access::Getters(receiver);
+    let (expr, _) = computed::rewrite(&expr, field_names, None, access);
     quote! { #expr }
-}
-
-/// Expands a top-level `t!(...)` in an expression emitted where sibling field references are
-/// already-correct bare local identifiers rather than needing a `self.<field>()` rewrite — a
-/// component's own defaulted-prop/computed field's *initial* value, computed once via a plain `let`
-/// before `self` exists (`generate_view`'s own-field construction-time `let` bindings, above).
-fn rewrite_t_macro_bare(expr: syn::Expr) -> TokenStream {
-    match &expr {
-        syn::Expr::Macro(node) if node.mac.path.is_ident("t") => {
-            expand_t_call(&node.mac.tokens, |_| {})
-        }
-        _ => quote! { #expr },
-    }
 }
 
 /// Parses a `t!(...)` macro's raw tokens (`"key", name1: expr1, name2: expr2`) into the key and
@@ -6066,11 +6168,21 @@ fn rewrite_action_body(
     field_names: &HashSet<&str>,
     receiver: &syn::Ident,
 ) -> TokenStream {
-    let mut rewriter = FieldRefRewriter::new(field_names, receiver);
-    rewriter.rewrites_mutations = true;
+    let access = computed::Access::Getters(receiver);
+    let mut rewriter = FieldRefRewriter::new(field_names, access, None);
+    rewriter.mutates = Some(receiver);
     rewriter.scopes[0].extend(params.iter().map(|(name, _)| name.clone()));
     rewriter.visit_block_mut(&mut block);
     quote! { #block }
+}
+
+/// Whether the constructor of a component gives `field` a first value from its initializer.
+fn has_initial_value(field: &FieldDef) -> bool {
+    matches!(field.initializer, Some(Initializer::Expr(_)))
+        && matches!(
+            field.kind,
+            FieldKind::Param | FieldKind::Prop | FieldKind::State | FieldKind::Computed
+        )
 }
 
 /// A computed field's *initial* value, evaluated during construction where sibling fields are bare
@@ -6250,36 +6362,23 @@ fn generate_component(
             f.kind == FieldKind::Computed && matches!(f.initializer, Some(Initializer::Expr(_)))
         })
         .collect();
-    let dependents = ComputedDependents::new(own_computed_fields.iter().copied(), &field_names);
+    let dependents =
+        ComputedDependents::new(own_computed_fields.iter().copied(), &field_names, None);
     let environment_fields: Vec<&FieldDef> = c
         .fields
         .iter()
         .filter(|f| f.kind == FieldKind::Environment)
         .collect();
-    let mut default_let_stmts = TokenStream::new();
-    for f in c.fields.iter().filter(|f| {
-        matches!(f.initializer, Some(Initializer::Expr(_)))
-            && matches!(
-                f.kind,
-                FieldKind::Param | FieldKind::Prop | FieldKind::State | FieldKind::Computed
-            )
-    }) {
-        let field_ident = format_ident!("{}", f.name);
-        let ty: syn::Type = syn::parse_str(&f.ty).expect("field type must parse");
-        let Some(Initializer::Expr(raw_expr)) = &f.initializer else {
-            unreachable!("filtered to Some(Initializer::Expr(_)) above");
-        };
-        let mut init_expr = rewrite_t_macro_bare(coerce_to_owned_string(&f.ty, raw_expr.clone()));
-        if f.kind == FieldKind::Computed {
-            init_expr = initial_computed_value(
-                init_expr,
-                &referenced_fields(raw_expr, &field_names),
-                &environment_fields,
-                |key_type| quote! { elwindui::core::environment::application_environment().get::<#key_type>() },
-            );
-        }
-        default_let_stmts.extend(quote! { let #field_ident: #ty = #init_expr; });
-    }
+    let initialized: Vec<&FieldDef> = c.fields.iter().filter(|f| has_initial_value(f)).collect();
+    let mut default_let_stmts = computed::initial_values(
+        &initialized,
+        &environment_fields,
+        &field_names,
+        None,
+        &format_ident!("__elwindui_base"),
+        |key_type| quote! { elwindui::core::environment::application_environment().get::<#key_type>() },
+    )
+    .before_base;
     // `#[environment(name)]` fields resolve from `application_environment()` at construction
     // (CI-6 of #80, docs/design/runtime/component_lifecycle_design.md §4e — this view-less
     // component has no `Rc<Self>`/`mount()`/property-changed dispatch to subscribe a live update
@@ -6414,7 +6513,7 @@ fn generate_component(
                     FieldKind::Param | FieldKind::Prop | FieldKind::State
                 ) =>
             {
-                let cell_ty = if is_copy_type(&f.ty) {
+                let cell_ty = if is_primitive_type(&f.ty) {
                     quote! { std::cell::Cell }
                 } else {
                     quote! { std::cell::RefCell }
@@ -6422,13 +6521,13 @@ fn generate_component(
                 struct_fields.extend(quote! { #field_ident: #cell_ty<#ty>, });
                 ctor_field_inits
                     .extend(quote! { #field_ident: <#cell_ty<#ty>>::new(#field_ident), });
-                let get_body = if is_copy_type(&f.ty) {
+                let get_body = if is_primitive_type(&f.ty) {
                     quote! { self.#field_ident.get() }
                 } else {
                     quote! { self.#field_ident.borrow().clone() }
                 };
                 let set_name = format_ident!("set_{}", f.name);
-                let set_body = if is_copy_type(&f.ty) {
+                let set_body = if is_primitive_type(&f.ty) {
                     quote! { self.#field_ident.set(value); }
                 } else {
                     quote! { *self.#field_ident.borrow_mut() = value; }
@@ -6470,7 +6569,7 @@ fn generate_component(
                     }
                     // PR #169 review remediation, round 5 (AD-R5-1/AD-R5-3/AD-R5-5): the setter
                     // parameter type comes from `own_writable_fields`'s own type entry, not `#ty`
-                    // (round 4 still discarded this with `_`) — `#ty`/`is_copy_type` remain the
+                    // (round 4 still discarded this with `_`) — `#ty`/`is_primitive_type` remain the
                     // sole authority for `#set_body`'s own storage mechanics above.
                     if let Some((setter_ty_str, visibility)) =
                         own_writable_fields.get(f.name.as_str())
@@ -6508,7 +6607,7 @@ fn generate_component(
                 let _ = raw_expr; // consumed by `default_let_stmts`, above
             }
             Some(Initializer::Expr(raw_expr)) if f.kind == FieldKind::Computed => {
-                let cell_ty = if is_copy_type(&f.ty) {
+                let cell_ty = if is_primitive_type(&f.ty) {
                     quote! { std::cell::Cell }
                 } else {
                     quote! { std::cell::RefCell }
@@ -6516,12 +6615,12 @@ fn generate_component(
                 struct_fields.extend(quote! { #field_ident: #cell_ty<#ty>, });
                 ctor_field_inits
                     .extend(quote! { #field_ident: <#cell_ty<#ty>>::new(#field_ident), });
-                let get_body = if is_copy_type(&f.ty) {
+                let get_body = if is_primitive_type(&f.ty) {
                     quote! { self.#field_ident.get() }
                 } else {
                     quote! { self.#field_ident.borrow().clone() }
                 };
-                let set_cache = if is_copy_type(&f.ty) {
+                let set_cache = if is_primitive_type(&f.ty) {
                     quote! { self.#field_ident.set(value); }
                 } else {
                     quote! { *self.#field_ident.borrow_mut() = value; }
@@ -7069,7 +7168,46 @@ fn generate_view(
     // computed field that depends on it — scoped to this component's own fields only (a computed
     // field's expression may also reference a `#[param]` field, which never changes after
     // construction and so needs no cascade entry).
-    let own_dependents = ComputedDependents::new(own_computed_fields.iter().copied(), &field_names);
+    // What an `#[overrides] #[computed]` expression reads is followed like what an own field's reads;
+    // the ancestor that declares the field computes and notifies it.
+    let computed_overrides: Vec<&FieldDef> = source_component.computed_overrides.iter().collect();
+    let derived_fields: Vec<&FieldDef> = own_computed_fields
+        .iter()
+        .chain(&computed_overrides)
+        .copied()
+        .collect();
+    // An inherited field is no field of this component here: an expression reads it from the base.
+    let computed_field_names: &HashSet<&str> =
+        if is_shape_composition || is_inherited_view_composition {
+            &source_field_names
+        } else {
+            &field_names
+        };
+    let inherited_bindables: HashSet<String> = ancestor_bindables(component, from, table)
+        .into_iter()
+        .filter(|name| !source_field_names.contains(name.as_str()))
+        .collect();
+    let base_shape = component
+        .base
+        .as_deref()
+        .filter(|_| is_composed)
+        .map(|base| {
+            dsl_props_macro_path(
+                component.base_path.as_deref().unwrap_or(base),
+                table.resolve(from, base),
+            )
+        });
+    let computed_scope = computed::ComputedScope::new(
+        &source_component.fields,
+        &source_component.computed_overrides,
+        inherited_bindables.clone(),
+        base_shape.clone(),
+    );
+    let own_dependents = ComputedDependents::new(
+        derived_fields.iter().copied(),
+        computed_field_names,
+        Some(&computed_scope),
+    );
     // Own defaulted-prop/computed fields are read as plain bare identifiers (`label`, not
     // `vm.label`) inside this component's own view — including while the view's root element tree
     // is still being *constructed* (`EmitMode::Construction`, before `self`/`Rc<Self>` exists,
@@ -7082,37 +7220,31 @@ fn generate_view(
     // methods generated below (which run later, as `&self` methods, and so rewrite sibling
     // references to `self.<field>()`), this initial computation runs before `self` exists, so
     // sibling references here are deliberately left as bare identifiers — already valid Rust once
-    // each is its own preceding `let`. Field order in the source is trusted to already put
-    // dependencies before dependents (the same assumption DSL authors already have to satisfy
-    // for a `#[computed]` field to read sensibly top-to-bottom); this doesn't topologically sort.
-    let mut own_default_construct_stmts = TokenStream::new();
-    let mut own_default_construct_locals: Vec<syn::Ident> = Vec::new();
-    for f in component.fields.iter().filter(|f| {
-        (!(is_shape_composition || is_inherited_view_composition)
-            || source_field_names.contains(f.name.as_str()))
-            && matches!(f.initializer, Some(Initializer::Expr(_)))
-            && matches!(
-                f.kind,
-                FieldKind::Param | FieldKind::Prop | FieldKind::State | FieldKind::Computed
-            )
-    }) {
-        let field_ident = format_ident!("{}", f.name);
-        let ty: syn::Type = syn::parse_str(&f.ty).expect("field type must parse");
-        let Some(Initializer::Expr(raw_expr)) = &f.initializer else {
-            unreachable!("filtered to Some(Initializer::Expr(_)) above");
-        };
-        let mut init_expr = rewrite_t_macro_bare(coerce_to_owned_string(&f.ty, raw_expr.clone()));
-        if f.kind == FieldKind::Computed {
-            init_expr = initial_computed_value(
-                init_expr,
-                &referenced_fields(raw_expr, &field_names),
-                &own_environment_fields,
-                |key_type| quote! { <#key_type as elwindui::core::environment::EnvironmentKey>::default_value() },
-            );
-        }
-        own_default_construct_stmts.extend(quote! { let #field_ident: #ty = #init_expr; });
-        own_default_construct_locals.push(field_ident);
-    }
+    // each is its own preceding `let`, in dependency order.
+    let initialized: Vec<&FieldDef> = component
+        .fields
+        .iter()
+        .filter(|f| {
+            (!(is_shape_composition || is_inherited_view_composition)
+                || source_field_names.contains(f.name.as_str()))
+                && has_initial_value(f)
+        })
+        .collect();
+    let own_default_construct_locals: Vec<syn::Ident> = initialized
+        .iter()
+        .map(|f| format_ident!("{}", f.name))
+        .collect();
+    let computed::InitialValues {
+        before_base: mut own_default_construct_stmts,
+        after_base: computed_from_base_stmts,
+    } = computed::initial_values(
+        &initialized,
+        &own_environment_fields,
+        computed_field_names,
+        Some(&computed_scope),
+        &format_ident!("__elwindui_base"),
+        |key_type| quote! { <#key_type as elwindui::core::environment::EnvironmentKey>::default_value() },
+    );
     // `#[environment(name)]` fields no longer resolve here (CI-5 of #80,
     // docs/design/runtime/component_lifecycle_design.md §4d) — real resolution happens in
     // `__build_view()`, from the `EnvironmentContext` `mount()` was actually called with
@@ -7961,7 +8093,7 @@ fn generate_view(
     let own_default_cell_types: Vec<TokenStream> = own_stored_fields
         .iter()
         .map(|f| {
-            if is_copy_type(&f.ty) {
+            if is_primitive_type(&f.ty) {
                 quote! { std::cell::Cell }
             } else {
                 quote! { std::cell::RefCell }
@@ -8000,7 +8132,7 @@ fn generate_view(
     let own_computed_cell_types: Vec<TokenStream> = own_computed_fields
         .iter()
         .map(|f| {
-            if is_copy_type(&f.ty) {
+            if is_primitive_type(&f.ty) {
                 quote! { std::cell::Cell }
             } else {
                 quote! { std::cell::RefCell }
@@ -8034,7 +8166,7 @@ fn generate_view(
     let own_environment_cell_types: Vec<TokenStream> = own_environment_fields
         .iter()
         .map(|f| {
-            if is_copy_type(&f.ty) {
+            if is_primitive_type(&f.ty) {
                 quote! { std::cell::Cell }
             } else {
                 quote! { std::cell::RefCell }
@@ -8320,7 +8452,7 @@ fn generate_view(
         .iter()
         .map(|name| {
             let ty_str = ctx.own_fields.get(&name.to_string()).unwrap();
-            if is_copy_type(ty_str) {
+            if is_primitive_type(ty_str) {
                 quote! { std::cell::Cell }
             } else {
                 quote! { std::cell::RefCell }
@@ -8418,7 +8550,7 @@ fn generate_view(
     }
     let mut field_inits = TokenStream::new();
     // Issue #138: one `OwnerSlot` + dispatcher per identity-changing owner node.
-    let owner_graph_unmount_stmts = owner_graph_unmount_stmts(&ctx.owner_graph);
+    let mut owner_graph_unmount_stmts = owner_graph_unmount_stmts(&ctx.owner_graph);
     {
         let (slot_decls, slot_inits) = owner_graph_slot_fields(&ctx.owner_graph);
         struct_fields.extend(slot_decls);
@@ -8547,7 +8679,7 @@ fn generate_view(
             quote! { self.base.#name.borrow().clone() }
         } else if is_cell_backed {
             let ty_str = ctx.own_fields.get(&name.to_string()).unwrap();
-            if is_copy_type(strip_option(ty_str).0) {
+            if is_primitive_type(ty_str) {
                 quote! { self.#name.get() }
             } else {
                 quote! { self.#name.borrow().clone() }
@@ -8581,7 +8713,7 @@ fn generate_view(
     {
         let set_name = format_ident!("set_{}", name);
         let ty_str = ctx.own_fields.get(&name.to_string()).unwrap();
-        let set_body = if is_copy_type(ty_str) {
+        let set_body = if is_primitive_type(ty_str) {
             quote! { self.#name.set(value); }
         } else {
             quote! { *self.#name.borrow_mut() = value; }
@@ -8625,13 +8757,13 @@ fn generate_view(
         .zip(own_mutable_stored_fields.iter())
     {
         let ty_str = ctx.own_fields.get(&name.to_string()).unwrap();
-        let get_body = if is_copy_type(ty_str) {
+        let get_body = if is_primitive_type(ty_str) {
             quote! { self.#name.get() }
         } else {
             quote! { self.#name.borrow().clone() }
         };
         let set_name = format_ident!("set_{}", name);
-        let set_body = if is_copy_type(ty_str) {
+        let set_body = if is_primitive_type(ty_str) {
             quote! { self.#name.set(value); }
         } else {
             quote! { *self.#name.borrow_mut() = value; }
@@ -8702,7 +8834,7 @@ fn generate_view(
     {
         let name = format_ident!("{}", field.name);
         let ty: syn::Type = syn::parse_str(&field.ty).expect("field type must parse");
-        let get_body = if is_copy_type(&field.ty) {
+        let get_body = if is_primitive_type(&field.ty) {
             quote! { self.#name.get() }
         } else {
             quote! { self.#name.borrow().clone() }
@@ -8718,7 +8850,7 @@ fn generate_view(
                 });
             }
         }
-        let set_body = if is_copy_type(&field.ty) {
+        let set_body = if is_primitive_type(&field.ty) {
             quote! { self.#name.set(value); }
         } else {
             quote! { *self.#name.borrow_mut() = value; }
@@ -8762,7 +8894,7 @@ fn generate_view(
     // public trait.
     for (name, ty) in own_computed_names.iter().zip(own_computed_types.iter()) {
         let ty_str = ctx.own_fields.get(&name.to_string()).unwrap();
-        let get_body = if is_copy_type(ty_str) {
+        let get_body = if is_primitive_type(ty_str) {
             quote! { self.#name.get() }
         } else {
             quote! { self.#name.borrow().clone() }
@@ -8783,6 +8915,7 @@ fn generate_view(
     // here (not `is_composed`-branched) and used both as-is (non-composed — already private, no
     // `pub` needed) and `mark_inherent`-wrapped (composed) below, exactly like
     // `component_property_resync_methods`.
+    let this = format_ident!("self");
     let own_computed_recompute_methods: TokenStream = own_computed_fields
         .iter()
         .map(|f| {
@@ -8791,9 +8924,25 @@ fn generate_view(
             let Some(Initializer::Expr(raw_expr)) = &f.initializer else {
                 unreachable!("own_computed_fields filtered to Some(Initializer::Expr(_))");
             };
-            let compute_expr =
-                rewrite_field_refs(raw_expr.clone(), &field_names, &format_ident!("self"));
-            let set_cache = if is_copy_type(&f.ty) {
+            let access = computed::Access::Getters(&this);
+            let (compute_expr, _) = computed::rewrite(
+                raw_expr,
+                computed_field_names,
+                Some(&computed_scope),
+                access,
+            );
+            let value = if is_composed {
+                let field = &f.name;
+                quote! {
+                    match self.__elwindui_computed_overrides.value::<#ty>(#field) {
+                        ::core::option::Option::Some(value) => value,
+                        ::core::option::Option::None => #compute_expr,
+                    }
+                }
+            } else {
+                quote! { #compute_expr }
+            };
+            let set_cache = if is_primitive_type(&f.ty) {
                 quote! { self.#name.set(value); }
             } else {
                 quote! { *self.#name.borrow_mut() = value; }
@@ -8801,7 +8950,7 @@ fn generate_view(
             let recompute = format_ident!("recompute_{}", name);
             quote! {
                 fn #recompute(&self) {
-                    let value: #ty = #compute_expr;
+                    let value: #ty = #value;
                     #set_cache
                 }
             }
@@ -8815,7 +8964,7 @@ fn generate_view(
         .zip(own_environment_types.iter())
     {
         let ty_str = ctx.own_fields.get(&name.to_string()).unwrap();
-        let get_body = if is_copy_type(ty_str) {
+        let get_body = if is_primitive_type(ty_str) {
             quote! { self.#name.get() }
         } else {
             quote! { self.#name.borrow().clone() }
@@ -8836,19 +8985,43 @@ fn generate_view(
     // was called with, not an ambient re-read) and is called from that field's live subscription
     // callback (`own_environment_subscribe_stmts`, below), never from a sibling setter's cascade —
     // always after `mount()` has run, so the `.expect(..)` below can never actually fire.
+    let computed_watch = {
+        let mut ctx = ctx.clone();
+        ctx.bindable_owners
+            .extend(inherited_bindables.iter().cloned());
+        if let Some(shape) = base_shape
+            .clone()
+            .filter(|_| !inherited_bindables.is_empty())
+        {
+            ctx.inherited_bindables = Some((inherited_bindables, shape));
+        }
+        computed::watch(
+            &derived_fields,
+            computed_field_names,
+            &own_dependents,
+            &computed_scope,
+            &ctx,
+            &component_property_enum,
+            is_composed,
+        )
+    };
+    owner_graph_unmount_stmts.extend(computed_watch.unmount.clone());
+    struct_fields.extend(computed_watch.field_decls.clone());
+    field_inits.extend(computed_watch.field_inits.clone());
     let own_environment_recompute_methods: TokenStream = own_environment_fields
         .iter()
         .map(|f| {
             let name = format_ident!("{}", f.name);
             let ty: syn::Type = syn::parse_str(&f.ty).expect("field type must parse");
             let (key_type_preamble, key_type) = environment_key_type(f);
-            let set_cache = if is_copy_type(&f.ty) {
+            let set_cache = if is_primitive_type(&f.ty) {
                 quote! { self.#name.set(value); }
             } else {
                 quote! { *self.#name.borrow_mut() = value; }
             };
             let recompute = format_ident!("recompute_{}", name);
             let recompute_dependents = own_dependents.recompute_stmts(&f.name);
+            let rebind = computed_watch.rebind_environment.get(&f.name);
             quote! {
                 fn #recompute(&self) {
                     #key_type_preamble
@@ -8858,6 +9031,7 @@ fn generate_view(
                         .expect("recompute: component is not yet mounted")
                         .get::<#key_type>();
                     #set_cache
+                    #rebind
                     #recompute_dependents
                 }
             }
@@ -9073,7 +9247,7 @@ fn generate_view(
     // descendant element gets built. Overwrites each field's already-`Cell`/`RefCell`-backed storage
     // (seeded with `K::default_value()` in `construct()`, above) with the real value read from
     // `self.__mount_environment` — never a second, independent ambient read.
-    let own_environment_resolve_stmts: TokenStream = if own_environment_fields.is_empty() {
+    let mut own_environment_resolve_stmts: TokenStream = if own_environment_fields.is_empty() {
         TokenStream::new()
     } else {
         let mut stmts = quote! {
@@ -9086,7 +9260,7 @@ fn generate_view(
         for f in &own_environment_fields {
             let field_ident = format_ident!("{}", f.name);
             let (key_type_preamble, key_type) = environment_key_type(f);
-            let set_stmt = if is_copy_type(&f.ty) {
+            let set_stmt = if is_primitive_type(&f.ty) {
                 quote! { self.#field_ident.set(__elwindui_environment.get::<#key_type>()); }
             } else {
                 quote! { *self.#field_ident.borrow_mut() = __elwindui_environment.get::<#key_type>(); }
@@ -9115,6 +9289,21 @@ fn generate_view(
                 .resolve(from, base)
                 .map_or(component.base_path.is_some(), |info| !info.is_builtin)
         });
+    let computed_overriding = computed::overriding(computed::Overriding {
+        own: &own_computed_fields,
+        overrides: &computed_overrides,
+        field_names: computed_field_names,
+        dependents: &own_dependents,
+        scope: &computed_scope,
+        property_enum: &component_property_enum,
+        target: &target,
+        is_composed,
+        base_is_generated: base_is_generated_component,
+    });
+    struct_fields.extend(computed_overriding.field_decls.clone());
+    field_inits.extend(computed_overriding.field_inits.clone());
+    own_environment_resolve_stmts.extend(computed_watch.start.clone());
+    own_environment_resolve_stmts.extend(computed_overriding.refresh_overridden.clone());
     ctx.element_ids = plan.iter().filter_map(|node| node.id.clone()).collect();
     ctx.root_yielding_to_claims = is_shape_composition.then(|| plan[root_index].binding.clone());
     if is_shape_composition && base_is_generated_component {
@@ -9175,12 +9364,15 @@ fn generate_view(
     let mut region_slots: Vec<syn::Ident> = Vec::new();
     // The values handed to the base may read an `#[environment(..)]` field, so those are resolved
     // first in that case.
+    // So may an override, whose value the base shows as soon as it is mounted.
     let (environment_before_base_mount, own_environment_resolve_stmts) =
-        if base_initial_stmts.is_empty() {
+        if base_initial_stmts.is_empty() && computed_overrides.is_empty() {
             (TokenStream::new(), own_environment_resolve_stmts)
         } else {
             (own_environment_resolve_stmts, TokenStream::new())
         };
+    let computed_after_base_mount = (!environment_before_base_mount.is_empty())
+        .then(|| computed_watch.after_base_mount.clone());
     for node in &plan {
         if node.dynamic.is_none() {
             continue;
@@ -9253,6 +9445,11 @@ fn generate_view(
             #cache_field: std::cell::RefCell::new(None),
         });
     }
+    let computed_from_base = |base: &syn::Ident| {
+        (!computed_from_base_stmts.is_empty()).then(|| {
+            quote! { let __elwindui_base = &#base; #computed_from_base_stmts }
+        })
+    };
     if !is_inherited_view_composition {
         for (i, node) in plan.iter().enumerate() {
             if node.dynamic.is_some() {
@@ -9278,6 +9475,7 @@ fn generate_view(
                     let value = build_virtual_value(node, &ctx, from, table, true);
                     let base_impl_ty = shape_composition_base_type(&resolved_root.type_path);
                     construct_stmts.extend(quote! { let #binding: #base_impl_ty = #value; });
+                    construct_stmts.extend(computed_from_base(binding));
                 } else {
                     let value = build_component_value(node, &ctx, from, table, &plan, component);
                     let base_impl_ty =
@@ -9289,6 +9487,7 @@ fn generate_view(
                                 )
                             });
                     construct_stmts.extend(quote! { let #binding: #base_impl_ty = #value; });
+                    construct_stmts.extend(computed_from_base(binding));
                     let (root_construct_sets, root_mount_sets) = shape_root_initial_sets(
                         node,
                         &ctx,
@@ -9339,9 +9538,11 @@ fn generate_view(
                         // working unchanged.
                         let setters = build_component_setters(node, &ctx, from, table, info, &plan);
                         let trait_use = builtin_trait_use(&node.type_path, Some(info));
+                        let computed_from_base = computed_from_base(binding);
                         construct_stmts.extend(quote! {
                             #trait_use
                             let #binding: #type_ident = #type_ident::construct();
+                            #computed_from_base
                         });
                         let window_content_env_attach = (node.type_path == "Window").then(|| {
                             quote! {
@@ -9377,12 +9578,14 @@ fn generate_view(
                         let type_path = dsl_concrete_type_path(&node.type_path, None);
                         let ext_path = dsl_ext_path(&node.type_path, None);
                         let sets = emit_external_attribute_sets(node, &ctx, from, table);
+                        let computed_from_base = computed_from_base(binding);
                         construct_stmts.extend(quote! {
                             #[allow(unused_imports)]
                             use elwindui::ui::*;
                             #[allow(unused_imports)]
                             use #ext_path as _;
                             let #binding = #type_path::construct();
+                            #computed_from_base
                         });
                         child_construct_stmts.extend(quote! {
                             #[allow(unused_imports)]
@@ -9608,10 +9811,14 @@ fn generate_view(
         let base_construct = qualified_construct_path(component, base_name)
             .unwrap_or_else(|| dsl_construct_path(base_name, base_info));
         if base_name == "ContentControl" && base_info.is_some_and(|info| info.is_builtin) {
-            field_inits.extend(quote! { base: #base_construct(), });
+            construct_stmts.extend(quote! { let __elwindui_base = #base_construct(); });
         } else {
-            field_inits.extend(quote! { base: #base_construct(#(#forward_param_names),*), });
+            construct_stmts.extend(quote! {
+                let __elwindui_base = #base_construct(#(#forward_param_names),*);
+            });
         }
+        construct_stmts.extend(computed_from_base_stmts.clone());
+        field_inits.extend(quote! { base: __elwindui_base, });
     } else if is_shape_composition || is_host_composition {
         field_inits.extend(quote! { base: #root_binding, });
     }
@@ -10793,6 +11000,17 @@ fn generate_view(
                     let ty: syn::Type = syn::parse_str(ty).expect("field type must parse");
                     quote! { #[fixed(#name: #ty, default)] }
                 }))
+                // Issue #468: what only this Component sets, a derived one reads, and overrides.
+                .chain(
+                    own_environment_names
+                        .iter()
+                        .map(|name| quote! { #[readable(#name)] }),
+                )
+                .chain(
+                    own_computed_names
+                        .iter()
+                        .map(|name| quote! { #[readable(#name, computed)] }),
+                )
                 .collect()
         } else {
             Vec::new()
@@ -11781,6 +11999,17 @@ fn generate_view(
             (&elwindui::core::reactive::EmbeddedNotify(&self.base)).claim_initial_values(names);
         }
     });
+    let computed::ComputedOverriding {
+        methods: computed_override_methods,
+        checks: computed_override_checks,
+        attach: attach_computed_overrides,
+        attach_as_base,
+        override_computed,
+        refresh_computed,
+        ..
+    } = computed_overriding;
+    let computed_watch_methods = computed_watch.methods;
+    let computed_methods = quote! { #computed_override_methods #computed_watch_methods };
     let embedded_view_sync_impl = quote! {
         impl elwindui::core::reactive::EmbeddedViewSync for #target {
             fn __elwindui_embedded_property_changed(&self, property: &'static str) {
@@ -11797,6 +12026,28 @@ fn generate_view(
             }
 
             #embedded_lifecycle
+
+            #[allow(unused_variables)]
+            fn __elwindui_attach_as_base(
+                &self,
+                handle: elwindui::core::reactive::WeakEmbeddedHandle<Self>,
+            ) {
+                #attach_as_base
+            }
+
+            #[allow(unused_variables)]
+            fn __elwindui_override_computed(
+                &self,
+                name: &str,
+                compute: std::rc::Rc<dyn std::any::Any>,
+            ) {
+                #override_computed
+            }
+
+            #[allow(unused_variables)]
+            fn __elwindui_refresh_computed(&self, name: &str, notify: bool) {
+                #refresh_computed
+            }
 
             fn __elwindui_root_content_span(&self) -> usize {
                 #embedded_base_span + #embedded_own_span
@@ -12213,6 +12464,7 @@ fn generate_view(
         // active branch in a composed component (issue #58).
         let component_property_resync_methods = mark_inherent(component_property_resync_methods);
         let own_computed_recompute_methods = mark_inherent(own_computed_recompute_methods);
+        let computed_methods = mark_inherent(computed_methods);
         let own_environment_recompute_methods = mark_inherent(own_environment_recompute_methods);
 
         let build_changes_method = mark_inherent(build_changes_method);
@@ -12355,6 +12607,7 @@ fn generate_view(
 
             #generated_construct_helper
             #root_input_errors
+            #computed_override_checks
 
             #[elwindui::class]
             impl #target {
@@ -12410,10 +12663,12 @@ fn generate_view(
                     self.__mount_environment
                         .set(environment.clone())
                         .expect("mount: component is already mounted");
+                    #attach_computed_overrides
                     #environment_before_base_mount
                     #base_initial_stmts
                     #build_observe_stmts
                     #inherited_base_mount
+                    #computed_after_base_mount
                     self.__lifecycle_state.set(elwindui::core::ui::ComponentLifecycleState::Mounted);
                     #mount_set_env
                     #mount_override_call
@@ -12438,6 +12693,7 @@ fn generate_view(
                 #component_property_resync_methods
                 #inherited_resync_methods
                 #own_computed_recompute_methods
+                #computed_methods
                 #own_environment_recompute_methods
                 #dynamic_region_refresh_method
                 #root_embed_method
@@ -12607,6 +12863,7 @@ fn generate_view(
                 #component_property_resync_methods
                 #inherited_resync_methods
                 #own_computed_recompute_methods
+                #computed_methods
                 #own_environment_recompute_methods
                 #dynamic_region_refresh_method
                 #component_property_api
@@ -14670,7 +14927,7 @@ pub(crate) fn accessor_span_macro(item_struct: &syn::ItemStruct) -> TokenStream 
     for field in &item_struct.fields {
         if let Some(ident) = &field.ident {
             named.push((ident.to_string(), ident.span()));
-            named.push((format!("set_{ident}"), ident.span()));
+            named.push((format_ident!("set_{}", ident).to_string(), ident.span()));
         }
         if let syn::Type::Macro(type_macro) = &field.ty {
             collect_ids(type_macro.mac.tokens.clone(), &mut named);
@@ -14681,7 +14938,8 @@ pub(crate) fn accessor_span_macro(item_struct: &syn::ItemStruct) -> TokenStream 
         .into_iter()
         .filter(|(name, _)| syn::parse_str::<syn::Ident>(name).is_ok() && seen.insert(name.clone()))
         .map(|(name, span)| {
-            let name = syn::Ident::new(&name, span);
+            let mut name = format_ident!("{}", name);
+            name.set_span(span);
             quote::quote_spanned! {span=>
                 (#name, $base:ident, $assert:ident, ($($arg:expr),*)) => {{
                     let __elwindui_shadowing_accessor = $base.#name($($arg),*);
@@ -15688,7 +15946,8 @@ fn plan_environment_scope(
     out: &mut Vec<PlannedNode>,
     outer_scope: Option<&syn::Ident>,
 ) -> syn::Ident {
-    let binding = format_ident!("__elwindui_scope_environment_{}", ctx.next_binding_index());
+    let index = ctx.next_binding_index();
+    let binding = format_ident!("__elwindui_scope_environment_{index}");
     let node = PlannedNode {
         binding: binding.clone(),
         type_path: ENVIRONMENT_SCOPE_MARKER.to_string(),
@@ -16687,15 +16946,9 @@ fn item_properties(expr: &ViewExpr, item: &str) -> Option<BTreeSet<String>> {
                 self.whole = true;
                 return;
             };
-            self.whole |= is_format_macro(&node.mac)
-                && arguments
-                    .first()
-                    .and_then(expr_as_lit_str)
-                    .is_some_and(|format| {
-                        format_str_inline_idents(&format.value())
-                            .iter()
-                            .any(|name| name == self.item)
-                    });
+            self.whole |= captured_names(&node.mac, &arguments)
+                .iter()
+                .any(|name| name == self.item);
             for argument in &arguments {
                 self.visit_expr(argument);
             }
@@ -17510,15 +17763,9 @@ fn view_expr_references_closure_parameter(expr: &ViewExpr, parameter: &str) -> b
                     let Some(arguments) = supported_macro_expr_arguments(node) else {
                         return;
                     };
-                    if is_format_macro(&node.mac)
-                        && arguments
-                            .first()
-                            .and_then(expr_as_lit_str)
-                            .is_some_and(|format| {
-                                format_str_inline_idents(&format.value())
-                                    .iter()
-                                    .any(|name| name == self.parameter)
-                            })
+                    if captured_names(&node.mac, &arguments)
+                        .iter()
+                        .any(|name| name == self.parameter)
                     {
                         self.found = true;
                     }
@@ -19098,7 +19345,8 @@ fn plan_dynamic_entry(
                 rc_identity,
                 environment_scope,
             );
-            let node_binding = format_ident!("__node_{}", ctx.next_binding_index());
+            let index = ctx.next_binding_index();
+            let node_binding = format_ident!("__node_{index}");
             out.push(PlannedNode {
                 binding: node_binding.clone(),
                 type_path: DYNAMIC_CHILD_SLOT_MARKER.to_string(),
@@ -23599,7 +23847,7 @@ impl<'a> ViewClosureRewriter<'a> {
         };
         let ident = format_ident!("{}", name);
         let ty_str = self.ctx.own_fields.get(name)?;
-        Some(if is_copy_type(ty_str) {
+        Some(if is_primitive_type(ty_str) {
             quote! { #self_tok.#ident.get() }
         } else {
             quote! { #self_tok.#ident.borrow().clone() }
@@ -23774,6 +24022,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
     }
 
     fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
+        expand_matches(node);
         // Issue #138: an owner-path marker (`crate::owner_path`) reads through its owner chain when
         // its root names an owner here; otherwise it is the original Rust field access again.
         if let syn::Expr::Macro(mac) = node {
@@ -23913,6 +24162,21 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
                             let op = binary.op;
                             let mut rhs = (*binary.right).clone();
                             self.visit_expr_mut(&mut rhs);
+                            // A field of the component around a deferred view.
+                            let owner_field = self.resolved_implicit_owner_field(&name).zip(
+                                self.resolved_implicit_owner_setter(
+                                    &name,
+                                    quote! { __elwindui_assigned_value },
+                                ),
+                            );
+                            if let Some((read, setter)) = owner_field {
+                                *node = syn::parse_quote! {{
+                                    let mut __elwindui_assigned_value = #read;
+                                    __elwindui_assigned_value #op #rhs;
+                                    #setter
+                                }};
+                                return;
+                            }
                             if let Some(update) = self.resolved_inherited_op_assign(
                                 &name,
                                 quote! { #op },
@@ -24231,71 +24495,64 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         });
     }
 
-    /// A macro in statement position (`println!("{}", vm.name);`).
+    /// A macro in statement position (`println!("{}", vm.name);`). A `Type::instance().field` in
+    /// it may belong to any type, as in the rest of a hook or a handler.
     fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
-        node.tokens = self.rewrite_opaque_macro(node, false);
+        match std_macros::arguments(node) {
+            Some(mut arguments) => {
+                for argument in &mut arguments {
+                    crate::owner_path::lower_named_owner_paths(argument);
+                }
+                self.rewrite_known_macro(node, arguments);
+            }
+            None => node.tokens = self.rewrite_opaque_macro(node, false),
+        }
     }
 
     fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
-        // Issue #138: an opaque macro's owner-path token sequences read through their owner
-        // chain like any other owner path (the rest of its tokens are left untouched).
-        if supported_macro_expr_arguments(node).is_none()
-            && !crate::owner_path::is_owner_path_marker(node)
-        {
+        if let Some(mut arguments) = std_macros::arguments(&node.mac) {
+            if std_macros::only_borrows(&node.mac) {
+                // As in an opaque macro that is an expression.
+                arguments
+                    .iter_mut()
+                    .for_each(crate::owner_path::lower_owner_paths);
+            }
+            self.rewrite_known_macro(&mut node.mac, arguments);
+        } else if !crate::owner_path::is_owner_path_marker(node) {
+            // Issue #138: an opaque macro's owner-path token sequences read through their owner
+            // chain like any other owner path (the rest of its tokens are left untouched).
             node.mac.tokens = self.rewrite_opaque_macro(&node.mac, true);
-            return;
         }
-        if let Some(mut arguments) = supported_macro_expr_arguments(node) {
-            for argument in &mut arguments {
-                if let syn::Expr::Assign(named) = argument {
-                    self.visit_expr_mut(&mut named.right);
-                } else {
-                    self.visit_expr_mut(argument);
-                }
+    }
+}
+
+impl ViewClosureRewriter<'_> {
+    fn rewrite_known_macro(&mut self, node: &mut syn::Macro, mut arguments: Vec<syn::Expr>) {
+        for argument in &mut arguments {
+            if let syn::Expr::Assign(named) = argument {
+                self.visit_expr_mut(&mut named.right);
+            } else {
+                self.visit_expr_mut(argument);
             }
-            // `format!("{field}!")`'s inline capture (RFC 2795) only ever sees whatever raw local
-            // happens to be in scope at the exact point this call gets embedded — for a
-            // component's own field that's never a real local (it's `self`-backed storage, or a
-            // constructor parameter that's already been moved elsewhere by the time a second
-            // element also needs it), so this used to compile only by accident (Issue #68 bug 5).
-            // Naming the same resolved value as an *explicit* named argument
-            // (`field = self.field()`) satisfies the placeholder directly — an explicit named
-            // argument is checked before format_args! ever falls back to scope capture (verified:
-            // `format!("{field}!", field = get())` needs no local named `field` at all) — without
-            // touching the format string's own text.
-            if is_format_macro(&node.mac) {
-                if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
-                    let already_named: std::collections::HashSet<String> = arguments
-                        .iter()
-                        .filter_map(|argument| match argument {
-                            syn::Expr::Assign(assign) => match assign.left.as_ref() {
-                                syn::Expr::Path(p) => p.path.get_ident().map(|i| i.to_string()),
-                                _ => None,
-                            },
-                            _ => None,
-                        })
-                        .collect();
-                    for name in format_str_inline_idents(&fmt.value()) {
-                        if already_named.contains(&name) {
-                            continue;
-                        }
-                        self.record_row_item(&name);
-                        let Some(value) = self
-                            .resolved_binding_read(&name)
-                            .or_else(|| self.resolved_mutable_field_read(&name))
-                            .or_else(|| self.resolved_owner(&name))
-                            .or_else(|| self.resolved_implicit_owner_field(&name))
-                            .or_else(|| self.resolved_inherited_read(&name))
-                        else {
-                            continue;
-                        };
-                        let ident = format_ident!("{}", name);
-                        arguments.push(syn::parse_quote! { #ident = #value });
-                    }
-                }
-            }
-            node.mac.tokens = quote! { #(#arguments),* };
         }
+        // An inline capture (`"{field}!"`) only ever sees a local of that name at the place the
+        // call ends up in, which a field is not (Issue #68 bug 5). An explicit named argument
+        // (`field = self.field()`) satisfies the placeholder without touching the format string.
+        for name in captured_names(node, &arguments) {
+            self.record_row_item(&name);
+            let Some(value) = self
+                .resolved_binding_read(&name)
+                .or_else(|| self.resolved_mutable_field_read(&name))
+                .or_else(|| self.resolved_owner(&name))
+                .or_else(|| self.resolved_implicit_owner_field(&name))
+                .or_else(|| self.resolved_inherited_read(&name))
+            else {
+                continue;
+            };
+            let ident = format_ident!("{}", name);
+            arguments.push(syn::parse_quote! { #ident = #value });
+        }
+        node.tokens = quote! { #(#arguments),* };
     }
 }
 
@@ -24419,17 +24676,12 @@ fn collect_view_expr_owner_properties(
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(&node.mac) {
-                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
-                                if let Some(implicit) = implicit_owner_matches(self.ctx, self.owner)
-                                {
-                                    for name in format_str_inline_idents(&fmt.value()) {
-                                        if implicit.reactive_fields.contains(&name) {
-                                            self.out.insert(name);
-                                        }
-                                    }
-                                }
-                            }
+                        if let Some(implicit) = implicit_owner_matches(self.ctx, self.owner) {
+                            self.out.extend(
+                                captured_names(&node.mac, &arguments)
+                                    .into_iter()
+                                    .filter(|name| implicit.reactive_fields.contains(name)),
+                            );
                         }
                         for argument in &arguments {
                             self.visit_expr(argument);
@@ -24445,83 +24697,7 @@ fn collect_view_expr_owner_properties(
 }
 
 fn supported_macro_expr_arguments(node: &syn::ExprMacro) -> Option<Vec<syn::Expr>> {
-    supported_macro_arguments(&node.mac)
-}
-
-fn supported_macro_arguments(node: &syn::Macro) -> Option<Vec<syn::Expr>> {
-    let name = node.path.segments.last()?.ident.to_string();
-    if !matches!(name.as_str(), "format" | "format_args" | "vec") {
-        return None;
-    }
-    use syn::parse::Parser as _;
-    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-        .parse2(node.tokens.clone())
-        .ok()
-        .map(|arguments| arguments.into_iter().collect())
-}
-
-/// Every `{ident}` / `{ident:spec}` inline-capture name (RFC 2795) in a `format!`/`format_args!`
-/// literal format string, deduplicated in first-seen order — skips `{{`/`}}` escapes and
-/// positional/empty (`{}`, `{0}`) placeholders, none of which name anything. `format!` captures
-/// only ever bind a bare single-segment identifier (`format!("{a.b}")` isn't valid Rust), so this
-/// never needs to return anything but plain names. Issue #68 bug 5: without this, a field
-/// reference hidden inside a format string's own text was invisible to every dependency scanner
-/// below and to `ViewClosureRewriter`, which left the *generated* code relying on an ambient local
-/// variable happening to still be in scope at that exact point — broke as soon as a second
-/// element's own construction also needed (and consumed) a same-named local.
-fn format_str_inline_idents(value: &str) -> Vec<String> {
-    let mut idents = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '{' {
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                continue;
-            }
-            let mut name = String::new();
-            while matches!(chars.peek(), Some(next) if *next != '}' && *next != ':') {
-                name.push(chars.next().unwrap());
-            }
-            for next in chars.by_ref() {
-                if next == '}' {
-                    break;
-                }
-            }
-            let is_ident = !name.is_empty()
-                && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-            if is_ident && seen.insert(name.clone()) {
-                idents.push(name);
-            }
-        } else if c == '}' && chars.peek() == Some(&'}') {
-            chars.next();
-        }
-    }
-    idents
-}
-
-/// The `syn::LitStr` inside a bare string-literal `syn::Expr`, if that's what `expr` is — used to
-/// pull a `format!`/`format_args!` call's own format-string argument out for
-/// `format_str_inline_idents` to scan, never anything else.
-fn expr_as_lit_str(expr: &syn::Expr) -> Option<&syn::LitStr> {
-    match expr {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(s),
-            ..
-        }) => Some(s),
-        _ => None,
-    }
-}
-
-/// Whether `node` is specifically a `format!`/`format_args!` call — narrower than
-/// `supported_macro_expr_arguments`'s gate (which also allows `vec!`), since only these two ever
-/// have inline-capture format-string semantics worth scanning for.
-fn is_format_macro(node: &syn::Macro) -> bool {
-    node.path
-        .segments
-        .last()
-        .is_some_and(|s| matches!(s.ident.to_string().as_str(), "format" | "format_args"))
+    std_macros::arguments(&node.mac)
 }
 
 /// Whether `name` is a source-Component field this hidden Component's implicit-owner fallback may
@@ -24575,13 +24751,9 @@ fn collect_inherited_dependency_names(
 
                 fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(&node.mac) {
-                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
-                                for name in format_str_inline_idents(&fmt.value()) {
-                                    if is_inherited_reactive_name(self.ctx, &name) {
-                                        self.out.insert(name);
-                                    }
-                                }
+                        for name in captured_names(&node.mac, &arguments) {
+                            if is_inherited_reactive_name(self.ctx, &name) {
+                                self.out.insert(name);
                             }
                         }
                         for argument in &arguments {
@@ -24791,15 +24963,11 @@ fn view_expr_has_reactive_dependency(expr: &ViewExpr, ctx: &ViewCtx) -> bool {
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(&node.mac) {
-                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
-                                if format_str_inline_idents(&fmt.value()).iter().any(|name| {
-                                    self.ctx.mutable_own_fields.contains(name)
-                                        || is_implicit_reactive_field(self.ctx, name)
-                                }) {
-                                    self.found = true;
-                                }
-                            }
+                        if captured_names(&node.mac, &arguments).iter().any(|name| {
+                            self.ctx.mutable_own_fields.contains(name)
+                                || is_implicit_reactive_field(self.ctx, name)
+                        }) {
+                            self.found = true;
                         }
                         for argument in &arguments {
                             self.visit_expr(argument);
@@ -25117,29 +25285,17 @@ fn view_expr_depends_on(expr: &ViewExpr, ctx: &ViewCtx, owner: &str, property: &
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if self.owner.is_empty() && is_format_macro(&node.mac) {
-                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
-                                if format_str_inline_idents(&fmt.value())
-                                    .iter()
-                                    .any(|name| name == self.property && !self.ctx.is_item(name))
-                                {
-                                    self.found = true;
+                        let implicit = implicit_owner_matches(self.ctx, self.owner);
+                        self.found |= captured_names(&node.mac, &arguments).iter().any(|name| {
+                            name == self.property
+                                && if self.owner.is_empty() {
+                                    !self.ctx.is_item(name)
+                                } else {
+                                    implicit.is_some_and(|implicit| {
+                                        implicit.reactive_fields.contains(name)
+                                    })
                                 }
-                            }
-                        } else if is_format_macro(&node.mac) {
-                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
-                                if format_str_inline_idents(&fmt.value()).iter().any(|name| {
-                                    name == self.property
-                                        && implicit_owner_matches(self.ctx, self.owner).is_some_and(
-                                            |implicit| {
-                                                implicit.reactive_fields.contains(self.property)
-                                            },
-                                        )
-                                }) {
-                                    self.found = true;
-                                }
-                            }
-                        }
+                        });
                         for argument in &arguments {
                             self.visit_expr(argument);
                         }
@@ -25199,7 +25355,12 @@ fn semantic_brush_attributes<'a>(
             && match &attribute.value {
                 ViewExpr::Path(_) => true,
                 ViewExpr::Expr(syn::Expr::Lit(_)) => false,
-                ViewExpr::Expr(syn::Expr::Macro(node)) => !is_format_macro(&node.mac),
+                ViewExpr::Expr(syn::Expr::Macro(node)) => !node
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|name| name.ident == "format" || name.ident == "format_args"),
                 ViewExpr::Expr(_) => true,
                 ViewExpr::TFluent(..)
                 | ViewExpr::Element(_)
@@ -26094,7 +26255,7 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
                         if ctx.mutable_own_fields.contains(only) {
                             let ident = format_ident!("{}", only);
                             let ty_str = ctx.own_fields.get(only).unwrap();
-                            return if is_copy_type(ty_str) {
+                            return if is_primitive_type(ty_str) {
                                 quote! { #self_tok.#ident.get() }
                             } else {
                                 quote! { #self_tok.#ident.borrow().clone() }
@@ -26704,15 +26865,11 @@ fn view_expr_bare_bindings(expr: &ViewExpr, ctx: &ViewCtx) -> Vec<String> {
                         return;
                     }
                     if let Some(arguments) = supported_macro_expr_arguments(node) {
-                        if is_format_macro(&node.mac) {
-                            if let Some(fmt) = arguments.first().and_then(expr_as_lit_str) {
-                                self.out.extend(
-                                    format_str_inline_idents(&fmt.value())
-                                        .into_iter()
-                                        .filter(|name| (self.is_binding)(name)),
-                                );
-                            }
-                        }
+                        self.out.extend(
+                            captured_names(&node.mac, &arguments)
+                                .into_iter()
+                                .filter(|name| (self.is_binding)(name)),
+                        );
                         for argument in &arguments {
                             self.visit_expr(argument);
                         }
@@ -27868,6 +28025,9 @@ fn template_owner_observers(
             }
         }
     });
+    let rebinds = quote! { #(#rebinds)* };
+    // A subject may be a value that the template captures (Issue #468).
+    let captures = capture_row_items(&rebinds, ctx);
     Some(quote! {
         #(#slot_decls)*
         let __elwindui_owner_rebind: std::rc::Rc<dyn Fn()> = {
@@ -27876,10 +28036,11 @@ fn template_owner_observers(
             #(#slot_clones)*
             #cache_clones
             #observers_clone
+            #captures
             std::rc::Rc::new(move || {
                 let Some(#parent) = weak_parent.upgrade() else { return; };
                 let _ = &#parent;
-                #(#rebinds)*
+                #rebinds
             })
         };
         {
@@ -29089,6 +29250,7 @@ mod tests {
             base: base.map(str::to_string),
             base_path: None,
             fields,
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -29453,26 +29615,6 @@ mod tests {
     /// bare `{ident}` (or `{ident:spec}`) ones — and a name repeated across the string must be
     /// reported once, not once per occurrence (an `arguments.push` per occurrence would otherwise
     /// emit a "duplicate named argument" `rustc` error in `ViewClosureRewriter`).
-    #[test]
-    fn format_str_inline_idents_finds_only_real_named_captures() {
-        assert_eq!(
-            format_str_inline_idents("{volume}%"),
-            vec!["volume".to_string()]
-        );
-        assert_eq!(
-            format_str_inline_idents("{{literal braces}} and {field:>5}"),
-            vec!["field".to_string()]
-        );
-        assert_eq!(
-            format_str_inline_idents("{} and {0} but not {field}"),
-            vec!["field".to_string()]
-        );
-        assert_eq!(
-            format_str_inline_idents("{field} appears twice: {field}"),
-            vec!["field".to_string()]
-        );
-        assert!(format_str_inline_idents("no placeholders here").is_empty());
-    }
 
     #[test]
     fn embedded_attribute_is_the_builtin_boundary_within_builtin_module() {
@@ -29486,6 +29628,7 @@ mod tests {
                 base: None,
                 base_path: None,
                 fields: Vec::new(),
+                computed_overrides: Vec::new(),
                 methods: Vec::new(),
                 embedded,
                 sealed: false,
@@ -32373,7 +32516,7 @@ struct NotepadWindow {
         ];
         let mut names: HashSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
         names.extend(["base", "seed"]);
-        let dependents = ComputedDependents::new(&fields, &names);
+        let dependents = ComputedDependents::new(&fields, &names, None);
         let affected = |source: &str| -> Vec<&str> {
             dependents
                 .of(source)
@@ -32822,7 +32965,8 @@ struct NotepadWindow {
         // ever appears in `ContentControl`'s *own* generated code (not exercised by this test, which
         // only generates `LabeledPanel`).
         assert!(
-            generated_str.contains("base : elwindui :: ui :: ContentControl :: construct"),
+            generated_str
+                .contains("let __elwindui_base = elwindui :: ui :: ContentControl :: construct"),
             "{generated_str}"
         );
         // The constructor imports ContentControlExt to attach the inherited content through the

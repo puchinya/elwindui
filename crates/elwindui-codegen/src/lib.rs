@@ -1,3 +1,24 @@
+/// `quote::format_ident!` for names that are mostly given as text: a raw name (`r#type`) keeps its
+/// `r#` only where it is the whole identifier (`set_type`, Issue #468).
+macro_rules! format_ident {
+    (@bound $format:literal [$($bound:ident)*]) => {{
+        let text = ::std::format!($format $(, $bound)*);
+        if text.contains("r#") && !text.starts_with("r#") {
+            ::proc_macro2::Ident::new(&text.replace("r#", ""), ::proc_macro2::Span::call_site())
+        } else {
+            ::quote::format_ident!($format $(, $bound)*)
+        }
+    }};
+    (@bound $format:literal [$($bound:ident)*] $argument:expr $(, $rest:expr)*) => {
+        match &$argument {
+            bound => format_ident!(@bound $format [$($bound)* bound] $($rest),*),
+        }
+    };
+    ($format:literal $(, $argument:expr)* $(,)?) => {
+        format_ident!(@bound $format [] $($argument),*)
+    };
+}
+
 pub mod ast;
 pub mod attr_frontend;
 pub mod codegen;
@@ -8,6 +29,7 @@ mod macro_scope;
 pub mod owner_path;
 pub mod parser;
 mod rust_analyzer_shadow;
+mod std_macros;
 #[cfg(test)]
 mod testdata;
 mod text_style;
@@ -18,7 +40,7 @@ mod type_resolution;
 pub mod validate;
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
@@ -2082,7 +2104,7 @@ fn generate_component_impl_real(
             // Phase two resolves its generated tokens at this attribute expansion's own context
             // (not the base crate's macro expansion that invokes it), so lints and `$crate` behave
             // exactly as for a Component generated directly here.
-            let anchor = quote::format_ident!("__elwindui_resolution_anchor");
+            let anchor = format_ident!("__elwindui_resolution_anchor");
             return Ok(quote::quote! {
                 #shape_macro!(@required_params elwindui::__component_with_base_params, { #anchor #item_impl });
             });

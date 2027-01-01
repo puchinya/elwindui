@@ -108,6 +108,10 @@ pub struct ComponentDef {
     /// frontend (`parser.rs`) has no equivalent syntax and always leaves this `None`.
     pub base_path: Option<String>,
     pub fields: Vec<FieldDef>,
+    /// The `#[overrides] #[computed(expr = ..)]` fields (Issue #468). Such a field is not one of
+    /// this component's own: an ancestor declares it, stores it and notifies its changes, and only
+    /// the expression is replaced.
+    pub computed_overrides: Vec<FieldDef>,
     pub methods: Vec<MethodDef>,
     /// `#[embedded]`: marks this component as one of `elwindui-codegen`'s own test-only builtin
     /// shape declarations (`testdata::test_builtin_modules`) — `validate::validate` rejects it on a
@@ -368,6 +372,8 @@ pub enum Initializer {
     Action {
         params: Vec<(String, syn::Type)>,
         is_async: bool,
+        /// The type after `->`; never set on an `async fn`, whose value nobody could receive.
+        return_ty: Option<syn::Type>,
         body: syn::Block,
     },
     /// Any other initializer expression (literals, `String::new()`, `content.chars().count()

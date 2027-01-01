@@ -394,6 +394,23 @@ pub trait EmbeddedViewSync {
     /// start after this prefix.
     fn __elwindui_root_content_span(&self) -> usize;
 
+    /// Issue #468: records `handle`, through which this level reaches itself before it is mounted,
+    /// gives the `#[overrides] #[computed]` expressions of this level to the levels that declare
+    /// the fields, and continues with its own embedded base. The outermost Component starts it as
+    /// soon as it is constructed, so the most-derived expression is the one in effect.
+    fn __elwindui_attach_as_base(&self, handle: WeakEmbeddedHandle<Self>)
+    where
+        Self: Sized;
+
+    /// Issue #468: gives the level that declares the `#[computed]` field `name` another way to
+    /// compute it (a `ComputedOverride` of the field's type).
+    fn __elwindui_override_computed(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>);
+
+    /// Issue #468: a value that an override of the `#[computed]` field `name` reads changed. The
+    /// declaring level computes the field and what follows it again or, when `notify` is set,
+    /// notifies them.
+    fn __elwindui_refresh_computed(&self, name: &str, notify: bool);
+
     /// Issue #462: tells this level and every level below it that a more-derived view root or a
     /// use site gives `names` their initial values, so none of these levels applies its own
     /// initial value to them. Called before those values are set.
@@ -524,6 +541,63 @@ impl<T: ?Sized + 'static> std::ops::Deref for EmbeddedHandle<T> {
     type Target = T;
     fn deref(&self) -> &T {
         (self.project)(&*self.owner)
+    }
+}
+
+/// Issue #468: what an `#[overrides] #[computed]` field computes instead of the declared
+/// expression; `None` while the overriding level cannot be reached.
+#[doc(hidden)]
+pub struct ComputedOverride<T>(pub Box<dyn Fn() -> Option<T>>);
+
+/// Issue #468: runs what follows a change of the base's value. A derived `#[computed]` field and
+/// one of its ancestor that read each other would follow one another without end, which no single
+/// expansion can see.
+#[doc(hidden)]
+pub fn computed_follows(depth: &std::cell::Cell<usize>, update: impl FnOnce()) {
+    struct Leave<'a>(&'a std::cell::Cell<usize>);
+    impl Drop for Leave<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+    depth.set(depth.get() + 1);
+    let _leave = Leave(depth);
+    assert!(
+        depth.get() < 64,
+        "`#[computed]` fields of a component and of what it inherits read each other"
+    );
+    update();
+}
+
+/// Issue #468: the overrides of the `#[computed]` fields a Component declares.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ComputedOverrides(std::cell::RefCell<Vec<(String, std::rc::Rc<dyn std::any::Any>)>>);
+
+impl ComputedOverrides {
+    /// The most-derived level installs its override first, and keeps it.
+    pub fn install(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>) {
+        let mut overrides = self.0.borrow_mut();
+        if !overrides.iter().any(|(known, _)| known == name) {
+            overrides.push((name.to_string(), compute));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    pub fn value<T: 'static>(&self, name: &str) -> Option<T> {
+        // The expression may read this Component, so nothing is borrowed while it runs.
+        let compute = {
+            let overrides = self.0.borrow();
+            let (_, compute) = overrides.iter().find(|(known, _)| known == name)?;
+            std::rc::Rc::clone(compute)
+        };
+        let compute = compute
+            .downcast_ref::<ComputedOverride<T>>()
+            .unwrap_or_else(|| panic!("the override of `{name}` has another type"));
+        (compute.0)()
     }
 }
 
@@ -733,6 +807,9 @@ pub trait EmbeddedNotifyForward<T: ?Sized + 'static> {
     fn mount_embedded(&self, this: EmbeddedHandle<T>);
     fn embedded_span(&self) -> usize;
     fn claim_initial_values(&self, names: &[&'static str]);
+    fn attach_as_base(&self, handle: WeakEmbeddedHandle<T>);
+    fn override_computed(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>);
+    fn refresh_computed(&self, name: &str, notify: bool);
 }
 
 impl<T: EmbeddedViewSync + 'static> EmbeddedNotifyForward<T> for EmbeddedNotify<'_, T> {
@@ -758,6 +835,15 @@ impl<T: EmbeddedViewSync + 'static> EmbeddedNotifyForward<T> for EmbeddedNotify<
     fn claim_initial_values(&self, names: &[&'static str]) {
         self.0.__elwindui_claim_initial_values(names);
     }
+    fn attach_as_base(&self, handle: WeakEmbeddedHandle<T>) {
+        self.0.__elwindui_attach_as_base(handle);
+    }
+    fn override_computed(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>) {
+        self.0.__elwindui_override_computed(name, compute);
+    }
+    fn refresh_computed(&self, name: &str, notify: bool) {
+        self.0.__elwindui_refresh_computed(name, notify);
+    }
 }
 
 #[doc(hidden)]
@@ -775,6 +861,9 @@ pub trait EmbeddedNotifyIgnore<T: ?Sized + 'static> {
         0
     }
     fn claim_initial_values(&self, _names: &[&'static str]) {}
+    fn attach_as_base(&self, _handle: WeakEmbeddedHandle<T>) {}
+    fn override_computed(&self, _name: &str, _compute: std::rc::Rc<dyn std::any::Any>) {}
+    fn refresh_computed(&self, _name: &str, _notify: bool) {}
 }
 
 impl<T: ?Sized + 'static> EmbeddedNotifyIgnore<T> for &EmbeddedNotify<'_, T> {}

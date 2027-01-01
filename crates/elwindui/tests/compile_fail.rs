@@ -121,3 +121,10 @@ fn a_condition_whose_inputs_are_unknown_is_rejected() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/condition_unknown_inputs.rs");
 }
+
+/// Issue #468.
+#[test]
+fn computed_rules_are_reported() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/computed_rules.rs");
+}

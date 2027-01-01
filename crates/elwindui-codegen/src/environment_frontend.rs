@@ -18,7 +18,7 @@
 
 use crate::component_frontend::register_same_crate_environment_key;
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Expr, Ident, ItemStruct, Token, Type};
 

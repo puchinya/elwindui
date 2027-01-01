@@ -862,7 +862,12 @@ impl<'a> Parser<'a> {
                 Err(format!("unexpected `{}`", parser.rest().trim()))
             }
         });
-        parsed.map_err(|error| self.err(&format!("invalid `if` condition `{source}`: {error}")))
+        parsed.map_err(|error| {
+            // What is no Rust expression at all is explained best by its own error.
+            let error = syn::parse_str::<syn::Expr>(source)
+                .map_or_else(|invalid| invalid.to_string(), |_| error);
+            self.err(&format!("invalid `if` condition `{source}`: {error}"))
+        })
     }
 
     /// Parses one view expression, then lowers every owner-path chain inside a Rust expression to
@@ -1407,11 +1412,16 @@ impl<'a> Parser<'a> {
     fn parse_ident(&mut self) -> Result<String, String> {
         self.skip_trivia();
         let rest = self.rest();
-        let len: usize = rest
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .map(|c| c.len_utf8())
-            .sum();
+        let word = |text: &str| -> usize {
+            text.chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .map(|c| c.len_utf8())
+                .sum()
+        };
+        let len = match rest.strip_prefix("r#").map(word) {
+            Some(raw) if raw > 0 => raw + "r#".len(),
+            _ => word(rest),
+        };
         if len == 0 {
             return Err(self.err("expected identifier"));
         }

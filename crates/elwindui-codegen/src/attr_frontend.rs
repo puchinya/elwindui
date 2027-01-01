@@ -94,7 +94,7 @@ pub fn viewmodel_def_from_item_mod(item_mod: &syn::ItemMod) -> Result<ViewModelD
     let mut fields = fields_from_item_struct(item_struct, FieldKind::Observable, false)?;
 
     if let Some(item_impl) = item_impl {
-        fields.extend(synthesize_action_fields(item_impl));
+        fields.extend(synthesize_action_fields(item_impl)?);
     }
 
     Ok(ViewModelDef { name, fields })
@@ -128,7 +128,7 @@ pub fn store_def_from_item_mod(item_mod: &syn::ItemMod) -> Result<StoreDef, Stri
     let mut fields = fields_from_item_struct(item_struct, FieldKind::Observable, false)?;
 
     if let Some(item_impl) = item_impl {
-        fields.extend(synthesize_action_fields(item_impl));
+        fields.extend(synthesize_action_fields(item_impl)?);
     }
 
     Ok(StoreDef { name, fields })
@@ -412,7 +412,7 @@ fn split_environment_key_path(path: &syn::Path) -> Result<(String, Option<String
 /// attribute. `ty` is unused by `generate_viewmodel`'s `FieldKind::Action` arm (an action has no
 /// declared Rust type of its own — its generated method's signature comes from `params`/the
 /// `fn`'s `async`-ness) and left empty.
-fn synthesize_action_fields(item_impl: &syn::ItemImpl) -> Vec<FieldDef> {
+fn synthesize_action_fields(item_impl: &syn::ItemImpl) -> Result<Vec<FieldDef>, String> {
     item_impl
         .items
         .iter()
@@ -435,7 +435,19 @@ fn synthesize_action_fields(item_impl: &syn::ItemImpl) -> Vec<FieldDef> {
                 })
                 .collect();
 
-            Some(FieldDef {
+            let return_ty = match &item_fn.sig.output {
+                syn::ReturnType::Type(..) if item_fn.sig.asyncness.is_some() => {
+                    return Some(Err(format!(
+                        "`async fn {}`: an `async fn` of a viewmodel or a store runs on its own \
+                         after the call returns, so nobody can receive its value; keep the result \
+                         in an `#[observable]` field instead",
+                        item_fn.sig.ident
+                    )));
+                }
+                syn::ReturnType::Type(_, ty) => Some((**ty).clone()),
+                syn::ReturnType::Default => None,
+            };
+            Some(Ok(FieldDef {
                 name: item_fn.sig.ident.to_string(),
                 ty: String::new(),
                 kind: FieldKind::Action,
@@ -443,9 +455,10 @@ fn synthesize_action_fields(item_impl: &syn::ItemImpl) -> Vec<FieldDef> {
                 initializer: Some(Initializer::Action {
                     params,
                     is_async: item_fn.sig.asyncness.is_some(),
+                    return_ty,
                     body: item_fn.block.clone(),
                 }),
-            })
+            }))
         })
         .collect()
 }

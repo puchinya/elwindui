@@ -304,6 +304,10 @@ impl RelayoutHost for AppKitRelayoutHost {
             view.ivars().needs_another_pass.set(true);
             return;
         }
+        // With nothing pending the last pass still stands, so callers may flush before every read.
+        if view.ivars().pending_invalidation.get().is_none() && !view.needsLayout() {
+            return;
+        }
         view.relayout();
     }
 }

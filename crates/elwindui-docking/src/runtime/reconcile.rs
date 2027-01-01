@@ -966,9 +966,13 @@ impl RuntimeRealization {
         host_sync
     }
 
-    /// The surfaces whose layout a drop is resolved against.
+    /// The surfaces whose arranged geometry a drag reads.
     pub(crate) fn drop_surfaces(&self) -> Vec<Rc<dyn UIElementExt>> {
-        self.surfaces.live_surfaces()
+        self.surfaces
+            .entries()
+            .into_iter()
+            .map(|(_, surface)| surface)
+            .collect()
     }
 
     pub(crate) fn begin_drag(

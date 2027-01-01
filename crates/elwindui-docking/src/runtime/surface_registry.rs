@@ -52,14 +52,6 @@ impl SurfaceRegistry {
         entries
     }
 
-    /// Every live surface, main and floating.
-    pub(crate) fn live_surfaces(&self) -> Vec<Rc<dyn UIElementExt>> {
-        self.surfaces
-            .iter()
-            .filter_map(|entry| entry.surface.upgrade())
-            .collect()
-    }
-
     pub(crate) fn surface_for_root(&self, root: &RootKind) -> Option<Rc<dyn UIElementExt>> {
         self.surfaces
             .iter()

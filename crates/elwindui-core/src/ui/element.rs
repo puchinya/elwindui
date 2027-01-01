@@ -52,7 +52,8 @@ pub trait RelayoutHost {
     fn request_relayout(&self, dirty_group_id: u64, kind: InvalidationKind);
 
     /// Realizes a pending interactive arrange before returning when the backend can do so safely.
-    /// Hosts that coalesce layout requests may keep the default no-op implementation.
+    /// Hosts that coalesce layout requests may keep the default no-op implementation. With nothing
+    /// pending it does nothing, so a caller may flush before every read of arranged geometry.
     fn flush_interactive_relayout(&self) {}
 }
 

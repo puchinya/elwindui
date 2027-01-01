@@ -815,6 +815,7 @@ impl DockingControl {
     }
 
     pub(crate) fn handle_auto_hide_drag_started(&self, item: DockItemId, event: PointerEventArgs) {
+        self.flush_drop_surfaces();
         let Some(realization) = self.runtime_realization() else {
             return;
         };
@@ -840,8 +841,8 @@ impl DockingControl {
         self.complete_document_drag(event.position, event.screen_position, canceled);
     }
 
-    /// Runs the layout that is still pending on any surface. Hiding the dragged tab and selecting
-    /// another clear the strip's geometry, and a drop is resolved against that geometry.
+    /// Runs the layout that is still pending on any surface. Every step of a drag reads arranged
+    /// geometry, and an input event may arrive before the layout that the last change asked for.
     fn flush_drop_surfaces(&self) {
         let surfaces: Vec<Rc<dyn UIElementExt>> = self
             .runtime_realization()
@@ -853,6 +854,7 @@ impl DockingControl {
     }
 
     fn handle_document_drag_started(&self, item: DockItemId, position: Point) {
+        self.flush_drop_surfaces();
         if let Some(realization) = self.runtime_realization() {
             let result = realization
                 .borrow_mut()
@@ -861,10 +863,10 @@ impl DockingControl {
                 eprintln!("[docking] drag_begin={result:?}");
             }
         }
-        self.flush_drop_surfaces();
     }
 
     fn update_document_drag_target(&self, screen_position: Option<Point>, position: Point) {
+        self.flush_drop_surfaces();
         if let Some(realization) = self.runtime_realization() {
             let mut realization = realization.borrow_mut();
             let resolution = realization.resolve_drop(screen_position, position);

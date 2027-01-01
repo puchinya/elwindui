@@ -7615,7 +7615,7 @@ impl RelayoutHost for FlushingHost {
 }
 
 #[test]
-fn a_tab_released_before_the_next_layout_stays_in_its_strip() {
+fn a_tab_dragged_faster_than_the_layout_stays_in_its_strip() {
     let names = ["first", "second", "third"];
     for dragged in 0..3 {
         let docking =
@@ -7652,6 +7652,7 @@ fn a_tab_released_before_the_next_layout_stays_in_its_strip() {
         for (kind, point) in [
             (RawPointerEventKind::Pressed(MouseButton::Left), start),
             (RawPointerEventKind::Moved, end),
+            (RawPointerEventKind::Moved, end),
             (RawPointerEventKind::Released(MouseButton::Left), end),
         ] {
             dispatcher.handle(&root, &focus, pointer_event_with_screen(kind, point, point));
@@ -7661,10 +7662,9 @@ fn a_tab_released_before_the_next_layout_stays_in_its_strip() {
                 assert!(realization.active_drag_for_test(), "{dragged}");
                 let marker = realization.insertion_marker_for_test(&RootKind::Main);
                 assert!(marker.is_some(), "{dragged}");
-                drop(realization);
-                // Something else may invalidate the group between the last move and the release.
-                find_all::<CustomTabView>(docking.as_ref())[0].invalidate_arrange();
             }
+            // Something else may change the layout between any two events.
+            docking.invalidate_measure();
         }
         let snapshot = docking.layout().snapshot();
         assert!(snapshot.floating_roots.is_empty(), "{dragged}");
@@ -7674,4 +7674,52 @@ fn a_tab_released_before_the_next_layout_stays_in_its_strip() {
             "{dragged}"
         );
     }
+}
+
+#[test]
+fn an_auto_hide_pane_dragged_before_the_next_layout_is_dropped() {
+    let docking = mounted_docking_with_items(
+        ["main", "hidden"]
+            .map(|name| authored_item(name, name, true).0)
+            .into(),
+    );
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    layout_root(&root, size);
+    let side = DockSide::Right;
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("hidden"), DockPlacement::AutoHide { side })
+            .unwrap(),
+    );
+    layout_root(&root, size);
+    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    layout_root(&root, size);
+    root.set_invalidate_host(Some(Rc::new(FlushingHost {
+        root: Rc::downgrade(&root),
+        size,
+    })));
+    let at = |x, y| PointerEventArgs {
+        position: Point { x, y },
+        screen_position: None,
+        button: Some(MouseButton::Left),
+        modifiers: KeyModifiers::default(),
+    };
+    docking.invalidate_measure();
+    docking.handle_auto_hide_drag_started(item("hidden"), at(700.0, 16.0));
+    docking.invalidate_measure();
+    docking.handle_auto_hide_drag_moved(item("hidden"), at(20.0, 16.0));
+    docking.invalidate_measure();
+    docking.handle_auto_hide_drag_completed(item("hidden"), at(20.0, 16.0), false);
+    assert_eq!(
+        snapshot_group_items(
+            &docking.layout().snapshot(),
+            &SnapshotGroupKey::Authored(group("main"))
+        ),
+        Some(vec![item("hidden"), item("main")])
+    );
 }

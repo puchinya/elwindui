@@ -708,6 +708,27 @@ fn called_function(expr: &syn::Expr) -> Option<(String, String)> {
     Some((names.next()?.ident.to_string(), name))
 }
 
+/// Whether a branch leaves without a value.
+fn diverges(expr: &syn::Expr) -> bool {
+    let macro_diverges = |call: &syn::Macro| {
+        call.path.segments.last().is_some_and(|name| {
+            ["panic", "unreachable", "todo", "unimplemented"]
+                .iter()
+                .any(|known| name.ident == known)
+        })
+    };
+    match expr {
+        syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => true,
+        syn::Expr::Macro(call) => macro_diverges(&call.mac),
+        syn::Expr::Block(block) => match block.block.stmts.last() {
+            Some(syn::Stmt::Expr(expr, _)) => diverges(expr),
+            Some(syn::Stmt::Macro(call)) => macro_diverges(&call.mac),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether nothing but the input gives `expr` its type, so that the input has to receive it as it is
 /// written: a closure, `Rc::new(|x| ..)`, `x.into()`, `text.parse().unwrap()`, `xs.iter().sum()`.
 /// Only the spelling is known, so a method of the author's own (`shop.product()`) must not match.
@@ -813,39 +834,13 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
             _ => called_function(expr).is_some_and(|(owner, _)| owner == "iter"),
         }
     }
-    fn tail(block: &syn::Block) -> Option<&syn::Expr> {
-        match block.stmts.last()? {
-            syn::Stmt::Expr(expr, None) => Some(expr),
-            _ => None,
-        }
-    }
-    /// Whether a branch leaves without a value.
-    fn diverges(expr: &syn::Expr) -> bool {
-        let macro_diverges = |call: &syn::Macro| {
-            call.path.segments.last().is_some_and(|name| {
-                ["panic", "unreachable", "todo", "unimplemented"]
-                    .iter()
-                    .any(|known| name.ident == known)
-            })
-        };
-        match expr {
-            syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => true,
-            syn::Expr::Macro(call) => macro_diverges(&call.mac),
-            syn::Expr::Block(block) => match block.block.stmts.last() {
-                Some(syn::Stmt::Expr(expr, _)) => diverges(expr),
-                Some(syn::Stmt::Macro(call)) => macro_diverges(&call.mac),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
     /// A branch that has a type of its own decides for the others.
     fn branches(branches: &[&syn::Expr]) -> bool {
         let undecided = |branch: &&syn::Expr| new_expr_takes_its_type_from_the_input(branch);
         branches.iter().any(undecided)
             && branches.iter().all(|branch| {
                 let value = match branch {
-                    syn::Expr::Block(block) => tail(&block.block),
+                    syn::Expr::Block(block) => block_tail(&block.block),
                     value => Some(*value),
                 };
                 undecided(branch) || diverges(branch) || matches!(value, Some(syn::Expr::Lit(_)))
@@ -854,7 +849,7 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
     match expr {
         syn::Expr::Paren(inner) => new_expr_takes_its_type_from_the_input(&inner.expr),
         syn::Expr::Block(block) => {
-            tail(&block.block).is_some_and(new_expr_takes_its_type_from_the_input)
+            block_tail(&block.block).is_some_and(new_expr_takes_its_type_from_the_input)
         }
         syn::Expr::If(choice) => choice.else_branch.as_ref().is_some_and(|(_, other)| {
             let then = syn::Expr::Block(syn::ExprBlock {
@@ -886,6 +881,68 @@ fn new_expr_takes_its_type_from_the_input(expr: &syn::Expr) -> bool {
         }
         _ => wraps_a_closure(expr),
     }
+}
+
+/// Whether `expr` is, in every branch that has a value, one that only its destination gives a type
+/// (`x.into()`), so that a conversion such as `.to_string()` must not come first (Issue #466). A
+/// branch that is a literal already gives the others their type.
+fn new_expr_is_destined(expr: &syn::Expr) -> bool {
+    let decided_by_input = |branch: &syn::Expr| diverges(branch) || new_expr_is_destined(branch);
+    match expr {
+        syn::Expr::Paren(inner) => new_expr_is_destined(&inner.expr),
+        syn::Expr::Block(block) => block_tail(&block.block).is_some_and(new_expr_is_destined),
+        syn::Expr::If(choice) => {
+            let then = syn::Expr::Block(syn::ExprBlock {
+                attrs: Vec::new(),
+                label: None,
+                block: choice.then_branch.clone(),
+            });
+            let other = choice.else_branch.as_ref();
+            new_expr_takes_its_type_from_the_input(expr)
+                && decided_by_input(&then)
+                && other.is_some_and(|(_, other)| decided_by_input(other))
+        }
+        syn::Expr::Match(choice) => {
+            new_expr_takes_its_type_from_the_input(expr)
+                && choice.arms.iter().all(|arm| decided_by_input(&arm.body))
+        }
+        syn::Expr::MethodCall(_) | syn::Expr::Try(_) => {
+            new_expr_takes_its_type_from_the_input(expr)
+        }
+        // Not `Rc::new(|x| ..)`, which is never text.
+        syn::Expr::Call(_) => called_function(expr).is_some_and(|(owner, name)| {
+            matches!((&*owner, &*name), ("From", "from") | ("Into", "into"))
+        }),
+        _ => false,
+    }
+}
+
+fn block_tail(block: &syn::Block) -> Option<&syn::Expr> {
+    match block.stmts.last()? {
+        syn::Stmt::Expr(expr, None) => Some(expr),
+        _ => None,
+    }
+}
+
+/// A destined value (`new_expr_is_destined`) for an input that takes text.
+fn destined_text(expr: &syn::Expr) -> TokenStream {
+    quote! {{
+        let __elwindui_text: ::std::string::String = #expr;
+        __elwindui_text
+    }}
+}
+
+/// A destined value for the input `name`, whose type only the constructor ABI `ctor_macro` knows.
+fn value_for_unseen_input(
+    ctor_macro: &TokenStream,
+    name: &syn::Ident,
+    expr: &syn::Expr,
+) -> TokenStream {
+    if !new_expr_is_destined(expr) {
+        return quote! { #expr };
+    }
+    let text = destined_text(expr);
+    quote! { #ctor_macro!(@if_text_input #name, { #text }, { #expr }) }
 }
 
 /// Whether `expr` holds a value whose type arguments only its destination decides.
@@ -988,6 +1045,10 @@ fn new_expr_is_text(expr: &syn::Expr) -> bool {
     }
 }
 
+fn is_string(ty: &syn::Type) -> bool {
+    constructor_type_last_ident(ty).is_some_and(|ident| ident == "String")
+}
+
 fn is_optional_string(ty: &syn::Type) -> bool {
     constructor_option_inner(ty)
         .and_then(constructor_type_last_ident)
@@ -998,6 +1059,9 @@ fn new_constructor_value(ty: &syn::Type, expr: &syn::Expr) -> TokenStream {
     let value = quote! { #expr };
     if is_optional_string(ty) && new_expr_is_text(expr) {
         return optional_text_value(value);
+    }
+    if is_string(ty) && new_expr_is_destined(expr) {
+        return destined_text(expr);
     }
     if let Some(inner) = constructor_option_inner(ty) {
         if new_expr_is_none(expr) {
@@ -1171,6 +1235,10 @@ fn new_local_expression(
         if matches!(ty, syn::Type::Macro(_)) || required_param_alias_base(&ty).is_some() {
             return None;
         }
+        if new_expr_is_destined(expr) && (is_string(&ty) || is_optional_string(&ty)) {
+            // The declaring class converts it, as it does the text a `view!` gives it.
+            return None;
+        }
         Some(match field.kind {
             FieldKind::Param => new_constructor_value(&ty, expr),
             _ => generated_prop_initial_value(&ty, quote! { #expr }),
@@ -1183,7 +1251,10 @@ fn new_local_expression(
             let value = own.map(|index| required_values[index].clone());
             match value.or_else(|| inherited_value(name, expr)) {
                 Some(value) => quote! { (#name => @typed #value) },
-                None => quote! { (#name => #expr) },
+                None => {
+                    let value = value_for_unseen_input(&ctor_macro, name, expr);
+                    quote! { (#name => #value) }
+                }
             }
         });
         quote! { #ctor_macro!(@new #concrete, props = [#(#props),*]) }
@@ -1204,7 +1275,7 @@ fn new_local_expression(
             } else {
                 quote! { @initial_named }
             };
-            let expr = converted.unwrap_or_else(|| quote! { #expr });
+            let expr = converted.unwrap_or_else(|| value_for_unseen_input(&ctor_macro, name, expr));
             quote! {
                 #ctor_macro!(
                     #rule #value, #name, #expr,
@@ -1226,6 +1297,8 @@ fn new_local_expression(
         let setter = format_ident!("__set_initial_prop_{name}");
         let value_tokens = if is_optional_string(&ty) && new_expr_is_text(expr) {
             optional_text_value(quote! { #expr })
+        } else if is_string(&ty) && new_expr_is_destined(expr) {
+            destined_text(expr)
         } else {
             generated_prop_initial_value(&ty, quote! { #expr })
         };
@@ -1347,7 +1420,10 @@ fn new_expression_through_ctor(
 ) -> TokenStream {
     let props: Vec<_> = args
         .iter()
-        .map(|(name, value)| quote! { (#name => #value) })
+        .map(|(name, value)| {
+            let value = value_for_unseen_input(ctor_macro, name, value);
+            quote! { (#name => #value) }
+        })
         .collect();
     // Only the defining crate knows what is the component's own and how it is declared, so each
     // value carries what its spelling tells.
@@ -1361,6 +1437,7 @@ fn new_expression_through_ctor(
             } else {
                 TokenStream::new()
             };
+            let value = value_for_unseen_input(ctor_macro, name, value);
             quote! { (#name => #mark #value) }
         })
         .collect();
@@ -1812,6 +1889,36 @@ fn build_constructor_macro(
             }
         })
         .collect();
+
+    // Issue #466: whether an input takes text, so that a use site can give `x.into()` its type. An
+    // own `Option<String>` takes a value of that type, so only an inherited one counts as text.
+    let own_inputs = shape.params.iter().chain(&shape.defaulted_params);
+    let mut text_input_arms: TokenStream = own_inputs
+        .chain(&shape.props)
+        .map(|field| {
+            let name = &field.name;
+            let answer = if let Some(base) = required_param_alias_base(&field.ty) {
+                let base = rewrite_crate_tokens(external_ctor_macro_path(&base));
+                quote! { #base!(@if_text_input #name, { $($yes)* }, { $($no)* }) }
+            } else if is_string(&field.ty) {
+                quote! { $($yes)* }
+            } else {
+                quote! { $($no)* }
+            };
+            quote! {
+                (@if_text_input #name, { $($yes:tt)* }, { $($no:tt)* }) => { #answer };
+            }
+        })
+        .collect();
+    let unknown_answer = match &chain_props {
+        Some(props_macro) => quote! {
+            #props_macro!(@if_text_input $name, { $($yes)* }, { $($no)* })
+        },
+        None => quote! { $($no)* },
+    };
+    text_input_arms.extend(quote! {
+        (@if_text_input $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { #unknown_answer };
+    });
 
     let mut ctor_arg_arms = TokenStream::new();
     for param in &shape.params {
@@ -2530,6 +2637,7 @@ fn build_constructor_macro(
             // facade, say).
             (@environment $target:path) => { <$target>::__elwindui_application_environment() };
             #mount_arm
+            #text_input_arms
             #ctor_arg_arms
             #new_validation_arms
             #new_validation_fallback
@@ -9957,7 +10065,17 @@ fn generate_view(
         .flatten()
         .map(|block| {
             let rewritten = rewrite_base_calls(block.clone(), &self_ident);
-            rewrite_view_closure_block(rewritten, &[], &ctx, &hook_mode)
+            let hook = rewrite_view_closure_block(rewritten, &[], &ctx, &hook_mode);
+            if !view.is_template || !contains_ident(&hook, "__elwindui_template_parent") {
+                return hook;
+            }
+            // The alias names the same `Rc` here as in a handler.
+            quote! {
+                {
+                    let __elwindui_template_parent = std::rc::Rc::clone(&this);
+                    #hook
+                }
+            }
         });
     // Issue #166 (PR #311 A/P1-2): a generated base embedded in this component runs its own
     // `on_mount`/`on_unmount` automatically (mount: base first; unmount: this level first), so an
@@ -13069,6 +13187,15 @@ impl ViewCtx {
 
     fn is_template_parent_alias(&self, name: &str) -> bool {
         self.template_parent_alias.as_deref() == Some(name)
+    }
+
+    /// Whether `name` is a variable that a standalone `template_view!` captures. An item or a
+    /// binding of the same name hides it within its own scope.
+    fn is_captured_value(&self, name: &str) -> bool {
+        self.template_captures.iter().any(|capture| capture == name)
+            && !self.own_fields.contains_key(name)
+            && !self.is_item(name)
+            && !self.bindings.contains_key(name)
     }
 
     fn semantic_receiver(&self) -> TokenStream {
@@ -23316,6 +23443,37 @@ impl<'a> ViewClosureRewriter<'a> {
         }
     }
 
+    /// The arguments of a macro whose grammar is unknown: an owner path reads its current value
+    /// (Issue #138) and the template parent's alias names the parent (Issue #466). Every other
+    /// token stays as written.
+    fn rewrite_opaque_macro(&mut self, tokens: TokenStream) -> TokenStream {
+        self.record_row_items_in_tokens(&tokens);
+        let ctx = self.ctx;
+        let mode = self.mode;
+        let scopes = &self.scopes;
+        let tokens = crate::owner_path::rewrite_owner_paths_in_tokens(
+            tokens,
+            &mut |path| {
+                if path
+                    .root_name()
+                    .is_some_and(|root| scopes.iter().any(|scope| scope.contains(root)))
+                {
+                    return None;
+                }
+                let resolved = resolve_owner_path(path, ctx)?;
+                Some(emit_owner_path_get(&resolved, ctx, mode))
+            },
+            &mut Vec::new(),
+        );
+        let Some(alias) = ctx.template_parent_alias.as_deref() else {
+            return tokens;
+        };
+        match self.resolved_owner(alias) {
+            Some(parent) => crate::owner_path::replace_name_in_tokens(tokens, alias, &parent),
+            None => tokens,
+        }
+    }
+
     fn push_scope(&mut self) {
         self.scopes.push(HashSet::new());
     }
@@ -23374,6 +23532,10 @@ impl<'a> ViewClosureRewriter<'a> {
         if self.ctx.is_template_parent_alias(name) {
             if let Some(parent) = &self.ctx.template_parent {
                 return Some(quote! { #parent });
+            }
+            // The `on_mount` of a default template; the other hooks are the factory's.
+            if self.ctx.default_template_parent {
+                return Some(quote! { __elwindui_template_parent });
             }
         }
         if self.ctx.own_fields.contains_key(name) {
@@ -24017,9 +24179,9 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         syn::visit_mut::visit_expr_mut(self, node);
     }
 
-    /// A macro in statement position (`println!("{it}");`), which is left as written.
+    /// A macro in statement position (`println!("{}", vm.name);`).
     fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
-        self.record_row_items_in_tokens(&node.tokens);
+        node.tokens = self.rewrite_opaque_macro(node.tokens.clone());
     }
 
     fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
@@ -24028,25 +24190,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         if supported_macro_expr_arguments(node).is_none()
             && !crate::owner_path::is_owner_path_marker(node)
         {
-            self.record_row_items_in_tokens(&node.mac.tokens);
-            let mut found = Vec::new();
-            let ctx = self.ctx;
-            let mode = self.mode;
-            let scopes = &self.scopes;
-            node.mac.tokens = crate::owner_path::rewrite_owner_paths_in_tokens(
-                node.mac.tokens.clone(),
-                &mut |path| {
-                    if path
-                        .root_name()
-                        .is_some_and(|root| scopes.iter().any(|scope| scope.contains(root)))
-                    {
-                        return None;
-                    }
-                    let resolved = resolve_owner_path(path, ctx)?;
-                    Some(emit_owner_path_get(&resolved, ctx, mode))
-                },
-                &mut found,
-            );
+            node.mac.tokens = self.rewrite_opaque_macro(node.mac.tokens.clone());
             return;
         }
         if let Some(mut arguments) = supported_macro_expr_arguments(node) {
@@ -25039,7 +25183,12 @@ fn emit_semantic_brush_observers(
     let mut observers: Vec<Observer> = Vec::new();
     let locals: Vec<syn::Ident> = locals
         .iter()
-        .chain(&ctx.template_captures)
+        // An item of the same name hides a captured value.
+        .chain(
+            ctx.template_captures
+                .iter()
+                .filter(|name| !ctx.is_item(&name.to_string())),
+        )
         .cloned()
         .collect();
     let elements = plan
@@ -25832,6 +25981,21 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
         ViewExpr::Expr(e) => rewrite_view_closure_expr(e.clone(), &[], ctx, mode),
         ViewExpr::Path(path) => {
             let path: &[String] = path.as_slice();
+            if let [root, fields @ ..] = path
+                && !fields.is_empty()
+                && ctx.is_captured_value(root)
+            {
+                // Issue #466: a field of a captured value, copied for each build like the value.
+                let root = format_ident!("{root}");
+                let fields = fields.iter().map(|field| match field.parse() {
+                    Ok(index) => syn::Member::Unnamed(syn::Index {
+                        index,
+                        span: proc_macro2::Span::call_site(),
+                    }),
+                    Err(_) => syn::Member::Named(format_ident!("{field}")),
+                });
+                return quote! { ::core::clone::Clone::clone(&#root #(.#fields)*) };
+            }
             // A bare reference to the closure's own bound parameter (e.g. `doc` in
             // `render_content: |doc| DocumentView { doc: doc }`) passes the value straight
             // through — it isn't a `vm`-style field with a generated getter, so it must be
@@ -25848,9 +26012,7 @@ fn emit_expr(expr: &ViewExpr, ctx: &ViewCtx, mode: &EmitMode) -> TokenStream {
                     let ident = format_ident!("{}", only);
                     return quote! { #ident.clone() };
                 }
-                if ctx.template_captures.iter().any(|name| name == only)
-                    && !ctx.own_fields.contains_key(only)
-                {
+                if ctx.is_captured_value(only) {
                     // The factory is an `Fn`: each build takes its own copy of a captured value (of
                     // the reference itself, when that is what the variable holds).
                     let ident = format_ident!("{}", only);

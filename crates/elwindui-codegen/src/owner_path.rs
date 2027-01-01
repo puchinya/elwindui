@@ -441,6 +441,41 @@ pub fn rewrite_owner_paths_in_tokens(
     out.into_iter().collect()
 }
 
+/// Replaces the value `name` in an opaque macro's arguments. A field, a method or a path segment
+/// of that name (`x.name`, `name::f`), a field label (`name: 1`) and a named argument (`name = 1`)
+/// are something else.
+pub fn replace_name_in_tokens(tokens: TokenStream, name: &str, value: &TokenStream) -> TokenStream {
+    use proc_macro2::{Delimiter, Group};
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let punct = |at: Option<usize>, ch: char| {
+        at.and_then(|at| trees.get(at))
+            .is_some_and(|tree| is_punct(tree, ch))
+    };
+    let is_value = |index: usize| {
+        let before = index.checked_sub(1);
+        // `..name` is a range, `x.name` a field.
+        let field = punct(before, '.') && !punct(index.checked_sub(2), '.');
+        let next = Some(index + 1);
+        let assigned = punct(next, '=') && !punct(Some(index + 2), '=');
+        !(field || punct(before, ':') && punct(index.checked_sub(2), ':'))
+            && !(punct(next, ':') || assigned)
+    };
+    (0..trees.len())
+        .map(|index| match &trees[index] {
+            TokenTree::Ident(ident) if ident == name && is_value(index) => {
+                TokenTree::Group(Group::new(Delimiter::Parenthesis, value.clone()))
+            }
+            TokenTree::Group(group) => {
+                let inner = replace_name_in_tokens(group.stream(), name, value);
+                let mut rebuilt = Group::new(group.delimiter(), inner);
+                rebuilt.set_span(group.span());
+                TokenTree::Group(rebuilt)
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
 /// Every owner-path token sequence in an opaque macro's arguments.
 pub fn owner_paths_in_tokens(tokens: &TokenStream) -> Vec<OwnerPath> {
     let mut found = Vec::new();
@@ -654,6 +689,23 @@ mod tests {
             ],
             "`vm.save()` is a call and `self.a.b` is never an owner; `x.vm.count` is found as an              `x`-rooted chain (codegen decides whether `x` is an owner)"
         );
+    }
+
+    #[test]
+    fn replaces_only_the_value_of_a_name_in_opaque_macro_tokens() {
+        let replaced = |source: &str| {
+            let tokens: TokenStream = syn::parse_str(source).unwrap();
+            replace_name_in_tokens(tokens, "c", &quote! { p }).to_string()
+        };
+        let same = |source: &str| {
+            let tokens: TokenStream = syn::parse_str(source).unwrap();
+            assert_eq!(replaced(source), tokens.to_string());
+        };
+        assert_eq!(
+            replaced("c.p(), [c], 0..c, c == 1"),
+            quote! { (p).p(), [(p)], 0..(p), (p) == 1 }.to_string()
+        );
+        same("x.c, x::c, c::new(), S { c: 1 }, c = 1, \"{c}\", cc");
     }
 
     #[test]

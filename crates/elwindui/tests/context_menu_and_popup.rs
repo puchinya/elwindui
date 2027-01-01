@@ -2844,3 +2844,76 @@ fn deferred_view_owner_paths_are_current_and_live_while_open() {
     unmount_subtree(&content);
     handle.close();
 }
+
+// Issue #466: a condition inside a declarative deferred view follows everything it reads.
+#[elwindui::component(inherits VerticalLayout)]
+struct DeferredConditionHost {
+    #[bindable]
+    shell: std::rc::Rc<DeferredOwnerPathShell>,
+    #[prop(default = 1)]
+    level: i32,
+    #[param]
+    log: std::rc::Rc<RefCell<Vec<String>>>,
+    body: view! {
+        #[id("target")]
+        let target = TextBlock {
+            text: "Open popup",
+            context_popup: view! {
+                VerticalLayout {
+                    if shell.document.title == "doc" && level > 0 {
+                        DeferredOwnerPathProbe { log: log, value: "yes" }
+                    } else {
+                        DeferredOwnerPathProbe { log: log, value: "no" }
+                    }
+                }
+            },
+        };
+
+        VerticalLayout {
+            target
+        }
+    },
+}
+
+#[elwindui::component]
+impl DeferredConditionHost {}
+
+#[test]
+fn a_deferred_view_condition_follows_its_inputs_while_open() {
+    let shell = DeferredOwnerPathShell::new();
+    shell.document().set_title("doc".to_string());
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let owner =
+        elwindui::new!(DeferredConditionHost(shell: Rc::clone(&shell), log: Rc::clone(&log)));
+    let target: Rc<dyn UIElementExt> = owner.target();
+    let request = ContextRequest::keyboard(Some(PopupAnchor::Point(Point { x: 0.0, y: 0.0 })));
+    let (resolved, anchor) = ContextMenuService::process_request_for_target(&target, &request)
+        .expect("target should resolve a context popup");
+    let ResolvedContextDefinition::Popup { template } = resolved.definition else {
+        panic!("expected Popup definition");
+    };
+    let host = TestPopupHost::new();
+    let handle = ContextMenuService::open_custom_popup(
+        &host,
+        &resolved.owner,
+        &template,
+        &anchor,
+        resolved.owner.effective_environment(),
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        },
+    )
+    .expect("owner is alive, deferred view should build");
+    let last = || log.borrow().last().cloned().unwrap_or_default();
+    assert_eq!(last(), "yes");
+    owner.set_level(0);
+    assert_eq!(last(), "no");
+    owner.set_level(2);
+    assert_eq!(last(), "yes");
+    shell.document().set_title("other".to_string());
+    assert_eq!(last(), "no");
+    handle.close();
+}

@@ -696,7 +696,7 @@ impl<'a> Parser<'a> {
                     ],
                 });
             }
-            let condition = self.parse_control_expr_until('{')?;
+            let condition = self.parse_condition()?;
             let then_branch = self.parse_child_block()?;
             self.skip_trivia();
             let else_branch = if self.eat_keyword("else") {
@@ -846,6 +846,24 @@ impl<'a> Parser<'a> {
             return Err(self.err("invalid control-flow expression"));
         }
         Ok(expr)
+    }
+
+    /// The condition of an `if`: one of the forms any other region head takes, or else the whole
+    /// source up to `{` as one Rust expression (`vm.count > 0 && !busy`, Issue #466).
+    fn parse_condition(&mut self) -> Result<ViewExpr, String> {
+        let source = self.take_balanced_until(&['{'])?;
+        let source = source.trim();
+        let mut parser = Parser::new(source);
+        if let Ok(expr) = parser.parse_view_expr() {
+            parser.skip_trivia();
+            if parser.at_eof() {
+                return Ok(expr);
+            }
+        }
+        let mut expr = syn::parse_str::<syn::Expr>(source)
+            .map_err(|error| self.err(&format!("invalid `if` condition `{source}`: {error}")))?;
+        crate::owner_path::lower_owner_paths(&mut expr);
+        Ok(ViewExpr::Expr(expr))
     }
 
     /// Parses one view expression, then lowers every owner-path chain inside a Rust expression to
@@ -1524,7 +1542,8 @@ impl<'a> Parser<'a> {
         Ok(self.src[start..self.pos].to_string())
     }
 
-    /// Like `take_balanced_until`, but also stops at an unnested newline — needed for a closure
+    /// Like `take_balanced_until`, but also stops at an unnested newline that ends the expression
+    /// (`expr_ends_here`) — needed for a closure
     /// body's `syn::Expr` fallback, since view attributes have no required separator between them
     /// (`parse_element_node`'s trailing `,` is optional; one-attribute-per-line with no comma is
     /// the DSL's own convention), so only `,`/`}` would otherwise swallow the following attributes'
@@ -1551,7 +1570,7 @@ impl<'a> Parser<'a> {
                     self.take_string_literal()?;
                     continue;
                 }
-                Some('\n') if depth == 0 => break,
+                Some('\n') if depth == 0 && self.expr_ends_here(start) => break,
                 Some(c) if depth == 0 && terminators.contains(&c) => break,
                 Some(_) if depth == 0 && self.looks_like_next_attribute_ahead() => break,
                 Some('(') | Some('[') | Some('{') => {
@@ -1566,6 +1585,19 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(self.src[start..self.pos].to_string())
+    }
+
+    /// Whether the newline at the current position ends the expression that began at `start`.
+    /// `TokenStream::to_string()` wraps a long line between any two tokens (Issue #466), so it does
+    /// only when the expression is complete and nothing that follows could continue it. Whatever
+    /// may come next in a view body starts with an identifier, `#`, `}` or `,`.
+    fn expr_ends_here(&self, start: usize) -> bool {
+        let next = self.rest().trim_start();
+        let continues = next.starts_with(|c: char| ".?+-*/%&|^=<>!([".contains(c))
+            || next
+                .strip_prefix("as")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+        !continues && syn::parse_str::<syn::Expr>(self.src[start..self.pos].trim()).is_ok()
     }
 
     /// Lookahead-and-rewind (same idiom as `looks_like_element`), called at every unnested position

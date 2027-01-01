@@ -802,7 +802,7 @@ headerの`alias`がtemplate parentの名前、`Target`がexact target typeであ
 単独の`template_view!`は、外側のRustの変数を裸の名前で参照できる(例: `Listing { items: items }`)。templateは何度でも
 構築されるので、構築のたびに変数の値を複製する(Issue #464)。`Clone`でない値はコンパイルエラーになる。
 変数が参照なら、複製するのは参照であり、参照先の値ではない。
-変数のフィールドも`if th.on`、`for line in th.lines`、`text: th.name`のように読め、構築のたびにフィールドの値を複製する(Issue #466)。
+変数のフィールドも`if th.on`、`for line in th.lines`、`text: th.name`のように読め、構築のたびにフィールドの値を複製する(Issue #466)。このときも、変数自身とフィールドの両方が`Clone`でなければならない。
 普通のRustのフィールドの読み取りなので、変更には追従しない。捕捉したviewmodelのプロパティは`vm.name()`のようにgetterで読む。`for`のitemやclosureの引数が変数と同じ名前でも、その
 有効範囲の外では変数を指す。
 イベント処理と`on_mount`などのhookは、それぞれ変数の複製を持つので、同じ変数を要素の値や別のイベント処理でも読める。

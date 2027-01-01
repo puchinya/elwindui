@@ -383,7 +383,7 @@ view本体が外側から読む名前は、`free_names`が有効範囲をたど�
 
 単独の`template_view!`が外側の関数の値を読むとき、更新のclosureは複製を持つ。要素の構築が元の値を消費することがあるので、複製は構築より前に作る(`with_own_captures`)。捕捉した値のフィールド(`th.on`)は、読む場所で複製する(#466)。捕捉した値かどうかは`ViewCtx::is_captured_value`が決め、同じ名前のitemや束縛があればそちらを読む。
 
-ライフサイクルのhookがテンプレートの親を読むとき(`hook_reads_parent`)は、実行のたびに弱参照から親を得る。hookは親を延命しない。既定のテンプレートの`on_mount`はcomponent自身の上で動くので、別名は`self`になる。
+ライフサイクルのhookがテンプレートの親を読むとき(`hook_reads_parent`)は、実行のたびに弱参照から親を得る。hookは親を延命しない。既定のテンプレートの`on_mount`はcomponentのmountの中で動くので、そこにあるcomponentの`Rc`を別名とする。
 
 購読を作るのは、semantic brushのpropertyを持つ要素があるときだけである。どのpropertyがsemantic brushかは宣言元のclassに問い合わせる(`semantic_brush_query_for`)。リテラルと、変化する値を読む`once!`は対象にしない(`semantic_brush_attributes`)。
 

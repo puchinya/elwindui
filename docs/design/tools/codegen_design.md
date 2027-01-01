@@ -318,6 +318,8 @@ ControlTemplateのcross-crate target、Environment Key Value、declared parent a
 
 ### 3.4 依存解析
 
+属性の値は、短い形（文字列、数値、path、配列、要素、closure、`t!`、`view!`）を先に読み、その後に演算子などの続きがあれば、全体を1つのRustの式として読む。`TokenStream::to_string()` は改行を保たないので、式の終わりは、次の属性・子要素・制御構文・`}`・`,` の始まりで決める（#468）。
+
 binding式からdependencyを抽出し、initial assignment、sourceからtargetへのsubscription、必要ならtargetからsourceへのwrite-backを生成できる形へ正規化する。
 
 動的 `for` のitem bindingでは、安定したitem identityと書込み可能fieldを検証する。生成したsubscriptionは各dynamic childが所有し、childの削除・置換と同時にdropされる。汎用runtime Binding objectへ意味論を移さず、静的に解決した型付き経路を生成する。
@@ -396,6 +398,12 @@ generatorは検証済みASTから次を組み立てる。
 - dependency subscriptionとlifetime ownership
 - dynamic regionの生成、更新、reconciliation呼出し
 - viewmodel actionとDSL enum連携に必要なRust構文
+
+`if`/`match` のarmに直接置いた要素は、入れ子の動的領域で区切った連続部分ごとに、別のslotを持つ（#468）。1つの連続した範囲として差し替えると、間にある領域の要素を消し、古い要素を残す。
+
+フィールドの型の扱いは2つに分ける（#468）。`Cell` に格納するのは、型名から `Copy` とわかるRustの基本型だけである。それ以外は `RefCell` に格納し、getterが複製を返す。setterへ値で渡すか参照で渡すかは、格納とは別に決める。
+
+値制約は、setterが値を書く前に検査する。違反した代入は書き込まず、標準エラー出力に出し、そのフィールドの通知だけを送る。通知によって、結び付いた入力欄が元の値へ戻る（#468）。
 
 event名とpayload型は宣言metadataから導出する。特定event名をcode generatorへ追加して意味を決める方式は採らない。
 

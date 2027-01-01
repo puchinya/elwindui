@@ -391,7 +391,9 @@ impl ContentControl {
 - `fn`には`#[overridable]`か`#[overrides]`のいずれかが必須。`&self`レシーバ・プレーンな識別子引数のみで、ジェネリクス・`where`句・`async`/`unsafe`・トレイト`impl`は受け付けない(通常の`impl`ブロックに書く)
 - `#[elwindui_macros::class]`(ビルトインのRustクラス階層マクロ、`docs/specs/macro_class_spec.md`§5)にも同じ`#[overridable]`/`#[overrides]`があり、属性名と意味論は共通である。componentで宣言したoverrideは、`Rc<dyn UIElementExt>`経由の呼び出しにも反映される
 
-`#[computed]`フィールドも同様に、基底の同名フィールドを`#[overrides]`なしで再宣言するとエラーになり、`#[overrides]`を付けると上書きとして扱われる(型は基底と一致していなければならない)。
+`#[computed]`フィールドも同様に、基底の同名フィールドを`#[overrides]`なしで再宣言するとエラーになり、`#[overrides]`を付けると上書きとして扱われる(型は基底と一致していなければならない)。上書きするのは計算の式だけで、値の格納先・getter・通知は宣言した祖先のものを使う(Issue #468)。派生側の式は、派生側と祖先の両方のフィールドを読める。
+
+`view`もテンプレートも持たないcomponentは、同じく`view`を持たない利用者のcomponentを継承でき、メソッドの上書きと`base::`を使える(Issue #468)。
 
 ### 手書きストレージを持つcomponent(PR #312、Implementation Contract v3)
 
@@ -482,7 +484,7 @@ mod counter_store {
 
 ```rust
 body: view! {
-    TextBlock { text: CounterStore::instance().count }
+    TextBlock { text: format!("{}", CounterStore::instance().count) }
     Slider { value <=> CounterStore::instance().count }
     Button { on_click: || CounterStore::instance().increment() }
 }
@@ -505,7 +507,7 @@ component の各フィールドには、実体化時に固定されるか実行�
 | | `#[param]` | `#[prop]`(既定) | `#[state]` | `#[computed]` |
 |---|---|---|---|---|
 | 変更可能性 | 実体化時のみ、以後イミュータブル | 実行時いつでも変更可 | 実行時いつでも変更可(component自身のロジックから) | 不可——依存フィールドの変化に応じて自動再計算される読み取り専用値 |
-| 使える式 | 静的評価式のみ(リテラル・他paramの参照・純粋関数・`env::*`) | 静的評価式に加え、他prop/state/computed/bindable ownerを参照するリアクティブ式 | `default`は静的評価式のみ(初期値)。以後の値は`view`/イベントハンドラからの代入で決まる | `#[computed(expr = ...)]`の式(依存する他フィールドへの参照を含む) |
+| 使える式 | 静的評価式のみ(リテラル・他paramの参照・純粋関数・`env::*`・`cfg!(..)`) | 静的評価式に加え、他prop/state/computed/bindable ownerを参照するリアクティブ式 | `default`は静的評価式のみ(初期値)。以後の値は`view`/イベントハンドラからの代入で決まる | `#[computed(expr = ...)]`の式(依存する他フィールドへの参照を含む) |
 | 主な用途 | 構造分岐(`if`/`for`の条件)、レイアウト決定 | 表示内容・状態の動的更新 | componentが内部だけで使う非公開の状態(外部の構築引数・公開APIには現れない、§9参照) | 他フィールドから導出される算出値(例:合計金額、書式化した文字列) |
 | 実行時アクセス | `instance.field()`(getterのみ。代入相当の操作はコンパイルエラー) | `instance.field()`/`instance.set_field(value)`(後述) | component内部の`self.field()`/`self.set_field(value)` | `instance.field()`(getterのみ) |
 
@@ -524,7 +526,7 @@ component の各フィールドには、実体化時に固定されるか実行�
 - 四則演算・比較・三項演算子相当の `if` 式
 - 組み込み純粋関数(`min`, `max`, `round` など)
 - 同一コンポーネント内の他の `#[param]` フィールドへの参照
-- `env::*`(動的定数、§8)
+- `env::*`(動的定数、§8)と`cfg!(..)`
 
 **禁止される要素:**
 
@@ -640,7 +642,7 @@ struct CounterView {
     counter: Rc<CounterViewModel>,
 
     body: view! {
-        TextBlock { text: counter.count }
+        TextBlock { text: format!("{}", counter.count) }
         Slider { value <=> counter.count }
     }
 }
@@ -653,7 +655,7 @@ struct CounterView {
 - Keyの既定値はroot Environmentで初回解決時に一度だけ生成・共有されるため、上書きのない範囲では全componentが同一インスタンスを参照する(`docs/specs/theme_environment_spec.md`§2)。
 - storeの共有インスタンス(`CounterStore::instance()`)をKeyの値として注入してもよい。Environmentの上書きはそのKeyから取得する参照だけを変え、store自体のsingleton identityは変えない。
 
-`#[param]`初期化式中の`env::*`(§8「動的定数」)とは別の仕組みである。`env::*`は実体化時に一度だけ評価される静的なOS/実行環境定数(`env::os()`等)で、以後変化せず継承もされない。`#[environment(name)]`は親から継承され実行時に変化しうるリアクティブなUI context値であり、`EnvironmentScope`によってsubtreeごとに上書きできる(§5「`EnvironmentScope`」参照)。
+`#[param]`初期化式中の`env::*`(§8「動的定数」)とは別の仕組みである。`env::*`は実体化時に一度だけ評価される静的な実行環境の値(`env::locale()`等)で、以後変化せず継承もされない。`#[environment(name)]`は親から継承され実行時に変化しうるリアクティブなUI context値であり、`EnvironmentScope`によってsubtreeごとに上書きできる(§5「`EnvironmentScope`」参照)。
 
 ### 添付プロパティ(`#[attached]`):WPF/WinUI3方式
 
@@ -890,12 +892,19 @@ Rust標準の制御構文(`for`/`if`/`match`)をそのまま採用し、専用�
 
 | 構文 | 用途 | 条件/対象の書き方 | 生成されるUI要素 |
 |---|---|---|---|
-| `for item in collection` | コレクションの要素ごとに繰り返す | `collection`は裸のプロパティ参照 | 各itemごとに1組ずつ |
+| `for item in collection` | コレクションの要素ごとに繰り返す | `collection`はプロパティ参照、owner path、または列挙型の`型パス::values()`(§7) | 各itemごとに1組ずつ |
 | `if cond { .. } else { .. }` | 真偽値による条件分岐 | `cond`は真偽値のプロパティ参照、owner path、またはそれらを読む比較式・論理式 | 選択された1分岐のみ |
 | `if let Some(name) = path { .. } else { .. }` | `Option<Rc<T>>`の有無による分岐と束縛 | `path`はowner path(§9) | 選択された1分岐のみ |
 | `match value { .. }` | enumによる分岐(網羅性検査つき、単一フィールドvariantの束縛可) | `value`はenumのプロパティ参照またはowner path | 選択された1分岐のみ |
 
 ```rust
+#[elwindui::dsl_struct]
+#[derive(Clone)]
+struct Item {
+    name: String,
+    value: i32,
+}
+
 #[elwindui::component(inherits VerticalLayout)]
 struct ItemList {
     #[prop]
@@ -933,7 +942,7 @@ impl ItemList {}
 
 ### `for`:繰り返し
 
-`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。`for`自身のbody(繰り返される側のテンプレート)の直下に書けるのは**リテラル要素のみ**である。別の`for`は、body内の要素の子として入れ子にできる。itemのテンプレート内(子要素の中、および`context_menu: Menu { .. }`のように属性値として書いた要素の中を含む)に`if`/`match`/`if let`を書くとコンパイルエラーになる。
+`collection`の各要素ごとに、繰り返されるテンプレート(bodyの子要素)からUI要素が1組ずつ生成される。bodyには、リテラル要素、`EnvironmentScope`、`if`/`match`/`if let`を書ける。要素の子には、さらに別の`for`も書ける(Issue #468)。
 
 `collection`が変わった際にどの要素を作り直し、どの要素を使い回すかは、対象コレクションの型によって決まる:
 
@@ -949,6 +958,14 @@ bodyの属性値は、itemのほかに次の値を読める。`format!`等の引
 - 入れ子の`for`では、外側の`for`のitemも
 
 itemの名前はcomponentのフィールドより優先される。外側と内側のitemが同名なら内側が優先される。
+
+`item.name`はitemの`name()`を呼ぶ。viewmodelとcomponentはこの関数を持つ。普通の構造体には`#[elwindui::dsl_struct]`を付けると、各フィールドの値を複製して返す`name()`が、フィールドと同じ公開範囲で生成される(Issue #468)。付けられるのは名前付きフィールドの構造体だけで、フィールドの型は`Clone`でなければならない。
+
+#### 行の中の`if`/`match`/`if let`(Issue #468)
+
+書き方は`for`の外と同じで、bodyの直下にも、itemの要素の中にも書ける。条件と対象は上の「行から読める値」を読め、それが変わると評価し直される。選ばれる分岐が変わったときだけ、その行のその分岐の要素が破棄・構築される。同じ行のほかの要素と、ほかの行は作り直されない。
+
+`if let`/`match`で取り出した値は、分岐の中の属性・条件・イベント処理で読める。`Rc<T>`の値は、同じ実体を指す間は分岐を保ち、別の実体に変わると分岐を作り直す。それ以外の値は、対象が変わるたびに分岐を作り直す。
 
 これらの値が変わると、表示中の行のうち、その値を読む属性だけが更新され、行は作り直されない。これはitemの`Rc` identityの有無によらない。itemのpropertyが変わったときも、そのpropertyを読む属性だけが更新される(itemそのものを使う式やitemのメソッドを呼ぶ式は、itemのどのpropertyの変更でも更新される)。行が破棄されると、行の外の値に対する購読も破棄される。`<=>`の書き込み先にできるのは、その行のitemのpropertyだけである(§9)。
 
@@ -987,7 +1004,7 @@ if mode == Mode::Edit { Editor {} } else { Viewer {} }
 if !vm.name.is_empty() { TextBlock { text: vm.name } }
 ```
 
-自分のfieldに対するメソッド呼び出し(`name.len() > 0`)や関数呼び出しのように、読む値を静的に特定できない条件はコンパイルエラーになる。`#[computed]`に分解する。単独の`template_view!`は任意のRust式を受け付けるので、このエラーにはならない。Rustの`if`と同じく、条件の中に構造体リテラルを書くにはかっこで囲む。
+`cfg!(..)`は値の変わらない条件として書ける。自分のfieldに対するメソッド呼び出し(`name.len() > 0`)や関数呼び出しのように、読む値を静的に特定できない条件はコンパイルエラーになる。`#[computed]`に分解する。単独の`template_view!`は任意のRust式を受け付けるので、このエラーにはならない。Rustの`if`と同じく、条件の中に構造体リテラルを書くにはかっこで囲む。
 
 `match`の対象はプロパティ参照またはowner path(§9)のみを受け付ける。enumの値ごとの分岐には、網羅性が検査される`match`を使う。
 
@@ -1102,10 +1119,17 @@ struct LoginForm {
 impl LoginForm {}
 ```
 
+`#[range]`・`#[step]`・`#[length]`は、componentの`#[param]`/`#[prop]`と、`viewmodel`/`store`の`#[observable]`に付けられる。
+
+- `#[range]`と`#[step]`は数値型に付ける。`#[step]`は`#[range]`と組で使い、値が区間の始まりから刻み幅の倍数だけ離れていることを求める。小数は丸めの誤差を許す。
+- `#[length]`は`String`に付け、文字数(`chars().count()`)で数える。
+- `Option<T>`では、`None`は違反にならない。
+
 **検証タイミング:**
 
-- リテラル値による制約違反 → ビルド時静的エラー
-- リアクティブ属性式等の動的値による制約違反 → 実行時エラー
+- リテラル値による制約違反 → ビルド時静的エラー。既定値、同じcrateのcomponentへの属性値、`new!`の値が対象である
+- 構築時の最初の値が違反している場合 → panic。保つべき元の値がないため
+- 実行中の代入(setter、属性の再評価、`<=>`の書き戻し)が違反している場合 → 代入を無視して元の値を保ち、型名・フィールド名・値・制約を標準エラー出力へ出す。そのフィールドに結び付いた表示は元の値へ戻る
 
 ---
 
@@ -1139,8 +1163,8 @@ enum LogLevel {
 ```
 
 - 値の参照は `EnumName::Member` というパス形式で書く(裸の文字列リテラルの直書きは型不一致として静的エラー)。**パスの綴り方は通常のRustの`use`と同じ**——`use`で導入した短い名前をそのまま`Member`側に使ってよく、クレートを跨いだフルパスを書く必要はない。`#[elwindui::dsl_enum]`は本体を変更しない通常のRust `enum`であり、名前解決は通常のRustコンパイラ規則に従う(§11参照)
-- `EnumName::values()` で全メンバーを列挙可能(`for`との組み合わせで選択UIを自動生成できる)
-- `#[label(...)]` アトリビュートで多言語表示名を付与でき、`member.label()` で現在ロケールの文字列を取得する
+- `EnumName::values()` は全メンバーを宣言順に並べた配列を返す(`for`との組み合わせで選択UIを自動生成できる)
+- `#[label(...)]` アトリビュートで表示名(文字列か`t!(..)`)を付与でき、`member.label()` で文字列を取得する。付けなければメンバー名を返す
 - `match` と組み合わせることで、全メンバーを処理しているかどうかの網羅性検査が働く。**別クレートから`use`したenumも含め、非網羅的な`match`は必ずコンパイルエラーになる**(検査の方式は`docs/design/tools/codegen_design.md`§3.3参照)
 
 ```rust
@@ -1166,21 +1190,29 @@ impl ThemeModeList {}
 「実体化時に一度だけ確定し、以後は変化しない」値を扱うための仕組み。`#[param]` の静的評価式の例外として参照を許可する。
 
 ```rust
+use elwindui::env;
+
+#[elwindui::component]
+struct DateLabel {
+    #[param(default = env::locale())]
+    locale: String,
+}
+```
+
+- `env::locale()` — OSで利用者が最も優先する表示言語(`"ja-JP"`のようなBCP 47の形の`String`)。取得できなければ`"en-US"`
+- `env::direction()` — その言語の文字の向き(`"ltr"`または`"rtl"`)。取得できなければ`"ltr"`
+
+OSによる分岐には、Rustの`cfg!`を使う(Issue #468)。値が変わらないので、`#[param]`の既定値、`#[computed]`、`view!`の条件と属性のどこにでも書ける。
+
+```rust
 #[elwindui::component]
 struct TitleBar {
-    #[param(default = if env::os() == "macos" { "traffic-light" } else { "caption" })]
+    #[param(default = if cfg!(target_os = "macos") { "traffic-light".to_string() } else { "caption".to_string() })]
     style: String,
 }
 ```
 
-**組み込み `env` 関数(例):**
-
-- `env::os()` — `"windows" | "macos" | "linux" | "ios" | "android"`
-- `env::platform()` — `"desktop" | "mobile" | "web"`
-- `env::locale()` — 実行環境の既定ロケール
-- `env::direction()` — `"ltr" | "rtl"`
-
-`env::*`は実体化時に一度だけ確定する静的なOS/実行環境定数であり、親から継承されたり実行時に変化したりはしない。UI階層に沿って継承され、実行時に変化しリアクティブに再同期される値は`Environment`(4章「`#[environment(name)]`」、`docs/specs/theme_environment_spec.md`参照)を使う。
+`env::*`は実体化時に一度だけ確定する静的な実行環境の値であり、親から継承されたり実行時に変化したりはしない。UI階層に沿って継承され、実行時に変化しリアクティブに再同期される値は`Environment`(4章「`#[environment(name)]`」、`docs/specs/theme_environment_spec.md`参照)を使う。
 
 ---
 
@@ -1242,7 +1274,9 @@ impl VolumeSlider {}
 
 ### 式の走査とマクロ
 
-依存解析は、式の中と、`format!(..)`/`format_args!(..)`/`vec!(..)`の引数の中を対象にする。それ以外のマクロ呼び出し(不透明マクロ)では、引数の中に書かれたowner path(`vm.count`、`vm.document?.title`、`型パス::instance().field`)だけを依存として追跡し、マクロにはその現在値が渡る。末尾が呼び出し(`vm.save()`)の場合は、呼び出しの手前までがowner pathである。owner pathが1つも見つからない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。イベント処理やhookの中の不透明マクロも、文として書いたもの(`println!("{}", vm.name);`)を含めて、引数のowner pathを現在値として読む。引数の中で束縛した名前(`rows.iter().all(|vm| vm.ready)`の`vm`、`let`、`match`の分岐)は、その束縛の有効範囲でだけ束縛を指し、同じ呼び出しのほかの場所ではowner pathとして読む。独自の文法を持つマクロの引数は、前から順に、Rustとして読める部分をRustとして扱う。`=>`の前や、`if`の条件が付いた部分がpatternとして読めるとき(`vm => ..`、`Some(vm) => ..`)は、その名前を次の`,`か`;`まで束縛とみなす(小文字の関数の呼び出し`key(vm) => ..`は式である。`,`のない分岐の並びでは、次の分岐まで)。これ以外の形でマクロが名前を束縛するとき(`vm in rows => ..`、`vm := ..`など)は、束縛とわからない。ownerと違う名前を使う。ただし、文として書いたマクロの中の`型パス::instance().field`は、storeかどうかを区別できないので、書いたままのRustとして扱う(storeの値は`型パス::instance().field()`と書いて読む)。読み取りは式に置き換わるので、`vm.name`をtokenの並びとして受け取るマクロ(`$a:ident . $b:ident`)には、イベント処理でもhookでもowner pathを渡せない。ローカル関数の中では、式として書いた不透明マクロの引数のstoreのowner path(`型パス::instance().field`)だけを現在値として読む。`macro_rules!`の定義の中は書き換えない。§3の`#[computed(expr = ...)]`の依存検出にも同じ制約がある。解析の方式は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)を参照。
+属性の値には、読む値を静的に特定できるRustの式を書ける。`if`の条件(§5)と同じ演算のほか、`as`、`if`/`match`の式を使える(`spacing: gap * 2.0`、`text: if busy { "..." } else { "OK" }`、Issue #468)。添付プロパティと`EnvironmentScope`の値も同じである。属性の間の`,`は省けるが、次の行が`-`・`(`・`[`などで始まり式の続きとも読めるときは、続きとして読む。
+
+依存解析は、式の中と、引数の構文が決まっている標準マクロの引数の中を対象にする。対象は`format!`・`format_args!`・`vec!`・`print!`・`println!`・`eprint!`・`eprintln!`・`write!`・`writeln!`・`panic!`・`assert!`・`assert_eq!`・`assert_ne!`(`debug_`付きを含む)・`matches!`・`dbg!`である(Issue #468)。それ以外のマクロ呼び出し(不透明マクロ)では、引数の中に書かれたowner path(`vm.count`、`vm.document?.title`、`型パス::instance().field`)だけを依存として追跡し、マクロにはその現在値が渡る。末尾が呼び出し(`vm.save()`)の場合は、呼び出しの手前までがowner pathである。owner pathが1つも見つからない不透明マクロは、依存を静的に特定できない式としてビルド時エラーになる(`once!(..)`で囲むか`#[computed]`へ分解する)。依存を黙ってOnce扱いにすることはない。イベント処理やhookの中の不透明マクロも、文として書いたもの(`println!("{}", vm.name);`)を含めて、引数のowner pathを現在値として読む。引数の中で束縛した名前(`rows.iter().all(|vm| vm.ready)`の`vm`、`let`、`match`の分岐)は、その束縛の有効範囲でだけ束縛を指し、同じ呼び出しのほかの場所ではowner pathとして読む。独自の文法を持つマクロの引数は、前から順に、Rustとして読める部分をRustとして扱う。`=>`の前や、`if`の条件が付いた部分がpatternとして読めるとき(`vm => ..`、`Some(vm) => ..`)は、その名前を次の`,`か`;`まで束縛とみなす(小文字の関数の呼び出し`key(vm) => ..`は式である。`,`のない分岐の並びでは、次の分岐まで)。これ以外の形でマクロが名前を束縛するとき(`vm in rows => ..`、`vm := ..`など)は、束縛とわからない。ownerと違う名前を使う。ただし、文として書いたマクロの中の`型パス::instance().field`は、storeかどうかを区別できないので、書いたままのRustとして扱う(storeの値は`型パス::instance().field()`と書いて読む)。読み取りは式に置き換わるので、`vm.name`をtokenの並びとして受け取るマクロ(`$a:ident . $b:ident`)には、イベント処理でもhookでもowner pathを渡せない。ローカル関数の中では、式として書いた不透明マクロの引数のstoreのowner path(`型パス::instance().field`)だけを現在値として読む。`macro_rules!`の定義の中は書き換えない。§3の`#[computed(expr = ...)]`の依存検出にも同じ制約がある。`#[computed]`は、読んだowner pathの変化にも`view!`と同じように追従する。`vm.count()`のように引数のないgetterの呼び出しでownerを読む式は、依存を特定できないのでコンパイルエラーになる(`vm.count`と書く)。フィールドは宣言の順番に関係なく読める。互いに読み合う`#[computed]`はコンパイルエラーになる。`view`もテンプレートも持たないcomponentの`#[computed]`は、ownerの変化を購読できないので、owner pathを読めない。解析の方式は[`observable_reference_design.md`](../design/tools/observable_reference_design.md)を参照。
 
 ### `once!(expr)`:明示的なOnce
 
@@ -1405,6 +1439,12 @@ trait UIElementExt: AsAny {
 - `if` / `for` / `match` によって実行時に確定する子要素も、同じ `visual_children()` に平坦に含まれる
 
 ```rust
+#[elwindui::dsl_struct]
+#[derive(Clone)]
+struct ButtonSpec {
+    label: String,
+}
+
 #[elwindui::component(inherits HorizontalLayout)]
 struct Toolbar {
     #[prop]
@@ -1536,7 +1576,7 @@ Controlは、引数なしの`#[routed]`イベント(例:`on_toggle: fn()`)を宣
 3. `#[computed]` フィールドへの外部代入 → エラー
 4. enum値の裸文字列直書き(完全修飾でない参照) → エラー
 5. `match` におけるenumメンバーの網羅漏れ(`_ =>` なし) → エラー
-6. 制約(`#[range]`, `#[length]`, `#[pattern]` 等)付きフィールドへのリテラル値代入が制約違反 → ビルド時エラー、動的値の場合は実行時エラー
+6. 制約(`#[range]`, `#[length]`, `#[pattern]` 等)付きフィールドへのリテラル値代入が制約違反 → ビルド時エラー。動的値の扱いは§6を参照
 7. (欠番 — `once` 宣言の廃止に伴い、`external::*` を許可する場所自体が無くなったため)
 8. importの循環・未解決パス → エラー
 9. (欠番 — `native!` / `target::backend()` 構文の廃止に伴い不要)

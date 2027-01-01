@@ -23453,7 +23453,10 @@ impl<'a> ViewClosureRewriter<'a> {
     /// The arguments of a macro whose grammar is unknown: an owner path reads its current value
     /// (Issue #138) and the template parent's alias names the parent (Issue #466). Every other
     /// token stays as written, and so does a name that the arguments bind themselves.
-    fn rewrite_opaque_macro(&mut self, call: &syn::Macro) -> TokenStream {
+    ///
+    /// `stores` is false in statement position: `X::instance().field` may belong to any type there,
+    /// and is ordinary Rust as in the rest of a hook or a handler.
+    fn rewrite_opaque_macro(&mut self, call: &syn::Macro, stores: bool) -> TokenStream {
         self.record_row_items_in_tokens(&call.tokens);
         let tokens = crate::macro_scope::hide_bound_names(call);
         let ctx = self.ctx;
@@ -23466,6 +23469,9 @@ impl<'a> ViewClosureRewriter<'a> {
                     .root_name()
                     .is_some_and(|root| scopes.iter().any(|scope| scope.contains(root)))
                 {
+                    return None;
+                }
+                if !stores && matches!(path.root, OwnerRoot::Store(_)) {
                     return None;
                 }
                 if let Some(resolved) = resolve_owner_path(path, ctx) {
@@ -24225,7 +24231,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
 
     /// A macro in statement position (`println!("{}", vm.name);`).
     fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
-        node.tokens = self.rewrite_opaque_macro(node);
+        node.tokens = self.rewrite_opaque_macro(node, false);
     }
 
     fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
@@ -24234,7 +24240,7 @@ impl<'a> VisitMut for ViewClosureRewriter<'a> {
         if supported_macro_expr_arguments(node).is_none()
             && !crate::owner_path::is_owner_path_marker(node)
         {
-            node.mac.tokens = self.rewrite_opaque_macro(&node.mac);
+            node.mac.tokens = self.rewrite_opaque_macro(&node.mac, true);
             return;
         }
         if let Some(mut arguments) = supported_macro_expr_arguments(node) {

@@ -364,7 +364,7 @@ pub fn lower_owner_paths(expr: &mut syn::Expr) {
 
 /// Turns every marker in an item back into the field access it was: an item reads nothing from the
 /// view around it. A store is not a part of the view, so `read_store` gives the value of its path,
-/// also in the arguments of a macro.
+/// also in the arguments of a macro that is an expression.
 pub fn restore_owner_paths(
     item: &mut syn::Item,
     read_store: &mut dyn FnMut(&OwnerPath) -> Option<TokenStream>,
@@ -400,10 +400,11 @@ pub fn restore_owner_paths(
             syn::visit_mut::visit_expr_mut(self, node);
         }
 
-        /// A definition (`macro_rules!`) stays as written.
-        fn visit_item_macro_mut(&mut self, _: &mut syn::ItemMacro) {}
+        /// A definition (`macro_rules!`) and a macro in statement position stay as written.
+        fn visit_macro_mut(&mut self, _: &mut syn::Macro) {}
 
-        fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+        fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
+            let mac = &mut node.mac;
             use syn::parse::Parser as _;
             if format_or_vec(mac) {
                 let arguments =

@@ -717,6 +717,29 @@ macro_rules! object {
     ({ $($key:literal : $value:expr),* }) => { vec![$(format!("{}={}", $key, $value)),*].join(" ") };
 }
 
+macro_rules! pick {
+    ($name:ident => $first:expr => $second:expr) => {{
+        let $name = Row { count: 9 };
+        $first + $second
+    }};
+}
+macro_rules! regex_matches {
+    ($left:expr, $right:expr) => {
+        $left == $right
+    };
+}
+
+/// Not a store.
+struct Config {
+    max: i32,
+}
+
+impl Config {
+    fn instance() -> &'static Config {
+        &Config { max: 3 }
+    }
+}
+
 fn same(value: i32) -> i32 {
     value
 }
@@ -738,6 +761,10 @@ struct OwnGrammar {
                 log!(object!({ "k": vm.count, "r": rows.iter().map(|vm| vm.count).sum::<i32>() }));
                 log!((0..vm.count).len(), Row { count: vm.count }.count);
                 fn limit() -> i32 { std::convert::identity(dbg!(Limits::instance().max)) + Limits::instance().max() }
+                log!(pick!(vm => vm.count => vm.count), regex_matches!(vm.name, vm.name));
+                log!(Config::instance().max, Limits::instance().max.get() == Limits::instance().max());
+                fn config() { log!(Config::instance().max); }
+                config();
                 log!(limit() == Limits::instance().max() * 2);
             }
         }
@@ -766,6 +793,11 @@ fn a_macro_with_its_own_grammar_keeps_the_scopes() {
             "k=1 r=18",
             "1",
             "1",
+            "18",
+            "true",
+            "3",
+            "true",
+            "3",
             "true"
         ]
     );

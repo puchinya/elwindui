@@ -73,11 +73,18 @@ fn hide(call: &syn::Macro, scope: &[String]) -> TokenStream {
     };
     // `matches!(value, Some(name))` and `assert_matches!`: the pattern also reads as an expression.
     let last = call.path.segments.last();
-    let matches = last.is_some_and(|name| name.ident.to_string().ends_with("matches"));
+    let matches = last.is_some_and(|name| {
+        ["matches", "assert_matches", "debug_assert_matches"]
+            .iter()
+            .any(|known| name.ident == known)
+    });
     let read_matches = |input: ParseStream<'_>| {
         let mut value: syn::Expr = input.parse()?;
         let comma: syn::Token![,] = input.parse()?;
         let header = Header::read(input)?;
+        if !(input.is_empty() || input.peek(syn::Token![,])) {
+            return Err(input.error("not a pattern"));
+        }
         hider.visit_expr_mut(&mut value);
         let mut tokens = value.to_token_stream();
         comma.to_tokens(&mut tokens);
@@ -258,19 +265,23 @@ impl Hider {
     fn own_grammar(&mut self, input: ParseStream<'_>) -> TokenStream {
         let mut tokens = TokenStream::new();
         while !input.is_empty() {
-            if let Some(header) = take(input, Header::parse) {
-                self.scoped(|this| this.header(header, input, &mut tokens));
-            } else if let Some(mut item) = take(input, parse_item) {
-                self.visit_item_mut(&mut item);
-                item.to_tokens(&mut tokens);
-            } else if let Some(mut expression) = take(input, syn::Expr::parse) {
-                self.visit_expr_mut(&mut expression);
-                expression.to_tokens(&mut tokens);
-            } else if let Ok(tree) = input.parse::<TokenTree>() {
-                self.token(tree, input, &mut tokens);
-            }
+            self.part(input, &mut tokens);
         }
         tokens
+    }
+
+    fn part(&mut self, input: ParseStream<'_>, tokens: &mut TokenStream) {
+        if let Some(header) = take(input, Header::parse) {
+            self.scoped(|this| this.header(header, input, tokens));
+        } else if let Some(mut item) = take(input, parse_item) {
+            self.visit_item_mut(&mut item);
+            item.to_tokens(tokens);
+        } else if let Some(mut expression) = take(input, syn::Expr::parse) {
+            self.visit_expr_mut(&mut expression);
+            expression.to_tokens(tokens);
+        } else if let Ok(tree) = input.parse::<TokenTree>() {
+            self.token(tree, input, tokens);
+        }
     }
 
     fn header(&mut self, header: Header, input: ParseStream<'_>, tokens: &mut TokenStream) {
@@ -299,19 +310,18 @@ impl Hider {
             return;
         };
         arrow.to_tokens(tokens);
-        if let Some(mut body) = take(input, syn::Expr::parse) {
-            self.visit_expr_mut(&mut body);
-            body.to_tokens(tokens);
-            return;
+        // The names reach up to the separator, or up to the next arm after a block.
+        let arm = |input: ParseStream<'_>| {
+            let ahead = input.fork();
+            Header::read(&ahead).is_ok() && ahead.peek(syn::Token![=>])
+        };
+        let mut first = true;
+        while !(input.is_empty() || input.peek(syn::Token![,]) || input.peek(syn::Token![;]))
+            && (first || !arm(input))
+        {
+            first = false;
+            self.part(input, tokens);
         }
-        let mut body = TokenStream::new();
-        while !(input.is_empty() || input.peek(syn::Token![,]) || input.peek(syn::Token![;])) {
-            let Ok(tree) = input.parse::<TokenTree>() else {
-                break;
-            };
-            body.extend([tree]);
-        }
-        tokens.extend(self.arguments(None, &body));
     }
 
     /// A token that no Rust starts with here.
@@ -585,7 +595,18 @@ mod tests {
             "1 => 2, fn f(vm: &T) { vm.a }",
         );
         check("m", "for vm in r => vm.a", "for vm in r => vm.a");
+        check(
+            "m",
+            "vm => vm.a => vm.b, vm.c",
+            "vm => vm.a => vm.b, FREE.c",
+        );
+        check(
+            "m",
+            "vm => { vm.a } else vm.b; vm.c",
+            "vm => { vm.a } else vm.b; FREE.c",
+        );
         check("matches", "vm.a, vm", "FREE.a, vm");
+        check("regex_matches", "vm.a, vm.b", "FREE.a, FREE.b");
         check(
             "matches",
             "vm.a, Some(vm) | Ok(vm)",

@@ -1,0 +1,47 @@
+error: AttachedCall: view expression `place(__elwindui_owner_path! (name vm.count))` is not statically analyzable — use #[computed], an explicit prop, or split it into literal/enum/path expressions
+  --> tests/ui/view_expression_limits.rs:23:1
+   |
+23 | #[component(inherits Grid)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: `Guarded`: invalid authored presentation body: parse error at line 1: `n if n > 1`: an arm takes no `if` guard; write it as an `if` inside the arm (near: "match a { n if n > 1 " <|> "=> { TextBlock { text: \"a\" } }")
+  --> tests/ui/view_expression_limits.rs:30:1
+   |
+30 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: `Alternatives`: invalid authored presentation body: parse error at line 1: `1 | 2`: an arm takes no `|`; write an arm for each pattern (near: "match a { 1 | 2 " <|> "=> { TextBlock { text: \"a\" } }")
+  --> tests/ui/view_expression_limits.rs:37:1
+   |
+37 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: `Chained`: invalid authored presentation body: parse error at line 1: `if let` takes no further condition; write it as an `if` inside the branch (near: "if let Some(x) = o && a > 1 " <|> "{ TextBlock { text: format!(\"{")
+  --> tests/ui/view_expression_limits.rs:44:1
+   |
+44 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: PopupInRow: a nested `view! { .. }` reads `it`, which only the row or the arm around it has; it is built later and reads the values of the component alone
+  --> tests/ui/view_expression_limits.rs:53:1
+   |
+53 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: PopupInArm: a nested `view! { .. }` reads `c`, which only the row or the arm around it has; it is built later and reads the values of the component alone
+  --> tests/ui/view_expression_limits.rs:67:1
+   |
+67 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)

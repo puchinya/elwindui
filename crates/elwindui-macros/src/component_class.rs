@@ -217,6 +217,8 @@ const DECLARATIVE_FIELD_ATTRS: &[&str] = &[
     "routed",
     "attached",
     "onetime",
+    "range",
+    "step",
     "length",
     "semantic_brush",
     "overrides",
@@ -868,6 +870,31 @@ fn embedded_base_support(item: &mut syn::ItemImpl) -> TokenStream2 {
             fn __elwindui_root_content_span(&self) -> usize {
                 #forward_use
                 (&#core::reactive::EmbeddedNotify(&self.base)).embedded_span()
+            }
+
+            fn __elwindui_attach_as_base(&self, handle: #core::reactive::WeakEmbeddedHandle<Self>) {
+                #forward_use
+                if let Some(handle) = #core::reactive::WiringWeak::upgrade_wiring(&handle) {
+                    (&#core::reactive::EmbeddedNotify(&self.base)).attach_as_base(
+                        #core::reactive::WiringOwner::downgrade_wiring(
+                            &handle.map(|level| &level.base),
+                        ),
+                    );
+                }
+            }
+
+            fn __elwindui_override_computed(
+                &self,
+                name: &str,
+                compute: std::rc::Rc<dyn std::any::Any>,
+            ) {
+                #forward_use
+                (&#core::reactive::EmbeddedNotify(&self.base)).override_computed(name, compute);
+            }
+
+            fn __elwindui_refresh_computed(&self, name: &str, notify: bool) {
+                #forward_use
+                (&#core::reactive::EmbeddedNotify(&self.base)).refresh_computed(name, notify);
             }
 
             fn __elwindui_claim_initial_values(&self, names: &[&'static str]) {

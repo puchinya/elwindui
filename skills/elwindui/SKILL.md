@@ -134,7 +134,8 @@ What each part does:
 | `unexpected token` naming two adjacent items | A newline did not end the expression. Add a comma: `selected_index <=> Settings::instance().index,` |
 | ``does not refer to an earlier `let` binding`` naming `f32` | A suffixed number such as `2.0f32` in `view!`. Write `2.0` |
 | `expected Option<IconSource>, found IconSource` | Wrap it: `icon: Some(IconSource::System(SystemIcon::Copy))` |
-| `if a == b` is rejected in `view!` | Conditions take only a field or owner path. Add a `bool` `#[computed]`, or use `match` on an enum |
+| ``an arm takes no `if` guard``, `` `if let` takes no further condition `` | Write the extra condition as an `if` inside the arm |
+| ``a nested `view! { .. }` reads ...`` | A popup is built later and cannot read a `for` item or an arm binding. Read a field or a view model instead |
 | A `TextArea` or list stays small | `VerticalLayout` gives children their natural height. Use a `Grid` with a `GridLength::Star(1.0)` row |
 
 ## Check the specification

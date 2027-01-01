@@ -1,0 +1,26 @@
+error: #[elwindui::dsl_enum]: enum `NumberLabel`: variant `A`: `#[label(..)]` takes a string or `t!("key")`
+ --> tests/ui/dsl_enum_labels.rs:2:1
+  |
+2 | #[elwindui::dsl_enum]
+  | ^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `elwindui::dsl_enum` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::dsl_enum]: enum `TwoLabels`: variant `A` has more than one `#[label(..)]`
+ --> tests/ui/dsl_enum_labels.rs:8:1
+  |
+8 | #[elwindui::dsl_enum]
+  | ^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `elwindui::dsl_enum` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0592]: duplicate definitions with name `label`
+  --> tests/ui/dsl_enum_labels.rs:15:1
+   |
+15 | #[elwindui::dsl_enum]
+   | ^^^^^^^^^^^^^^^^^^^^^ duplicate definitions for `label`
+...
+21 |     fn label(&self) -> String {
+   |     ------------------------- other definition for `label`
+   |
+   = note: this error originates in the attribute macro `elwindui::dsl_enum` (in Nightly builds, run with -Z macro-backtrace for more info)

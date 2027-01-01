@@ -1,0 +1,79 @@
+error: #[elwindui::component]: field `size`: `#[step(5)]` needs a `#[range(..)]`, whose start it counts from
+ --> tests/ui/dsl_constraints.rs:4:1
+  |
+4 | #[component(inherits VerticalLayout)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `size`: `#[length(0..=5)]` needs a `String` or an `Option<String>`, not `i32`
+  --> tests/ui/dsl_constraints.rs:11:1
+   |
+11 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `name`: `#[range(0..=5)]` needs a number type, such as `i32` or `f32`, or an `Option` of one, not `String`
+  --> tests/ui/dsl_constraints.rs:18:1
+   |
+18 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `size`: no value can satisfy `#[range(5..5)]`
+  --> tests/ui/dsl_constraints.rs:25:1
+   |
+25 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `size`: `#[range(..)]` is written with numbers: `#[range(0..=100)]` or `#[range(0..100)]`
+  --> tests/ui/dsl_constraints.rs:32:1
+   |
+32 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `size`: `#[range(0..=1.5)]` needs whole numbers
+  --> tests/ui/dsl_constraints.rs:39:1
+   |
+39 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `size`: #[state] cannot be combined with inject, bindable, two_way, routed, overrides, onetime, or a value constraint
+  --> tests/ui/dsl_constraints.rs:46:1
+   |
+46 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `size`: its default `-1` does not satisfy `#[range(0..=1)]`
+  --> tests/ui/dsl_constraints.rs:53:1
+   |
+53 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: field `name`: its default `""` does not satisfy `#[length(3..=16)]`; write a `#[prop(default = ..)]` that does, or make it a `#[param]`
+  --> tests/ui/dsl_constraints.rs:60:1
+   |
+60 | #[component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::viewmodel]: field `volume`: its default `0.25` does not satisfy `#[step(0.1)]`
+  --> tests/ui/dsl_constraints.rs:66:1
+   |
+66 | #[elwindui::viewmodel]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::viewmodel` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -10,7 +10,7 @@ use crate::codegen::{self, SymbolTable, strip_option, strip_rc_wrapper, strip_we
 use crate::free_names;
 use crate::type_resolution::{
     CollectionIdentity, ResolutionContext, ResolvedTypeRef, resolve_collection,
-    resolve_type_ref_info,
+    resolve_type_ref_info, resolve_view_expr_type,
 };
 use std::collections::{HashMap, HashSet};
 use syn::visit::Visit;
@@ -406,6 +406,32 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                         validate_field_overrides(module, c, base, &table, &mut errors);
                     }
 
+                    if c.base.is_none() {
+                        for field in &c.computed_overrides {
+                            errors.item_local(format!(
+                                "{}.{}: #[overrides] needs `inherits`; there is no ancestor whose \
+                                 #[computed] field it could replace",
+                                c.name, field.name
+                            ));
+                        }
+                    }
+                    // A base in another crate brings its view; rustc reports one that has none.
+                    let subscribes = c.base.is_some()
+                        || modules
+                            .iter()
+                            .flat_map(|m| &m.items)
+                            .any(|item| matches!(item, Item::View(v) if v.target == c.name));
+                    let bindables = codegen::ancestor_bindables(c, module, &table);
+                    for error in codegen::computed::rule_errors(
+                        &c.name,
+                        &c.fields,
+                        &c.computed_overrides,
+                        Some(bindables.into_iter().collect()),
+                        subscribes,
+                    ) {
+                        errors.item_local(error);
+                    }
+
                     // `vm.field` / `vm.command.execute()` / `vm.command.can_execute` references
                     // inside this component's `view { ... }` tree, checked against whichever
                     // `#[param]` field's type names a component/viewmodel that's actually in scope
@@ -568,9 +594,20 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                                         free_names::outside_its_arm_message(&name)
                                     ));
                                 }
-                                check_for_body_regions(&resolved_root, c, &mut errors);
+                                if let Some(name) =
+                                    free_names::nested_view_reads_binding(view.parts())
+                                    && !c.fields.iter().any(|field| field.name == name)
+                                {
+                                    errors.item_local(format!(
+                                        "{}: a nested `view! {{ .. }}` reads `{name}`, which only the row or the \
+                                         arm around it has; it is built later and reads the values of the \
+                                         component alone",
+                                        c.name
+                                    ));
+                                }
+                                check_let_elements_in_rows(&resolved_root, c, &mut errors);
                                 for binding in &view.lets {
-                                    check_for_body_regions(&binding.element, c, &mut errors);
+                                    check_let_elements_in_rows(&binding.element, c, &mut errors);
                                 }
                                 check_param_owner_references(c, &mut errors);
                             }
@@ -593,6 +630,15 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                             ));
                         }
                     }
+                    for error in codegen::computed::rule_errors(
+                        &viewmodel.name,
+                        &viewmodel.fields,
+                        &[],
+                        None,
+                        true,
+                    ) {
+                        errors.item_local(error);
+                    }
                 }
                 Item::Store(store) => {
                     // Rule 19 holds by construction here too: `StoreDef` has no `view` body in
@@ -606,6 +652,11 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
                             ));
                         }
                     }
+                    for error in
+                        codegen::computed::rule_errors(&store.name, &store.fields, &[], None, true)
+                    {
+                        errors.item_local(error);
+                    }
                 }
                 Item::Enum(_) | Item::View(_) => {}
             }
@@ -618,7 +669,45 @@ pub(crate) fn validate_classified(modules: &[Module]) -> Vec<ValidationDiagnosti
 #[derive(Clone, Copy)]
 struct ForBinding<'a> {
     name: &'a str,
-    collection: &'a ViewExpr,
+    source: NameSource<'a>,
+    /// The `for` or the arm this one is in.
+    outer: Option<&'a ForBinding<'a>>,
+}
+
+/// Where a name of a view body comes from.
+#[derive(Clone, Copy)]
+enum NameSource<'a> {
+    /// `for name in collection`.
+    Items(&'a ViewExpr),
+    /// `match subject { Some(name) => .. }`.
+    Arm {
+        subject: &'a ViewExpr,
+        pattern: &'a str,
+    },
+}
+
+impl<'a> ForBinding<'a> {
+    fn is_item(&self) -> bool {
+        matches!(self.source, NameSource::Items(_))
+    }
+
+    /// The nearest `for`, this one first.
+    fn row(self) -> Option<ForBinding<'a>> {
+        if self.is_item() {
+            Some(self)
+        } else {
+            self.outer?.row()
+        }
+    }
+
+    /// The nearest `for` or arm, this one first, whose name is `name`.
+    fn named(&'a self, name: &str) -> Option<&'a ForBinding<'a>> {
+        if self.name == name {
+            Some(self)
+        } else {
+            self.outer?.named(name)
+        }
+    }
 }
 
 fn check_binding_assignments(
@@ -626,10 +715,11 @@ fn check_binding_assignments(
     from: &Module,
     component: &ComponentDef,
     table: &SymbolTable,
-    for_binding: Option<ForBinding<'_>>,
+    scope: Option<ForBinding<'_>>,
     template_parent_alias: Option<&str>,
     errors: &mut ValidationErrors,
 ) {
+    let for_binding = scope.and_then(ForBinding::row);
     let target_info = table.resolve(from, &node.type_path);
     for attribute in &node.attributes {
         if attribute.kind != AssignmentKind::Once
@@ -803,7 +893,7 @@ fn check_binding_assignments(
             from,
             component,
             table,
-            for_binding,
+            scope,
             template_parent_alias,
             errors,
         );
@@ -815,7 +905,7 @@ fn check_binding_assignments(
                 from,
                 component,
                 table,
-                for_binding,
+                scope,
                 template_parent_alias,
                 errors,
             ),
@@ -840,7 +930,7 @@ fn check_binding_assignments(
                         from,
                         component,
                         table,
-                        for_binding,
+                        scope,
                         template_parent_alias,
                         errors,
                     );
@@ -856,16 +946,27 @@ fn check_binding_assignments(
                     template_parent_alias,
                     errors,
                 );
-                for child in arms.iter().flat_map(|arm| &arm.body) {
-                    check_binding_assignment_child(
-                        child,
-                        from,
-                        component,
-                        table,
-                        for_binding,
-                        template_parent_alias,
-                        errors,
-                    );
+                for arm in arms {
+                    let binding = codegen::arm_pattern_binding(&arm.pattern);
+                    let arm_scope = binding.as_deref().map(|name| ForBinding {
+                        name,
+                        source: NameSource::Arm {
+                            subject: value,
+                            pattern: &arm.pattern,
+                        },
+                        outer: scope.as_ref(),
+                    });
+                    for child in &arm.body {
+                        check_binding_assignment_child(
+                            child,
+                            from,
+                            component,
+                            table,
+                            arm_scope.or(scope),
+                            template_parent_alias,
+                            errors,
+                        );
+                    }
                 }
             }
             ChildEntry::For {
@@ -881,7 +982,8 @@ fn check_binding_assignments(
                         table,
                         Some(ForBinding {
                             name: binding,
-                            collection,
+                            source: NameSource::Items(collection),
+                            outer: scope.as_ref(),
                         }),
                         template_parent_alias,
                         errors,
@@ -918,35 +1020,30 @@ fn check_for_item_two_way_target(
         ));
         return;
     };
-    if owner != for_binding.name {
+    let Some(for_binding) = for_binding.named(owner).filter(|named| named.is_item()) else {
         errors.item_local(format!(
             "{}: {location}: two-way binding in a `for` item template must target `{}.field`",
             component.name, for_binding.name
         ));
         return;
-    }
-
-    let item_info = match resolve_for_item_info(
-        for_binding.collection,
-        from,
-        component,
-        table,
-        template_parent_alias,
-    ) {
-        Ok(info) => info,
-        Err((dependency, reason)) => {
-            let message = format!(
-                "{}: {location}: cannot use `{}` as a two-way `for` item target: {reason}",
-                component.name,
-                path.join(".")
-            );
-            match dependency {
-                ValidationDependency::ItemLocal => errors.item_local(message),
-                ValidationDependency::RegistryDependent => errors.registry_dependent(message),
-            }
-            return;
-        }
     };
+
+    let item_info =
+        match resolve_for_item_info(for_binding, from, component, table, template_parent_alias) {
+            Ok(info) => info,
+            Err((dependency, reason)) => {
+                let message = format!(
+                    "{}: {location}: cannot use `{}` as a two-way `for` item target: {reason}",
+                    component.name,
+                    path.join(".")
+                );
+                match dependency {
+                    ValidationDependency::ItemLocal => errors.item_local(message),
+                    ValidationDependency::RegistryDependent => errors.registry_dependent(message),
+                }
+                return;
+            }
+        };
     match item_info.fields.get(property) {
         Some(FieldKind::Prop | FieldKind::Observable) => {}
         Some(kind) => errors.registry_dependent(format!(
@@ -966,128 +1063,15 @@ fn check_for_item_two_way_target(
 /// miss), so the caller (`check_for_item_two_way_target`) must not blanket-classify whatever comes
 /// back; each branch tags its own reason at the point it's produced.
 fn resolve_for_item_info<'a>(
-    collection: &ViewExpr,
+    for_binding: &ForBinding<'_>,
     from: &Module,
     component: &ComponentDef,
     table: &'a SymbolTable,
     template_parent_alias: Option<&str>,
 ) -> Result<&'a crate::codegen::TypeInfo, (ValidationDependency, String)> {
-    let own_fields: HashMap<String, String> = component
-        .fields
-        .iter()
-        .map(|field| (field.name.clone(), field.ty.clone()))
-        .collect();
-
-    match collection {
-        ViewExpr::Path(path) if path.len() == 1 => {
-            if !own_fields.contains_key(&path[0]) {
-                return Err((
-                    ValidationDependency::ItemLocal,
-                    format!("collection `{}` is not a component field", path[0]),
-                ));
-            }
-        }
-        ViewExpr::Path(path) if path.len() == 2 => {
-            let owner = &path[0];
-            if !template_parent_alias.is_some_and(|alias| owner == alias) {
-                let Some(owner_field) = component.fields.iter().find(|field| &field.name == owner)
-                else {
-                    return Err((
-                        ValidationDependency::ItemLocal,
-                        format!("collection owner `{owner}` is not a component field"),
-                    ));
-                };
-                if !owner_field
-                    .attrs
-                    .iter()
-                    .any(|attr| matches!(attr, Attr::Bindable))
-                {
-                    return Err((
-                        ValidationDependency::ItemLocal,
-                        format!("collection owner `{owner}` is not #[bindable]"),
-                    ));
-                }
-            }
-        }
-        ViewExpr::Path(path) => {
-            return Err((
-                ValidationDependency::ItemLocal,
-                format!(
-                    "collection path `{}` is not a direct component or bindable-owner field",
-                    path.join(".")
-                ),
-            ));
-        }
-        _ => {
-            return Err((
-                ValidationDependency::ItemLocal,
-                "collection is not a statically resolvable path".to_string(),
-            ));
-        }
-    }
-
-    let template_parent_type = template_parent_alias
-        .map(|_| ResolvedTypeRef::from_module(component.name.clone(), from, table));
-    let context = ResolutionContext {
-        from,
-        table,
-        own_fields: &own_fields,
-        lexical_name: None,
-        lexical_type: None,
-        template_parent_alias,
-        template_parent_type: template_parent_type.as_ref(),
-    };
-    let resolved = resolve_collection(collection, &context).map_err(|failure| {
-        let (dependency, reason) = match failure {
-            crate::type_resolution::ResolutionFailure::UnknownOwnerType(owner) => (
-                ValidationDependency::RegistryDependent,
-                format!("cannot resolve collection owner type `{owner}`"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnknownField { owner, field } => (
-                ValidationDependency::RegistryDependent,
-                format!("bindable owner `{owner}` has no collection `{field}`"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnknownOwner(owner) => (
-                ValidationDependency::ItemLocal,
-                format!("collection owner `{owner}` is not a component field"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnknownOwnField(field) => (
-                ValidationDependency::ItemLocal,
-                format!("collection `{field}` is not a component field"),
-            ),
-            crate::type_resolution::ResolutionFailure::UnsupportedPath(path) => (
-                ValidationDependency::ItemLocal,
-                format!(
-                    "collection path `{path}` is not a direct component or bindable-owner field"
-                ),
-            ),
-            crate::type_resolution::ResolutionFailure::NotStaticPath => (
-                ValidationDependency::ItemLocal,
-                "collection is not a statically resolvable path".to_string(),
-            ),
-        };
-        (dependency, reason)
-    })?;
-
-    if resolved.collection_identity() != CollectionIdentity::RcIdentity {
-        return Err((
-            ValidationDependency::ItemLocal,
-            format!(
-                "collection type `{}` does not provide stable Vec<Rc<T>> item identity",
-                resolved.expression.declared_type
-            ),
-        ));
-    }
-    let item_type = resolved.collection_item_type().ok_or_else(|| {
-        (
-            ValidationDependency::ItemLocal,
-            format!(
-                "collection type `{}` does not provide stable Vec<Rc<T>> item identity",
-                resolved.expression.declared_type
-            ),
-        )
-    })?;
-    resolve_type_ref_info(item_type, table).ok_or_else(|| {
+    let item_type =
+        resolve_for_item_type(for_binding, from, component, table, template_parent_alias)?;
+    resolve_type_ref_info(&item_type, table).ok_or_else(|| {
         (
             ValidationDependency::RegistryDependent,
             format!(
@@ -1095,6 +1079,162 @@ fn resolve_for_item_info<'a>(
                 item_type.declared_type()
             ),
         )
+    })
+}
+
+/// The type of what `scope` names: an item of a `for`, or what an arm takes out.
+fn resolve_scope_type(
+    scope: &ForBinding<'_>,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    template_parent_alias: Option<&str>,
+) -> Result<ResolvedTypeRef, (ValidationDependency, String)> {
+    let NameSource::Arm { subject, pattern } = scope.source else {
+        return resolve_for_item_type(scope, from, component, table, template_parent_alias);
+    };
+    let subject = resolve_path(
+        subject,
+        scope.outer,
+        from,
+        component,
+        table,
+        template_parent_alias,
+        |subject, context| resolve_view_expr_type(subject, context),
+    )?;
+    subject.some_payload(pattern, from, table).ok_or_else(|| {
+        (
+            ValidationDependency::ItemLocal,
+            format!("the type of `{}` is not known here", scope.name),
+        )
+    })
+}
+
+fn resolve_for_item_type(
+    for_binding: &ForBinding<'_>,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    template_parent_alias: Option<&str>,
+) -> Result<ResolvedTypeRef, (ValidationDependency, String)> {
+    let NameSource::Items(collection) = for_binding.source else {
+        return Err((
+            ValidationDependency::ItemLocal,
+            format!("`{}` is not a `for` item", for_binding.name),
+        ));
+    };
+    let resolved = resolve_path(
+        collection,
+        for_binding.outer,
+        from,
+        component,
+        table,
+        template_parent_alias,
+        |collection, context| resolve_collection(collection, context),
+    )?;
+    let unstable = || {
+        (
+            ValidationDependency::ItemLocal,
+            format!(
+                "collection type `{}` does not provide stable Vec<Rc<T>> item identity",
+                resolved.expression.declared_type
+            ),
+        )
+    };
+    if resolved.collection_identity() != CollectionIdentity::RcIdentity {
+        return Err(unstable());
+    }
+    resolved
+        .collection_item_type()
+        .cloned()
+        .ok_or_else(unstable)
+}
+
+/// Runs `resolve` on the path `expr`, which may start with a name of `scope`, a field or the
+/// template's parent.
+fn resolve_path<T>(
+    expr: &ViewExpr,
+    scope: Option<&ForBinding<'_>>,
+    from: &Module,
+    component: &ComponentDef,
+    table: &SymbolTable,
+    template_parent_alias: Option<&str>,
+    resolve: impl FnOnce(
+        &ViewExpr,
+        &ResolutionContext<'_>,
+    ) -> Result<T, crate::type_resolution::ResolutionFailure>,
+) -> Result<T, (ValidationDependency, String)> {
+    let item_local = |reason: String| (ValidationDependency::ItemLocal, reason);
+    let ViewExpr::Path(path) = expr else {
+        return Err(item_local(
+            "collection is not a statically resolvable path".to_string(),
+        ));
+    };
+    let named = scope.and_then(|scope| scope.named(&path[0]));
+    let named_type = named
+        .map(|named| resolve_scope_type(named, from, component, table, template_parent_alias))
+        .transpose()?;
+    if named.is_none() && template_parent_alias != Some(path[0].as_str()) {
+        let root = &path[0];
+        let field = component.fields.iter().find(|field| &field.name == root);
+        let Some(field) = field else {
+            return Err(item_local(if path.len() == 1 {
+                format!("collection `{root}` is not a component field")
+            } else {
+                format!("collection owner `{root}` is not a component field")
+            }));
+        };
+        let is_owner = field
+            .attrs
+            .iter()
+            .any(|attr| matches!(attr, Attr::Bindable));
+        if path.len() > 1 && !is_owner {
+            return Err(item_local(format!(
+                "collection owner `{root}` is not #[bindable]"
+            )));
+        }
+    }
+    let own_fields: HashMap<String, String> = component
+        .fields
+        .iter()
+        .filter(|field| named.is_none_or(|named| named.name != field.name))
+        .map(|field| (field.name.clone(), field.ty.clone()))
+        .collect();
+    let template_parent_type = template_parent_alias
+        .map(|_| ResolvedTypeRef::from_module(component.name.clone(), from, table));
+    let context = ResolutionContext {
+        from,
+        table,
+        own_fields: &own_fields,
+        lexical_name: named.map(|named| named.name),
+        lexical_type: named_type.as_ref(),
+        template_parent_alias,
+        template_parent_type: template_parent_type.as_ref(),
+    };
+    resolve(expr, &context).map_err(|failure| {
+        use crate::type_resolution::ResolutionFailure as Failure;
+        match failure {
+            Failure::UnknownOwnerType(owner) => (
+                ValidationDependency::RegistryDependent,
+                format!("cannot resolve collection owner type `{owner}`"),
+            ),
+            Failure::UnknownField { owner, field } => (
+                ValidationDependency::RegistryDependent,
+                format!("bindable owner `{owner}` has no collection `{field}`"),
+            ),
+            Failure::UnknownOwner(owner) => item_local(format!(
+                "collection owner `{owner}` is not a component field"
+            )),
+            Failure::UnknownOwnField(field) => {
+                item_local(format!("collection `{field}` is not a component field"))
+            }
+            Failure::UnsupportedPath(path) => item_local(format!(
+                "collection path `{path}` is not a direct component or bindable-owner field"
+            )),
+            Failure::NotStaticPath => {
+                item_local("collection is not a statically resolvable path".to_string())
+            }
+        }
     })
 }
 
@@ -1372,7 +1512,8 @@ fn unsupported_dependency_macro(expr: &ViewExpr, component: &ComponentDef) -> Op
                         .last()
                         .map(|segment| segment.ident.to_string())
                         .unwrap_or_default();
-                    if crate::owner_path::is_owner_path_marker(node) {
+                    // `cfg!` never changes.
+                    if crate::owner_path::is_owner_path_marker(node) || name == "cfg" {
                         return;
                     }
                     // Issue #138: an opaque macro is analyzable when its arguments name at least
@@ -1388,19 +1529,11 @@ fn unsupported_dependency_macro(expr: &ViewExpr, component: &ComponentDef) -> Op
                     if names_an_owner {
                         return;
                     }
-                    if matches!(name.as_str(), "format" | "format_args" | "vec") {
-                        use syn::parse::Parser as _;
-                        if let Ok(arguments) = syn::punctuated::Punctuated::<
-                            syn::Expr,
-                            syn::Token![,],
-                        >::parse_terminated
-                            .parse2(node.mac.tokens.clone())
-                        {
-                            for argument in &arguments {
-                                self.visit_expr(argument);
-                            }
-                            return;
+                    if let Some(arguments) = crate::std_macros::arguments(&node.mac) {
+                        for argument in &arguments {
+                            self.visit_expr(argument);
                         }
+                        return;
                     }
                     self.unsupported.get_or_insert(name);
                 }
@@ -1630,23 +1763,16 @@ fn check_arm_bindings(node: &ElementNode, component: &ComponentDef, errors: &mut
     visit_node(node, component, &mut seen, errors);
 }
 
-/// `docs/specs/dsl_spec.md` §5: a `for` body is a template of literal elements; no `if`/`match`
-/// may appear anywhere inside it (an item has no persistent state for a conditional region) —
-/// including inside an element given as an attribute value (`context_menu: Menu { .. }`), which
-/// is built with the item like any child element.
-fn check_for_body_regions(
+/// `docs/specs/dsl_spec.md` §5: an element declared with `let` exists once, so a `for` cannot
+/// repeat it — neither in its body nor in a branch or an element inside it.
+fn check_let_elements_in_rows(
     node: &ElementNode,
     component: &ComponentDef,
     errors: &mut ValidationErrors,
 ) {
-    fn visit_element(
-        node: &ElementNode,
-        in_for: bool,
-        component: &ComponentDef,
-        errors: &mut ValidationErrors,
-    ) {
+    fn visit_element(node: &ElementNode, in_row: bool, found: &mut Vec<String>) {
         for child in &node.children {
-            visit(child, in_for, component, errors);
+            visit(child, in_row, found);
         }
         let values = node
             .attributes
@@ -1655,55 +1781,44 @@ fn check_for_body_regions(
             .chain(node.attached.iter().map(|(_, _, value)| value));
         for value in values {
             if let ViewExpr::Element(element) = value {
-                visit_element(element, in_for, component, errors);
+                visit_element(element, in_row, found);
             }
         }
     }
-    fn visit(
-        entry: &ChildEntry,
-        in_for: bool,
-        component: &ComponentDef,
-        errors: &mut ValidationErrors,
-    ) {
+    fn visit(entry: &ChildEntry, in_row: bool, found: &mut Vec<String>) {
         match entry {
-            ChildEntry::Literal(node) => visit_element(node, in_for, component, errors),
+            ChildEntry::Literal(node) => visit_element(node, in_row, found),
+            ChildEntry::Ref(name) if in_row => found.push(name.clone()),
             ChildEntry::Ref(_) => {}
             ChildEntry::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                if in_for {
-                    errors.item_local(format!(
-                        "{}: `if` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the condition into a component used as the item",
-                        component.name
-                    ));
-                    return;
-                }
                 for child in then_branch.iter().chain(else_branch) {
-                    visit(child, in_for, component, errors);
+                    visit(child, in_row, found);
                 }
             }
             ChildEntry::Match { arms, .. } => {
-                if in_for {
-                    errors.item_local(format!(
-                        "{}: `match`/`if let` cannot appear inside a `for` item template (docs/specs/dsl_spec.md §5); move the branch into a component used as the item",
-                        component.name
-                    ));
-                    return;
-                }
                 for child in arms.iter().flat_map(|arm| &arm.body) {
-                    visit(child, in_for, component, errors);
+                    visit(child, in_row, found);
                 }
             }
             ChildEntry::For { body, .. } => {
                 for child in body {
-                    visit(child, true, component, errors);
+                    visit(child, true, found);
                 }
             }
         }
     }
-    visit_element(node, false, component, errors);
+    let mut found = Vec::new();
+    visit_element(node, false, &mut found);
+    for name in found {
+        errors.item_local(format!(
+            "{}: `{name}` is declared with `let`, so it exists once and a `for` cannot repeat it (docs/specs/dsl_spec.md §5); write the element itself in the row",
+            component.name
+        ));
+    }
 }
 
 fn check_match_exhaustiveness(
@@ -1927,6 +2042,9 @@ fn check_vm_references(
             errors,
         );
     }
+    for (_, _, value) in &node.attached {
+        check_vm_expr(value, from, component_name, vm_fields, table, errors);
+    }
     for child in &node.children {
         check_child_vm_references(child, from, component_name, vm_fields, table, false, errors);
     }
@@ -2122,13 +2240,26 @@ fn check_child_vm_references(
         }
         ChildEntry::Match { value, arms } => {
             check_vm_expr(value, from, component_name, vm_fields, table, errors);
+            let in_row = vm_fields.values().any(|ty| *ty == FOR_ITEM);
             for arm in arms {
+                // Issue #468: what the arm of a row takes out is an item of the row.
+                let binding = codegen::arm_pattern_binding(&arm.pattern);
+                let mut arm_fields = vm_fields.clone();
+                match &binding {
+                    Some(binding) if in_row => {
+                        arm_fields.insert(binding, FOR_ITEM);
+                    }
+                    Some(binding) => {
+                        arm_fields.remove(binding.as_str());
+                    }
+                    None => {}
+                }
                 for child in &arm.body {
                     check_child_vm_references(
                         child,
                         from,
                         component_name,
-                        vm_fields,
+                        &arm_fields,
                         table,
                         true,
                         errors,
@@ -2141,7 +2272,9 @@ fn check_child_vm_references(
             collection,
             body,
         } => {
-            check_vm_expr(collection, from, component_name, vm_fields, table, errors);
+            if !matches!(collection, ViewExpr::Expr(values) if is_enum_values(values)) {
+                check_vm_expr(collection, from, component_name, vm_fields, table, errors);
+            }
             // Issue #422: in a row, the item hides a field of the same name.
             let mut row_fields = vm_fields.clone();
             row_fields.insert(binding.as_str(), FOR_ITEM);
@@ -2209,7 +2342,7 @@ fn check_vm_expr(
             }
             _ => {}
         },
-        ViewExpr::Expr(expr) => check_static_view_expr(expr, component_name, errors),
+        ViewExpr::Expr(expr) => check_static_view_expr(expr, component_name, vm_fields, errors),
         ViewExpr::TFluent(_, args) => {
             for (_, arg) in args {
                 check_vm_expr(arg, from, component_name, vm_fields, table, errors);
@@ -2288,11 +2421,65 @@ fn check_vm_expr(
 /// View attributes must remain statically inspectable.  This deliberately accepts the concrete
 /// value forms the DSL already parses (literals, arrays, enum paths and enum constructors), while
 /// refusing arbitrary Rust code whose dependencies cannot be subscribed to safely.
-fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut ValidationErrors) {
+fn check_static_view_expr(
+    expr: &syn::Expr,
+    component_name: &str,
+    vm_fields: &HashMap<&str, &str>,
+    errors: &mut ValidationErrors,
+) {
+    /// Replaces `m.label(..)`, in the row of `m`, by its arguments: the row observes the item
+    /// whatever its methods read, so only the arguments are left to check.
+    struct ItemCalls<'a>(&'a HashMap<&'a str, &'a str>);
+    impl ItemCalls<'_> {
+        /// The arguments of a chain of calls that starts at an item.
+        fn arguments(&self, value: &syn::Expr) -> Option<Vec<syn::Expr>> {
+            match value {
+                syn::Expr::MethodCall(call) => {
+                    let mut arguments = self.arguments(&call.receiver)?;
+                    let own = call.args.iter();
+                    arguments.extend(
+                        own.filter(|argument| !matches!(argument, syn::Expr::Closure(_)))
+                            .cloned(),
+                    );
+                    Some(arguments)
+                }
+                syn::Expr::Path(path) => {
+                    let name = path.path.get_ident()?.to_string();
+                    (self.0.get(name.as_str()) == Some(&FOR_ITEM)).then(Vec::new)
+                }
+                _ => None,
+            }
+        }
+    }
+    impl syn::visit_mut::VisitMut for ItemCalls<'_> {
+        fn visit_expr_mut(&mut self, value: &mut syn::Expr) {
+            if matches!(value, syn::Expr::MethodCall(_))
+                && let Some(arguments) = self.arguments(value)
+            {
+                *value = syn::parse_quote! { (#(#arguments,)*) };
+            }
+            // The arguments of a standard macro are values like any other.
+            if let syn::Expr::Macro(expression) = value
+                && crate::owner_path::owner_paths_in_tokens(&expression.mac.tokens).is_empty()
+                && let Some(arguments) = crate::std_macros::arguments(&expression.mac)
+            {
+                let arguments = arguments.into_iter().map(|argument| match argument {
+                    syn::Expr::Assign(named) => *named.right,
+                    argument => argument,
+                });
+                *value = syn::parse_quote! { (#(#arguments,)*) };
+            }
+            syn::visit_mut::visit_expr_mut(self, value);
+        }
+    }
     /// Issue #138: whether `expr` reads an owner path (`crate::owner_path` marker) — its
     /// dependencies are then the marker's, so ordinary method calls on it stay analyzable.
     fn reads_owner_path(expr: &syn::Expr) -> bool {
         !crate::owner_path::owner_paths_in_expr(expr).is_empty()
+    }
+    /// The branch of an `if`/`match` expression: one value.
+    fn allowed_block(block: &syn::Block) -> bool {
+        matches!(block.stmts.as_slice(), [syn::Stmt::Expr(value, None)] if allowed(value))
     }
     fn allowed(expr: &syn::Expr) -> bool {
         match expr {
@@ -2320,19 +2507,31 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
             syn::Expr::Unary(unary) => allowed(&unary.expr),
             syn::Expr::Binary(binary) => allowed(&binary.left) && allowed(&binary.right),
             syn::Expr::Cast(cast) => allowed(&cast.expr),
-            syn::Expr::Macro(expression)
-                if expression.mac.path.segments.last().is_some_and(|segment| {
-                    matches!(
-                        segment.ident.to_string().as_str(),
-                        "format" | "format_args" | "vec"
-                    )
-                }) =>
-            {
-                use syn::parse::Parser as _;
-                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                    .parse2(expression.mac.tokens.clone())
-                    .is_ok_and(|arguments| arguments.iter().all(allowed))
+            syn::Expr::Reference(reference) => allowed(&reference.expr),
+            syn::Expr::Index(index) => allowed(&index.expr) && allowed(&index.index),
+            syn::Expr::If(branch) => {
+                allowed(&branch.cond)
+                    && allowed_block(&branch.then_branch)
+                    && branch
+                        .else_branch
+                        .as_ref()
+                        .is_none_or(|(_, other)| allowed(other))
             }
+            syn::Expr::Let(condition) => allowed(&condition.expr),
+            syn::Expr::Block(block) => allowed_block(&block.block),
+            syn::Expr::Match(choice) => {
+                allowed(&choice.expr)
+                    && choice.arms.iter().all(|arm| {
+                        arm.guard.as_ref().is_none_or(|(_, guard)| allowed(guard))
+                            && allowed(&arm.body)
+                    })
+            }
+            syn::Expr::Macro(constant) if constant.mac.path.is_ident("cfg") => true,
+            syn::Expr::Macro(expression) => match crate::std_macros::as_match(&expression.mac) {
+                Some(choice) => allowed(&choice),
+                // `ItemCalls` replaced a macro that is known by its arguments.
+                None => false,
+            },
             // Optional shape fields in the builtin declarations use this pure normalization
             // before constructing their enum value.
             syn::Expr::MethodCall(call) if call.method == "unwrap_or" => {
@@ -2361,12 +2560,32 @@ fn check_static_view_expr(expr: &syn::Expr, component_name: &str, errors: &mut V
         }
     }
 
-    if !allowed(expr) {
+    let mut checked = expr.clone();
+    syn::visit_mut::VisitMut::visit_expr_mut(&mut ItemCalls(vm_fields), &mut checked);
+    if !allowed(&checked) {
         errors.item_local(format!(
             "{component_name}: view expression `{}` is not statically analyzable — use #[computed], an explicit prop, or split it into literal/enum/path expressions",
             quote::ToTokens::to_token_stream(expr)
         ));
     }
+}
+
+/// `ThemeMode::values()` as the collection of a `for`: the members of an enum never change, so
+/// there is nothing to observe (`docs/specs/dsl_spec.md` §7).
+fn is_enum_values(collection: &syn::Expr) -> bool {
+    let syn::Expr::Call(call) = collection else {
+        return false;
+    };
+    let syn::Expr::Path(function) = &*call.func else {
+        return false;
+    };
+    call.args.is_empty()
+        && function.path.segments.len() > 1
+        && function
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "values")
 }
 
 /// The entry of a `for` item in `vm_fields`: a name that is in scope, of a type that validation
@@ -3137,11 +3356,13 @@ fn validate_inherits(
     // body is always implicitly `base`'s own attributes/children directly (no wrapper element to
     // check the shape of anymore); a virtual-builtin base has no `view` of its own to fall back to
     // as a template, so `X` must still declare one.
+    // A component that has no view either is not a shape: there is nothing to compose over.
+    let is_component_without_view = !base_info.is_virtual_builtin && !base_info.is_native;
     let has_own_view = modules
         .iter()
         .flat_map(|m| &m.items)
         .any(|item| matches!(item, Item::View(v) if v.target == c.name));
-    if !has_own_view {
+    if !has_own_view && !is_component_without_view {
         errors.item_local(format!(
             "{}: inherits `{base}`, but has no `view {}` — a component inheriting a shape \
              primitive with no `view` of its own must declare one composing over `{base}`",
@@ -3175,7 +3396,6 @@ fn validate_field_overrides(
         let Some(&base_kind) = base_info.fields.get(f.name.as_str()) else {
             continue;
         };
-        let is_override = f.attrs.iter().any(|a| matches!(a, Attr::Override));
         if base_kind != f.kind {
             errors.registry_dependent(format!(
                 "{}.{}: redeclares a field already inherited from `{base}` with a different kind \
@@ -3187,9 +3407,9 @@ fn validate_field_overrides(
                 "{}.{}: is already inherited from `{base}` — remove the redeclaration",
                 c.name, f.name
             ));
-        } else if !is_override {
+        } else {
             errors.registry_dependent(format!(
-                "{}.{}: is inherited as #[computed] from `{base}` — add #[override] to intentionally override it",
+                "{}.{}: is inherited as #[computed] from `{base}` — add #[overrides] to intentionally override it",
                 c.name, f.name
             ));
         }
@@ -3198,7 +3418,8 @@ fn validate_field_overrides(
     let base_virtual_methods: HashMap<&str, &crate::ast::MethodDef> = base_info
         .effective_methods
         .iter()
-        .filter(|m| m.is_virtual)
+        // An override can be overridden again.
+        .filter(|m| m.is_virtual || m.is_override)
         .map(|m| (m.name.as_str(), m))
         .collect();
     for m in &c.methods {
@@ -4201,6 +4422,7 @@ mod tests {
             base: Some("NativeControl".to_string()),
             base_path: None,
             fields: Vec::new(),
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4230,6 +4452,7 @@ mod tests {
             base: None,
             base_path: None,
             fields: Vec::new(),
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4318,6 +4541,7 @@ mod tests {
             base: None,
             base_path: None,
             fields: Vec::new(),
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4376,6 +4600,7 @@ mod tests {
             base: None,
             base_path: None,
             fields,
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -4516,7 +4741,7 @@ mod tests {
         let modules = vec![module];
         let errs = validate(&modules).unwrap_err();
         assert!(
-            errs.iter().any(|e| e.contains("add #[override]")),
+            errs.iter().any(|e| e.contains("add #[overrides]")),
             "errors: {errs:?}"
         );
     }

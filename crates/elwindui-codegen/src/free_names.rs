@@ -9,7 +9,7 @@ use crate::ast::{
 };
 use crate::macro_scope::{hide_bound_names, is_hidden};
 use crate::owner_path::{OwnerPath, owner_paths_in_tokens};
-use proc_macro2::TokenTree;
+use crate::std_macros;
 use std::collections::HashSet;
 use syn::visit::Visit;
 
@@ -40,9 +40,6 @@ pub(crate) struct FreeName {
     /// A Rust expression reads it, so it may be moved. An element reads a bare value by reference.
     pub in_rust: bool,
 }
-
-/// The macros whose arguments are ordinary expressions.
-const EXPRESSION_MACROS: [&str; 3] = ["format", "format_args", "vec"];
 
 /// Every free name of `view`, once per way it is read, in source order. The arguments of a macro
 /// that is not known to take expressions are left out.
@@ -92,6 +89,66 @@ fn collect_arm_names(names: &mut HashSet<String>) -> impl FnMut(Part<'_>) {
             names.extend(pattern_names(pattern));
         }
     }
+}
+
+/// The first name that a nested `view!` of `view` reads of the row or the arm it stands in, which it
+/// cannot: it is built later, from the values of the component alone.
+pub(crate) fn nested_view_reads_binding(view: ViewParts<'_>) -> Option<String> {
+    fn of_children(entries: &[ChildEntry], bound: &[String]) -> Option<String> {
+        entries.iter().find_map(|entry| match entry {
+            ChildEntry::Literal(node) => of_element(node, bound),
+            ChildEntry::Ref(_) => None,
+            ChildEntry::If {
+                then_branch,
+                else_branch,
+                ..
+            } => of_children(then_branch, bound).or_else(|| of_children(else_branch, bound)),
+            ChildEntry::Match { arms, .. } => arms.iter().find_map(|arm| {
+                of_children(&arm.body, &[bound, &pattern_names(&arm.pattern)].concat())
+            }),
+            ChildEntry::For { binding, body, .. } => {
+                of_children(body, &[bound, &[binding.clone()]].concat())
+            }
+        })
+    }
+    fn of_element(node: &ElementNode, bound: &[String]) -> Option<String> {
+        let values = node.attributes.iter().map(|attribute| &attribute.value);
+        values
+            .into_iter()
+            .find_map(|value| of_value(value, bound))
+            .or_else(|| of_children(&node.children, bound))
+    }
+    fn of_value(value: &ViewExpr, bound: &[String]) -> Option<String> {
+        match value {
+            ViewExpr::Element(node)
+            | ViewExpr::Closure {
+                body: ClosureBody::Element(node),
+                ..
+            } => of_element(node, bound),
+            ViewExpr::DeferredView(deferred) => {
+                let mut collector = Collector {
+                    owner_paths: true,
+                    ..Collector::default()
+                };
+                collector.view(ViewParts::of_deferred(deferred));
+                let mut names = collector.names.into_iter().map(|free| free.name);
+                names
+                    .find(|name| bound.contains(name))
+                    .or_else(|| nested_view_reads_binding(ViewParts::of_deferred(deferred)))
+            }
+            _ => None,
+        }
+    }
+    let lets = view.lets.iter();
+    lets.map(|binding| &binding.element)
+        .find_map(|element| of_element(element, &[]))
+        .or_else(|| {
+            let attributes = view.body.attributes.iter();
+            attributes
+                .map(|attribute| &attribute.value)
+                .find_map(|value| of_value(value, &[]))
+        })
+        .or_else(|| of_children(&view.body.children, &[]))
 }
 
 fn deferred_views(view: ViewParts<'_>) -> Vec<&DeferredViewExpr> {
@@ -196,6 +253,8 @@ struct Collector {
     /// Whether to read the owner paths (`doc.title`) in a macro whose grammar is unknown. Codegen
     /// resolves those and leaves every other token as written.
     owner_paths: bool,
+    /// Inside the arguments of a macro that `std_macros::only_borrows`.
+    in_borrowing_macro: bool,
 }
 
 impl Collector {
@@ -312,53 +371,31 @@ impl Collector {
     }
 
     fn macro_call(&mut self, call: &syn::Macro) {
-        let name = call.path.segments.last();
-        let name = name
-            .map(|segment| segment.ident.to_string())
-            .unwrap_or_default();
-        if EXPRESSION_MACROS.contains(&name.as_str()) {
-            let arguments = syn::parse::Parser::parse2(
-                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
-                call.tokens.clone(),
-            );
-            let Ok(arguments) = arguments else {
-                return;
-            };
-            // `format!("{x}", x = value)` reads no `x`.
-            let named: Vec<String> = arguments
-                .iter()
-                .filter_map(|argument| match argument {
-                    syn::Expr::Assign(assign) => match &*assign.left {
-                        syn::Expr::Path(name) => Some(name.path.get_ident()?.to_string()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect();
-            if name != "vec"
-                && let Some(syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(format),
-                    ..
-                })) = arguments.first()
-            {
-                self.scoped(named, |this| this.format_string(&format.value()));
+        if let Some(arguments) = std_macros::arguments(call) {
+            for name in std_macros::captured_names(call, &arguments) {
+                self.read(&name, true);
             }
+            let outer = self.in_borrowing_macro;
+            self.in_borrowing_macro = outer || std_macros::only_borrows(call);
             for argument in &arguments {
                 match argument {
-                    syn::Expr::Assign(assign) => self.visit_expr(&assign.right),
+                    syn::Expr::Assign(named) => self.visit_expr(&named.right),
                     argument => self.visit_expr(argument),
                 }
             }
-        } else if name == "matches" {
-            // A bare subject would be moved. A capture for anything else in there would only ask
-            // for a `Clone` that the code does not need.
-            let mut tokens = call.tokens.clone().into_iter();
-            if let (Some(TokenTree::Ident(subject)), Some(TokenTree::Punct(comma))) =
-                (tokens.next(), tokens.next())
-                && comma.as_char() == ','
-            {
-                self.read(&subject.to_string(), true);
-            }
+            self.in_borrowing_macro = outer;
+        } else if let Some(syn::Expr::Match(choice)) = std_macros::as_match(call) {
+            self.matches_call(&choice);
+        }
+    }
+
+    /// A bare subject of `matches!` would be moved. A capture for anything else in there would only
+    /// ask for a `Clone` that the code does not need.
+    fn matches_call(&mut self, choice: &syn::ExprMatch) {
+        if let syn::Expr::Path(subject) = choice.expr.as_ref()
+            && let Some(name) = subject.path.get_ident()
+        {
+            self.read(&name.to_string(), true);
         }
     }
 
@@ -367,41 +404,20 @@ impl Collector {
             self.read(root, true);
         }
     }
-
-    /// The names inside the braces of a format string.
-    fn format_string(&mut self, value: &str) {
-        let mut chars = value.chars().peekable();
-        while let Some(character) = chars.next() {
-            if character != '{' {
-                if character == '}' && chars.peek() == Some(&'}') {
-                    chars.next();
-                }
-                continue;
-            }
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                continue;
-            }
-            let mut name = String::new();
-            while matches!(chars.peek(), Some(next) if *next != '}' && *next != ':') {
-                name.push(chars.next().unwrap());
-            }
-            for next in chars.by_ref() {
-                if next == '}' {
-                    break;
-                }
-            }
-            if syn::parse_str::<syn::Ident>(&name).is_ok() {
-                self.read(&name, true);
-            }
-        }
-    }
 }
 
 impl<'ast> Visit<'ast> for Collector {
     fn visit_expr_path(&mut self, expression: &'ast syn::ExprPath) {
         if let Some(name) = expression.path.get_ident() {
             self.read(&name.to_string(), true);
+        }
+    }
+
+    /// `assert_eq!(value.count, 1)` takes the field alone, so the value needs no `Clone` for it.
+    fn visit_expr_field(&mut self, expression: &'ast syn::ExprField) {
+        let of_a_name = matches!(&*expression.base, syn::Expr::Path(_));
+        if !(of_a_name && self.in_borrowing_macro && !self.owner_paths) {
+            self.visit_expr(&expression.base);
         }
     }
 
@@ -416,8 +432,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_macro(&mut self, call: &'ast syn::Macro) {
-        let known = |name: &syn::PathSegment| EXPRESSION_MACROS.iter().any(|m| name.ident == m);
-        if !self.owner_paths || call.path.segments.last().is_some_and(known) {
+        if !self.owner_paths || std_macros::arguments(call).is_some() {
             self.macro_call(call);
             return;
         }
@@ -425,6 +440,14 @@ impl<'ast> Visit<'ast> for Collector {
             if !path.root_name().is_some_and(is_hidden) {
                 self.owner_path(&path);
             }
+        }
+    }
+
+    fn visit_expr_match(&mut self, expression: &'ast syn::ExprMatch) {
+        if !self.owner_paths && std_macros::is_from_matches(expression) {
+            self.matches_call(expression);
+        } else {
+            syn::visit::visit_expr_match(self, expression);
         }
     }
 
@@ -544,7 +567,9 @@ mod tests {
         assert_eq!(free(r#"format!("{x} {y}", x = z)"#), ["y", "z"]);
         assert_eq!(free("matches!(a, Some(b) if b > c)"), ["a"]);
         assert!(free("matches!(a.b, c if c > d)").is_empty());
-        assert!(free(r#"println!("{a}", b)"#).is_empty());
+        assert_eq!(free(r#"println!("{a}", b)"#), ["a", "b"]);
+        assert_eq!(free("assert_eq!(a.b, c)"), ["c"]);
+        assert_eq!(free(r#"format!("{}", a.b)"#), ["a"]);
     }
 
     fn misread(view: &str) -> Option<String> {

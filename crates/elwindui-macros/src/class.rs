@@ -1260,6 +1260,10 @@ struct PropDecls {
     /// Issue #166 (A2): the declared type of a `#[fixed(name: Type, ..)]` input, used to convert a
     /// derived root's initial value the same way the constructor ABI converts constructor values.
     fixed_types: Vec<(Ident, Type)>,
+    /// Issue #468: `#[readable(name)]` / `#[readable(name, computed)]` — a field of a generated
+    /// Component that only it sets (`#[environment]`, `#[computed]`). A derived Component reads it
+    /// by its bare name, and may override how a `#[computed]` one is calculated.
+    readable: Vec<(Ident, bool)>,
     /// Issue #166 (A2): `#[constructor_inputs(a, b, ..)]` — a generated Component's required
     /// constructor inputs in constructor order (inherited ones first). Every class answers
     /// `@required_params` with this list, empty for a class that declares none (every builtin), so
@@ -1291,6 +1295,7 @@ impl PropDecls {
     fn is_declared(&self) -> bool {
         !self.props.is_empty()
             || !self.fixed.is_empty()
+            || !self.readable.is_empty()
             || self.constructor_inputs_declared
             || self.content_field.is_some()
             || self.text_style
@@ -1361,6 +1366,20 @@ fn take_prop_decls(attrs: &[syn::Attribute]) -> syn::Result<(PropDecls, Vec<syn:
                 shape.fixed_types.push((name.clone(), ty));
             }
             shape.fixed.push(name);
+        } else if attr.path().is_ident("readable") {
+            let readable = attr.parse_args_with(|input: syn::parse::ParseStream| {
+                let name: Ident = input.parse()?;
+                if input.is_empty() {
+                    return Ok((name, false));
+                }
+                input.parse::<syn::Token![,]>()?;
+                let marker: Ident = input.parse()?;
+                if marker != "computed" {
+                    return Err(syn::Error::new(marker.span(), "expected `computed`"));
+                }
+                Ok((name, true))
+            })?;
+            shape.readable.push(readable);
         } else if attr.path().is_ident("constructor_inputs") {
             shape.constructor_inputs_declared = true;
             shape.constructor_inputs = attr
@@ -1689,7 +1708,8 @@ fn build_props_macro(
         .map(|p| (&p.name, &p.ty));
     let typed_inputs = shape.fixed_types.iter().map(|(name, ty)| (name, ty));
     let text_input_arms: Vec<TokenStream2> = settable_props
-        .chain(typed_inputs)
+        .clone()
+        .chain(typed_inputs.clone())
         .filter(|(_, ty)| {
             let ty = quote! { #ty }.to_string().replace(' ', "");
             let inner = ty
@@ -1701,6 +1721,26 @@ fn build_props_macro(
         .map(|(name, _)| {
             quote! {
                 (@if_text_input_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
+            }
+        })
+        .collect();
+
+    // Issue #468: whether a property takes a color, so that a string that is none can be reported.
+    let color_arms: Vec<TokenStream2> = settable_props
+        .chain(typed_inputs)
+        .filter(|(_, ty)| {
+            let target = option_inner(ty).unwrap_or(ty);
+            last_type_segment(target).is_some_and(|segment| {
+                ["Color", "Brush", "BrushStyle"]
+                    .iter()
+                    .any(|name| segment.ident == name)
+            })
+        })
+        .map(|(name, _)| name.clone())
+        .chain(shape.text_style.then(|| format_ident!("foreground")))
+        .map(|name| {
+            quote! {
+                (@if_color_from #name, { $($yes:tt)* }, { $($no:tt)* }) => { $($yes)* };
             }
         })
         .collect();
@@ -1747,6 +1787,7 @@ fn build_props_macro(
     let inherited_fixed_arms: Vec<TokenStream2> = shape
         .fixed
         .iter()
+        .chain(shape.readable.iter().map(|(name, _)| name))
         .map(|name| {
             quote! {
                 (@inherited_get_from $origin:ident, $recv:expr, #name) => {{
@@ -1754,6 +1795,14 @@ fn build_props_macro(
                 }};
             }
         })
+        .collect();
+    // `@check_computed_override`: whether a name is a `#[computed]` field of this class or of an
+    // ancestor, asked for each `#[overrides] #[computed]` field of a derived Component.
+    let computed_override_arms: Vec<TokenStream2> = shape
+        .readable
+        .iter()
+        .filter(|(_, computed)| *computed)
+        .map(|(name, _)| quote! { (@check_computed_override_from $origin:ident, #name) => {}; })
         .collect();
     // A constructor input is never a semantic brush (asked of every name a derived root sets).
     let fixed_semantic_brush_arms: Vec<TokenStream2> = shape
@@ -1937,6 +1986,9 @@ fn build_props_macro(
                 (@if_text_input_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
                     #parent_macro!(@if_text_input_from $name, { $($yes)* }, { $($no)* })
                 };
+                (@if_color_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                    #parent_macro!{ @if_color_from $name, { $($yes)* }, { $($no)* } }
+                };
             }
         }
         // The construct-time walk reports an undeclared name; the mount-time one only looks for
@@ -1955,6 +2007,7 @@ fn build_props_macro(
             };
             (@if_option_param_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
             (@if_text_input_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
+            (@if_color_from $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => { $($no)* };
             (@check_initial_name_from $origin:ident, $name:ident) => {
                 compile_error!(concat!(
                     "`",
@@ -2010,6 +2063,9 @@ fn build_props_macro(
             let parent_macro =
                 inherit_macro_self_ref_path(parent_bare, parent_ty, props_macro_ident(parent_bare));
             quote! {
+                (@check_computed_override_from $origin:ident, $name:ident) => {
+                    #parent_macro!(@check_computed_override_from $origin, $name);
+                };
                 (@inherited_get_from $origin:ident, $recv:expr, $name:ident) => {
                     #parent_macro!(@inherited_get_from $origin, $recv, $name)
                 };
@@ -2022,6 +2078,15 @@ fn build_props_macro(
             }
         }
         None => quote! {
+            (@check_computed_override_from $origin:ident, $name:ident) => {
+                compile_error!(concat!(
+                    "`#[overrides] #[computed]`: `",
+                    stringify!($name),
+                    "` is not a `#[computed]` field of `",
+                    stringify!($origin),
+                    "` or of what it inherits"
+                ));
+            };
             (@inherited_get_from $origin:ident, $recv:expr, $name:ident) => { $name };
             (@inherited_set_from $origin:ident, $recv:expr, $name:ident, $value:expr) => {
                 $name = $value
@@ -3044,6 +3109,10 @@ fn build_props_macro(
             (@field_type $name:ident) => {
                 $crate::#macro_ident!(@field_type_from #bare_ident, $name)
             };
+            (@check_computed_override $name:ident) => {
+                $crate::#macro_ident!(@check_computed_override_from #bare_ident, $name);
+            };
+            #(#computed_override_arms)*
             (@inherited_get $recv:expr, $name:ident) => {
                 $crate::#macro_ident!(@inherited_get_from #bare_ident, $recv, $name)
             };
@@ -3078,6 +3147,11 @@ fn build_props_macro(
                 $crate::#macro_ident!(@if_text_input_from $name, { $($yes)* }, { $($no)* })
             };
             #(#text_input_arms)*
+            // Whether `name` takes a color or a brush: `{ yes }, { no }`, as items.
+            (@if_color $name:ident, { $($yes:tt)* }, { $($no:tt)* }) => {
+                $crate::#macro_ident!{ @if_color_from $name, { $($yes)* }, { $($no)* } }
+            };
+            #(#color_arms)*
             (@check_initial_name $name:ident) => {
                 $crate::#macro_ident!(@check_initial_name_from #bare_ident, $name);
             };

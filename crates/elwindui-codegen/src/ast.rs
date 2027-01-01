@@ -108,6 +108,10 @@ pub struct ComponentDef {
     /// frontend (`parser.rs`) has no equivalent syntax and always leaves this `None`.
     pub base_path: Option<String>,
     pub fields: Vec<FieldDef>,
+    /// The `#[overrides] #[computed(expr = ..)]` fields (Issue #468). Such a field is not one of
+    /// this component's own: an ancestor declares it, stores it and notifies its changes, and only
+    /// the expression is replaced.
+    pub computed_overrides: Vec<FieldDef>,
     pub methods: Vec<MethodDef>,
     /// `#[embedded]`: marks this component as one of `elwindui-codegen`'s own test-only builtin
     /// shape declarations (`testdata::test_builtin_modules`) — `validate::validate` rejects it on a
@@ -267,12 +271,8 @@ pub enum Attr {
     /// change callback back into it generically (no per-type `codegen.rs` logic needed). See
     /// the builtin `#[class]` shape declarations (e.g. `TextArea`'s `text` field).
     TwoWay,
-    /// `#[length(start..=end)]` / `#[length(start..end)]`. See §7.
-    Length {
-        start: i64,
-        end: i64,
-        inclusive: bool,
-    },
+    /// `#[range(..)]`, `#[step(..)]` or `#[length(..)]`. See docs/specs/dsl_spec.md §6.
+    Constraint(crate::constraints::Constraint),
     /// `#[routed]`: marks a callback-typed field (`fn()`, `fn(usize)`, ...) as a WinUI3-style
     /// routed event — dispatched via `elwindui_core::ui::dispatch_routed` (bubbling from the
     /// element it's declared on up through ancestors' own handlers for the same field name,
@@ -368,6 +368,8 @@ pub enum Initializer {
     Action {
         params: Vec<(String, syn::Type)>,
         is_async: bool,
+        /// The type after `->`; never set on an `async fn`, whose value nobody could receive.
+        return_ty: Option<syn::Type>,
         body: syn::Block,
     },
     /// Any other initializer expression (literals, `String::new()`, `content.chars().count()

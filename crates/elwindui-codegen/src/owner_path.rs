@@ -16,7 +16,7 @@
 //! emitted back as the original Rust field access.
 
 use proc_macro2::{TokenStream, TokenTree};
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::visit_mut::VisitMut;
 
 /// The marker macro name the parser substitutes for an owner-path chain inside a Rust expression.
@@ -243,7 +243,7 @@ pub fn is_owner_path_marker(node: &syn::ExprMacro) -> bool {
 /// Matches `expr` as an owner-path chain: `root(.segment ?)*` where `root` is a bare identifier or
 /// `TypePath::instance()`. Returns `None` for anything else, including a chain with no segment
 /// (`vm`, `Store::instance()`), a trailing `?` with nothing after it, and tuple-index members.
-fn match_chain(expr: &syn::Expr) -> Option<OwnerPath> {
+pub(crate) fn match_chain(expr: &syn::Expr) -> Option<OwnerPath> {
     match expr {
         syn::Expr::Field(field) => {
             let syn::Member::Named(member) = &field.member else {
@@ -312,13 +312,22 @@ fn match_chain(expr: &syn::Expr) -> Option<OwnerPath> {
     }
 }
 
-struct Lowerer;
+struct Lowerer {
+    stores: bool,
+}
 
 impl VisitMut for Lowerer {
     fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
         if let Some(path) = match_chain(node) {
-            *node = path.to_marker();
+            if self.stores || path.root_name().is_some() {
+                *node = path.to_marker();
+            }
             return;
+        }
+        if let syn::Expr::Macro(call) = node
+            && let Some(choice) = crate::std_macros::as_match(&call.mac)
+        {
+            *node = choice;
         }
         syn::visit_mut::visit_expr_mut(self, node);
     }
@@ -327,23 +336,10 @@ impl VisitMut for Lowerer {
         if is_owner_path_marker(node) {
             return;
         }
-        // `format!`/`format_args!`/`vec!` arguments are ordinary expressions; lower them so their
-        // owner paths are recognized the same way as anywhere else. Every other macro's tokens are
-        // left alone (they are scanned, not parsed — `docs/specs/dsl_spec.md` §9).
-        let name = node
-            .mac
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string());
-        if !matches!(name.as_deref(), Some("format" | "format_args" | "vec")) {
-            return;
-        }
-        use syn::parse::Parser as _;
-        let Ok(mut arguments) =
-            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                .parse2(node.mac.tokens.clone())
-        else {
+        // The arguments of the macros whose grammar is known are ordinary expressions; lower them
+        // so their owner paths are recognized the same way as anywhere else. Every other macro's
+        // tokens are left alone (they are scanned, not parsed — `docs/specs/dsl_spec.md` §9).
+        let Some(mut arguments) = crate::std_macros::arguments(&node.mac) else {
             return;
         };
         for argument in arguments.iter_mut() {
@@ -353,13 +349,19 @@ impl VisitMut for Lowerer {
                 self.visit_expr_mut(argument);
             }
         }
-        node.mac.tokens = quote! { #arguments };
+        node.mac.tokens = quote! { #(#arguments),* };
     }
 }
 
 /// Replaces every maximal owner-path chain in `expr` with its [`OwnerPath::to_marker`] form.
 pub fn lower_owner_paths(expr: &mut syn::Expr) {
-    Lowerer.visit_expr_mut(expr);
+    Lowerer { stores: true }.visit_expr_mut(expr);
+}
+
+/// [`lower_owner_paths`] for the paths that start at a name. A `Type::instance().field` stays the
+/// field access it is written as.
+pub(crate) fn lower_named_owner_paths(expr: &mut syn::Expr) {
+    Lowerer { stores: false }.visit_expr_mut(expr);
 }
 
 /// Turns every marker in an item back into the field access it was: an item reads nothing from the
@@ -405,16 +407,12 @@ pub fn restore_owner_paths(
 
         fn visit_expr_macro_mut(&mut self, node: &mut syn::ExprMacro) {
             let mac = &mut node.mac;
-            use syn::parse::Parser as _;
-            if format_or_vec(mac) {
-                let arguments =
-                    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                        .parse2(mac.tokens.clone());
-                if let Ok(mut arguments) = arguments {
-                    for argument in arguments.iter_mut() {
-                        self.visit_expr_mut(argument);
-                    }
-                    mac.tokens = quote! { #arguments };
+            if let Some(mut arguments) = crate::std_macros::arguments(mac) {
+                for argument in &mut arguments {
+                    self.visit_expr_mut(argument);
+                }
+                mac.tokens = quote! { #(#arguments),* };
+                if !crate::std_macros::only_borrows(mac) {
                     return;
                 }
             }
@@ -426,15 +424,6 @@ pub fn restore_owner_paths(
     Restorer(read_store).visit_item_mut(item);
 }
 
-fn format_or_vec(mac: &syn::Macro) -> bool {
-    let name = mac.path.segments.last();
-    name.is_some_and(|name| {
-        ["format", "format_args", "vec"]
-            .iter()
-            .any(|known| name.ident == known)
-    })
-}
-
 /// Every owner path in `expr` (markers, including those nested in `format!`-family arguments).
 pub fn owner_paths_in_expr(expr: &syn::Expr) -> Vec<OwnerPath> {
     struct Collector(Vec<OwnerPath>);
@@ -444,24 +433,11 @@ pub fn owner_paths_in_expr(expr: &syn::Expr) -> Vec<OwnerPath> {
                 self.0.push(path);
                 return;
             }
-            let name = node
-                .mac
-                .path
-                .segments
-                .last()
-                .map(|segment| segment.ident.to_string());
-            if !matches!(name.as_deref(), Some("format" | "format_args" | "vec")) {
-                self.0.extend(owner_paths_in_tokens(&node.mac.tokens));
-                return;
-            }
-            use syn::parse::Parser as _;
-            if let Ok(arguments) =
-                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                    .parse2(node.mac.tokens.clone())
-            {
-                for argument in &arguments {
-                    self.visit_expr(argument);
-                }
+            match crate::std_macros::arguments(&node.mac) {
+                Some(arguments) => arguments
+                    .iter()
+                    .for_each(|argument| self.visit_expr(argument)),
+                None => self.0.extend(owner_paths_in_tokens(&node.mac.tokens)),
             }
         }
     }

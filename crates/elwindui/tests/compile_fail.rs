@@ -56,9 +56,10 @@ fn observable_owner_path_rules_are_enforced() {
 }
 
 #[test]
-fn a_conditional_region_inside_a_for_item_template_is_rejected() {
+fn what_a_for_row_cannot_hold_is_rejected() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/for_body_region.rs");
+    cases.compile_fail("tests/ui/dsl_struct_shape.rs");
 }
 
 #[test]
@@ -120,4 +121,35 @@ fn a_binding_of_an_inherited_name_is_rejected() {
 fn a_condition_whose_inputs_are_unknown_is_rejected() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/condition_unknown_inputs.rs");
+}
+
+/// Issue #468.
+#[test]
+fn computed_rules_are_reported() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/computed_rules.rs");
+}
+
+#[test]
+fn view_expression_limits_are_reported() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/view_expression_limits.rs");
+}
+
+#[test]
+fn constraints_that_mean_nothing_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/dsl_constraints.rs");
+}
+
+#[test]
+fn literals_that_are_wrong_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/dsl_literal_values.rs");
+}
+
+#[test]
+fn misused_enum_labels_are_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/dsl_enum_labels.rs");
 }

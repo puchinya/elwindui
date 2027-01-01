@@ -62,14 +62,6 @@ error: ParamReadsStore: no `#[elwindui::component] struct ParamReadsStore { .. }
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: ShadowingBinding: `shell.title` — `RulesShell` has no field `title`
-  --> tests/ui/owner_path_rules.rs:80:1
-   |
-80 | #[elwindui::component(inherits VerticalLayout)]
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
 error: ShadowingBinding: binding `shell` in `Some(shell)` shadows the field `shell`; choose another name
   --> tests/ui/owner_path_rules.rs:80:1
    |

@@ -35,7 +35,8 @@ pub use elwindui_core::{
 /// `match`/`if let` exhaustiveness checking a DSL-text `enum` always got — see
 /// `elwindui_macros::dsl_enum`'s own doc comment.
 pub use elwindui_macros::{
-    class, component, dsl_enum, environment_key, main, new, store, template_view, theme, viewmodel,
+    class, component, dsl_enum, dsl_struct, environment_key, main, new, store, template_view,
+    theme, viewmodel,
 };
 /// SVG loading (`load_svg_file`/`load_svg_bytes`/`load_svg_str`, `SvgLoader`) — backends never
 /// depend on this crate directly, only on the `elwindui_core::graphics::VectorImage` it produces
@@ -429,6 +430,37 @@ pub mod ui {
     #[cfg(all(target_os = "windows", feature = "backend-winui3"))]
     pub use elwindui_backend_winui3::*;
     pub use elwindui_core::ui::*;
+}
+
+/// What the operating system says once, when a value is made from it: a `#[param]` may use these
+/// functions as its default. See docs/specs/dsl_spec.md §8.
+pub mod env {
+    /// The language the user prefers most, as a BCP 47 tag such as `ja-JP`. `en-US` if the system
+    /// does not tell.
+    pub fn locale() -> String {
+        preferred_language().map_or_else(|| "en-US".to_string(), |(language, _)| language)
+    }
+
+    /// The direction that language is written in: `"ltr"` or `"rtl"`.
+    pub fn direction() -> &'static str {
+        match preferred_language() {
+            Some((_, true)) => "rtl",
+            _ => "ltr",
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "backend-appkit"))]
+    use elwindui_backend_appkit::env::preferred_language;
+    #[cfg(all(target_os = "windows", feature = "backend-winui3"))]
+    use elwindui_backend_winui3::env::preferred_language;
+
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "backend-appkit"),
+        all(target_os = "windows", feature = "backend-winui3")
+    )))]
+    fn preferred_language() -> Option<(String, bool)> {
+        None
+    }
 }
 
 /// `platform::file_dialog` etc. See docs/specs/platform_spec.md.

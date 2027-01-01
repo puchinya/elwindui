@@ -4,7 +4,7 @@
 //! [`DynamicChild`] machinery the generated `if`/`for` view code drives.
 
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The Visual tree's actual child storage (the low-level
 /// counterpart to `Panel.Children`'s `UIElementCollection` below) — a plain, runtime-mutable
@@ -580,60 +580,106 @@ fn foreign_owner_panic(item: &str, parent: &str) -> ! {
 /// children directly into that collection. For `Vec<Rc<U>>` sources, unchanged source identities
 /// retain their already-constructed child instances.
 pub struct DynamicChildSlot<T: ?Sized> {
-    keys: RefCell<Vec<usize>>,
-    items: RefCell<Vec<Rc<DynamicChild<T>>>>,
+    rows: RowList<T>,
+    /// The slot's range of its host, as last written.
+    applied: RefCell<Vec<Presented<T>>>,
+    /// Whether the range is being written, and was asked to be written again meanwhile.
+    reconciling: Cell<bool>,
+    reconcile_again: Cell<bool>,
     /// The revision of the collection the items were built from (`Self::set_revision`).
     revision: Cell<Option<u64>>,
+    /// The row that owns the slot is gone.
+    closed: Cell<bool>,
 }
 
 /// A dynamic child together with subscriptions that must live exactly as long as that child.
-/// This is an ownership record, not a UI node: the contained child is inserted directly in the
+/// This is an ownership record, not a UI node: the contained elements are inserted directly in the
 /// parent's declared content collection.
 pub struct DynamicChild<T: ?Sized> {
-    pub child: Rc<T>,
-    /// Additional siblings produced by the same logical `for` item. `child` remains separate to
-    /// preserve the single-child API used by existing generated code.
-    pub siblings: Vec<Rc<T>>,
-    pub subscriptions: RefCell<Vec<crate::reactive::Subscription>>,
-    pub transition: Option<crate::ui::Transition>,
+    contents: Vec<RowContent<T>>,
+    subscriptions: RefCell<Vec<crate::reactive::Subscription>>,
+    transition: Option<crate::ui::Transition>,
+    /// The elements of a row until a slot or a single content takes them.
+    unplaced: RefCell<UnplacedElements>,
+    /// Building it was given up, so it is not kept for the next refresh.
+    incomplete: bool,
 }
+
+/// A row, or an arm in one, whose building was given up.
+impl<T: ?Sized> Default for DynamicChild<T> {
+    fn default() -> Self {
+        Self {
+            incomplete: true,
+            ..Self::with_contents(Vec::new(), Vec::new())
+        }
+    }
+}
+
+/// One part of what a `for` row, or a branch in one, shows (Issue #468).
+#[doc(hidden)]
+pub enum RowContent<T: ?Sized> {
+    Child(Rc<T>),
+    /// An `if`/`match` of the row: the elements of the selected arm.
+    Branch(Rc<RowBranch<T>>),
+    /// A `for` of the row.
+    Rows(Rc<RowList<T>>),
+}
+
+/// An element with the transition it enters and leaves with.
+type Presented<T> = (Rc<T>, Option<crate::ui::Transition>);
 
 impl<T: ?Sized> DynamicChild<T> {
     pub fn new(child: Rc<T>) -> Self {
-        Self {
-            child,
-            siblings: Vec::new(),
-            subscriptions: RefCell::new(Vec::new()),
-            transition: None,
-        }
+        Self::with_children(vec![child], Vec::new())
     }
 
     pub fn with_subscriptions(
         child: Rc<T>,
         subscriptions: Vec<crate::reactive::Subscription>,
     ) -> Self {
-        Self {
-            child,
-            siblings: Vec::new(),
-            subscriptions: RefCell::new(subscriptions),
-            transition: None,
-        }
+        Self::with_children(vec![child], subscriptions)
     }
 
     pub fn with_children(
         children: Vec<Rc<T>>,
         subscriptions: Vec<crate::reactive::Subscription>,
     ) -> Self {
-        let mut children = children.into_iter();
-        let child = children
-            .next()
-            .expect("a dynamic child item must contain at least one child");
+        Self::with_contents(
+            children.into_iter().map(RowContent::Child).collect(),
+            subscriptions,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn with_contents(
+        contents: Vec<RowContent<T>>,
+        subscriptions: Vec<crate::reactive::Subscription>,
+    ) -> Self {
         Self {
-            child,
-            siblings: children.collect(),
+            contents,
             subscriptions: RefCell::new(subscriptions),
             transition: None,
+            unplaced: RefCell::default(),
+            incomplete: false,
         }
+    }
+
+    /// Makes it the owner of `elements`, which it consists of, until they are placed.
+    #[doc(hidden)]
+    pub fn of_row(self, elements: UnplacedElements) -> Self {
+        self.unplaced.replace(elements);
+        self
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.incomplete
+            && self.contents.iter().all(|content| match content {
+                RowContent::Child(_) => true,
+                RowContent::Branch(branch) => {
+                    branch.shown().is_none_or(|shown| shown.is_complete())
+                }
+                RowContent::Rows(rows) => rows.is_complete(),
+            })
     }
 
     pub fn with_transition(mut self, transition: crate::ui::Transition) -> Self {
@@ -641,22 +687,306 @@ impl<T: ?Sized> DynamicChild<T> {
         self
     }
 
-    fn child_count(&self) -> usize {
-        1 + self.siblings.len()
+    /// The elements it currently consists of, in order.
+    pub fn children(&self) -> Vec<Rc<T>> {
+        let mut presented = Vec::new();
+        self.present(None, &mut presented);
+        presented.into_iter().map(|(child, _)| child).collect()
     }
 
-    fn children(&self) -> impl Iterator<Item = &Rc<T>> {
-        std::iter::once(&self.child).chain(self.siblings.iter())
+    fn present(&self, outer: Option<&crate::ui::Transition>, out: &mut Vec<Presented<T>>) {
+        self.unplaced.borrow_mut().placed();
+        let transition = self.transition.as_ref().or(outer);
+        for content in &self.contents {
+            match content {
+                RowContent::Child(child) => out.push((Rc::clone(child), transition.cloned())),
+                RowContent::Branch(branch) => {
+                    let shown = branch.shown();
+                    if let Some(shown) = shown {
+                        shown.present(transition, out);
+                    }
+                }
+                RowContent::Rows(rows) => rows.present(transition, out),
+            }
+        }
+    }
+
+    fn release_subscriptions(&self) {
+        let subscriptions = std::mem::take(&mut *self.subscriptions.borrow_mut());
+        drop(subscriptions);
+        for content in &self.contents {
+            match content {
+                RowContent::Child(_) => {}
+                RowContent::Branch(branch) => {
+                    let shown = branch.shown();
+                    if let Some(shown) = shown {
+                        shown.release_subscriptions();
+                    }
+                }
+                RowContent::Rows(rows) => rows.release_subscriptions(),
+            }
+        }
+    }
+}
+
+/// What the value taken out by an arm's pattern is compared by. Made by [`BranchValue`].
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum BranchKey {
+    /// The arm takes nothing out.
+    Arm,
+    /// An `Rc`, kept alive so that its address stays unique.
+    Identity(*const (), Rc<dyn Any>),
+    /// A value without identity: every evaluation is a new one.
+    Value,
+}
+
+impl BranchKey {
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Arm, Self::Arm) => true,
+            (Self::Identity(left, _), Self::Identity(right, _)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// Autoref dispatch for [`BranchKey`]: `(&BranchValue(&shared)).branch_key()`, where `shared` is
+/// the value the row shares with the arm.
+#[doc(hidden)]
+pub struct BranchValue<'a, T>(pub &'a Rc<T>);
+
+#[doc(hidden)]
+pub trait RcBranchValue {
+    fn branch_key(&self) -> BranchKey;
+}
+
+impl<T: ?Sized + 'static> RcBranchValue for BranchValue<'_, Rc<T>> {
+    fn branch_key(&self) -> BranchKey {
+        BranchKey::Identity(
+            Rc::as_ptr(&**self.0) as *const (),
+            Rc::clone(self.0) as Rc<dyn Any>,
+        )
+    }
+}
+
+#[doc(hidden)]
+pub trait PlainBranchValue {
+    fn branch_key(&self) -> BranchKey {
+        BranchKey::Value
+    }
+}
+
+impl<T> PlainBranchValue for &BranchValue<'_, T> {}
+
+/// An `if`/`match` inside a `for` row (Issue #468). It only keeps the selected arm's elements; the
+/// [`DynamicChildSlot`] the row belongs to places them (`DynamicChildSlot::reconcile`).
+#[doc(hidden)]
+pub struct RowBranch<T: ?Sized> {
+    shown: RefCell<Option<(usize, BranchKey, Rc<DynamicChild<T>>)>>,
+    /// The row is gone.
+    closed: Cell<bool>,
+}
+
+impl<T: ?Sized> Default for RowBranch<T> {
+    fn default() -> Self {
+        Self {
+            shown: RefCell::new(None),
+            closed: Cell::new(false),
+        }
+    }
+}
+
+impl<T: ?Sized> RowBranch<T> {
+    /// Selects `arm`, built only if another one, or the same one for another value, was shown.
+    /// Returns whether it was built.
+    pub fn select(
+        &self,
+        arm: usize,
+        key: BranchKey,
+        build: impl FnOnce() -> DynamicChild<T>,
+    ) -> bool {
+        let same = self
+            .shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|(shown, shown_key, built)| {
+                *shown == arm && shown_key.is_same(&key) && built.is_complete()
+            });
+        if same {
+            return false;
+        }
+        let built = Rc::new(build());
+        // The previous arm stops observing at once; its elements leave the tree when the slot is
+        // reconciled. Its values are dropped after the borrow ends.
+        let previous = self.shown.replace(Some((arm, key, built)));
+        if let Some((_, _, previous)) = previous {
+            previous.release_subscriptions();
+        }
+        true
+    }
+
+    fn shown(&self) -> Option<Rc<DynamicChild<T>>> {
+        self.shown
+            .borrow()
+            .as_ref()
+            .map(|(_, _, shown)| Rc::clone(shown))
+    }
+
+    /// The selected arm's only element, for content that holds exactly one. `None` while an arm
+    /// around the branch is being left, and once the row is gone: what was built for it since then
+    /// is unmounted with the branch.
+    pub fn first_child(&self) -> Option<Rc<T>> {
+        if self.closed.get() {
+            return None;
+        }
+        self.shown()
+            .and_then(|shown| shown.children().into_iter().next())
+    }
+}
+
+impl<T: ?Sized + 'static> RowBranch<T> {
+    /// Ends the branch together with the row whose element has it as its single content.
+    pub fn close(&self) {
+        self.closed.set(true);
+        let shown = self.shown();
+        if let Some(shown) = shown {
+            shown.release_subscriptions();
+        }
+    }
+
+    /// `child` was written into its host. An element that left for it may have removed the row,
+    /// and the host with it, before `child` was in there.
+    pub fn written(&self, child: &Rc<T>) {
+        if self.closed.get() {
+            teardown_dynamic_child(child);
+        }
+    }
+}
+
+/// The rows of one `for`, without the elements' host.
+#[doc(hidden)]
+pub struct RowList<T: ?Sized> {
+    keys: RefCell<Vec<usize>>,
+    items: RefCell<Vec<Rc<DynamicChild<T>>>>,
+}
+
+impl<T: ?Sized> Default for RowList<T> {
+    fn default() -> Self {
+        Self {
+            keys: RefCell::new(Vec::new()),
+            items: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl<T: ?Sized> RowList<T> {
+    /// The rows of `items`, which keep the row of an item that was there before. An item that is
+    /// there twice has two rows.
+    pub fn set_rc_items<U: ?Sized + 'static>(
+        &self,
+        items: &[Rc<U>],
+        render: impl Fn(&Rc<U>) -> DynamicChild<T>,
+    ) {
+        let previous_keys = self.keys.borrow().clone();
+        let previous_items = self.items.borrow().clone();
+        let mut previous_indices = HashMap::with_capacity(previous_keys.len());
+        for (index, key) in previous_keys.iter().enumerate() {
+            previous_indices
+                .entry(*key)
+                .or_insert_with(VecDeque::new)
+                .push_back(index);
+        }
+        let mut next_keys = Vec::with_capacity(items.len());
+        let mut next_items = Vec::with_capacity(items.len());
+        for item in items {
+            let key = Rc::as_ptr(item) as *const () as usize;
+            let rendered = previous_indices
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+                .map(|index| Rc::clone(&previous_items[index]))
+                .filter(|row| row.is_complete())
+                .unwrap_or_else(|| Rc::new(render(item)));
+            next_keys.push(key);
+            next_items.push(rendered);
+        }
+        self.set(next_keys, next_items);
+    }
+
+    /// New rows for `items`. Each item is shared with `render`, so that a row can keep it.
+    pub fn set_items<U>(
+        &self,
+        items: impl IntoIterator<Item = U>,
+        render: impl Fn(&Rc<U>) -> DynamicChild<T>,
+    ) {
+        let items = items
+            .into_iter()
+            .map(|item| Rc::new(render(&Rc::new(item))))
+            .collect();
+        self.set(Vec::new(), items);
+    }
+
+    fn is_complete(&self) -> bool {
+        self.items.borrow().iter().all(|row| row.is_complete())
+    }
+
+    /// The previous rows end here, even if an update of one of them is what changed the rows and
+    /// still holds it. They are dropped after the borrows end: they own application values.
+    fn set(&self, keys: Vec<usize>, items: Vec<Rc<DynamicChild<T>>>) {
+        *self.keys.borrow_mut() = keys;
+        let kept: HashSet<_> = items.iter().map(Rc::as_ptr).collect();
+        let previous = self.items.replace(items);
+        for row in &previous {
+            if !kept.contains(&Rc::as_ptr(row)) {
+                row.release_subscriptions();
+            }
+        }
+    }
+
+    fn present(&self, outer: Option<&crate::ui::Transition>, out: &mut Vec<Presented<T>>) {
+        let items = self.items.borrow().clone();
+        for item in items {
+            item.present(outer, out);
+        }
+    }
+
+    fn release_subscriptions(&self) {
+        let items = self.items.borrow().clone();
+        for item in items {
+            item.release_subscriptions();
+        }
     }
 }
 
 impl<T: ?Sized> Default for DynamicChildSlot<T> {
     fn default() -> Self {
         Self {
-            keys: RefCell::new(Vec::new()),
-            items: RefCell::new(Vec::new()),
+            rows: RowList::default(),
+            applied: RefCell::new(Vec::new()),
+            reconciling: Cell::new(false),
+            reconcile_again: Cell::new(false),
             revision: Cell::new(None),
+            closed: Cell::new(false),
         }
+    }
+}
+
+/// The slot of an element in a row. A host with a single content has none (`()`).
+#[doc(hidden)]
+pub trait RowSlot {
+    /// Ends the slot together with its row. Application code that runs while the slot is written
+    /// may remove the row: nothing enters the element any more.
+    fn close(&self);
+}
+
+impl RowSlot for () {
+    fn close(&self) {}
+}
+
+impl<T: ?Sized> RowSlot for DynamicChildSlot<T> {
+    fn close(&self) {
+        self.closed.set(true);
+        self.rows.release_subscriptions();
     }
 }
 
@@ -673,30 +1003,86 @@ pub trait DynamicRegionSlot {
 
 impl DynamicRegionSlot for () {}
 
-impl<T: ?Sized + 'static> DynamicRegionSlot for DynamicChildSlot<T> {
-    fn unmount_children(&self) {
-        self.release_subscriptions();
-        let items = self.items.borrow().clone();
-        for item in items {
-            item.children().for_each(teardown_dynamic_child);
-        }
+/// Autoref dispatch for what a branch or row has built:
+/// `(&UnplacedElement(&built)).element()`. Anything but an element, such as an item of a menu, has
+/// no lifecycle.
+#[doc(hidden)]
+pub struct UnplacedElement<'a, T>(pub &'a T);
+
+#[doc(hidden)]
+pub trait UnplacedUi {
+    fn element(&self) -> Option<Rc<dyn UIElementExt>>;
+}
+
+impl<T: UIElementExt> UnplacedUi for UnplacedElement<'_, Rc<T>> {
+    fn element(&self) -> Option<Rc<dyn UIElementExt>> {
+        Some(self.0.clone())
+    }
+}
+
+#[doc(hidden)]
+pub trait UnplacedOther {
+    fn element(&self) -> Option<Rc<dyn UIElementExt>> {
+        None
+    }
+}
+
+impl<T> UnplacedOther for &UnplacedElement<'_, T> {}
+
+/// Elements that are built but not placed in their view yet. Dropping it unmounts them: a change
+/// made while they were built ended the branch or row they were for (Issue #468).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct UnplacedElements(Vec<Rc<dyn UIElementExt>>);
+
+impl UnplacedElements {
+    pub fn add(&mut self, element: Option<Rc<dyn UIElementExt>>) {
+        self.0.extend(element);
     }
 
-    fn release_subscriptions(&self) {
-        let items = self.items.borrow().clone();
-        for item in items {
-            let subscriptions = std::mem::take(&mut *item.subscriptions.borrow_mut());
-            drop(subscriptions);
+    fn placed(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for UnplacedElements {
+    fn drop(&mut self) {
+        for element in std::mem::take(&mut self.0) {
+            unmount_subtree(&element);
         }
     }
 }
 
+impl<T: ?Sized + 'static> DynamicRegionSlot for DynamicChildSlot<T> {
+    fn unmount_children(&self) {
+        self.release_subscriptions();
+        let applied = self.applied.borrow().clone();
+        for (child, _) in &applied {
+            teardown_dynamic_child(child);
+        }
+    }
+
+    fn release_subscriptions(&self) {
+        self.rows.release_subscriptions();
+    }
+}
+
 impl<T: ?Sized + 'static> DynamicChildSlot<T> {
+    /// Ends the children that did not enter the host before the slot was closed.
+    fn abandon(&self, next_children: &[Presented<T>]) {
+        let applied = self.applied.borrow().clone();
+        for (child, _) in next_children {
+            if !applied.iter().any(|(hosted, _)| same_child(hosted, child)) {
+                teardown_dynamic_child(child);
+            }
+        }
+    }
+
     /// Whether the slot still holds the items built from `revision` of their collection. A `for`
     /// over items without `Rc` identity is rebuilt only when this is false.
     #[doc(hidden)]
     pub fn holds_revision(&self, revision: u64) -> bool {
-        self.revision.get() == Some(revision)
+        self.revision.get() == Some(revision) && self.rows.is_complete()
     }
 
     /// Records what the current items were built from, until the slot is changed again.
@@ -707,40 +1093,19 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
 
     /// Number of children this slot currently occupies in its parent collection.
     pub fn len(&self) -> usize {
-        self.items
-            .borrow()
-            .iter()
-            .map(|item| item.child_count())
-            .sum()
+        self.applied.borrow().len()
     }
 
-    pub fn replace_rc_items<U: 'static, H: DynamicChildHost<T> + ?Sized>(
+    pub fn replace_rc_items<U: ?Sized + 'static, H: DynamicChildHost<T> + ?Sized>(
         &self,
         host: &H,
         start: usize,
         items: &[Rc<U>],
         render: impl Fn(&Rc<U>) -> DynamicChild<T>,
     ) {
-        let previous_keys = self.keys.borrow();
-        let previous_items = self.items.borrow();
-        let mut previous_indices = HashMap::with_capacity(previous_keys.len());
-        for (index, key) in previous_keys.iter().enumerate() {
-            previous_indices.entry(*key).or_insert(index);
-        }
-        let mut next_keys = Vec::with_capacity(items.len());
-        let mut next_items = Vec::with_capacity(items.len());
-        for item in items {
-            let key = Rc::as_ptr(item) as usize;
-            let rendered = previous_indices
-                .get(&key)
-                .map(|index| Rc::clone(&previous_items[*index]))
-                .unwrap_or_else(|| Rc::new(render(item)));
-            next_keys.push(key);
-            next_items.push(rendered);
-        }
-        drop(previous_items);
-        drop(previous_keys);
-        self.replace_at(host, start, next_keys, next_items);
+        self.revision.set(None);
+        self.rows.set_rc_items(items, render);
+        self.reconcile(host, start);
     }
 
     /// Rebuilds only this slot for collections that do not provide stable `Rc` identity. Unlike
@@ -755,11 +1120,25 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
         items: impl IntoIterator<Item = U>,
         render: impl Fn(&Rc<U>) -> DynamicChild<T>,
     ) {
-        let items = items
-            .into_iter()
-            .map(|item| Rc::new(render(&Rc::new(item))))
-            .collect();
-        self.replace_at(host, start, Vec::new(), items);
+        self.revision.set(None);
+        self.rows.set_items(items, render);
+        self.reconcile(host, start);
+    }
+
+    /// Shows an `if`/`match` of a row's element, as the slot's only content.
+    #[doc(hidden)]
+    pub fn show_branch<H: DynamicChildHost<T> + ?Sized>(
+        &self,
+        host: &H,
+        start: usize,
+        branch: &Rc<RowBranch<T>>,
+    ) {
+        if self.rows.items.borrow().is_empty() {
+            let content = vec![RowContent::Branch(Rc::clone(branch))];
+            let row = DynamicChild::with_contents(content, Vec::new());
+            self.rows.set(Vec::new(), vec![Rc::new(row)]);
+        }
+        self.reconcile(host, start);
     }
 
     pub fn replace_children<H: DynamicChildHost<T> + ?Sized>(
@@ -768,14 +1147,10 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
         start: usize,
         children: Vec<Rc<T>>,
     ) {
-        self.replace_at(
+        self.replace_dynamic_children(
             host,
             start,
-            Vec::new(),
-            children
-                .into_iter()
-                .map(|child| Rc::new(DynamicChild::new(child)))
-                .collect(),
+            children.into_iter().map(DynamicChild::new).collect(),
         );
     }
 
@@ -786,22 +1161,43 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
         start: usize,
         children: Vec<DynamicChild<T>>,
     ) {
-        self.replace_at(
-            host,
-            start,
-            Vec::new(),
-            children.into_iter().map(Rc::new).collect(),
-        );
+        self.revision.set(None);
+        self.rows
+            .set(Vec::new(), children.into_iter().map(Rc::new).collect());
+        self.reconcile(host, start);
     }
 
     /// Clears this slot and tears down any contained dynamic child subtrees.
     pub fn clear(&self) {
         self.revision.set(None);
-        let previous = std::mem::take(&mut *self.items.borrow_mut());
-        self.keys.borrow_mut().clear();
-        for item in &previous {
-            for child in item.children() {
-                teardown_dynamic_child(child);
+        let previous = self.applied.take();
+        self.rows.set(Vec::new(), Vec::new());
+        for (child, _) in &previous {
+            teardown_dynamic_child(child);
+        }
+    }
+
+    /// Writes what the rows currently consist of into the slot's range of `host`. A row whose
+    /// branch selected another arm only changes its own part of the range (Issue #468).
+    #[doc(hidden)]
+    pub fn reconcile<H: DynamicChildHost<T> + ?Sized>(&self, host: &H, start: usize) {
+        // Entering or leaving elements run application code, which may change a row again.
+        if self.reconciling.replace(true) {
+            self.reconcile_again.set(true);
+            return;
+        }
+        struct Done<'a>(&'a Cell<bool>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _done = Done(&self.reconciling);
+        loop {
+            self.reconcile_again.set(false);
+            self.reconcile_once(host, start);
+            if !self.reconcile_again.get() {
+                break;
             }
         }
     }
@@ -809,40 +1205,21 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
     /// Expected cost for `p` previous and `n` next children: `O(p + n)` when the sequence is
     /// unchanged or only appended to, plus `O(n)` per retained child that actually moves and per
     /// `Vec` shift the host performs. Identity membership is hashed, so only a real reorder scans.
-    fn replace_at<H: DynamicChildHost<T> + ?Sized>(
-        &self,
-        host: &H,
-        start: usize,
-        keys: Vec<usize>,
-        items: Vec<Rc<DynamicChild<T>>>,
-    ) {
-        self.revision.set(None);
-        let previous_children: Vec<_> = self
-            .items
-            .borrow()
-            .iter()
-            .flat_map(|item| {
-                item.children()
-                    .cloned()
-                    .map(|child| (child, item.transition.clone()))
-            })
-            .collect();
-        let next_children: Vec<_> = items
-            .iter()
-            .flat_map(|item| {
-                item.children()
-                    .cloned()
-                    .map(|child| (child, item.transition.clone()))
-            })
-            .collect();
+    fn reconcile_once<H: DynamicChildHost<T> + ?Sized>(&self, host: &H, start: usize) {
+        let previous_children = self.applied.borrow().clone();
+        let mut next_children = Vec::new();
+        self.rows.present(None, &mut next_children);
+        if self.closed.get() {
+            self.abandon(&next_children);
+            return;
+        }
         let host_changed = previous_children.len() != next_children.len()
             || previous_children
                 .iter()
                 .zip(next_children.iter())
                 .any(|((previous, _), (next, _))| !same_child(previous, next));
         if !host_changed {
-            *self.keys.borrow_mut() = keys;
-            *self.items.borrow_mut() = items;
+            *self.applied.borrow_mut() = next_children;
             return;
         }
         let transaction = current_transaction();
@@ -897,6 +1274,16 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
                     let moved = current.remove(from);
                     current.insert(index, moved);
                 }
+                None if self.closed.get() => {
+                    let entered = next_children
+                        .iter()
+                        .filter(|(child, _)| current.iter().any(|hosted| same_child(hosted, child)))
+                        .cloned()
+                        .collect();
+                    *self.applied.borrow_mut() = entered;
+                    self.abandon(&next_children);
+                    return;
+                }
                 None => {
                     host.insert(start + index, Rc::clone(child));
                     current.insert(index, Rc::clone(child));
@@ -904,10 +1291,7 @@ impl<T: ?Sized + 'static> DynamicChildSlot<T> {
                 }
             }
         }
-        {
-            *self.keys.borrow_mut() = keys;
-            *self.items.borrow_mut() = items;
-        }
+        *self.applied.borrow_mut() = next_children;
         host.commit_dynamic_update();
     }
 }
@@ -923,8 +1307,8 @@ impl DynamicChildSlot<dyn UIElementExt> {
         start: usize,
         source: LazyItemsSource,
     ) {
-        let current = match self.items.borrow().as_slice() {
-            [item] if as_lazy_items(&item.child).is_some() => Some(Rc::clone(&item.child)),
+        let current = match self.applied.borrow().as_slice() {
+            [(child, _)] if as_lazy_items(child).is_some() => Some(Rc::clone(child)),
             _ => None,
         };
         if let Some(items) = current.as_ref().and_then(as_lazy_items) {
@@ -1051,6 +1435,119 @@ mod tests {
             child.visual_parent().is_none(),
             "remove should clear the child's visual parent"
         );
+    }
+
+    /// A row of two elements with a branch between them, and the text each element shows.
+    fn row_with_branch(name: &'static str) -> (Row, Rc<RowBranch<dyn UIElementExt>>) {
+        let branch = Rc::new(RowBranch::default());
+        let row = Row::with_contents(
+            vec![
+                RowContent::Child(native(name, size(1.0, 1.0))),
+                RowContent::Branch(Rc::clone(&branch)),
+                RowContent::Child(native(name, size(1.0, 1.0))),
+            ],
+            Vec::new(),
+        );
+        (row, branch)
+    }
+
+    type Row = DynamicChild<dyn UIElementExt>;
+
+    fn arm(count: usize) -> Row {
+        let children = (0..count).map(|_| native("arm", size(1.0, 1.0))).collect();
+        Row::with_children(children, Vec::new())
+    }
+
+    /// Issue #468: a branch of a row changes only its own part of the slot's range.
+    #[test]
+    fn a_row_branch_changes_only_its_part_of_the_range() {
+        let root = VerticalLayout::new();
+        let host = root.children().clone();
+        let before = native("before", size(1.0, 1.0));
+        host.add(Rc::clone(&before));
+        let slot = DynamicChildSlot::<dyn UIElementExt>::default();
+        let items = [Rc::new(0), Rc::new(1)];
+        let branches = RefCell::new(Vec::new());
+        slot.replace_rc_items(&host, 1, &items, |_| {
+            let (row, branch) = row_with_branch("row");
+            branches.borrow_mut().push(branch);
+            row
+        });
+        assert_eq!(slot.len(), 4);
+        let fixed = root.visual_children();
+
+        let branches = branches.into_inner();
+        assert!(branches[0].select(0, BranchKey::Arm, || arm(2)));
+        // Nothing is written until the slot is asked to.
+        assert_eq!(root.visual_children().len(), 5);
+        slot.reconcile(&host, 1);
+        assert_eq!(slot.len(), 6);
+        let shown = root.visual_children();
+        for (old, new) in [(0, 0), (1, 1), (2, 4), (3, 5), (4, 6)] {
+            assert!(Rc::ptr_eq(&fixed[old], &shown[new]));
+        }
+
+        // The same arm is kept, another one replaces it.
+        assert!(!branches[0].select(0, BranchKey::Arm, || unreachable!()));
+        assert!(branches[0].select(1, BranchKey::Arm, || arm(0)));
+        slot.reconcile(&host, 1);
+        assert_eq!(root.visual_children().len(), 5);
+        assert!(shown[2].visual_parent().is_none());
+
+        // Removing a row removes what its branch shows.
+        branches[1].select(0, BranchKey::Arm, || arm(3));
+        slot.reconcile(&host, 1);
+        assert_eq!(root.visual_children().len(), 8);
+        slot.replace_rc_items(&host, 1, &items[..1], |_| unreachable!());
+        assert_eq!(root.visual_children().len(), 3);
+    }
+
+    #[test]
+    fn an_arm_is_kept_for_the_same_rc_only() {
+        let key = |value: &Rc<i32>| {
+            let shared = Rc::new(Rc::clone(value));
+            (&BranchValue(&shared)).branch_key()
+        };
+        let plain = || (&BranchValue(&Rc::new(1))).branch_key();
+        let branch = RowBranch::<dyn UIElementExt>::default();
+        let (first, second) = (Rc::new(1), Rc::new(1));
+        assert!(branch.select(0, key(&first), || arm(1)));
+        assert!(!branch.select(0, key(&first), || arm(1)));
+        assert!(branch.select(0, key(&second), || arm(1)));
+        assert!(branch.select(1, key(&second), || arm(1)));
+        assert!(branch.select(0, plain(), || arm(1)));
+        assert!(branch.select(0, plain(), || arm(1)));
+    }
+
+    /// An arm stops observing when another one is selected, a nested one included.
+    #[test]
+    fn a_replaced_arm_releases_its_subscriptions() {
+        let released = Rc::new(Cell::new(0));
+        let observed = |count: usize| {
+            let released = Rc::clone(&released);
+            let subscription = crate::reactive::Subscription::new(move || {
+                released.set(released.get() + 1);
+            });
+            let children = (0..count).map(|_| native("arm", size(1.0, 1.0))).collect();
+            Row::with_children(children, vec![subscription])
+        };
+        let inner = Rc::new(RowBranch::default());
+        inner.select(0, BranchKey::Arm, || observed(1));
+        let rows = Rc::new(RowList::default());
+        rows.set_items([1, 2], |_| observed(1));
+        let outer = RowBranch::<dyn UIElementExt>::default();
+        outer.select(0, BranchKey::Arm, || {
+            Row::with_contents(
+                vec![
+                    RowContent::Branch(Rc::clone(&inner)),
+                    RowContent::Rows(Rc::clone(&rows)),
+                ],
+                Vec::new(),
+            )
+        });
+        assert_eq!(released.get(), 0);
+        outer.select(1, BranchKey::Arm, || arm(0));
+        assert_eq!(released.get(), 3);
     }
 
     /// Issue #229: on a backend whose relayout is synchronous (WinUI3), `remove`'s

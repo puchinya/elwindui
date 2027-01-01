@@ -15,6 +15,14 @@ use std::rc::Rc;
 
 use elwindui::component;
 
+/// A plain struct whose fields a `view!` of another crate reads (Issue #468).
+#[elwindui::dsl_struct]
+#[derive(Clone)]
+pub struct ExternalRow {
+    pub name: String,
+    pub open: bool,
+}
+
 /// An external component with an owned public property and inherited scalar content.
 #[component(inherits ContentControl)]
 pub struct ExternalProbeItem {
@@ -482,3 +490,44 @@ pub struct ExternalOwnEntryCard {
 
 #[component]
 impl ExternalOwnEntryCard {}
+
+/// Issue #468: `#[computed]` fields that a derived Component in another crate reads and overrides.
+#[component(inherits VerticalLayout)]
+pub struct ExternalComputedBase {
+    #[prop(default = 1)]
+    amount: i32,
+    #[computed(expr = amount + 1)]
+    total: i32,
+    #[computed(expr = format!("total {total}"))]
+    caption: String,
+    body: view! {
+        TextBlock { text: caption }
+    },
+}
+
+#[component]
+impl ExternalComputedBase {}
+
+/// An override in the middle of the chain.
+#[component(inherits crate::ExternalComputedBase)]
+pub struct ExternalComputedMiddle {
+    #[prop(default = 10)]
+    factor: i32,
+    #[overrides]
+    #[computed(expr = amount * factor)]
+    total: i32,
+    body: view! {
+        TextBlock { text: format!("x{factor}") }
+    },
+}
+
+#[component]
+impl ExternalComputedMiddle {}
+
+/// An enum whose members a `view!` of another crate lists (Issue #468).
+#[elwindui::dsl_enum]
+pub enum ExternalMode {
+    First,
+    #[label("the second")]
+    Second,
+}

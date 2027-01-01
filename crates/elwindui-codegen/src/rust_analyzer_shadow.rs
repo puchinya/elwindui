@@ -56,7 +56,7 @@ pub(crate) use crate::component_frontend::{
     TemplateCapabilityShape, component_public_shape, template_capability_shapes,
 };
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 
 /// Parses `tokens` as a sequence of top-level Rust items and appends `#[cfg(not(rust_analyzer))]` to
 /// every one of them, in place — the real-generation half of this module's dual expansion model
@@ -970,6 +970,7 @@ mod tests {
                     initializer: None,
                 },
             ],
+            computed_overrides: Vec::new(),
             methods: Vec::new(),
             embedded: false,
             sealed: false,
@@ -1021,7 +1022,7 @@ mod tests {
     /// and nothing more for a view without one or for a template.
     #[test]
     fn struct_shadow_exposes_id_accessors() {
-        let ident = quote::format_ident!("ShadowDemo");
+        let ident = format_ident!("ShadowDemo");
         let named = |id: Option<&str>, name: &str, type_path: &str| ast::LetBinding {
             id: id.map(str::to_string),
             name: name.to_string(),

@@ -318,6 +318,8 @@ ControlTemplateのcross-crate target、Environment Key Value、declared parent a
 
 ### 3.4 依存解析
 
+属性の値は、短い形（文字列、数値、path、配列、要素、closure、`t!`、`view!`）を先に読み、その後に演算子などの続きがあれば、全体を1つのRustの式として読む。`TokenStream::to_string()` は改行を保たないので、式の終わりは、次の属性・子要素・制御構文・`}`・`,` の始まりで決める（#468）。
+
 binding式からdependencyを抽出し、initial assignment、sourceからtargetへのsubscription、必要ならtargetからsourceへのwrite-backを生成できる形へ正規化する。
 
 動的 `for` のitem bindingでは、安定したitem identityと書込み可能fieldを検証する。生成したsubscriptionは各dynamic childが所有し、childの削除・置換と同時にdropされる。汎用runtime Binding objectへ意味論を移さず、静的に解決した型付き経路を生成する。
@@ -397,6 +399,18 @@ generatorは検証済みASTから次を組み立てる。
 - dynamic regionの生成、更新、reconciliation呼出し
 - viewmodel actionとDSL enum連携に必要なRust構文
 
+`if`/`match` のarmに直接置いた要素は、入れ子の動的領域で区切った連続部分ごとに、別のslotを持つ（#468）。1つの連続した範囲として差し替えると、間にある領域の要素を消し、古い要素を残す。armの中の `EnvironmentScope` は自分の要素を持たず、中身はarmに属するので、動的領域を含むscopeは、他の要素と並ぶとき、scopeごと1つの領域にする（`separate_interleaved_runs`）。
+
+要素の添付プロパティは、`PlannedNode` の中では `Owner::field` という名前の属性として持つ（#468）。依存の収集、通知での再同期、`for` の項目の監視が、通常の属性と同じ経路を通る。違うのは代入だけで、`emit_attached_setters` が `set_attached` を呼ぶ。
+
+フィールドの型の扱いは2つに分ける（#468）。`Cell` に格納するのは、型名から `Copy` とわかるRustの基本型だけである。それ以外は `RefCell` に格納し、getterが複製を返す。setterへ値で渡すか参照で渡すかは、格納とは別に決める。
+
+値制約は、setterが値を書く前に検査する。違反した代入は書き込まず、標準エラー出力に出し、そのフィールドの通知だけを送る。通知によって、結び付いた入力欄が元の値へ戻る（#468）。mount前のsetterと `__set_initial_*`、コンストラクタの引数と既定値は、最初の値なのでpanicにする。宣言とリテラルの検査は `constraints.rs`、実行時の比較と警告は `elwindui_core::constraint` が持つ。
+
+`view!` のリテラルの検査は `codegen/literal_checks.rs` が、書いたcomponentの要素を1回だけたどって行う（#468）。属性が色かどうかは宣言したclassだけが知っているので、props macroに `@if_color` で尋ねる。`impl` の展開に届くDSLの文字列は位置を失っているため、`struct` の展開が、不正な文字列ごとに元の位置でエラーを出すmacro（`__elwindui_literal_span_<Name>`）を生成しておく。
+
+`view` を持たないcomponentの継承は、内部にbaseを持たず、祖先のフィールドとメソッドを1つの型へ並べる（#468）。上書きされた本体は `__base_<name>` として残り、さらに上書きされるたびに `__base_` が1つ増える。`#[overrides] #[computed]` は、並べたフィールドの式を差し替える。
+
 event名とpayload型は宣言metadataから導出する。特定event名をcode generatorへ追加して意味を決める方式は採らない。
 
 #### Facadeと裸のビルトイン名
@@ -405,7 +419,7 @@ event名とpayload型は宣言metadataから導出する。特定event名をcode
 
 #### Attached property
 
-`#[attached]`の値は、`UIElement`の`(owner, field)`をキーとする型消去された格納領域に入る。書き込みは構築直後に`emit_attached_setters`が`set_attached::<T>(..)`を出力して行う。`T`はownerの宣言から決め、同一crateのownerでは`TypeInfo::attached_field_types`、builtinのownerではそのprops macroの`@attached_set`を使う。読み出し側(例: Coreの`grid_cell_of`)は同じ型で`get_attached::<T>(..)`を呼ぶ。owner側のschemaだけで型が決まるので、新しいownerを追加しても`UIElement`とcodegenは変わらない。
+`#[attached]`の値は、`UIElement`の`(owner, field)`をキーとする型消去された格納領域に入る。書き込みは、構築直後と、値が読むものが変わったときに、`emit_attached_setters`が`set_attached::<T>(..)`を出力して行う。`T`はownerの宣言から決め、同一crateのownerでは`TypeInfo::attached_field_types`、builtinのownerではそのprops macroの`@attached_set`を使う。読み出し側(例: Coreの`grid_cell_of`)は同じ型で`get_attached::<T>(..)`を呼ぶ。owner側のschemaだけで型が決まるので、新しいownerを追加しても`UIElement`とcodegenは変わらない。
 
 値を書けるのは、生成コードが構築した要素の`UIElement`へ到達できる場合だけである。`inherits NativeControl`を宣言せずにviewのrootがnativeになるユーザー定義componentにはこの経路がなく、未対応である。invalidationは[`layout_design.md`](../runtime/layout_design.md)を参照する。
 
@@ -446,7 +460,15 @@ active branch を setter で置換し、collection なら effective getter に�
 - `Rc` identity の無い collection は、それ自体も番号を持つ（`DynamicPlan::For::revision`）。`RowObservers` は番号ごとに通知回数を数え、slot は行を作ったときの回数を覚える。回数が同じなら、view の refresh は行に触れない。
 - 分岐の binding（`if let` / `match`）を読む行は、binding の subject が読む property の変更で更新する（`read_depends_on` が subject をたどる）。領域の refresh は binding を毎回束縛し直し、`Rc` でない値は変わったかを判定できないため、束縛し直しただけでは行へ通知しない。binding が指す owner 自身の変更は、その購読（`__owner_dispatch_<binding>`）から通知する。
 
-入れ子の `for` の領域は `emit_renderer_local_dynamic_subscriptions` が同じ仕組みで refresh する。領域の slot は行が共有所有し、行とともに破棄される。すべての購読は行の `DynamicChild` に属する。
+すべての購読は行の `DynamicChild` に属する。
+
+**行の中の領域**（#468、`codegen/row_regions.rs`）: 行と、行の中の分岐の arm は、同じ `emit_row_body` が組み立てる。結果の `DynamicChild` は、要素・分岐・入れ子の `for` の並び（`RowContent`）を持つ。
+
+- 分岐の実体は `RowBranch`、直下の `for` の実体は `RowList` で、どちらも選ばれた中身を覚えるだけで、host には触れない。`RowBranch::select` は、arm の番号か、取り出した値の identity（`BranchKey`。`Rc` は同一性、ほかの値は毎回別とみなす）が変わったときだけ arm を組み立て、前の arm の購読をその場で解放する。
+- host へ書くのは、その行を置く `DynamicChildSlot` だけである。`reconcile` が、行の現在の中身を平らに並べ、host の自分の範囲と比べて、違う要素だけを出し入れする。出し入れの最中に別の変更が来たら、終わってからもう一度書く。
+- 中身が変わった領域は、`RegionUpdater` で書き直しを頼む。行の要素が持つ領域では、その要素の slot（単一の content なら setter）を書き直す。view の `for` の直下の領域では、行の位置を知る view の refresh を呼ぶ。1回の通知で何行の分岐が変わっても、view の refresh は1回にまとめる（`RowObservers::run`）。updater は弱参照で、行が所有する `RegionUpdateOwner` とともに無効になるので、循環しない。
+- arm の pattern が取り出す値は、行の item と同じ扱い（`ViewCtx::with_row_arm`）なので、読み取り・購読・ハンドラの捕捉は item の仕組みをそのまま使う。
+- 遅延 `for` の host は、行を組み立てずに行数を知る必要がある。そこで、直下の領域を1つずつ `VerticalLayout` で包んだ body から、遅延用の renderer を別に作る（`lazy_host_entries`）。
 
 行の `on_*` ハンドラは、分岐の要素と同じく共通の `emit_wiring_with_widget` で配線する（#425）。行の item は借用なので、`bind_row_items` / `capture_row_items` が、本体が読む item だけの `Rc`（`Rc` でない item は `row_item_ident`）を登録前に clone し、本体の中で同じ名前と型の参照として束縛し直す。どの item を読むかは `ViewClosureRewriter` が字句スコープに従って集める（`row_items`）。ローカル変数に隠された名前や、メソッド名・フィールド名は数えない。構文の分からない macro の中だけは、token に名前があれば読むとみなす。配線の receiver は、行の中でも外でも常に内部専用の名前（`wiring_receiver`）なので、item、ハンドラの引数、本体のローカル変数を `this` と名付けてもよい。本体が、それらに隠されていない `this` を読むときだけ、component 自身を `this` として束縛する。
 

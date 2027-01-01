@@ -218,12 +218,20 @@ pub fn component_and_view_from_item_struct(
     let mut fields =
         attr_frontend::fields_from_item_struct(&non_view_struct, FieldKind::Prop, true)?;
     attr_frontend::normalize_component_fields(&mut fields);
+    let (computed_overrides, fields) = fields.into_iter().partition(|field| {
+        field.kind == FieldKind::Computed
+            && field
+                .attrs
+                .iter()
+                .any(|attr| matches!(attr, ast::Attr::Override))
+    });
 
     let component_def = ComponentDef {
         name,
         base,
         base_path,
         fields,
+        computed_overrides,
         methods: Vec::new(),
         // `#[embedded]`/`#[native]` are no longer recognized attribute names for this (real,
         // production) frontend — see `component_item_attrs`'s own doc comment. Only `testdata.rs`'s
@@ -415,6 +423,7 @@ pub(crate) fn hidden_view_factory_component(
             attrs: Vec::new(),
             initializer: None,
         }],
+        computed_overrides: Vec::new(),
         methods: Vec::new(),
         embedded: false,
         sealed: false,

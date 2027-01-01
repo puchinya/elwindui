@@ -161,11 +161,154 @@ impl RowObservers {
             .filter(|(read, _)| selected(*read))
             .copied()
             .collect();
-        for key in keys {
-            let update = self.callbacks.borrow().get(&key).cloned();
-            if let Some(update) = update {
-                update();
+        if keys.is_empty() {
+            return;
+        }
+        with_region_updates(|| {
+            for key in keys {
+                let update = self.callbacks.borrow().get(&key).cloned();
+                if let Some(update) = update {
+                    update();
+                }
             }
+        });
+    }
+}
+
+thread_local! {
+    /// The region updates that the running notification of a view's rows asked for, once each.
+    static PENDING_REGION_UPDATES: std::cell::RefCell<Option<Vec<RegionUpdate>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+type RegionUpdate = (Option<usize>, std::rc::Rc<dyn Fn()>);
+
+/// Runs `notify`, and then the region updates its rows asked for. A view's own regions are updated
+/// together, so they are only once, whatever the number of rows that changed.
+fn with_region_updates(notify: impl FnOnce()) {
+    struct Batch(bool);
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            if self.0 {
+                PENDING_REGION_UPDATES.take();
+            }
+        }
+    }
+    let outermost = PENDING_REGION_UPDATES.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let outermost = pending.is_none();
+        pending.get_or_insert_with(Vec::new);
+        outermost
+    });
+    let batch = Batch(outermost);
+    notify();
+    if outermost {
+        std::mem::forget(batch);
+        for (_, update) in PENDING_REGION_UPDATES.take().unwrap_or_default() {
+            update();
+        }
+    }
+}
+
+/// The update of one region or attribute of a `for` row (Issue #468). The row observes what the
+/// update reads before it builds any element, because an element may change that. A change that
+/// arrives while the row is being built, or while the update runs, waits until that is done.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct RowUpdate(std::rc::Rc<RowUpdateState>);
+
+#[derive(Default)]
+struct RowUpdateState {
+    update: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
+    running: std::cell::Cell<bool>,
+    again: std::cell::Cell<bool>,
+}
+
+impl RowUpdate {
+    /// What the row's observers call.
+    pub fn listener(&self) -> std::rc::Rc<dyn Fn()> {
+        let this = self.clone();
+        std::rc::Rc::new(move || this.run())
+    }
+
+    /// The row is ready for `update`, which builds the first content.
+    pub fn start(&self, update: std::rc::Rc<dyn Fn()>) {
+        *self.0.update.borrow_mut() = Some(update);
+        self.run();
+    }
+
+    /// The row is ready for `update`, and already shows what it read when it was built.
+    pub fn ready(&self, update: std::rc::Rc<dyn Fn()>) {
+        *self.0.update.borrow_mut() = Some(update);
+        if self.0.again.get() {
+            self.run();
+        }
+    }
+
+    fn run(&self) {
+        struct Done<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.0.again.set(true);
+        let update = self.0.update.borrow().clone();
+        let Some(update) = update else { return };
+        if self.0.running.replace(true) {
+            return;
+        }
+        let _done = Done(&self.0.running);
+        for _ in 0..RegionRefresh::MAX_PASSES {
+            if !self.0.again.replace(false) {
+                return;
+            }
+            update();
+        }
+        RegionRefresh::unsettled();
+    }
+}
+
+/// Writes the elements of a region's rows into its host again, after an `if`/`match` in a row
+/// selected another arm (Issue #468). The view, or the row, that owns the region owns this; what
+/// is inside the region only holds a [`RegionUpdater`].
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RegionUpdateOwner(std::rc::Rc<std::cell::RefCell<Option<RegionUpdate>>>);
+
+impl RegionUpdateOwner {
+    /// `view` is the address of the view if `update` updates all of its regions.
+    pub fn set(&self, view: Option<usize>, update: std::rc::Rc<dyn Fn()>) {
+        *self.0.borrow_mut() = Some((view, update));
+    }
+
+    pub fn updater(&self) -> RegionUpdater {
+        RegionUpdater(std::rc::Rc::downgrade(&self.0))
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RegionUpdater(std::rc::Weak<std::cell::RefCell<Option<RegionUpdate>>>);
+
+impl RegionUpdater {
+    /// Does nothing once the region is gone, or while it is still being built.
+    pub fn run(&self) {
+        let Some((view, update)) = self.0.upgrade().and_then(|owner| owner.borrow().clone()) else {
+            return;
+        };
+        let deferred = PENDING_REGION_UPDATES.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            let (Some(pending), true) = (pending.as_mut(), view.is_some()) else {
+                return false;
+            };
+            if pending.iter().all(|(other, _)| *other != view) {
+                pending.push((view, std::rc::Rc::clone(&update)));
+            }
+            true
+        });
+        if !deferred {
+            update();
         }
     }
 }
@@ -394,6 +537,23 @@ pub trait EmbeddedViewSync {
     /// start after this prefix.
     fn __elwindui_root_content_span(&self) -> usize;
 
+    /// Issue #468: records `handle`, through which this level reaches itself before it is mounted,
+    /// gives the `#[overrides] #[computed]` expressions of this level to the levels that declare
+    /// the fields, and continues with its own embedded base. The outermost Component starts it as
+    /// soon as it is constructed, so the most-derived expression is the one in effect.
+    fn __elwindui_attach_as_base(&self, handle: WeakEmbeddedHandle<Self>)
+    where
+        Self: Sized;
+
+    /// Issue #468: gives the level that declares the `#[computed]` field `name` another way to
+    /// compute it (a `ComputedOverride` of the field's type).
+    fn __elwindui_override_computed(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>);
+
+    /// Issue #468: a value that an override of the `#[computed]` field `name` reads changed. The
+    /// declaring level computes the field and what follows it again or, when `notify` is set,
+    /// notifies them.
+    fn __elwindui_refresh_computed(&self, name: &str, notify: bool);
+
     /// Issue #462: tells this level and every level below it that a more-derived view root or a
     /// use site gives `names` their initial values, so none of these levels applies its own
     /// initial value to them. Called before those values are set.
@@ -524,6 +684,86 @@ impl<T: ?Sized + 'static> std::ops::Deref for EmbeddedHandle<T> {
     type Target = T;
     fn deref(&self) -> &T {
         (self.project)(&*self.owner)
+    }
+}
+
+/// Issue #468: what an `#[overrides] #[computed]` field computes instead of the declared
+/// expression; `None` while the overriding level cannot be reached.
+#[doc(hidden)]
+pub struct ComputedOverride<T>(pub Box<dyn Fn() -> Option<T>>);
+
+/// Issue #468: runs what follows a change of the base's value. A derived `#[computed]` field and
+/// one of its ancestor that read each other would follow one another without end, which no single
+/// expansion can see.
+#[doc(hidden)]
+pub fn computed_follows(depth: &std::cell::Cell<usize>, update: impl FnOnce()) {
+    struct Leave<'a>(&'a std::cell::Cell<usize>);
+    impl Drop for Leave<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+    depth.set(depth.get() + 1);
+    let _leave = Leave(depth);
+    assert!(
+        depth.get() < 64,
+        "`#[computed]` fields of a component and of what it inherits read each other"
+    );
+    update();
+}
+
+/// Removes the entry of a cancelled subscription from the list of its owner. `active` is already
+/// cleared, so its handler never runs again.
+///
+/// The handler is dropped after the list is released: it may hold other subscriptions to the same
+/// owner, which then remove their own entries (a row whose branch reads the same item). The list
+/// can still be borrowed while it is itself dropped; the entry goes away with it.
+#[doc(hidden)]
+pub fn remove_handler<P>(
+    handlers: &std::cell::RefCell<
+        Vec<(std::rc::Rc<std::cell::Cell<bool>>, std::rc::Rc<dyn Fn(P)>)>,
+    >,
+    active: &std::rc::Rc<std::cell::Cell<bool>>,
+) {
+    let removed = match handlers.try_borrow_mut() {
+        Ok(mut handlers) => handlers
+            .iter()
+            .position(|(known, _)| std::rc::Rc::ptr_eq(known, active))
+            .map(|index| handlers.remove(index)),
+        Err(_) => None,
+    };
+    drop(removed);
+}
+
+/// Issue #468: the overrides of the `#[computed]` fields a Component declares.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ComputedOverrides(std::cell::RefCell<Vec<(String, std::rc::Rc<dyn std::any::Any>)>>);
+
+impl ComputedOverrides {
+    /// The most-derived level installs its override first, and keeps it.
+    pub fn install(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>) {
+        let mut overrides = self.0.borrow_mut();
+        if !overrides.iter().any(|(known, _)| known == name) {
+            overrides.push((name.to_string(), compute));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    pub fn value<T: 'static>(&self, name: &str) -> Option<T> {
+        // The expression may read this Component, so nothing is borrowed while it runs.
+        let compute = {
+            let overrides = self.0.borrow();
+            let (_, compute) = overrides.iter().find(|(known, _)| known == name)?;
+            std::rc::Rc::clone(compute)
+        };
+        let compute = compute
+            .downcast_ref::<ComputedOverride<T>>()
+            .unwrap_or_else(|| panic!("the override of `{name}` has another type"));
+        (compute.0)()
     }
 }
 
@@ -733,6 +973,9 @@ pub trait EmbeddedNotifyForward<T: ?Sized + 'static> {
     fn mount_embedded(&self, this: EmbeddedHandle<T>);
     fn embedded_span(&self) -> usize;
     fn claim_initial_values(&self, names: &[&'static str]);
+    fn attach_as_base(&self, handle: WeakEmbeddedHandle<T>);
+    fn override_computed(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>);
+    fn refresh_computed(&self, name: &str, notify: bool);
 }
 
 impl<T: EmbeddedViewSync + 'static> EmbeddedNotifyForward<T> for EmbeddedNotify<'_, T> {
@@ -758,6 +1001,15 @@ impl<T: EmbeddedViewSync + 'static> EmbeddedNotifyForward<T> for EmbeddedNotify<
     fn claim_initial_values(&self, names: &[&'static str]) {
         self.0.__elwindui_claim_initial_values(names);
     }
+    fn attach_as_base(&self, handle: WeakEmbeddedHandle<T>) {
+        self.0.__elwindui_attach_as_base(handle);
+    }
+    fn override_computed(&self, name: &str, compute: std::rc::Rc<dyn std::any::Any>) {
+        self.0.__elwindui_override_computed(name, compute);
+    }
+    fn refresh_computed(&self, name: &str, notify: bool) {
+        self.0.__elwindui_refresh_computed(name, notify);
+    }
 }
 
 #[doc(hidden)]
@@ -775,6 +1027,9 @@ pub trait EmbeddedNotifyIgnore<T: ?Sized + 'static> {
         0
     }
     fn claim_initial_values(&self, _names: &[&'static str]) {}
+    fn attach_as_base(&self, _handle: WeakEmbeddedHandle<T>) {}
+    fn override_computed(&self, _name: &str, _compute: std::rc::Rc<dyn std::any::Any>) {}
+    fn refresh_computed(&self, _name: &str, _notify: bool) {}
 }
 
 impl<T: ?Sized + 'static> EmbeddedNotifyIgnore<T> for &EmbeddedNotify<'_, T> {}
@@ -954,6 +1209,32 @@ mod tests {
             assert!(handlers.borrow().is_empty());
         }
         assert_eq!(Rc::strong_count(&handlers), 1);
+    }
+
+    /// A row observes its item, and so does a branch that the row's handler owns.
+    #[test]
+    fn a_removed_handler_may_own_another_subscription_to_the_same_list() {
+        type HandlerEntry = (Rc<Cell<bool>>, Rc<dyn Fn(u8)>);
+
+        fn subscribe(
+            handlers: &Rc<RefCell<Vec<HandlerEntry>>>,
+            handler: Rc<dyn Fn(u8)>,
+        ) -> Subscription {
+            let active = Rc::new(Cell::new(true));
+            handlers.borrow_mut().push((active.clone(), handler));
+            let handlers = handlers.clone();
+            Subscription::new(move || {
+                active.set(false);
+                super::remove_handler(&handlers, &active);
+            })
+        }
+
+        let handlers = Rc::new(RefCell::new(Vec::new()));
+        let inner = subscribe(&handlers, Rc::new(|_| {}));
+        let outer = subscribe(&handlers, Rc::new(move |_| _ = &inner));
+        assert_eq!(handlers.borrow().len(), 2);
+        drop(outer);
+        assert!(handlers.borrow().is_empty());
     }
 
     /// A minimal observable owner whose listeners are counted, for `OwnerSlot` lifecycle tests.

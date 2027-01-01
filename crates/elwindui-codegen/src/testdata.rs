@@ -94,6 +94,7 @@ fn builtin_component(
         base: base.map(str::to_string),
         base_path: None,
         fields,
+        computed_overrides: Vec::new(),
         methods: Vec::new(),
         embedded,
         sealed,

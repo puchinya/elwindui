@@ -1,108 +1,59 @@
-// `docs/specs/dsl_spec.md` §5: a `for` item template is literal elements only, so an `if`, a
-// `match` or an `if let` anywhere inside it — also inside an element given as an attribute value —
-// is rejected with a diagnostic (not an internal error).
+// `docs/specs/dsl_spec.md` §5: a `for` row may hold `if`, `match`, `if let` and `for`, but not an
+// element declared with `let`, which exists once; and content that holds one element needs one in
+// every branch, inside a row too.
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
-#[elwindui::viewmodel]
-mod rows {
-    pub struct Rows {
-        #[observable(default = Vec::new())]
-        items: Vec<std::rc::Rc<Rows>>,
-
-        #[observable(default = false)]
-        flag: bool,
-
-        #[observable(default = None)]
-        selected: Option<std::rc::Rc<Rows>>,
-    }
-}
-
 #[elwindui::component(inherits VerticalLayout)]
-struct IfInForItem {
-    #[bindable]
-    vm: std::rc::Rc<Rows>,
+struct LetInRow {
+    #[prop(default = Vec::new())]
+    names: Vec<String>,
 
     body: view! {
-        VerticalLayout {
-            for row in vm.items {
-                VerticalLayout {
-                    if vm.flag {
-                        TextBlock { text: "flag" }
-                    }
-                }
+        let shared = TextBlock { text: "once" };
+        for name in names {
+            TextBlock { text: name }
+            shared
+        }
+    },
+}
+
+#[elwindui::component]
+impl LetInRow {}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct LetInBranchOfRow {
+    #[prop(default = Vec::new())]
+    names: Vec<String>,
+
+    body: view! {
+        let shared = TextBlock { text: "once" };
+        for name in names {
+            VerticalLayout {
+                if name == "x" { shared }
             }
         }
     },
 }
 
 #[elwindui::component]
-impl IfInForItem {}
+impl LetInBranchOfRow {}
 
 #[elwindui::component(inherits VerticalLayout)]
-struct IfLetInForItem {
-    #[bindable]
-    vm: std::rc::Rc<Rows>,
+struct EmptySingleContent {
+    #[prop(default = Vec::new())]
+    names: Vec<String>,
 
     body: view! {
-        VerticalLayout {
-            for row in vm.items {
-                HorizontalLayout {
-                    if let Some(selected) = vm.selected {
-                        TextBlock { text: "selected" }
-                    }
-                }
+        for name in names {
+            ContentControl {
+                if name == "x" { TextBlock { text: "x" } }
             }
         }
     },
 }
 
 #[elwindui::component]
-impl IfLetInForItem {}
-
-#[elwindui::component(inherits ContentControl)]
-struct IfInTemplateForItem {
-    #[bindable]
-    vm: std::rc::Rc<Rows>,
-
-    template: template_view!(|templated_parent: Self| {
-        VerticalLayout {
-            for row in vm.items {
-                VerticalLayout {
-                    if vm.flag {
-                        TextBlock { text: "flag" }
-                    }
-                }
-            }
-        }
-    }),
-}
-
-#[elwindui::component]
-impl IfInTemplateForItem {}
-
-#[elwindui::component(inherits VerticalLayout)]
-struct IfInForItemAttributeElement {
-    #[bindable]
-    vm: std::rc::Rc<Rows>,
-
-    body: view! {
-        VerticalLayout {
-            for row in vm.items {
-                TextBlock {
-                    text: "row",
-                    context_menu: Menu {
-                        if vm.flag {
-                            MenuItem { text: "flag" }
-                        }
-                    },
-                }
-            }
-        }
-    },
-}
-
-#[elwindui::component]
-impl IfInForItemAttributeElement {}
+impl EmptySingleContent {}
 
 fn main() {}

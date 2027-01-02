@@ -3491,6 +3491,108 @@ fn a_fixed_group_beside_dropped_groups_keeps_its_own_width() {
     assert!(page_width("pane-1-item") > 700.0);
 }
 
+#[test]
+fn a_column_record_follows_only_its_own_groups() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let star = DockSize::default();
+    let fixed = DockSize::width(200.0);
+    let move_to = |layout: &DockLayoutModel, name: &str, to| {
+        let moved = layout.with_item_moved(&item(name), to);
+        moved.unwrap()
+    };
+    let beside = |target: &str, side| DockPlacement::SplitGroup {
+        group: group(target),
+        side,
+        weight: 1.0,
+    };
+    let left_edge = || DockPlacement::RootEdge {
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let widths = |docking: &Rc<DockingControl>, layouts: &[DockLayoutModel]| {
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        for layout in layouts {
+            docking.set_layout(layout.clone());
+            layout_root(&root, size);
+        }
+        let realization = docking.realization_for_test().unwrap();
+        let realization = realization.borrow();
+        let width = |index: usize| {
+            let wrapper = realization.wrapper_for_test(&item(&format!("pane-{index}-item")));
+            let content = wrapper.unwrap().__content_opt()?;
+            let bounds = SurfaceRegistry::bounds_in_host_root(&content)?;
+            Some(bounds.width.round())
+        };
+        (0..4).map(width).collect::<Vec<_>>()
+    };
+    let panes = [star, star, star, fixed];
+
+    // The application redirects a drop: the new group has the number of the one it replaces.
+    let docking = docking_of(&panes);
+    let first = docking.layout();
+    let dropped = move_to(&first, "pane-2-item", beside("pane-3", DockSide::Bottom));
+    let redirected = move_to(&first, "pane-2-item", beside("pane-0", DockSide::Right));
+    let expected = widths(&docking_of(&panes), &[redirected.clone()]);
+    assert_eq!(widths(&docking, &[dropped, redirected]), expected);
+
+    // Two groups at the edge of a surface that holds only the column, in one update or in two.
+    let only_column = |docking: &Rc<DockingControl>| {
+        let layout = docking.layout();
+        let layout = move_to(&layout, "pane-2-item", beside("pane-3", DockSide::Bottom));
+        let layout = layout.with_item_closed(&item("pane-0-item")).unwrap();
+        layout.with_item_closed(&item("pane-1-item")).unwrap()
+    };
+    let docking = docking_of(&panes);
+    let column = only_column(&docking);
+    let reopened = column.with_item_reopened(&item("pane-0-item")).unwrap();
+    let one = move_to(&reopened, "pane-0-item", left_edge());
+    let reopened = one.with_item_reopened(&item("pane-1-item")).unwrap();
+    let two = move_to(&reopened, "pane-1-item", left_edge());
+    let stepwise = widths(&docking, &[column.clone(), one, two.clone()]);
+    let at_once = widths(&docking_of(&panes), &[column, two]);
+    assert_eq!(at_once[3], expected[3]);
+    assert_eq!(stepwise[3], expected[3]);
+}
+
+#[test]
+fn a_declared_fixed_column_keeps_its_width_when_a_drop_divides_one_group_along_it() {
+    let tools = ["upper", "lower"].map(|name| {
+        let group = sized_group(name);
+        group.set_dock_size(DockSize::width(200.0));
+        group as Rc<dyn UIElementExt>
+    });
+    let column = DockSplitPanel::new_panel();
+    column.set_orientation(Orientation::Vertical);
+    column.set_children(tools.to_vec());
+    let split = DockSplitPanel::new_panel();
+    let documents = ["left", "right"].map(|name| sized_group(name) as Rc<dyn UIElementExt>);
+    let mut children = documents.to_vec();
+    children.push(column as Rc<dyn UIElementExt>);
+    split.set_children(children);
+    let docking = DockingControl::__new_unmounted();
+    docking.set_content(split);
+    docking.mount(application_environment());
+    assert!(docking.apply_template());
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let to = DockPlacement::SplitGroup {
+        group: group("upper"),
+        side: DockSide::Right,
+        weight: 1.0,
+    };
+    let moved = docking.layout().with_item_moved(&item("left-item"), to);
+    docking.set_layout(moved.unwrap());
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    layout_root(&root, size);
+    let sizes = first_split_grid(&docking).resolved_column_sizes();
+    assert_eq!(sizes, [812.0, 200.0]);
+}
+
 /// The items whose tab shows the active marker, a visible rectangle of 4 by 16.
 fn marked_items(docking: &Rc<DockingControl>, names: &[&str]) -> Vec<DockItemId> {
     fn marked(element: &Rc<dyn UIElementExt>) -> bool {

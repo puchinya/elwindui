@@ -1,53 +1,53 @@
 error: InItsOwnSubject: binding `model` shadows the `model` that this view reads outside its arm; choose another name
-  --> tests/ui/binding_shadows_inherited.rs:33:1
+  --> tests/ui/binding_shadows_inherited.rs:32:1
    |
-33 | #[component(inherits crate::Base)]
+32 | #[component(inherits crate::Base)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: BesideTheArm: binding `tail` shadows the `tail` that this view reads outside its arm; choose another name
-  --> tests/ui/binding_shadows_inherited.rs:40:1
+  --> tests/ui/binding_shadows_inherited.rs:39:1
    |
-40 | #[component(inherits crate::Base)]
+39 | #[component(inherits crate::Base)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: InADeferredView: binding `model` shadows the `model` that this view reads outside its arm; choose another name
-  --> tests/ui/binding_shadows_inherited.rs:50:1
+  --> tests/ui/binding_shadows_inherited.rs:49:1
    |
-50 | #[component(inherits crate::Base)]
+49 | #[component(inherits crate::Base)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: TwoWayInARow: 1:38: two-way binding in a `for` item template must target `line.field`
-  --> tests/ui/binding_shadows_inherited.rs:63:1
+  --> tests/ui/binding_shadows_inherited.rs:62:1
    |
-63 | #[component(inherits crate::Base)]
+62 | #[component(inherits crate::Base)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: macro expansion ignores `;` and any tokens following
-  --> tests/ui/binding_shadows_inherited.rs:71:66
+  --> tests/ui/binding_shadows_inherited.rs:70:66
    |
-71 |       let _: elwindui::core::ui::ControlTemplate<ContentControl> = elwindui::template_view!(|control: ContentControl| {
+70 |       let _: elwindui::core::ui::ControlTemplate<ContentControl> = elwindui::template_view!(|control: ContentControl| {
    |  __________________________________________________________________^
-72 | |         VerticalLayout { if let Some(name) = name { TextBlock { text: name } } }
-73 | |     });
+71 | |         VerticalLayout { if let Some(name) = name { TextBlock { text: name } } }
+72 | |     });
    | |______^ caused by the macro expansion here
    |
    = note: the usage of `elwindui::template_view!` is likely invalid in expression context
 
 error: template_view!: binding `name` shadows the `name` that this view reads outside its arm; choose another name
-  --> tests/ui/binding_shadows_inherited.rs:71:66
+  --> tests/ui/binding_shadows_inherited.rs:70:66
    |
-71 |       let _: elwindui::core::ui::ControlTemplate<ContentControl> = elwindui::template_view!(|control: ContentControl| {
+70 |       let _: elwindui::core::ui::ControlTemplate<ContentControl> = elwindui::template_view!(|control: ContentControl| {
    |  __________________________________________________________________^
-72 | |         VerticalLayout { if let Some(name) = name { TextBlock { text: name } } }
-73 | |     });
+71 | |         VerticalLayout { if let Some(name) = name { TextBlock { text: name } } }
+72 | |     });
    | |______^
    |
    = note: this error originates in the macro `elwindui::template_view` (in Nightly builds, run with -Z macro-backtrace for more info)

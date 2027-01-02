@@ -1,6 +1,5 @@
 //! Issue #462: an element that a dynamic region builds may change what the view reads. The view
 //! ends up with the latest value everywhere, whether that happens while the view is built or later.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::component;
 use elwindui::core::ui::{ControlExt as _, LayoutExt as _, UIElementExt};

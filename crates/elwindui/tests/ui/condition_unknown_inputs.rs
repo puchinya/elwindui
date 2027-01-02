@@ -1,6 +1,5 @@
 // `docs/specs/dsl_spec.md` §5: what a method of an own field or a function reads is unknown, so a
 // condition that calls one is rejected. Anything that is not one expression is, too.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 fn ready(_: i32) -> bool {

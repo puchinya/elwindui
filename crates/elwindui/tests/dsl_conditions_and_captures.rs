@@ -2,7 +2,6 @@
 //! the token printer wraps a line, a macro reads the template parent and owner paths, a template
 //! reads the fields of a captured value, and `new!` takes `x.into()` for text.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use std::cell::RefCell;
 use std::rc::Rc;

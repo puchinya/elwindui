@@ -1,64 +1,64 @@
 error: `title` is a constructor input of `elwindui_external_component_fixture::ExternalDefaultsBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `elwindui_external_component_fixture::ExternalDefaultsBase`
-  --> tests/ui/root_fixed_param_unsettled_value.rs:17:1
+  --> tests/ui/root_fixed_param_unsettled_value.rs:16:1
    |
-17 | #[elwindui::component]
+16 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `title` is a constructor input of `elwindui_external_component_fixture::ExternalDefaultsBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `elwindui_external_component_fixture::ExternalDefaultsBase`
-  --> tests/ui/root_fixed_param_unsettled_value.rs:30:1
+  --> tests/ui/root_fixed_param_unsettled_value.rs:29:1
    |
-30 | #[elwindui::component]
+29 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `title` is a constructor input of `elwindui_external_component_fixture::ExternalDefaultsBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `elwindui_external_component_fixture::ExternalDefaultsBase`
-  --> tests/ui/root_fixed_param_unsettled_value.rs:43:1
+  --> tests/ui/root_fixed_param_unsettled_value.rs:42:1
    |
-43 | #[elwindui::component]
+42 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `title` is a constructor input of `LocalBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `title` a default in `LocalBase`
-  --> tests/ui/root_fixed_param_unsettled_value.rs:68:1
+  --> tests/ui/root_fixed_param_unsettled_value.rs:67:1
    |
-68 | #[elwindui::component]
+67 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `step` is a fixed `#[param]` of `LocalBase` and cannot follow a value that changes; write `once!(..)` to pass only its first value, or declare `step` as a `#[prop]` in `LocalBase`
-  --> tests/ui/root_fixed_param_unsettled_value.rs:82:1
+  --> tests/ui/root_fixed_param_unsettled_value.rs:81:1
    |
-82 | #[elwindui::component]
+81 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: `title` is a constructor input of `LocalBase` that a derived component already sets, so it cannot be set again here
-   --> tests/ui/root_fixed_param_unsettled_value.rs:55:1
-    |
- 55 | #[elwindui::component]
-    | ^^^^^^^^^^^^^^^^^^^^^^
-...
-105 | #[elwindui::component]
-    | ---------------------- in this attribute macro expansion
-
 error: `shell` is a constructor input of `TemplateBase`, which is constructed before `heading` has its value; declare `heading` as a required `#[param]` (without a default), or give `shell` a default in `TemplateBase`
-   --> tests/ui/root_fixed_param_unsettled_value.rs:127:1
+   --> tests/ui/root_fixed_param_unsettled_value.rs:126:1
     |
-127 | #[elwindui::component]
+126 | #[elwindui::component]
     | ^^^^^^^^^^^^^^^^^^^^^^
     |
     = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `title` is a constructor input of `LocalBase` and cannot follow a value that changes; write `once!(..)` to pass only its first value
-   --> tests/ui/root_fixed_param_unsettled_value.rs:149:1
+   --> tests/ui/root_fixed_param_unsettled_value.rs:148:1
     |
-149 | #[elwindui::component]
+148 | #[elwindui::component]
     | ^^^^^^^^^^^^^^^^^^^^^^
     |
     = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `title` is a constructor input of `LocalBase` that a derived component already sets, so it cannot be set again here
+   --> tests/ui/root_fixed_param_unsettled_value.rs:54:1
+    |
+ 54 | #[elwindui::component]
+    | ^^^^^^^^^^^^^^^^^^^^^^
+...
+104 | #[elwindui::component]
+    | ---------------------- in this attribute macro expansion

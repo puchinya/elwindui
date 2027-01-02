@@ -27,8 +27,6 @@
 //! each records its own construction from `on_mount`, giving a direct signal that only a real branch
 //! switch can produce.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 

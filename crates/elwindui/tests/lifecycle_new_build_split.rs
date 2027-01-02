@@ -6,8 +6,6 @@
 //! using a construction counter, so a later issue that actually defers this call to an explicit
 //! `mount()` has a regression test to change deliberately rather than break silently.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 

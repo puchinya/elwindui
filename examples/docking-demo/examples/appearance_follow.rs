@@ -11,8 +11,6 @@
 //!
 //! With `ELWINDUI_PERF_TRACE=1` the `[perf]` lines of the repaints are in the same stream.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::environment::application_environment;
 use elwindui::core::graphics::{Brush, Color};
 use elwindui::core::layout::{GridLength, Orientation};

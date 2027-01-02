@@ -2,8 +2,6 @@
 //! shadows the framework built-in `appearance` key for every DSL read and write path. This file is
 //! its own test crate, so the user key below is the only same-crate `appearance` declaration.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 
 use elwindui::core::environment::{EnvironmentContext, application_environment};

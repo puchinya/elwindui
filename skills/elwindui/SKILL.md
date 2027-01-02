@@ -45,7 +45,6 @@ elwindui = { git = "https://github.com/puchinya/elwindui", features = ["backend-
 
 ```rust
 // src/main.rs
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::ui::WindowExt;
 

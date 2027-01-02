@@ -12,8 +12,6 @@
 //! against a plain, freestanding `EnvironmentContext::root()` (never touching
 //! `application_environment()`) needs no such isolation and is unchanged.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::environment::EnvironmentContext;
 use elwindui::core::theme::Theme;
 

@@ -2,7 +2,6 @@
 // resolve to that ancestor through its props macro. A name no ancestor declares, and a `<=>` on
 // an inherited property that is not two-way (on an element or from a `for` item), are still
 // compile errors.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 #[elwindui::component(inherits elwindui::core::ui::Control)]
 #[prop(label: String)]

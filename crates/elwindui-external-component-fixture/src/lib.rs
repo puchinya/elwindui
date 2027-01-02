@@ -5,11 +5,7 @@
 //! same qualified path and defining-crate props-macro boundary as an application that depends on
 //! both crates.
 
-#![allow(
-    macro_expanded_macro_exports_accessed_by_absolute_paths,
-    non_camel_case_types,
-    non_snake_case
-)]
+#![allow(non_camel_case_types, non_snake_case)]
 
 use std::rc::Rc;
 

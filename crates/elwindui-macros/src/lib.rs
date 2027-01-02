@@ -102,6 +102,11 @@ pub fn store(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// docs/specs/dsl_spec.md §3 and `elwindui_codegen::generate_component_methods_from_item_impl`.
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let scope = item_scope("component", item.clone());
+    route_items(expand_component(attr, item), &scope)
+}
+
+fn expand_component(attr: TokenStream, item: TokenStream) -> TokenStream {
     // The companion form: `#[elwindui::component] impl Name { .. }`, carrying the
     // `#[overridable]`/`#[overrides]` methods for an already-declared `struct Name`. Tried first
     // because an `impl` never parses as an `ItemStruct`, so there's no ambiguity to resolve.
@@ -177,8 +182,13 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro]
 pub fn __component_with_base_params(input: TokenStream) -> TokenStream {
+    let item = match input.clone().into_iter().next() {
+        Some(proc_macro::TokenTree::Group(item)) => item.stream(),
+        _ => TokenStream::new(),
+    };
+    let scope = item_scope("component_inputs", item);
     match elwindui_codegen::generate_component_with_base_params(input.into()) {
-        Ok(tokens) => tokens.into(),
+        Ok(tokens) => route_items(tokens.into(), &scope),
         Err(e) => {
             let msg = format!("#[elwindui::component]: {e}");
             quote::quote! { compile_error!(#msg); }.into()
@@ -191,7 +201,7 @@ pub fn __component_with_base_params(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn template_view(input: TokenStream) -> TokenStream {
     match elwindui_codegen::generate_template_view_expression(input.into()) {
-        Ok(tokens) => tokens.into(),
+        Ok(tokens) => elwindui_codegen::macro_route::route_expression(tokens).into(),
         Err(error) => {
             let message = format!("template_view!: {error}");
             quote::quote! { compile_error!(#message); }.into()
@@ -268,7 +278,7 @@ pub fn new(input: TokenStream) -> TokenStream {
         .map(|argument| (argument.name, argument.value))
         .collect();
     match elwindui_codegen::codegen::generate_new_expression(&input.target, &args) {
-        Ok(tokens) => tokens.into(),
+        Ok(tokens) => elwindui_codegen::macro_route::route_expression(tokens).into(),
         Err(error) => {
             let message = format!("new!: {error}");
             quote::quote! { compile_error!(#message); }.into()
@@ -413,7 +423,8 @@ fn path_to_string(path: &syn::Path) -> String {
 /// versus a fully generic cross-crate manifest system.
 #[proc_macro_attribute]
 pub fn class(attr: TokenStream, item: TokenStream) -> TokenStream {
-    class::expand(attr.into(), item.into()).into()
+    let scope = item_scope("class", item.clone());
+    route_items(class::expand(attr.into(), item.into()).into(), &scope)
 }
 
 /// Defines the process entry point for an elwindui application.
@@ -552,4 +563,56 @@ mod new_parser_tests {
         assert!(syn::parse_str::<NewInput>("Card(value)").is_err());
         assert!(syn::parse_str::<NewInput>("Card(title: value) { child }").is_err());
     }
+}
+
+/// Routes the calls that a finished expansion makes to generated macros (Issue #143).
+fn route_items(tokens: TokenStream, scope: &str) -> TokenStream {
+    elwindui_codegen::macro_route::route_items(tokens.into(), scope).into()
+}
+
+/// A name for the expansion of `attribute` on `item`, which no other expansion in the same module
+/// has: the attribute, `struct` or `impl`, and the type's name.
+fn item_scope(attribute: &str, item: TokenStream) -> String {
+    use proc_macro::TokenTree;
+    let mut kind = "";
+    let mut name = None;
+    // The depth inside the parameters of `impl<T: Fn() -> u8> Name<T>`.
+    let mut depth = 0;
+    let mut previous = ' ';
+    for token in item {
+        let mut punct = ' ';
+        match token {
+            TokenTree::Ident(ident) if kind.is_empty() => match ident.to_string().as_str() {
+                "struct" => kind = "struct",
+                "impl" => kind = "impl",
+                _ => {}
+            },
+            // The last name of `impl path::Name`.
+            TokenTree::Ident(ident) if depth == 0 => name = Some(ident.to_string()),
+            TokenTree::Punct(token) if !kind.is_empty() => {
+                punct = token.as_char();
+                match punct {
+                    ':' => {}
+                    _ if name.is_some() => break,
+                    '<' => depth += 1,
+                    '>' if previous != '-' => depth -= 1,
+                    _ => {}
+                }
+            }
+            TokenTree::Group(_) if name.is_some() => break,
+            // A type that a `macro_rules!` passed as one fragment.
+            TokenTree::Group(group)
+                if !kind.is_empty() && group.delimiter() == proc_macro::Delimiter::None =>
+            {
+                name = group
+                    .stream()
+                    .into_iter()
+                    .last()
+                    .map(|last| last.to_string());
+            }
+            _ => {}
+        }
+        previous = punct;
+    }
+    format!("{attribute}_{kind}_{}", name.unwrap_or_default())
 }

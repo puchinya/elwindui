@@ -1,8 +1,6 @@
 //! Integration tests for `SurfaceBackdrop` across `Window`, `TrayIcon`, `UIElement`, and `view!`
 //! DSL static/reactive bindings (Issue #405).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::{Point, Rect};
 use elwindui::core::environment::EnvironmentContext;
 use elwindui::core::graphics::IconSource;

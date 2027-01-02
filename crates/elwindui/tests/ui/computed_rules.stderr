@@ -73,52 +73,6 @@ error: `#[overrides] #[computed]`: `missing` is not a `#[computed]` field of `Ba
    |
    = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths
-  --> tests/ui/computed_rules.rs:84:1
-   |
-84 | #[component]
-   | ^^^^^^^^^^^^
-   |
-note: the macro is defined here
-  --> tests/ui/computed_rules.rs:84:1
-   |
-84 | #[component]
-   | ^^^^^^^^^^^^
-   = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
-   = note: for more information, see issue #52234 <https://github.com/rust-lang/rust/issues/52234>
-   = note: `#[deny(macro_expanded_macro_exports_accessed_by_absolute_paths)]` (part of `#[deny(future_incompatible)]`) on by default
-   = note: this error originates in the attribute macro `elwindui::class` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths
-  --> tests/ui/computed_rules.rs:98:1
-   |
-98 | #[component]
-   | ^^^^^^^^^^^^
-   |
-note: the macro is defined here
-  --> tests/ui/computed_rules.rs:84:1
-   |
-84 | #[component]
-   | ^^^^^^^^^^^^
-   = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
-   = note: for more information, see issue #52234 <https://github.com/rust-lang/rust/issues/52234>
-   = note: this error originates in the attribute macro `component` which comes from the expansion of the attribute macro `elwindui::class` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths
-  --> tests/ui/computed_rules.rs:98:1
-   |
-98 | #[component]
-   | ^^^^^^^^^^^^
-   |
-note: the macro is defined here
-  --> tests/ui/computed_rules.rs:98:1
-   |
-98 | #[component]
-   | ^^^^^^^^^^^^
-   = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
-   = note: for more information, see issue #52234 <https://github.com/rust-lang/rust/issues/52234>
-   = note: this error originates in the attribute macro `elwindui::class` (in Nightly builds, run with -Z macro-backtrace for more info)
-
 warning: unused import: `std::rc::Rc`
  --> tests/ui/computed_rules.rs:2:5
   |

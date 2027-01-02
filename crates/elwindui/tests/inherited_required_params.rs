@@ -10,10 +10,7 @@
 //!   case covers a view-less derived level, a two-level chain defined in the other crate, and
 //!   same-crate code that inherits or constructs such a derived Component.
 
-#![allow(
-    macro_expanded_macro_exports_accessed_by_absolute_paths,
-    non_snake_case
-)]
+#![allow(non_snake_case)]
 
 use std::rc::Rc;
 

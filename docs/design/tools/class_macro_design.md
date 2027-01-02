@@ -170,7 +170,7 @@ struct、`construct`だけで判定されるstruct)を、引数を`#[class]`の�
   - 手書きのclassは `None` を答える。`cfg(rust_analyzer)` のmacroも `None` を答える。
 - `@delegate $target, $via, [skip..]` / `@delegate_key` / `@unless_bridged name { tokens }`: 通常のrustcだけ（Issue #310の選択肢C）。生成componentは、自身が橋渡ししたキーを、隠し引数 `__template_bridge(name = writable, ..)` で記録する。その `@delegate` のarmは、`skip` にない自身のキーごとに、`&self.base` を通じて `$via` へ委ねる、`$target` に対する本物の `TemplateProperty`/`WritableTemplateProperty` のimplを出力する。その後、自身のキーを `skip` に追加して、親へ転送する。`@unless_bridged` は、生成した連鎖が橋渡しするキーについて、`tokens` を捨てる。手書きのclassは、`@delegate` を終端し、`@unless_bridged` のtokenをそのまま通す。
 
-親への転送は、同じcrateの親には `$crate::` を、外部の親には、このmacroを再exportする、親の `__elwindui_macros_of_{Name}` moduleを使う。`__elwindui_inherit_*!` と同じ経路である。生成componentは、両方のarmを、自身の `#[class]` の展開（通常のrustc）またはcomponentのshadow（rust-analyzer）を通じて、直近の基底へ転送する。
+親への転送は、同じcrateの親には `$crate::` を、外部の親には、このmacroを再exportする、親の `__elwindui_shape_of_{Name}` moduleを使う。`__elwindui_inherit_*!` は `__elwindui_macros_of_{Name}` moduleを使う。moduleを分けるのは、前者をstructの展開が、後者をimplの展開が出力するためである。`crate::`/`$crate::` の呼び出しは、最後に入口moduleの経路へ書き換わる（[`codegen_design.md`](codegen_design.md) の「生成macroの呼び出し経路」）。生成componentは、両方のarmを、自身の `#[class]` の展開（通常のrustc）またはcomponentのshadow（rust-analyzer）を通じて、直近の基底へ転送する。
 
 ## 検証の境界
 

@@ -72,11 +72,11 @@ pub fn init() -> Result<(), InitError> {
 pub fn init() -> Result<(), InitError> {
     #[cfg(all(target_os = "macos", feature = "backend-appkit"))]
     {
-        elwindui_backend_appkit::init().map_err(|error| InitError(error.to_string()))
+        elwindui_backend_appkit::init().map_err(|error| match error {})
     }
     #[cfg(all(target_os = "linux", feature = "backend-gtk4"))]
     {
-        elwindui_backend_gtk4::init().map_err(|error| InitError(error.to_string()))
+        elwindui_backend_gtk4::init().map_err(|error| match error {})
     }
 }
 

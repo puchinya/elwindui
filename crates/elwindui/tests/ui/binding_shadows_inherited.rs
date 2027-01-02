@@ -1,6 +1,5 @@
 // Issue #464: an arm binding may not take a name that the view reads outside the arm, and a row
 // may not bind a control to anything but its item. Both hold for what a component inherits.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::component;
 use elwindui::core::ui::ContentControl;

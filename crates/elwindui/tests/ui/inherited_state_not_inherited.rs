@@ -2,7 +2,6 @@
 // A derived Component's own view that names it — from a DSL value position, from raw Rust, and as
 // an assignment target — must not resolve it as an inherited field; rustc reports the bare name as
 // an unknown value.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 // trybuild compiles fixtures outside the workspace lint table, which is where the generated
 // cfg(rust_analyzer) gate is registered for check-cfg; keep the snapshot to the diagnostic under test.
 #![allow(unexpected_cfgs)]

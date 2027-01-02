@@ -2,7 +2,6 @@
 //! `#[prop]`s have their values, so neither may initialise a fixed `#[param]` of the base there,
 //! `once!` included: the base would silently keep the default. Issue #462: a base in the same crate
 //! follows the same rule, and neither kind of fixed `#[param]` takes a value that changes.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 #[elwindui::component(inherits elwindui_external_component_fixture::ExternalDefaultsBase)]
 struct OnceParam {

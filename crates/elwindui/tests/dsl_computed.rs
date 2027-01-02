@@ -1,7 +1,7 @@
 //! Issue #468: what a `#[computed]` field of a component may read, when it is computed, and how a
 //! derived component replaces its expression.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths, dead_code)]
+#![allow(dead_code)]
 
 use std::cell::RefCell;
 use std::rc::Rc;

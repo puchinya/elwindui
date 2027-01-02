@@ -429,7 +429,6 @@ pub(crate) fn build_component_struct_shadow(
     let capability_macro = quote! {
         #[doc(hidden)]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #capability_macro_ident {
             (@impl $target:ty) => {
                 #macro_capability_impls
@@ -521,7 +520,6 @@ pub(crate) fn build_component_struct_shadow(
         quote! {
             #[doc(hidden)]
             #[macro_export]
-            #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
             macro_rules! #component_inherit_ident {
                 ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
                     impl $OwnTrait for $SubType {}
@@ -530,9 +528,8 @@ pub(crate) fn build_component_struct_shadow(
             }
 
             #[doc(hidden)]
-            #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
             pub mod #component_macro_mod_ident {
-                pub use crate::#component_inherit_ident;
+                pub use #component_inherit_ident;
                 pub use super::#component_ext_ident as __ElwindUIOwnExt;
             }
         }

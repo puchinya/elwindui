@@ -1,6 +1,6 @@
 // Issue #360: a component's generated accessor must not shadow a method its base declares —
 // `#[state] show` on a Window component would make `window.show()` read the field.
-#![allow(unexpected_cfgs, macro_expanded_macro_exports_accessed_by_absolute_paths)]
+#![allow(unexpected_cfgs)]
 
 #[elwindui::component(inherits Window)]
 struct ShadowingWindow {

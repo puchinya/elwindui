@@ -1,8 +1,6 @@
 //! Issue #468: what a `for` row may contain — the fields of a plain struct, `EnvironmentScope`,
 //! and `if` / `match` / `if let` both directly in the body and inside an element of the row.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::RefCell;
 use std::rc::Rc;
 

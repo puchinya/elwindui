@@ -1,7 +1,5 @@
 //! Transparent, always-on-top mascot Window using the repository's real alpha PNG.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::{Point, Rect};
 use elwindui::core::graphics::{BitmapImage, ImageDrawOptions, ImageFit, RenderContext};
 use elwindui::core::input::{MouseButton, PointerEventArgs};

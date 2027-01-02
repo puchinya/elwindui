@@ -2,7 +2,6 @@
 // published with `#[constructor_inputs]` (`InternalOnly` below), and an abstract class (`Layout`,
 // and `NativeControl` since Issue #313 made it a Core abstract class), have no public constructor:
 // their constructor ABI rejects every use.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 #[elwindui::component(inherits elwindui::ui::VerticalLayout)]
@@ -24,8 +23,13 @@ impl InternalOnly {
     }
 }
 
+/// Generated macros of this crate are reached through a module, never by their crate-root path.
+mod entrance {
+    pub(crate) use crate::*;
+}
+
 fn main() {
-    let _ = crate::__elwindui_ctor_InternalOnly!(@new InternalOnly, props = []);
+    let _ = entrance::__elwindui_ctor_InternalOnly!(@new InternalOnly, props = []);
     let _ = elwindui::__elwindui_ctor_NativeControl!(@new elwindui::ui::NativeControl, props = []);
     let _ = elwindui::__elwindui_ctor_Layout!(@new elwindui::ui::Layout, props = []);
 }

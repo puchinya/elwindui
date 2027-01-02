@@ -13,10 +13,6 @@
 //! `Button` → a generated component in a user crate), reproduced as a minimal, backend-independent
 //! fixture that needs no native window construction.
 
-// See `crates/elwindui-macros/src/class.rs`'s own doc comment on `inherit_macro_self_ref_path` —
-// every crate using `#[class]` with a same-crate `inherits` chain needs this.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui_bridge_fixture_backend::BridgeFixtureConcrete;
 use elwindui_bridge_fixture_iface::{BridgeFixtureGenericOrdinaryBaseExt, BridgeFixtureRootExt};
 

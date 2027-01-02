@@ -1,7 +1,5 @@
 //! Durable fixture for `tests/e2e/accessibility-semantics/scenario.md`.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::accessibility::AccessibilityRole;
 use elwindui::core::base::{CornerRadius, Rect};
 use elwindui::core::graphics::{Brush, Color, RenderContext};

@@ -16,19 +16,13 @@
 //! Phase, but affected by its common-infrastructure focus-wiring changes) as the demo counterpart
 //! to the `docs/status/control_status.md` regression-check procedure.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 mod menu_fixture;
 mod popup_hosts;
 mod rich_popup;
 mod tab_order;
 
 use elwindui::core::input::Key;
-#[allow(unused_imports)]
-use elwindui::core::ui::{
-    CheckState, ContextMenuPresentation, LayoutExt, TextBlockExt, UIElementExt, ViewFactory,
-    WindowExt,
-};
+use elwindui::core::ui::{CheckState, ViewFactory, WindowExt};
 
 #[elwindui::viewmodel]
 mod controls_demo_view_model {

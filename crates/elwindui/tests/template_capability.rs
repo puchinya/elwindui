@@ -6,8 +6,6 @@
 //! and declares generated components. This test is crate C. Crates A and B carry the same
 //! compile-time assertions under both `cargo check` and `--cfg rust_analyzer`.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::ui::{TemplateProperty, WritableTemplateProperty};
 use elwindui_template_capability_class_fixture::{
     TemplatableExt as _, has_template_capability, has_template_property,
@@ -112,19 +110,24 @@ fn template_text(control: &dyn elwindui::core::ui::UIElementExt) -> String {
     text
 }
 
+/// Generated macros of this crate are reached through a module, never by their crate-root path.
+mod entrance {
+    pub(crate) use crate::*;
+}
+
 #[test]
 fn the_capability_query_crosses_crate_boundaries() {
     assert!(has_template_capability!(
-        crate::__elwindui_template_capabilities_ThirdCrateTemplatable
+        entrance => __elwindui_template_capabilities_ThirdCrateTemplatable
     ));
     assert!(!has_template_capability!(
-        elwindui_template_capability_fixture::__elwindui_template_capabilities_CrossCrateUnmarked
+        elwindui_template_capability_fixture => __elwindui_template_capabilities_CrossCrateUnmarked
     ));
     assert!(!has_template_capability!(
-        elwindui_template_capability_class_fixture::__elwindui_template_capabilities_Control
+        elwindui_template_capability_class_fixture => __elwindui_template_capabilities_Control
     ));
     assert!(has_template_capability!(
-        crate::__elwindui_template_capabilities_ThirdCrateTemplated
+        entrance => __elwindui_template_capabilities_ThirdCrateTemplated
     ));
 }
 

@@ -1,7 +1,6 @@
 //! Issue #462 (from #461): a semantic brush follows the theme wherever its element is written: in
 //! an `if`/`match` branch, a `for` row, a template, or an `EnvironmentScope`. A theme change sets
 //! only brushes again.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::component;
 use elwindui::core::environment::EnvironmentContext;

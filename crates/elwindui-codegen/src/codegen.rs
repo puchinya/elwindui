@@ -1857,7 +1857,6 @@ pub fn unconstructible_class_abi(type_name: &str, reason: &str) -> TokenStream {
     quote! {
         #[doc(hidden)]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #macro_ident {
             ($($tokens:tt)*) => { compile_error!(#message) };
         }
@@ -2648,7 +2647,6 @@ fn build_constructor_macro(
         #[doc(hidden)]
         #[doc = #return_doc]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
             macro_rules! #macro_ident {
             (@new $target:path, props = [$($props:tt)*]) => {{
                 $crate::#macro_ident!(@validate_new props = [$($props)*]);
@@ -6350,8 +6348,8 @@ fn environment_key_prefix(f: &FieldDef) -> Option<&str> {
 /// referenced via an absolute path from *other* macro-generated code, which trips rustc's
 /// deny-by-default `macro_expanded_macro_exports_accessed_by_absolute_paths` future-incompatible
 /// lint (confirmed by an isolated multi-crate repro before this function was written — this is
-/// exactly the lint Issue #129's own constraints section rules out depending on, unlike `#[class]`'s
-/// own `__elwindui_inherit_*!`/`__elwindui_props_*!`, which use `#[allow(..)]` for it). Instead this
+/// exactly the lint Issue #129's own constraints section rules out depending on; `#[class]`'s own
+/// macros, which forward along a chain, avoid it through `crate::macro_route`). Instead this
 /// emits `preamble = "use #prefix::#macro; type #alias = #macro!();"` (a local item pair — a
 /// `use`-import followed by a bare, unqualified macro call, not an absolute-path one) and returns
 /// `key_type = #alias`, a plain local type identifier the caller splices in place of the type it

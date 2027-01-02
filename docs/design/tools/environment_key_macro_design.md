@@ -27,9 +27,9 @@
 
 ## `macro_expanded_macro_exports_accessed_by_absolute_paths` を避ける
 
-`#[class]` 自身の `__elwindui_inherit_*!`/`__elwindui_props_*!` の呼び出し箇所は、絶対pathによるmacroの呼び出しを生成コードへ直接埋め込み（`elwindui::core::#props_macro!(..)`）、そのために `#[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]` を付ける。これは既定でdenyの、将来の非互換に関するlintである。macroが生成したコードが、（それ自体もmacroが生成したコードの中で定義された）`macro_export` 宣言の `macro_rules!` を絶対pathで参照すると発火する。Issue #129は、crateをまたぐ新しい仕組みが、同じallowに依存しないことを要求する。
+`macro_expanded_macro_exports_accessed_by_absolute_paths` は既定でdenyの、将来の非互換に関するlintである。macroが生成したコードが、（それ自体もmacroが生成したコードの中で定義された）`macro_export` 宣言の `macro_rules!` を絶対pathで参照すると発火する。生成コードは、利用者のcrate rootの `#![allow(..)]` に依存しない。`#[class]`/`#[component]` のmacroは入口module（[`codegen_design.md`](codegen_design.md) の「生成macroの呼び出し経路」）でこれを避ける。Environment Keyのmacroは引数も転送もないので、次のより小さな形を使う。
 
-方式を決める前に作った、独立した複数crateの再現コードで、素朴な等価の方式が、この既定でdenyのlintに実際に抵触し、`cargo build` をエラーにすることを確認した。素朴な方式では、`environment_key_type` が、`#[class]` のパターンにならって、`some_crate::__elwindui_environment_key_locale!()` を型の位置へ直接埋め込んでいた。対策は、macroを絶対pathで参照しないことである。代わりに、`environment_key_type`/`environment_key_type_by_name` は `(preamble, key_type)` を返す。
+方式を決める前に作った、独立した複数crateの再現コードで、素朴な等価の方式が、この既定でdenyのlintに実際に抵触し、`cargo build` をエラーにすることを確認した。素朴な方式では、`environment_key_type` が、`some_crate::__elwindui_environment_key_locale!()` を型の位置へ直接埋め込んでいた。対策は、macroを絶対pathで参照しないことである。代わりに、`environment_key_type`/`environment_key_type_by_name` は `(preamble, key_type)` を返す。
 
 ```rust
 use some_crate::__elwindui_environment_key_locale;

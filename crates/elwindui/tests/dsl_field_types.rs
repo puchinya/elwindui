@@ -1,7 +1,7 @@
 //! Issue #468: a field of any type that is `Clone` is stored, read and set; nothing is concluded
 //! from the name of its type.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths, dead_code)]
+#![allow(dead_code)]
 
 use std::rc::Rc;
 

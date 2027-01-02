@@ -1,8 +1,6 @@
 //! PR #312 Implementation Contract v3 (T8): a same-crate class-backed Component is used from a
 //! `view!` like any other element, and sits between generated levels of an inheritance chain.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::RefCell;
 
 use elwindui::core::ui::UIElementExt;

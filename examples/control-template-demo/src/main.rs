@@ -1,8 +1,6 @@
 //! Issue #83 `ControlTemplate` example: typed Environment override, capturing factory,
 //! reactive declared parent alias, and `ContentPresenter`-based logical content.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::ui::{TextBlock, TextBlockExt as _, WindowExt};
 use elwindui::template_view;
 

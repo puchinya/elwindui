@@ -16,7 +16,6 @@
 //! and both scenarios below run inside a single `run()` call, mirroring that file's own
 //! multi-scenario-per-`run()` convention.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![cfg(all(feature = "backend-winui3", target_os = "windows"))]
 
 use elwindui::core::base::Size;

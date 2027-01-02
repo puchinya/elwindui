@@ -1,8 +1,6 @@
 //! PR #312 Implementation Contract v3: builtins written with the plain `#[component]` attribute
 //! keep their hand-written storage and get the same constructor ABI as generated Components.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::ui::UIElementExt as _;
 
 /// T1/T12: the facade-root constructor ABI of `VerticalLayout` (a class-backed `#[component]` in
@@ -11,12 +9,12 @@ use elwindui::core::ui::UIElementExt as _;
 #[test]
 fn vertical_layout_constructor_abi_sets_own_and_inherited_properties() {
     let layout = elwindui::__elwindui_ctor_VerticalLayout!(
-        @new elwindui::ui::VerticalLayout, props = [(spacing => 8.0), (margin => 4.0)]
+        @extern @new elwindui::ui::VerticalLayout, props = [(spacing => 8.0), (margin => 4.0)]
     );
     #[allow(unused_variables)]
     let environment = elwindui::core::environment::application_environment();
     elwindui::__elwindui_ctor_VerticalLayout!(
-        @new_initial_props layout, props = [(spacing => 8.0), (margin => 4.0)],
+        @extern @new_initial_props layout, props = [(spacing => 8.0), (margin => 4.0)],
         environment = environment
     );
     assert_eq!(layout.margin(), 4.0);
@@ -60,18 +58,18 @@ fn native_builtins_build_through_their_constructor_abi() {
         #[allow(unused_variables)]
         let environment = elwindui::core::environment::application_environment();
         let button = elwindui::__elwindui_ctor_Button!(
-            @new elwindui::ui::Button, props = [(text => "abi")]
+            @extern @new elwindui::ui::Button, props = [(text => "abi")]
         );
         elwindui::__elwindui_ctor_Button!(
-            @new_initial_props button, props = [(text => "abi")], environment = environment
+            @extern @new_initial_props button, props = [(text => "abi")], environment = environment
         );
         assert_eq!(label(&*button).as_deref(), Some("abi"));
 
         let window = elwindui::__elwindui_ctor_Window!(
-            @new elwindui::ui::Window, props = [(title => "abi window")]
+            @extern @new elwindui::ui::Window, props = [(title => "abi window")]
         );
         elwindui::__elwindui_ctor_Window!(
-            @new_initial_props window, props = [(title => "abi window")], environment = environment
+            @extern @new_initial_props window, props = [(title => "abi window")], environment = environment
         );
         // The native window is realized lazily (native_peer_design.md §7). Show it so closing it
         // releases the only native window and ends `application::run`.

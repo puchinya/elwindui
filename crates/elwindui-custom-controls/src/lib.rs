@@ -1,7 +1,5 @@
 //! Reusable templated custom controls shared by Docking and application code.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 extern crate self as elwindui;
 
 pub use elwindui_macros::{class, component};

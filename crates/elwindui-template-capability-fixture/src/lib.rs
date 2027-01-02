@@ -10,8 +10,6 @@
 //! `elwindui-template-capability-class-fixture`; this crate inherits those classes cross-crate.
 //! `crates/elwindui/tests/template_capability.rs` adds a further crate hop and runtime checks.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui_template_capability_class_fixture::{
     ControlExt as _, TemplatableExt as _, has_template_capability, has_template_property,
     has_writable_template_property, template_property_key,
@@ -47,14 +45,19 @@ impl CrossCrateUnmarked {
     }
 }
 
+/// Generated macros of this crate are reached through a module, never by their crate-root path.
+mod entrance {
+    pub(crate) use crate::*;
+}
+
 const _: () = assert!(has_template_capability!(
-    crate::__elwindui_template_capabilities_CrossCrateTemplatable
+    entrance => __elwindui_template_capabilities_CrossCrateTemplatable
 ));
 const _: () = assert!(!has_template_capability!(
-    crate::__elwindui_template_capabilities_CrossCrateUnmarked
+    entrance => __elwindui_template_capabilities_CrossCrateUnmarked
 ));
 const _: () = assert!(has_template_capability!(
-    elwindui_template_capability_class_fixture::__elwindui_template_capabilities_TemplatableGrandChild
+    elwindui_template_capability_class_fixture => __elwindui_template_capabilities_TemplatableGrandChild
 ));
 
 // ---------------------------------------------------------------------------------------------

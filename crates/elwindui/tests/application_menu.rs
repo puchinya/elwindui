@@ -1,8 +1,6 @@
 //! `elwindui::ui::ApplicationMenu` written in the DSL, and the ownership of `MenuBar` across
 //! `Window` and `ApplicationMenu` (Issue #326).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::Rect;
 use elwindui::core::graphics::IconSource;
 use elwindui::core::ui::native::{

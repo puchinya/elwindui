@@ -1,7 +1,6 @@
 // Issue #138: `docs/specs/dsl_spec.md` §13 rules 12/13 for Observable owner paths — an unknown
 // store property, a two-way target that is read-only or optional-chained, a `#[param]` reading a
 // store, and an arm binding shadowing a field are compile errors.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 #[elwindui::store]

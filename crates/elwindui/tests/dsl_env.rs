@@ -1,7 +1,5 @@
 //! Issue #468: `elwindui::env` and `cfg!` (`docs/specs/dsl_spec.md` §8).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::ui::{TextBlock, UIElementExt};
 use elwindui::env;
 

@@ -1,7 +1,6 @@
 //! Issue #462: when several places give one property its initial value, the outermost wins: the use
 //! site, then the most-derived class, down to the base. The order in which the names are written
 //! does not matter.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::component;
 use elwindui::core::environment::EnvironmentContext;

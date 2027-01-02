@@ -1,7 +1,5 @@
 //! As `content_written_twice.rs`, for an element declared in this crate.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[elwindui::component(inherits VerticalLayout)]
 #[content(inner)]
 struct Slot {

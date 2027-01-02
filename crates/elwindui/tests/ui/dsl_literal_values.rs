@@ -1,5 +1,4 @@
 // Issue #468: literals of a view that are wrong whatever happens when it runs.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 use elwindui::component;
 
 #[component(inherits VerticalLayout)]

@@ -198,7 +198,6 @@ dependencies = [
  "elwindui",
  "elwindui-custom-controls",
  "elwindui-docking",
- "serde_json",
 ]
 
 [[package]]

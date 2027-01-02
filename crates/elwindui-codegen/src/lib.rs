@@ -26,6 +26,7 @@ pub mod component_frontend;
 pub mod constraints;
 pub mod environment_frontend;
 mod free_names;
+pub mod macro_route;
 mod macro_scope;
 pub mod owner_path;
 pub mod parser;

@@ -5,7 +5,6 @@
 //! `deny(unexpected_cfgs)` is part of the regression: generated code that tests a feature this
 //! crate does not declare fails to compile here.
 #![deny(unexpected_cfgs)]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::core::input::{Key, KeyChord, KeyModifiers, ShortcutDecl, ShortcutScope};
 use elwindui::core::ui::UIElementExt as _;

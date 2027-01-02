@@ -1,5 +1,3 @@
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[cfg(all(target_os = "macos", feature = "backend-appkit"))]
 mod appkit_lifetime {
     use elwindui::core::ui::WindowExt;

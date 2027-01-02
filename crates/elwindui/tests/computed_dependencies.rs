@@ -2,8 +2,6 @@
 //! §9), through chains of computed fields and through `format!` arguments, in view models, stores
 //! and components.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::RefCell;
 use std::rc::Rc;
 

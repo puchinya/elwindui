@@ -7,10 +7,6 @@
 //! inheritance (Refs #23) is exercised end to end through a user-defined `inherits` chain, rather
 //! than just asserted on as generated-token text.
 
-// Required in the crate root of anything using `#[elwindui_macros::class]` (which every
-// `inherits`-carrying component becomes) — see docs/specs/macro_class_spec.md §10.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::ui::WindowExt;
 
 mod ui;

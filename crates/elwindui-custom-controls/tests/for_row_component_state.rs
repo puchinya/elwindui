@@ -2,8 +2,6 @@
 //! around the `for`, as eager rows do (`elwindui/tests/for_row_component_state.rs`). Issue #425:
 //! their handlers use the item.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 

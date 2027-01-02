@@ -4,8 +4,6 @@
 //! and the private runtime realization separate. Applications import this crate explicitly as
 //! `elwindui_docking`; nothing is re-exported by the `elwindui` facade.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 extern crate self as elwindui;
 
 pub use elwindui_macros::{class, component, template_view};

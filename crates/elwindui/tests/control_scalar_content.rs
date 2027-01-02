@@ -1,7 +1,5 @@
 //! Runtime coverage for the metadata-driven scalar content path on `Control`.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::ui::{ControlExt as _, TextBlock, UIElementExt};
 use std::rc::Rc;
 

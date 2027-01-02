@@ -18,8 +18,6 @@
 //! `#[elwindui::environment_key]`/component set so the two tests in this file can't race on the
 //! same key under `cargo test`'s pooled-thread harness.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[elwindui::environment_key(
     name = mount_time_resolution_nested_locale,
     value = String,

@@ -1,6 +1,5 @@
 // PR #312 contract v3 (D2, T10): `construct` of a Component with hand-written storage is the
 // constructor, not a method: each misuse is a precise compile error.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs, unused_variables)]
 
 #[elwindui::component(inherits elwindui::core::ui::Layout)]

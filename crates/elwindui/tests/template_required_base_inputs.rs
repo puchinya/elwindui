@@ -1,6 +1,5 @@
 //! Issue #462 (from #382): a component with a `template:` takes over its base's required
 //! `#[param]`s and `#[bindable]`s as constructor inputs, as a component with a `body:` does.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::component;
 use elwindui::core::ui::UIElementExt;

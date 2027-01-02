@@ -11,8 +11,6 @@
 //!   and every subscription is released on unmount. (A required `#[bindable]` base field is
 //!   auto-forwarded as a derived constructor input; see `inherited_required_params.rs`.)
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 

@@ -2,8 +2,6 @@
 //! items of enclosing `for`s, as plain Rust values.
 //! `elwindui-custom-controls/tests/for_row_component_state.rs` covers rows built on demand.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::rc::Rc;
 
 use elwindui::core::base::{Point, Size};

@@ -23,8 +23,6 @@
 //! so every action can be told apart from an earlier one, and `targets=` tells whether B and D were
 //! positively identified.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};

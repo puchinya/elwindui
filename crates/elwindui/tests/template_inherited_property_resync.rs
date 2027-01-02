@@ -1,7 +1,6 @@
 //! Issue #458: inside a ControlTemplate, an attribute that reads a property of the templated
 //! control follows it, whichever class declares the attribute (the element's own component, an
 //! ancestor, another crate, a builtin). `once!` and a fixed `#[param]` keep the first value.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::core::environment::EnvironmentContext;
 use elwindui::core::graphics::{Brush, Color};

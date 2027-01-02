@@ -9,8 +9,6 @@
 //! - Deep hierarchy (3+ levels)
 //! - Dynamic region (if) subtree unmount
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};

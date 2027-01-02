@@ -2,7 +2,6 @@
 //! `body: view! { .. }`; its ControlTemplate holds only the visual tree. The
 //! Control is then its own single focus target, so `focus()`-style programmatic focus and Tab
 //! traversal deliver got-focus to the same element.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::core::focus::{FocusDirection, FocusTracker};
 use elwindui::core::input::FocusState;

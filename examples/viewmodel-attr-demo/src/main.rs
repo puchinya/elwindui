@@ -11,10 +11,6 @@
 //! `inherits` base, Refs #25), rather than just asserted on as token text in `elwindui-codegen`'s
 //! own unit tests.
 
-// Required in the crate root of anything using `#[elwindui_macros::class]` (which every
-// `inherits`-carrying component becomes) — see docs/specs/macro_class_spec.md §10.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[elwindui::viewmodel]
 mod counter_vm {
     pub struct Counter {

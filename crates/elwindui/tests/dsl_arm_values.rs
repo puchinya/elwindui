@@ -1,7 +1,6 @@
 //! Issue #468: what reads the value of an `if let`/`match` arm follows it, wherever it stands in
 //! the arm, and an element of the arm may change that value while it enters or leaves.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use std::cell::RefCell;
 use std::rc::Rc;

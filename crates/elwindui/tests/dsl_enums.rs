@@ -1,7 +1,5 @@
 //! Issue #468: `values()` and `label()` of a `#[elwindui::dsl_enum]` (`docs/specs/dsl_spec.md` §7).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::component;
 use elwindui::core::ui::{TextBlock, UIElementExt};
 use elwindui_external_component_fixture::ExternalMode;

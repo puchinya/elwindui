@@ -7,7 +7,6 @@
 //! test-harness worker threads). WinUI3 executes the same lifecycle in a real hosted application
 //! and verifies that hide/re-show does not rebuild and close performs child-first recursive unmount.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![cfg(any(feature = "backend-appkit", feature = "backend-winui3"))]
 
 use elwindui::core::ui::WindowExt;

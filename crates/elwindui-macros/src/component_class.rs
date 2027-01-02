@@ -402,7 +402,6 @@ fn rust_analyzer_shape_stub(
         #[allow(unexpected_cfgs)]
         #[doc(hidden)]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #macro_ident {
             (@required_params $cb:path, { $($item:tt)* }) => {
                 $cb! { { $($item)* } [#(#inputs),*] [] }
@@ -430,7 +429,6 @@ fn rust_analyzer_shape_stub(
         #[allow(unexpected_cfgs)]
         #[doc(hidden)]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #inherit {
             ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
                 impl $OwnTrait for $SubType {}
@@ -441,9 +439,8 @@ fn rust_analyzer_shape_stub(
         #[cfg(rust_analyzer)]
         #[allow(unexpected_cfgs)]
         #[doc(hidden)]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         pub mod #macros_of {
-            pub use crate::#inherit;
+            pub use #inherit;
             pub use super::#ext as __ElwindUIOwnExt;
         }
 
@@ -451,7 +448,6 @@ fn rust_analyzer_shape_stub(
         #[allow(unexpected_cfgs)]
         #[doc(hidden)]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #capability {
             (@impl $target:ty) => {
                 #base_capability_exported!(@impl $target);

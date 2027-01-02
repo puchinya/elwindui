@@ -12,10 +12,7 @@
 //! inserts a 120 DIP spacer before a tall probe TextBox over a fixed 12 s linear transaction, so a
 //! driver can click a point inside the probe's shown bounds but outside its target bounds.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::environment::{ReduceMotionEnvironment, application_environment};
-#[allow(unused_imports)]
 use elwindui::core::ui::{Animation, Transition, WindowExt};
 use std::time::Duration;
 

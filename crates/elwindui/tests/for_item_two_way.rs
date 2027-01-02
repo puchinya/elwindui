@@ -7,8 +7,6 @@
 //! test harness invokes test functions from worker threads. `elwindui-core` separately tests the
 //! `DynamicChildSlot` subscription Drop path.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::rc::Rc;
 
 #[elwindui::viewmodel]

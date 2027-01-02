@@ -56,7 +56,7 @@ replacementだけを担当する。targetはRustのexpected typeから推論せ�
 許可し、standalone/reusable function formはconcrete targetをheaderに明記する。生成されたtemplate subtreeの
 component descendantsはfactoryへ渡されたEnvironmentを明示的にmountへ伝播する。
 
-host合成のcomponent（`inherits Window` と `inherits TrayIcon`）は、`new()` の後も `Created` のままで、最初の `show()` で初めて本体を構築する。このため、本体の子に対する生成済みの `#[id]` アクセサは、そのmountの後でだけ有効である。mount前のcontentは、コンストラクタのParam、または（`Window` では）最初の `content:` の変換を通じて渡し、対象component自身のmountより前に接続されるようにする。`TrayIcon` のhost合成は `TrayIconExt::mount_override` / `TrayIconExt::unmount_override` を使い、`Window` 専用の `content_element` と `WindowLifecycleHost` の接続を省く。
+host合成のcomponent（`inherits Window`、`inherits TrayIcon`、`inherits ApplicationMenu`）は、`new()` の後も `Created` のままで、最初の `show()` で初めて本体を構築する。このため、本体の子に対する生成済みの `#[id]` アクセサは、そのmountの後でだけ有効である。mount前のcontentは、コンストラクタのParam、または（`Window` では）最初の `content:` の変換を通じて渡し、対象component自身のmountより前に接続されるようにする。`TrayIcon` のhost合成は `TrayIconExt::mount_override` / `TrayIconExt::unmount_override` を使い、`Window` 専用の `content_element` と `WindowLifecycleHost` の接続を省く。`ApplicationMenu` は、`ApplicationMenuExt` の同じ名前のhookを使い、`TrayIcon` と同じ形で生成する。host合成の基底の名前は、生成と解析用shadowが共通の1つの関数で判定する。本体に属性名なしで書いた子要素は、ほかの要素と同じく、基底が `#[content(..)]` で指定したプロパティへ `@children` で渡す。その型が `Option<Rc<dyn ..>>` の場合は `Some` で包む。
 
 Template propertyの`KEY`はfield-name literalから生成時に計算するcompile-time 64-bit FNV-1a-style token
 であり、runtime registryやstring lookupは持たない。衝突は同一targetへの重複trait impl/associated type

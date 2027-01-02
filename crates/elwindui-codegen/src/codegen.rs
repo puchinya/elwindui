@@ -4952,8 +4952,10 @@ fn resolve_composed_shape(
     result
 }
 
-fn is_external_host_composition_base(name: &str) -> bool {
-    matches!(name, "Window" | "TrayIcon")
+/// The top-level hosts of `elwindui-core` that are not a `UIElement`: a component inheriting one is
+/// a host composition.
+pub(crate) fn is_external_host_composition_base(name: &str) -> bool {
+    matches!(name, "Window" | "TrayIcon" | "ApplicationMenu")
 }
 
 /// Resolves whether the component at `key` inherits a hand-written native host with no `UIElement`
@@ -4993,7 +4995,7 @@ fn resolve_host_composition_base(
                 None
             }
         }
-        // External (no local `TypeInfo`): `Window` and `TrayIcon` are the hand-written native
+        // External (no local `TypeInfo`): `Window`, `TrayIcon` and `ApplicationMenu` are the native
         // hosts with no `UIElement` of their own, matching `generate_view`'s own fallback.
         None if is_external_host_composition_base(base) => {
             Some((base.to_string(), (Vec::new(), base.to_string())))
@@ -9719,6 +9721,10 @@ fn generate_view(
                         let type_path = dsl_concrete_type_path(&node.type_path, None);
                         let ext_path = dsl_ext_path(&node.type_path, None);
                         let sets = emit_external_attribute_sets(node, &ctx, from, table);
+                        let children = emit_external_initial_children(
+                            node,
+                            &dsl_props_macro_path(&node.type_path, None),
+                        );
                         let computed_from_base = computed_from_base(binding);
                         construct_stmts.extend(quote! {
                             #[allow(unused_imports)]
@@ -9735,6 +9741,7 @@ fn generate_view(
                             use #ext_path as _;
                             let #binding = &self.base;
                             #sets
+                            #children
                         });
                     }
                 }
@@ -9992,8 +9999,7 @@ fn generate_view(
         // `#[class(inherits = Window)]` generates the `WindowExt` forwarding, including `show`.
         TokenStream::new()
     } else if is_external_host_composition_base(&resolved_root.type_path) {
-        // A top-level host (`Window` / `TrayIcon`) must use `inherits Window` / `inherits TrayIcon`
-        // to receive its host extension API.
+        // A top-level host (`Window` / `TrayIcon` / `ApplicationMenu`) must be inherited to receive its host extension API.
         TokenStream::new()
     } else if root_is_native {
         let root_expr = into_any_view_if_needed(
@@ -10525,11 +10531,10 @@ fn generate_view(
     // specifically, not on every composed component. UFCS (`<Self as WindowExt>::..`), matching
     // this same generated block's existing `content_element`/`show`/`hide`/`close` precedent.
     let is_window_host_composition = host_composition_base.as_deref() == Some("Window");
-    let is_tray_host_composition = host_composition_base.as_deref() == Some("TrayIcon");
-    let host_ext_trait = if is_tray_host_composition {
-        quote! { elwindui::core::ui::TrayIconExt }
-    } else {
-        quote! { elwindui::core::ui::WindowExt }
+    let host_ext_trait = match host_composition_base.as_deref() {
+        Some("TrayIcon") => quote! { elwindui::core::ui::TrayIconExt },
+        Some("ApplicationMenu") => quote! { elwindui::core::ui::ApplicationMenuExt },
+        _ => quote! { elwindui::core::ui::WindowExt },
     };
     let mount_override_call = is_host_composition.then(|| {
         quote! {
@@ -20650,12 +20655,7 @@ fn emit_external_construction(
     let attached = emit_common_ui_element_setters(node, ctx, from, table, &binding_ts);
     let attribute_values = external_attribute_values(node, ctx, from, table);
     let props_macro = dsl_props_macro_path(&node.type_path, deferred_local);
-    let non_dynamic_children: Vec<_> = node
-        .child_bindings
-        .iter()
-        .filter(|(_, child_ty)| child_ty != DYNAMIC_CHILD_SLOT_MARKER)
-        .map(|(child, _)| quote! { #child.clone() })
-        .collect();
+    let initial_children = emit_external_initial_children(node, &props_macro);
     if let Some(ctor_macro) = node_ctor_macro_path(node, ctx, from, table) {
         let props: Vec<TokenStream> = attribute_values
             .iter()
@@ -20693,13 +20693,6 @@ fn emit_external_construction(
                     }
                 }
             });
-        let initial_children = if non_dynamic_children.is_empty() {
-            TokenStream::new()
-        } else {
-            quote! {
-                #props_macro!(@children #binding, [#(#non_dynamic_children),*]);
-            }
-        };
         // The external ABI constructs view-bearing generated components through
         // `__new_unmounted`; mount must happen only after required parameters, defaulted Params,
         // authored Props and property/content operations have all been initialized.
@@ -20911,6 +20904,21 @@ fn emit_external_attribute_sets(
     let props_macro = dsl_props_macro_path(&node.type_path, None);
     let values = external_attribute_values(node, ctx, from, table);
     emit_external_attribute_sets_from_values(node, ctx, &props_macro, &values)
+}
+
+/// Gives `node`'s static nested elements to its content property.
+fn emit_external_initial_children(node: &PlannedNode, props_macro: &TokenStream) -> TokenStream {
+    let binding = &node.binding;
+    let children: Vec<_> = node
+        .child_bindings
+        .iter()
+        .filter(|(_, child_ty)| child_ty != DYNAMIC_CHILD_SLOT_MARKER)
+        .map(|(child, _)| quote! { #child.clone() })
+        .collect();
+    if children.is_empty() {
+        return TokenStream::new();
+    }
+    quote! { #props_macro!(@children #binding, [#(#children),*]); }
 }
 
 /// Emits an `EnvironmentScope { key: value, .. }` node's own statement (CI-7 of #80, closes #100):

@@ -2443,11 +2443,15 @@ fn build_props_macro(
                 },
             };
             let single_slot_arm = matches!(attach_kind(&p.ty), AttachKind::SingleSlot).then(|| {
+                let child = match option_inner(&p.ty) {
+                    Some(_) => quote! { ::core::option::Option::Some($child) },
+                    None => quote! { $child },
+                };
                 quote! {
                     (@children_erased_into $origin:ident, #name, $recv:expr, [$child:expr]) => {
                         {
                             #ext_import
-                            $recv.#setter($child);
+                            $recv.#setter(#child);
                         }
                     };
                 }
@@ -3814,7 +3818,13 @@ fn wrap_owned_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
 /// nested element, never an already-erased handle, so the call is always safe here. Found via a
 /// real notepad screenshot regression (Refs #14): a `TabViewItem { DocumentView { .. } }` bare
 /// child compiled fine but the `DocumentView` never actually reached the visual tree.
+///
+/// An `Option` slot (`ApplicationMenu.menu_bar`) holds the child as `Some`.
 fn single_slot_child_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
+    if let Some(inner) = option_inner(ty) {
+        let value = single_slot_child_value(inner, value);
+        return quote! { ::core::option::Option::Some(#value) };
+    }
     let Some(bound) = rc_dyn_trait_bound(ty) else {
         return value;
     };

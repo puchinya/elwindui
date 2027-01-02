@@ -521,14 +521,18 @@ impl<P: ?Sized> ParentLease<P> {
     /// Panics with a diagnostic when the item belongs to a live owner other than `owner`. Changes
     /// nothing.
     pub(crate) fn check(&self, owner: &Weak<P>, item: &str, parent: &str) {
-        let foreign = match &*RefCell::borrow(&self.owner) {
+        if self.is_foreign(owner) {
+            foreign_owner_panic(item, parent);
+        }
+    }
+
+    /// Whether the item belongs to a live owner other than `owner`.
+    fn is_foreign(&self, owner: &Weak<P>) -> bool {
+        match &*RefCell::borrow(&self.owner) {
             Some(current) => {
                 !Weak::<P>::ptr_eq(current, owner) && Weak::<P>::strong_count(current) > 0
             }
             None => false,
-        };
-        if foreign {
-            foreign_owner_panic(item, parent);
         }
     }
 
@@ -565,6 +569,76 @@ pub(crate) fn release_removed_items<T: ?Sized, P: ?Sized>(
         }
         if lease(item).release(owner) {
             on_release(item);
+        }
+    }
+}
+
+/// A property that owns at most one value whose native entry can be attached to only one native
+/// parent: `MenuBarItem.submenu`, and the `menu_bar` of `Window` and `ApplicationMenu`
+/// (`ui_spec.md` §9, Issue #326).
+///
+/// The value's [`ParentLease`] refers to this slot's token, not to the owning component, so the same
+/// lease works whatever type owns the slot, and it is free as soon as the slot is dropped.
+pub(crate) struct OwnedSlot<T: ?Sized> {
+    token: Rc<()>,
+    value: RefCell<Option<Rc<T>>>,
+}
+
+impl<T: ?Sized> OwnedSlot<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            token: Rc::new(()),
+            value: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<Rc<T>> {
+        RefCell::borrow(&self.value).clone()
+    }
+
+    /// Stores `new` and calls `push` with it, then frees the previous value's lease. Setting the
+    /// current value again does nothing.
+    ///
+    /// Panics before any change when `new` belongs to another live slot; `what` names the value's
+    /// type and `places` the properties that can hold it. `push` must detach the previous native
+    /// entry before it attaches the new one. No borrow is held across `push`, which may re-enter.
+    pub(crate) fn replace(
+        &self,
+        new: Option<Rc<T>>,
+        lease: impl Fn(&T) -> &ParentLease<()>,
+        what: &str,
+        places: &str,
+        push: impl FnOnce(Option<&Rc<T>>),
+    ) {
+        let same = match (&*RefCell::borrow(&self.value), &new) {
+            (Some(current), Some(new)) => Rc::ptr_eq(current, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let token = Rc::downgrade(&self.token);
+        if let Some(new) = &new {
+            if lease(new).is_foreign(&token) {
+                panic!(
+                    "elwindui: this `{what}` is already set as {places}. A `{what}` can be in only \
+                     one place at a time, because its native entry cannot be shown in two places; \
+                     set another value there, or close or drop its owner, before setting it here. \
+                     To show the same commands in both places, create a separate `{what}`."
+                );
+            }
+            lease(new).claim(&token);
+        }
+        // The previous value stays alive until its native entry is detached.
+        let previous = self.value.replace(new.clone());
+        push(new.as_ref());
+        let Some(previous) = previous else { return };
+        let is_back = RefCell::borrow(&self.value)
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, &previous));
+        if !is_back {
+            lease(&previous).release(&token);
         }
     }
 }

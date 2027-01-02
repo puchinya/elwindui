@@ -36,6 +36,9 @@ thread_local! {
     static NEXT_WINDOW_ID: Cell<u64> = const { Cell::new(0) };
     static TRAYS: RefCell<Vec<RetainedTrayIcon>> = const { RefCell::new(Vec::new()) };
     static NEXT_TRAY_ID: Cell<u64> = const { Cell::new(0) };
+    static APP_MENUS: RefCell<Vec<(u64, Rc<dyn elwindui_core::ui::ApplicationMenuExt>)>> =
+        const { RefCell::new(Vec::new()) };
+    static NEXT_APP_MENU_ID: Cell<u64> = const { Cell::new(0) };
     static ACTIVATION_POLICY: Cell<ActivationPolicy> = const { Cell::new(ActivationPolicy::Regular) };
     static APP_LOOP_RUNNING: Cell<bool> = const { Cell::new(false) };
     static EXIT_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
@@ -105,6 +108,35 @@ pub(crate) fn retain_tray_icon(owner: Rc<dyn elwindui_core::ui::TrayIconExt>) ->
     id
 }
 
+/// Retains a shown `ApplicationMenu` until [`release_application_menu`]. It never keeps the
+/// application running.
+pub(crate) fn retain_application_menu(owner: Rc<dyn elwindui_core::ui::ApplicationMenuExt>) -> u64 {
+    let id = NEXT_APP_MENU_ID.with(|next| next.replace(next.get().wrapping_add(1)));
+    APP_MENUS.with(|menus| menus.borrow_mut().push((id, owner)));
+    id
+}
+
+/// Releases a retained `ApplicationMenu` outside any `RefCell` borrow.
+pub(crate) fn release_application_menu(id: u64) {
+    let removed = APP_MENUS.with(|menus| {
+        let mut menus = menus.borrow_mut();
+        let index = menus.iter().position(|(retained, _)| *retained == id);
+        index.map(|index| menus.remove(index))
+    });
+    drop(removed);
+}
+
+/// Closes every retained `ApplicationMenu`. One whose `close()` is already running releases itself.
+fn close_application_menus() {
+    let menus: Vec<_> = APP_MENUS.with(|menus| {
+        let menus = menus.borrow();
+        menus.iter().map(|(_, owner)| Rc::clone(owner)).collect()
+    });
+    for menu in menus {
+        menu.close();
+    }
+}
+
 /// Issue #254 §2.4: removes the entry under a short `RefCell` borrow, then drops the removed
 /// owner only after that borrow has ended — owner destruction can synchronously re-enter Window
 /// logic (e.g. via `Drop` on content still mounted), which must never observe `WINDOWS` still
@@ -119,6 +151,9 @@ pub(crate) fn release_window(id: u64) {
         let index = windows.iter().position(|entry| entry.id == id);
         index.map(|index| windows.remove(index))
     });
+    if let Some(window) = &removed {
+        window.owner.as_ui_element().__native_closed();
+    }
     drop(removed);
 }
 
@@ -144,8 +179,8 @@ pub(crate) fn release_tray_icon(id: u64) {
     }
 }
 
-/// Cleanly closes every retained `TrayIcon` and `Window` (disposing all native status items so no
-/// ghost icons remain) and terminates the AppKit application loop.
+/// Cleanly closes every retained `TrayIcon`, `Window` and `ApplicationMenu` (disposing all
+/// native status items so no ghost icons remain) and terminates the AppKit application loop.
 pub fn exit() {
     if EXIT_IN_PROGRESS.with(|flag| flag.replace(true)) {
         return;
@@ -221,6 +256,8 @@ pub fn exit() {
         }
     }
 
+    close_application_menus();
+
     let has_pending_trays = TRAYS.with(|trays| !trays.borrow().is_empty());
     if has_pending_trays {
         // Restore `APP_LOOP_RUNNING` so `release_tray_icon` terminates the app once the final
@@ -252,6 +289,45 @@ pub fn set_activation_policy(policy: ActivationPolicy) {
 /// Returns the last [`ActivationPolicy`] configured on this UI thread (default [`ActivationPolicy::Regular`]).
 pub fn activation_policy() -> ActivationPolicy {
     ACTIVATION_POLICY.with(Cell::get)
+}
+
+/// Uses the real peer, which touches nothing native while there is no menu bar.
+#[cfg(test)]
+mod application_menu_tests {
+    use elwindui_core::ui::native::{clear_native_peer_factory, register_native_peer_factory};
+    use elwindui_core::ui::{ApplicationMenu, ApplicationMenuExt};
+    use std::cell::Cell;
+    use std::rc::{Rc, Weak};
+
+    fn shown() -> Weak<ApplicationMenu> {
+        let menu = ApplicationMenu::new();
+        menu.show();
+        Rc::downgrade(&menu)
+    }
+
+    fn count_terminations() -> Rc<Cell<usize>> {
+        super::reset_window_lifecycle_test_state();
+        register_native_peer_factory(Rc::new(crate::native_ui::AppKitPeerFactory));
+        let count = Rc::new(Cell::new(0));
+        let counted = count.clone();
+        super::TERMINATE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Rc::new(move || counted.set(counted.get() + 1)))
+        });
+        count
+    }
+
+    #[test]
+    fn exit_closes_every_shown_application_menu() {
+        let terminations = count_terminations();
+        super::APP_LOOP_RUNNING.with(|running| running.set(true));
+        let (first, second) = (shown(), shown());
+        assert!(first.upgrade().is_some() && second.upgrade().is_some());
+        super::exit();
+        assert!(first.upgrade().is_none() && second.upgrade().is_none());
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
 }
 
 #[cfg(test)]
@@ -561,6 +637,8 @@ pub(crate) fn should_terminate_after_last_window_closed_policy() -> bool {
 
 #[cfg(test)]
 pub(crate) fn reset_window_lifecycle_test_state() {
+    let menus = APP_MENUS.take();
+    drop(menus);
     WINDOWS.with(|windows| {
         assert!(
             windows.borrow().is_empty(),

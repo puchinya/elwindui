@@ -47,6 +47,7 @@
 //! lifecycle code; read-only fields receive no writable impl.
 
 use crate::ast::{self, ComponentDef};
+use crate::codegen::is_external_host_composition_base;
 // `ComponentPublicShape` is not named directly in this file (only `component_public_shape`'s return
 // value, used structurally) but is re-exported as part of this module's own documented surface
 // (`docs/design/tools/codegen_design.md` §3.2a) alongside the function/enum this file does use.
@@ -324,7 +325,7 @@ pub(crate) fn build_component_struct_shadow(
     // component field with the same name would create two `TemplateProperty<KEY>` impls on the
     // same shadow target.  This mirrors `generate_view`'s structural Control-only condition.
     let is_window_host = base.is_some_and(|base_name| {
-        component.base_path.is_none() && matches!(base_name, "Window" | "TrayIcon")
+        component.base_path.is_none() && is_external_host_composition_base(base_name)
     });
     // Real generation emits the bridge only from `generate_view`, which runs for a component's
     // *effective* view (`codegen::resolve_view_for`): its own authored view (ordinary or explicit
@@ -491,7 +492,7 @@ pub(crate) fn build_component_struct_shadow(
     // macro for a future component inheriting the host component.
     let window_extension_forward = base
         .filter(|base_name| {
-            component.base_path.is_none() && matches!(*base_name, "Window" | "TrayIcon")
+            component.base_path.is_none() && is_external_host_composition_base(base_name)
         })
         .map(|base_name| host_extension_forward_impl(base_name, quote! { #ident }));
 
@@ -500,7 +501,7 @@ pub(crate) fn build_component_struct_shadow(
         let component_inherit_ident = format_ident!("__elwindui_inherit_{ident}");
         let component_macro_mod_ident = format_ident!("__elwindui_macros_of_{ident}");
         let base_forward =
-            if component.base_path.is_none() && matches!(base_name, "Window" | "TrayIcon") {
+            if component.base_path.is_none() && is_external_host_composition_base(base_name) {
                 host_extension_forward_impl(base_name, quote! { $SubType })
             } else {
             // These paths are spliced into an exported `macro_rules!` that downstream crates
@@ -544,7 +545,7 @@ pub(crate) fn build_component_struct_shadow(
     // inherit macro emits only inert trait/accessor glue here; it never constructs, mounts, or
     // subscribes anything.
     let base_hierarchy_shadow = base
-        .filter(|base_name| !matches!(*base_name, "Window" | "TrayIcon"))
+        .filter(|base_name| !is_external_host_composition_base(base_name))
         .map(|base_name| {
             let base_path = base_type_path(component, base_name);
             let inherit_macro = base_inherit_macro_path(component, base_name);
@@ -660,6 +661,9 @@ fn base_ext_trait_path(component: &ComponentDef, base_name: &str) -> TokenStream
     if component.base_path.is_none() && base_name == "TrayIcon" {
         return quote! { elwindui::core::ui::TrayIconExt };
     }
+    if component.base_path.is_none() && base_name == "ApplicationMenu" {
+        return quote! { elwindui::core::ui::ApplicationMenuExt };
+    }
     let mut path: syn::Path = if let Some(path) = component.base_path.as_deref() {
         syn::parse_str(path).expect("component base path must parse as a Rust path")
     } else {
@@ -723,46 +727,50 @@ fn snake_case_ident(name: &str) -> String {
 }
 
 fn host_extension_forward_impl(base_name: &str, target: TokenStream) -> TokenStream {
-    if base_name == "TrayIcon" {
-        tray_icon_extension_forward_impl(target)
-    } else {
+    if base_name == "Window" {
         window_extension_forward_impl(target)
+    } else {
+        simple_host_extension_forward_impl(base_name, target)
     }
 }
 
-fn tray_icon_extension_forward_impl(target: TokenStream) -> TokenStream {
+/// `TrayIcon` and `ApplicationMenu` have the same overridable methods.
+fn simple_host_extension_forward_impl(base_name: &str, target: TokenStream) -> TokenStream {
+    let base = format_ident!("{base_name}");
+    let ext = format_ident!("{base_name}Ext");
+    let dyn_base = format_ident!("__dyn_{}", snake_case_ident(base_name));
     quote! {
-        impl elwindui::core::ui::TrayIconExt for #target {
-            fn as_ui_element(&self) -> &elwindui::core::ui::TrayIcon {
-                elwindui::core::ui::TrayIconExt::as_ui_element(&self.base)
+        impl elwindui::core::ui::#ext for #target {
+            fn as_ui_element(&self) -> &elwindui::core::ui::#base {
+                elwindui::core::ui::#ext::as_ui_element(&self.base)
             }
 
-            fn __dyn_tray_icon(&self) -> &dyn elwindui::core::ui::TrayIconExt {
-                elwindui::core::ui::TrayIconExt::__dyn_tray_icon(&self.base)
+            fn #dyn_base(&self) -> &dyn elwindui::core::ui::#ext {
+                elwindui::core::ui::#ext::#dyn_base(&self.base)
             }
 
-            fn __dyn_x_for_show(&self) -> &dyn elwindui::core::ui::TrayIconExt {
-                elwindui::core::ui::TrayIconExt::__dyn_x_for_show(&self.base)
+            fn __dyn_x_for_show(&self) -> &dyn elwindui::core::ui::#ext {
+                elwindui::core::ui::#ext::__dyn_x_for_show(&self.base)
             }
 
-            fn __dyn_x_for_hide(&self) -> &dyn elwindui::core::ui::TrayIconExt {
-                elwindui::core::ui::TrayIconExt::__dyn_x_for_hide(&self.base)
+            fn __dyn_x_for_hide(&self) -> &dyn elwindui::core::ui::#ext {
+                elwindui::core::ui::#ext::__dyn_x_for_hide(&self.base)
             }
 
-            fn __dyn_x_for_close(&self) -> &dyn elwindui::core::ui::TrayIconExt {
-                elwindui::core::ui::TrayIconExt::__dyn_x_for_close(&self.base)
+            fn __dyn_x_for_close(&self) -> &dyn elwindui::core::ui::#ext {
+                elwindui::core::ui::#ext::__dyn_x_for_close(&self.base)
             }
 
             fn __dyn_x_for_mount_override(
                 &self,
-            ) -> &dyn elwindui::core::ui::TrayIconExt {
-                elwindui::core::ui::TrayIconExt::__dyn_x_for_mount_override(&self.base)
+            ) -> &dyn elwindui::core::ui::#ext {
+                elwindui::core::ui::#ext::__dyn_x_for_mount_override(&self.base)
             }
 
             fn __dyn_x_for_unmount_override(
                 &self,
-            ) -> &dyn elwindui::core::ui::TrayIconExt {
-                elwindui::core::ui::TrayIconExt::__dyn_x_for_unmount_override(&self.base)
+            ) -> &dyn elwindui::core::ui::#ext {
+                elwindui::core::ui::#ext::__dyn_x_for_unmount_override(&self.base)
             }
         }
     }
@@ -1083,6 +1091,33 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("__dyn_tray_icon"), "{s}");
+    }
+
+    #[test]
+    fn struct_shadow_supports_application_menu_host_composition() {
+        let component = demo_component(Some("ApplicationMenu"));
+        let item_struct: syn::ItemStruct = syn::parse_quote! {
+            pub struct ShadowDemo {
+                #[bindable]
+                vm: std::rc::Rc<ShadowDemoViewModel>,
+            }
+        };
+        let view = empty_view("ShadowDemo");
+        let shadow = build_component_struct_shadow(
+            Some("ApplicationMenu"),
+            &item_struct,
+            &component,
+            Some(&view),
+        )
+        .expect("application menu struct shadow should build");
+        parses_as_items(&shadow);
+        let s = shadow.to_string();
+        assert!(
+            s.contains("impl elwindui :: core :: ui :: ApplicationMenuExt for ShadowDemo"),
+            "{s}"
+        );
+        assert!(s.contains("__dyn_application_menu"), "{s}");
+        assert!(!s.contains("TrayIcon"), "{s}");
     }
 
     #[test]

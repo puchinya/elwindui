@@ -919,10 +919,188 @@ pub fn run_menu_lifetime_regression() {
         drop(menu);
 
         run_menu_single_parent_regression();
+        run_displayed_menu_bar_regression();
+    });
+}
 
-        dispatch2::DispatchQueue::main().exec_async(|| {
-            objc2_app_kit::NSApplication::sharedApplication(crate::ffi::mtm()).terminate(None);
-        });
+/// Issue #326 on AppKit: which menu bar is `NSApplication.mainMenu` while windows and application
+/// menus are shown, hidden, closed and dropped, also from inside a native menu action, and that
+/// an application menu does not keep the application running.
+#[cfg(all(feature = "menu-lifetime-regression", target_os = "macos"))]
+fn run_displayed_menu_bar_regression() {
+    use elwindui_core::ui::{
+        __menu_bar_peer_of, ApplicationMenu, ApplicationMenuExt, ListExt, Menu, MenuBar,
+        MenuBarExt, MenuBarItem, MenuBarItemExt, MenuItem, MenuItemExt, Window, WindowExt,
+    };
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSApplication, NSMenu};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn native(bar: &MenuBar) -> Retained<NSMenu> {
+        __menu_bar_peer_of(bar)
+            .as_any()
+            .downcast_ref::<native_ui::menu::AppKitMenuBarPeer>()
+            .expect("AppKit menu bar peer")
+            .inner
+            .ns
+            .clone()
+    }
+    fn main_menu() -> Option<Retained<NSMenu>> {
+        NSApplication::sharedApplication(crate::ffi::mtm()).mainMenu()
+    }
+    fn displays(bar: &MenuBar) -> bool {
+        main_menu() == Some(native(bar))
+    }
+    /// A menu bar with one entry, whose command runs `action`.
+    fn bar(action: impl Fn() + 'static) -> Rc<MenuBar> {
+        let item = MenuItem::new();
+        item.set_on_select(Box::new(action));
+        let menu = Menu::new();
+        menu.add(item);
+        let entry = MenuBarItem::new();
+        entry.set_submenu(menu);
+        let bar = MenuBar::new();
+        bar.add(entry);
+        bar
+    }
+    fn select(bar: &MenuBar) {
+        let submenu = native(bar)
+            .itemAtIndex(1)
+            .and_then(|entry| entry.submenu())
+            .expect("the entry after the application menu");
+        submenu.performActionForItemAtIndex(0);
+    }
+    fn rejected(action: impl FnOnce()) {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+            .expect_err("a menu in use must be rejected");
+    }
+    let as_ext = |bar: &Rc<MenuBar>| Some(bar.clone() as Rc<dyn MenuBarExt>);
+
+    // A submenu moves between native entries without AppKit's second-parent exception.
+    let (first, second) = (MenuBarItem::new(), MenuBarItem::new());
+    let entries = MenuBar::new();
+    entries.add(first.clone());
+    entries.add(second.clone());
+    let entries_ns = native(&entries);
+    let submenu_of = |index| {
+        entries_ns
+            .itemAtIndex(index)
+            .and_then(|item| item.submenu())
+    };
+    let shared = Menu::new();
+    first.set_submenu(shared.clone());
+    let shared_ns = submenu_of(1).expect("the first entry's submenu");
+    rejected(|| second.set_submenu(shared.clone()));
+    assert!(submenu_of(1) == Some(shared_ns.clone()) && submenu_of(2).is_none());
+    first.set_submenu(Menu::new());
+    second.set_submenu(shared.clone());
+    assert!(submenu_of(2) == Some(shared_ns.clone()));
+    let second_dyn: Rc<dyn MenuBarItemExt> = second.clone();
+    assert!(ListExt::remove(&*entries, &second_dyn));
+    drop((second, second_dyn));
+    first.set_submenu(shared);
+    assert!(submenu_of(1) == Some(shared_ns));
+
+    // The front window's menu bar, the application's, then the one already displayed.
+    let (bar_a, bar_b, bar_app) = (bar(|| {}), bar(|| {}), bar(|| {}));
+    let (a, b, plain) = (Window::new(), Window::new(), Window::new());
+    b.set_title("b");
+    let app_menu = ApplicationMenu::new();
+    a.set_menu_bar(as_ext(&bar_a));
+    b.set_menu_bar(as_ext(&bar_b));
+    app_menu.set_menu_bar(as_ext(&bar_app));
+    a.show();
+    assert!(displays(&bar_a));
+    rejected(|| b.set_menu_bar(as_ext(&bar_a)));
+    rejected(|| app_menu.set_menu_bar(as_ext(&bar_b)));
+    b.show();
+    assert!(displays(&bar_b));
+    plain.show();
+    assert!(
+        displays(&bar_b),
+        "no candidate keeps the displayed menu bar"
+    );
+    app_menu.show();
+    assert!(displays(&bar_app));
+    b.show();
+    assert!(displays(&bar_b));
+    b.hide();
+    assert!(displays(&bar_app) || displays(&bar_a), "b is not displayed");
+    plain.show();
+    assert!(displays(&bar_app));
+    app_menu.hide();
+    assert!(
+        displays(&bar_app),
+        "hide() alone leaves nothing else to display"
+    );
+    app_menu.set_menu_bar(None);
+    let standard = main_menu().expect("a standard menu bar");
+    assert_eq!(standard.numberOfItems(), 1, "only the application menu");
+    app_menu.close();
+    app_menu.close();
+
+    // A command that replaces the menu bar it belongs to, then one that closes its window.
+    a.set_menu_bar(None);
+    let target = Rc::new(RefCell::new(Some(a.clone())));
+    let replacement = {
+        let target = target.clone();
+        bar(move || {
+            let window = target.borrow_mut().take().expect("selected once");
+            window.close();
+        })
+    };
+    let replacing = {
+        let (target, replacement) = (target.clone(), replacement.clone());
+        bar(move || {
+            let window = target.borrow().clone().expect("open");
+            window.set_menu_bar(Some(replacement.clone() as Rc<dyn MenuBarExt>));
+        })
+    };
+    a.set_menu_bar(as_ext(&replacing));
+    a.show();
+    assert!(displays(&replacing));
+    select(&replacing);
+    assert!(displays(&replacement));
+    let a_weak = Rc::downgrade(&a);
+    drop(a);
+    select(&replacement);
+    assert!(a_weak.upgrade().is_none(), "the closed window is released");
+    assert!(!displays(&replacement));
+
+    // A native close, as from the title bar, frees the menu bar as well.
+    b.set_menu_bar(as_ext(&bar_b));
+    b.show();
+    let ns_window = NSApplication::sharedApplication(crate::ffi::mtm())
+        .windows()
+        .iter()
+        .find(|window| window.isVisible() && window.title().to_string() == "b")
+        .expect("b's native window");
+    ns_window.close();
+    plain.set_menu_bar(as_ext(&bar_b));
+    plain.show();
+    assert!(displays(&bar_b));
+
+    b.close();
+    plain.close();
+
+    // The process ends with its last window although an application menu is still shown.
+    thread_local! {
+        static LAST_WINDOW: RefCell<Option<Rc<Window>>> = const { RefCell::new(None) };
+    }
+    let window = Window::new();
+    window.show();
+    LAST_WINDOW.set(Some(window));
+    let last = ApplicationMenu::new();
+    last.set_menu_bar(as_ext(&bar_a));
+    last.show();
+    let last_weak = Rc::downgrade(&last);
+    drop(last);
+    assert!(last_weak.upgrade().is_some(), "retained while shown");
+    eprintln!("displayed_menu_bar_runtime: PASS");
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        let window = LAST_WINDOW.take().expect("still open");
+        window.close();
     });
 }
 

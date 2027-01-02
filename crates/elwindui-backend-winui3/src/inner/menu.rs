@@ -626,13 +626,18 @@ impl InnerMenu {
 #[derive(Clone)]
 pub(crate) struct InnerMenuBarItem {
     xaml: bindings::Microsoft::UI::Xaml::Controls::MenuBarItem,
+    /// The menu whose entries are in `Items`.
+    submenu: Rc<RefCell<Option<InnerMenu>>>,
 }
 
 impl InnerMenuBarItem {
     pub(crate) fn new() -> Self {
         let xaml =
             bindings::Microsoft::UI::Xaml::Controls::MenuBarItem::new().expect("MenuBarItem::new");
-        Self { xaml }
+        Self {
+            xaml,
+            submenu: Rc::new(RefCell::new(None)),
+        }
     }
 
     pub(crate) fn set_text(&self, text: &str) {
@@ -644,8 +649,17 @@ impl InnerMenuBarItem {
     pub(crate) fn items_for_test(&self) -> windows_collections::IVector<MenuFlyoutItemBase> {
         self.xaml.Items().expect("MenuBarItem.Items")
     }
-    pub(crate) fn set_submenu(&self, submenu: &InnerMenu) {
+    /// Shows the entries of `submenu`. The previous menu's entries leave `Items` first and it is no
+    /// longer installed, so it can be used by another entry (Issue #326).
+    pub(crate) fn set_submenu(&self, submenu: Option<&InnerMenu>) {
         let items = structural(self.xaml.Items(), "MenuBarItem.Items");
+        if let Some(previous) = self.submenu.take() {
+            *previous.installed_into.borrow_mut() = None;
+            structural(items.Clear(), "MenuBarItem.Items().Clear");
+        }
+        let Some(submenu) = submenu else {
+            return;
+        };
         for item in submenu.items.borrow().iter() {
             let base = structural(
                 item.xaml.cast::<MenuFlyoutItemBase>(),
@@ -654,6 +668,7 @@ impl InnerMenuBarItem {
             structural(items.Append(&base), "MenuBarItem.Items().Append");
         }
         *submenu.installed_into.borrow_mut() = Some(items);
+        *self.submenu.borrow_mut() = Some(submenu.clone());
     }
 }
 
@@ -690,11 +705,11 @@ impl InnerMenuBar {
 }
 
 /// Unwraps a native menu *structure* operation (`Items`, the `MenuFlyoutItemBase` cast, `Append`,
-/// `IndexOf`, `RemoveAt`). A failure here means the native menu no longer matches Core's list (for
-/// example an entry already parented elsewhere), so it fails fast with the operation name instead
-/// of being ignored (Issue #323). Best-effort decoration (icons, accelerators, text) does not use
-/// this.
-fn structural<T>(result: windows::core::Result<T>, operation: &str) -> T {
+/// `IndexOf`, `RemoveAt`, `Clear`, the placement of a menu bar in its window). A failure here means
+/// the native menu no longer matches Core's list (for example an entry already parented elsewhere),
+/// so it fails fast with the operation name instead of being ignored (Issue #323). Best-effort
+/// decoration (icons, accelerators, text) does not use this.
+pub(super) fn structural<T>(result: windows::core::Result<T>, operation: &str) -> T {
     result.unwrap_or_else(|error| {
         panic!("elwindui(winui3): native menu structure operation `{operation}` failed: {error}")
     })

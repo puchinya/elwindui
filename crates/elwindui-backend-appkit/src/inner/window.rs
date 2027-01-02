@@ -1,8 +1,8 @@
 //! `NSWindow` — including the `makeFirstResponder:` override that routes native focus changes
 //! back into core's `FocusTracker` — and the window's content-host wiring.
 
-use super::InnerMenuBar;
 use super::backdrop::{BackdropSurfaceKind, SurfaceBackdropController};
+use super::{InnerMenuBar, main_menu};
 use crate::ffi::mtm;
 use crate::host::TreeHost;
 use elwindui_core::base::Rect;
@@ -99,7 +99,6 @@ fn defer_focus_lost(window: &ElwinduiWindow, host: &TreeHost, owner_id: u64) {
 /// Issue #162 §3.21: the native close-request handler `ElwinduiWindow::windowShouldClose:`
 /// consults. Lives on `ElwinduiWindow`'s own ivars (not `InnerWindow`) since that override method
 /// only ever has `self: &ElwinduiWindow`/`self.ivars()` in scope, not a real `InnerWindow`.
-#[derive(Default)]
 pub(crate) struct ElwinduiWindowIvars {
     close_request_handler: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     bounds_changed_handler: RefCell<Option<Rc<dyn Fn(Rect)>>>,
@@ -109,6 +108,8 @@ pub(crate) struct ElwinduiWindowIvars {
     /// `close_request_handler` does: `windowWillClose:` only ever has `self: &ElwinduiWindow`/
     /// `self.ivars()` in scope, not a real `InnerWindow`.
     retention_id: Cell<Option<u64>>,
+    /// This window's identity for the displayed menu bar (`inner::main_menu`).
+    menu_owner: main_menu::MenuOwner,
 }
 
 /// Suspends a UI-affine future without blocking AppKit's main thread. The wake-up is delivered
@@ -280,11 +281,19 @@ define_class!(
         /// fires only once AppKit has already committed to closing.
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            main_menu::leave_front(self.ivars().menu_owner);
             let Some(id) = self.ivars().retention_id.take() else {
                 return;
             };
             let _native_keepalive = self.retain();
             crate::app::release_window(id);
+        }
+
+        /// The menu bar follows the front window. `windowDidResignMain:` is not used: it also
+        /// fires when the user switches to another application.
+        #[unsafe(method(windowDidBecomeMain:))]
+        fn window_did_become_main(&self, _notification: &NSNotification) {
+            main_menu::enter_front(self.ivars().menu_owner);
         }
 
         #[unsafe(method(elwinduiWindowBoundsChanged:))]
@@ -382,7 +391,12 @@ impl InnerWindow {
         // `ElwinduiWindow` (not a stock `NSWindow`) so `makeFirstResponder:` can bridge native
         // focus changes into `elwindui_core::focus` — see that type's own doc comment.
         let ns: Retained<NSWindow> = unsafe {
-            let alloc = ElwinduiWindow::alloc(mtm).set_ivars(ElwinduiWindowIvars::default());
+            let alloc = ElwinduiWindow::alloc(mtm).set_ivars(ElwinduiWindowIvars {
+                close_request_handler: RefCell::new(None),
+                bounds_changed_handler: RefCell::new(None),
+                retention_id: Cell::new(None),
+                menu_owner: main_menu::MenuOwner::new(),
+            });
             let window: Retained<ElwinduiWindow> = msg_send![
                 super(alloc),
                 initWithContentRect: content_rect,
@@ -483,9 +497,30 @@ impl InnerWindow {
         self.ns.setTitle(&NSString::from_str(title));
     }
 
-    /// Sets `NSApplication.mainMenu` (macOS has one global top menu bar, not a per-window one).
-    pub(crate) fn set_menu_bar(&self, menu_bar: &InnerMenuBar) {
-        NSApplication::sharedApplication(mtm()).setMainMenu(Some(&menu_bar.ns));
+    fn menu_owner(&self) -> main_menu::MenuOwner {
+        let window = self.ns.downcast_ref::<ElwinduiWindow>();
+        window
+            .expect("InnerWindow::ns is always a real ElwinduiWindow")
+            .ivars()
+            .menu_owner
+    }
+
+    /// Sets this window's menu bar, displayed while the window is in front (`inner::main_menu`).
+    pub(crate) fn set_menu_bar(&self, menu_bar: Option<&InnerMenuBar>) {
+        main_menu::attach(self.menu_owner(), menu_bar);
+    }
+
+    pub(crate) fn forget_menu_bar(&self) {
+        main_menu::remove(self.menu_owner());
+    }
+
+    /// Orders the window to the front. It becomes the main window right away only while the
+    /// application is active, so the menu bar is told here as well.
+    fn order_front(&self) {
+        self.ns.makeKeyAndOrderFront(None);
+        if self.ns.canBecomeMainWindow() {
+            main_menu::enter_front(self.menu_owner());
+        }
     }
 
     /// Issue #254: on the first call, hands the final Window owner to
@@ -508,18 +543,19 @@ impl InnerWindow {
         let mtm = mtm();
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-        self.ns.makeKeyAndOrderFront(None);
+        self.order_front();
         app.activate();
     }
 
     pub(crate) fn activate(&self) {
-        self.ns.makeKeyAndOrderFront(None);
+        self.order_front();
     }
 
     /// Visibility only (CI-8 of #80) — `orderOut:` is `makeKeyAndOrderFront:`'s natural AppKit
     /// counterpart; does not close/release the `NSWindow`.
     pub(crate) fn hide(&self) {
         self.ns.orderOut(None);
+        main_menu::leave_front(self.menu_owner());
     }
 
     /// Releases the native window (CI-8 of #80). `NSWindow::close` (distinct from this same crate's

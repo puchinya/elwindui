@@ -264,6 +264,19 @@ pub(crate) fn test_builtin_modules() -> Vec<Module> {
             "#,
         )),
         Item::Component(builtin_component(
+            "ApplicationMenu",
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some("menu_bar"),
+            r#"
+            menu_bar: Option<MenuBar>,
+            "#,
+        )),
+        Item::Component(builtin_component(
             "VerticalLayout",
             Some("Layout"),
             true,

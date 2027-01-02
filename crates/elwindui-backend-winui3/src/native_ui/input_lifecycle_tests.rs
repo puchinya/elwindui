@@ -149,7 +149,7 @@ pub(crate) fn container_peers_release_every_registration() {
         let menu: Rc<dyn MenuPeer> = Rc::new(WinUi3MenuPeer::new());
         menu.set_items(std::slice::from_ref(&item));
         let bar_item: Rc<dyn MenuBarItemPeer> = Rc::new(WinUi3MenuBarItemPeer::new());
-        bar_item.set_submenu(menu.clone());
+        bar_item.set_submenu(Some(menu.clone()));
         let bar = WinUi3MenuBarPeer::new();
         bar.set_items(std::slice::from_ref(&bar_item));
         assert_ne!(input_control_callback_counts(), baseline);

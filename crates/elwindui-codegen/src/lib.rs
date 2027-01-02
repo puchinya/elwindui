@@ -660,7 +660,8 @@ fn control_target_knowledge(base: Option<&str>) -> ControlTargetKnowledge {
         | Some("Shape")
         | Some("NativeControl")
         | Some("Window")
-        | Some("TrayIcon") => ControlTargetKnowledge::KnownNonControl,
+        | Some("TrayIcon")
+        | Some("ApplicationMenu") => ControlTargetKnowledge::KnownNonControl,
         Some(_) => ControlTargetKnowledge::NeedsSameCrateRegistry,
     }
 }
@@ -670,8 +671,8 @@ fn same_crate_control_target(name: &str) -> Option<bool> {
         match name {
             "Control" | "ContentControl" => return Some(true),
             "UIElement" | "Layout" | "Shape" | "NativeControl" | "Window" | "TrayIcon"
-            | "VerticalLayout" | "HorizontalLayout" | "Grid" | "TextBlock" | "Rectangle"
-            | "Ellipse" | "Path" => {
+            | "ApplicationMenu" | "VerticalLayout" | "HorizontalLayout" | "Grid" | "TextBlock"
+            | "Rectangle" | "Ellipse" | "Path" => {
                 return Some(false);
             }
             _ => {}

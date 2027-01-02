@@ -16,7 +16,7 @@ pub struct MenuBarItem {
     /// The `MenuBar` this entry belongs to (Issue #323 single-parent lease).
     owner: crate::ui::collections::ParentLease<dyn MenuBarExt>,
     text: RefCell<String>,
-    submenu: RefCell<Option<Rc<dyn MenuExt>>>,
+    submenu: crate::ui::collections::OwnedSlot<dyn MenuExt>,
 }
 
 #[elwindui_macros::component]
@@ -29,10 +29,18 @@ impl MenuBarItem {
     }
 
     fn set_submenu(&self, submenu: Rc<dyn MenuExt>) {
-        *self.as_ui_element().submenu.borrow_mut() = Some(submenu.clone());
-        if let Some(peer) = self.as_ui_element().peer.get().cloned() {
-            peer.set_submenu(__menu_peer_of(&*submenu));
-        }
+        let this = self.as_ui_element();
+        this.submenu.replace(
+            Some(submenu),
+            |menu| menu.as_ui_element().submenu_lease(),
+            "Menu",
+            "the `submenu` of another `MenuBarItem`",
+            |menu| {
+                if let Some(peer) = this.peer.get().cloned() {
+                    peer.set_submenu(menu.map(|menu| __menu_peer_of(&**menu)));
+                }
+            },
+        );
     }
 
     fn construct() -> Self {
@@ -41,7 +49,7 @@ impl MenuBarItem {
             peer: OnceCell::new(),
             owner: crate::ui::collections::ParentLease::new(),
             text: RefCell::new(String::new()),
-            submenu: RefCell::new(None),
+            submenu: crate::ui::collections::OwnedSlot::new(),
         }
     }
 }
@@ -74,10 +82,20 @@ impl MenuBarItem {
         }
         let text = self.text.borrow().clone();
         peer.set_text(&text);
-        let submenu = self.submenu.borrow().clone();
-        if let Some(submenu) = submenu {
-            peer.set_submenu(__menu_peer_of(&*submenu));
+        if let Some(submenu) = self.submenu.get() {
+            peer.set_submenu(Some(__menu_peer_of(&*submenu)));
         }
         peer
+    }
+}
+
+impl Drop for MenuBarItem {
+    /// The submenu may move to another `MenuBarItem`, so its native entry must not stay attached.
+    fn drop(&mut self) {
+        if let Some(peer) = self.peer.get() {
+            if self.submenu.get().is_some() {
+                peer.set_submenu(None);
+            }
+        }
     }
 }

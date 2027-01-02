@@ -158,7 +158,7 @@ required fieldの欠落、未知field、getter-only/computed/stateなど書き�
 (`it.sum::<i64>()`)。
 component自身が宣言した入力の値は、宣言した型の式で書く(`x.into()`や`Default::default()`の型は、宣言した型で決まる)。`String`の入力への`x.into()`は、標準の`Into`による変換とみなす。`into`という名前の自作のメソッドが`String`以外を返すときは、`.to_string()`を付ける。`String`と`Option<String>`の入力では、自身のものも継承したものも、`text.parse().unwrap()`の型は決まらないので、`parse::<String>()`と書く。
 `#[param]`の`Option<T>`には`T`型のリテラルなども書け、`Option<String>`には文字列リテラル、`format!(..)`、`.to_string()`も書ける。
-ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
+ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`、`ApplicationMenu`)自身のpropertyは、構築した後にsetterで設定する。
 
 外部生成componentが`#[content]`に具体的な`Vec<Rc<T>>`を公開する場合、`for`/`if`/`match`のdynamic contentを
 書ける。1回の更新による変更は、完了後に通常のproperty notificationを一度だけ発行する。ただし、このcontent

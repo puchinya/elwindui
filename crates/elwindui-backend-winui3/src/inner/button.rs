@@ -1171,6 +1171,10 @@ mod hosted_xaml_regression_tests {
                     );
                 }
 
+                crate::native_ui::menu::hosted_ownership_tests::
+                    a_menu_and_a_menu_bar_have_one_native_parent();
+                assert_eq!(crate::app::retained_window_count_for_test(), 1);
+
                 // Direct real-TreeHost proof for Issue #265: a one-control and a multi-control
                 // replacement each have one SetTree/bootstrap realization followed by exactly
                 // one InteractiveFlush/Measure realization from their Loaded readiness batch.

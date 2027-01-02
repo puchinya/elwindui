@@ -113,19 +113,21 @@ impl MenuBarItemPeer for AppKitMenuBarItemPeer {
     fn set_text(&self, text: &str) {
         self.inner.set_text(text);
     }
-    fn set_submenu(&self, submenu: Rc<dyn MenuPeer>) {
-        let submenu = submenu
-            .as_any()
-            .downcast_ref::<AppKitMenuPeer>()
-            .expect("an AppKit menu bar item takes an AppKit menu peer");
-        self.inner.set_submenu(&submenu.inner);
+    fn set_submenu(&self, submenu: Option<Rc<dyn MenuPeer>>) {
+        let submenu = submenu.as_ref().map(|submenu| {
+            let peer = submenu.as_any().downcast_ref::<AppKitMenuPeer>();
+            &peer
+                .expect("an AppKit menu bar item takes an AppKit menu peer")
+                .inner
+        });
+        self.inner.set_submenu(submenu);
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-/// [`MenuBarPeer`] over the application `NSMenu`, installed by the Window peer.
+/// [`MenuBarPeer`] over the `NSMenu` of a `Window` or `ApplicationMenu`.
 pub(crate) struct AppKitMenuBarPeer {
     pub(crate) inner: InnerMenuBar,
     current: RefCell<Vec<Rc<dyn MenuBarItemPeer>>>,
@@ -138,6 +140,15 @@ impl AppKitMenuBarPeer {
             current: RefCell::new(Vec::new()),
         }
     }
+}
+
+/// The native menu bar behind a pushed `MenuBarPeer`.
+pub(crate) fn menu_bar_inner(peer: &Rc<dyn MenuBarPeer>) -> &InnerMenuBar {
+    &peer
+        .as_any()
+        .downcast_ref::<AppKitMenuBarPeer>()
+        .expect("menu_bar must be this backend's MenuBar peer")
+        .inner
 }
 
 fn menu_bar_item_inner(peer: &Rc<dyn MenuBarItemPeer>) -> &InnerMenuBarItem {

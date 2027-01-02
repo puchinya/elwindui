@@ -1,8 +1,6 @@
 //! A content property that holds one element or a `Vec`, written by name together with a nested element (Issue #326): the
 //! nested element would silently replace the named value.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[elwindui::component(inherits Window)]
 struct HostTwice {
     body: view! {

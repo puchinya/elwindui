@@ -1,6 +1,5 @@
 //! Issue #462: the values a derived view root passes to its generated base arrive before the base
 //! builds its own view, whether they are constants, defaults, or given at the use site.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use elwindui::component;
 use elwindui::core::environment::EnvironmentContext;

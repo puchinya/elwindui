@@ -1,7 +1,6 @@
 // `docs/specs/dsl_spec.md` §5: a `for` row may hold `if`, `match`, `if let` and `for`, but not an
 // element declared with `let`, which exists once; and content that holds one element needs one in
 // every branch, inside a row too.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 #[elwindui::component(inherits VerticalLayout)]

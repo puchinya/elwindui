@@ -1,0 +1,11 @@
+error[E0080]: evaluation panicked: #[class]: `inherits = widgets::Base` names a class of this crate: write the full path starting with `crate::`, because it is also resolved in other modules
+  --> tests/ui/inherits_relative_path.rs:20:30
+   |
+20 | #[elwindui::class(inherits = widgets::Base)]
+   |                              ^^^^^^^ evaluation of `_` failed here
+
+error[E0080]: evaluation panicked: #[class]: `inherits = me::widgets::Base` names a class of this crate: write the full path starting with `crate::`, because it is also resolved in other modules
+  --> tests/ui/inherits_relative_path.rs:32:30
+   |
+32 | #[elwindui::class(inherits = me::widgets::Base)]
+   |                              ^^ evaluation of `_` failed here

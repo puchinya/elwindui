@@ -1,5 +1,3 @@
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[cfg(all(target_os = "macos", feature = "backend-appkit"))]
 mod macos_rt4 {
     use elwindui::core::graphics::{RenderCommand, RenderGroup, RenderTree};

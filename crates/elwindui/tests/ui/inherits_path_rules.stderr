@@ -1,0 +1,63 @@
+error: #[elwindui::component]: `Itself`: a component cannot have the name of its base `crate::Itself` — rename it
+  --> tests/ui/inherits_path_rules.rs:39:1
+   |
+39 | #[elwindui::component(inherits crate::Itself)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: `ExternalInheritMiddle`: a component cannot have the name of its base `elwindui_external_component_fixture::ExternalInheritMiddle` — rename it
+  --> tests/ui/inherits_path_rules.rs:46:1
+   |
+46 | #[elwindui::component(inherits elwindui_external_component_fixture::ExternalInheritMiddle)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[elwindui::component]: `ExternalRawMiddle`: a component cannot have the name of its base `elwindui_external_component_fixture::ExternalRawMiddle` — rename it
+  --> tests/ui/inherits_path_rules.rs:53:1
+   |
+53 | #[elwindui::component(inherits elwindui_external_component_fixture::ExternalRawMiddle)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `Second`: a component cannot inherit itself through its bases
+  --> tests/ui/inherits_path_rules.rs:65:1
+   |
+65 | #[elwindui::component(inherits crate::First)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0432]: unresolved import `elwindui_external_component_fixture`
+  --> tests/ui/inherits_path_rules.rs:35:1
+   |
+35 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^ could not find `missing` in `elwindui_external_component_fixture`
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0433]: cannot find `missing` in `elwindui_external_component_fixture`
+  --> tests/ui/inherits_path_rules.rs:35:1
+   |
+35 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^ could not find `missing` in `elwindui_external_component_fixture`
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0433]: cannot find `__elwindui_macros_of_Listed` in `by_name`
+  --> tests/ui/inherits_path_rules.rs:22:1
+   |
+22 | #[elwindui::class]
+   | ^^^^^^^^^^^^^^^^^^ could not find `__elwindui_macros_of_Listed` in `by_name`
+   |
+   = note: this error originates in the attribute macro `elwindui::class` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0433]: cannot find `missing` in `elwindui_external_component_fixture`
+  --> tests/ui/inherits_path_rules.rs:35:1
+   |
+35 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^ could not find `missing` in `elwindui_external_component_fixture`
+   |
+   = note: this error originates in the attribute macro `elwindui::class` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

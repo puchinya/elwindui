@@ -63,14 +63,14 @@ impl FakeButton {
 fn props_macro_sets_a_string_prop_through_a_reference() {
     let button = FakeButton::default();
     // `text: String` — the setter takes `&str` by convention, so the macro wraps the value.
-    elwindui_core::__elwindui_props_Button!(@set button, text, String::from("save"));
+    elwindui_core::__elwindui_props_Button!(@extern @set button, text, String::from("save"));
     assert_eq!(*button.text.borrow(), "save");
 }
 
 #[test]
 fn props_macro_sets_a_non_string_prop_by_value() {
     let button = FakeButton::default();
-    elwindui_core::__elwindui_props_Button!(@set button, enabled, false);
+    elwindui_core::__elwindui_props_Button!(@extern @set button, enabled, false);
     assert_eq!(*button.enabled.borrow(), Some(false));
 }
 
@@ -83,7 +83,7 @@ fn props_macro_sets_a_non_string_prop_by_value() {
 fn props_macro_forwards_an_undeclared_prop_one_hop_up() {
     let button = FakeButton::default();
     // `background` belongs to `NativeControl`, not `Button`.
-    elwindui_core::__elwindui_props_Button!(@set button, background, "#336699");
+    elwindui_core::__elwindui_props_Button!(@extern @set button, background, "#336699");
     assert_eq!(
         *button.background.borrow(),
         Some(Brush::Solid(Color::parse_hex("#336699").unwrap()))
@@ -96,7 +96,7 @@ fn props_macro_forwards_an_undeclared_prop_one_hop_up() {
 fn props_macro_passes_an_already_typed_brush_through_into() {
     let button = FakeButton::default();
     let brush = Brush::Solid(Color::parse_hex("#abcdef").unwrap());
-    elwindui_core::__elwindui_props_Button!(@set button, background, brush.clone());
+    elwindui_core::__elwindui_props_Button!(@extern @set button, background, brush.clone());
     assert_eq!(*button.background.borrow(), Some(brush));
 }
 
@@ -105,7 +105,7 @@ fn props_macro_passes_an_already_typed_brush_through_into() {
 #[test]
 fn props_macro_forwards_through_the_whole_ancestor_chain() {
     let button = FakeButton::default();
-    elwindui_core::__elwindui_props_Button!(@set button, margin, 4.0f32);
+    elwindui_core::__elwindui_props_Button!(@extern @set button, margin, 4.0f32);
     assert_eq!(*button.margin.borrow(), Some(4.0));
 }
 
@@ -115,14 +115,14 @@ fn props_macro_forwards_through_the_whole_ancestor_chain() {
 #[test]
 fn props_macro_passes_an_enum_prop_through_unwrapped() {
     let button = FakeButton::default();
-    elwindui_core::__elwindui_props_Button!(@set button, role, ButtonRole::Destructive);
+    elwindui_core::__elwindui_props_Button!(@extern @set button, role, ButtonRole::Destructive);
     assert_eq!(*button.role.borrow(), Some(ButtonRole::Destructive));
 }
 
 #[test]
 fn props_macro_sets_is_default() {
     let button = FakeButton::default();
-    elwindui_core::__elwindui_props_Button!(@set button, is_default, true);
+    elwindui_core::__elwindui_props_Button!(@extern @set button, is_default, true);
     assert_eq!(*button.is_default.borrow(), Some(true));
 }
 
@@ -132,7 +132,7 @@ fn props_macro_sets_is_default() {
 #[test]
 fn props_macro_forwards_tooltip_up_to_native_control() {
     let button = FakeButton::default();
-    elwindui_core::__elwindui_props_Button!(@set button, tooltip, "Save the file");
+    elwindui_core::__elwindui_props_Button!(@extern @set button, tooltip, "Save the file");
     assert_eq!(button.tooltip.borrow().as_deref(), Some("Save the file"));
 }
 
@@ -143,7 +143,7 @@ fn props_macro_forwards_tooltip_up_to_native_control() {
 #[test]
 fn props_macro_forwards_tooltip_from_a_string_variable() {
     let button = FakeButton::default();
-    elwindui_core::__elwindui_props_Button!(@set button, tooltip, String::from("Save the file"));
+    elwindui_core::__elwindui_props_Button!(@extern @set button, tooltip, String::from("Save the file"));
     assert_eq!(button.tooltip.borrow().as_deref(), Some("Save the file"));
 }
 
@@ -166,7 +166,7 @@ impl FakeTextBox {
 #[test]
 fn props_macro_sets_text_box_placeholder_as_a_literal() {
     let text_box = FakeTextBox::default();
-    elwindui_core::__elwindui_props_TextBox!(@set text_box, placeholder, "Enter your name");
+    elwindui_core::__elwindui_props_TextBox!(@extern @set text_box, placeholder, "Enter your name");
     assert_eq!(
         text_box.placeholder.borrow().as_deref(),
         Some("Enter your name")
@@ -176,7 +176,7 @@ fn props_macro_sets_text_box_placeholder_as_a_literal() {
 #[test]
 fn props_macro_sets_text_box_placeholder_from_a_string_variable() {
     let text_box = FakeTextBox::default();
-    elwindui_core::__elwindui_props_TextBox!(@set text_box, placeholder, String::from("Enter your name"));
+    elwindui_core::__elwindui_props_TextBox!(@extern @set text_box, placeholder, String::from("Enter your name"));
     assert_eq!(
         text_box.placeholder.borrow().as_deref(),
         Some("Enter your name")
@@ -197,7 +197,7 @@ impl FakePasswordBox {
 #[test]
 fn props_macro_sets_password_box_placeholder_as_a_literal() {
     let password_box = FakePasswordBox::default();
-    elwindui_core::__elwindui_props_PasswordBox!(@set password_box, placeholder, "Enter your password");
+    elwindui_core::__elwindui_props_PasswordBox!(@extern @set password_box, placeholder, "Enter your password");
     assert_eq!(
         password_box.placeholder.borrow().as_deref(),
         Some("Enter your password")
@@ -208,7 +208,7 @@ fn props_macro_sets_password_box_placeholder_as_a_literal() {
 fn props_macro_sets_password_box_placeholder_from_a_string_variable() {
     let password_box = FakePasswordBox::default();
     elwindui_core::__elwindui_props_PasswordBox!(
-        @set password_box, placeholder, String::from("Enter your password")
+        @extern @set password_box, placeholder, String::from("Enter your password")
     );
     assert_eq!(
         password_box.placeholder.borrow().as_deref(),
@@ -246,15 +246,15 @@ impl FakeCheckBox {
 #[test]
 fn props_macro_sets_check_box_checked_to_a_three_state_enum() {
     let check_box = FakeCheckBox::default();
-    elwindui_core::__elwindui_props_CheckBox!(@set check_box, checked, CheckState::Indeterminate);
+    elwindui_core::__elwindui_props_CheckBox!(@extern @set check_box, checked, CheckState::Indeterminate);
     assert_eq!(*check_box.checked.borrow(), Some(CheckState::Indeterminate));
 }
 
 #[test]
 fn props_macro_sets_check_box_text_and_enabled() {
     let check_box = FakeCheckBox::default();
-    elwindui_core::__elwindui_props_CheckBox!(@set check_box, text, String::from("Subscribe"));
-    elwindui_core::__elwindui_props_CheckBox!(@set check_box, enabled, false);
+    elwindui_core::__elwindui_props_CheckBox!(@extern @set check_box, text, String::from("Subscribe"));
+    elwindui_core::__elwindui_props_CheckBox!(@extern @set check_box, enabled, false);
     assert_eq!(*check_box.text.borrow(), "Subscribe");
     assert_eq!(*check_box.enabled.borrow(), Some(false));
 }
@@ -265,7 +265,7 @@ fn props_macro_sets_check_box_text_and_enabled() {
 #[test]
 fn props_macro_forwards_check_box_background_up_to_native_control() {
     let check_box = FakeCheckBox::default();
-    elwindui_core::__elwindui_props_CheckBox!(@set check_box, background, "#336699");
+    elwindui_core::__elwindui_props_CheckBox!(@extern @set check_box, background, "#336699");
     assert_eq!(
         *check_box.background.borrow(),
         Some(Brush::Solid(Color::parse_hex("#336699").unwrap()))
@@ -298,22 +298,22 @@ impl FakeRadioButton {
 #[test]
 fn props_macro_sets_radio_button_group_as_a_plain_string() {
     let radio = FakeRadioButton::default();
-    elwindui_core::__elwindui_props_RadioButton!(@set radio, group, "shipping-speed");
+    elwindui_core::__elwindui_props_RadioButton!(@extern @set radio, group, "shipping-speed");
     assert_eq!(*radio.group.borrow(), "shipping-speed");
 }
 
 #[test]
 fn props_macro_sets_radio_button_checked() {
     let radio = FakeRadioButton::default();
-    elwindui_core::__elwindui_props_RadioButton!(@set radio, checked, true);
+    elwindui_core::__elwindui_props_RadioButton!(@extern @set radio, checked, true);
     assert_eq!(*radio.checked.borrow(), Some(true));
 }
 
 #[test]
 fn props_macro_sets_radio_button_text_and_enabled() {
     let radio = FakeRadioButton::default();
-    elwindui_core::__elwindui_props_RadioButton!(@set radio, text, String::from("Large"));
-    elwindui_core::__elwindui_props_RadioButton!(@set radio, enabled, false);
+    elwindui_core::__elwindui_props_RadioButton!(@extern @set radio, text, String::from("Large"));
+    elwindui_core::__elwindui_props_RadioButton!(@extern @set radio, enabled, false);
     assert_eq!(*radio.text.borrow(), "Large");
     assert_eq!(*radio.enabled.borrow(), Some(false));
 }
@@ -339,14 +339,14 @@ impl FakeToggleSwitch {
 #[test]
 fn props_macro_sets_toggle_switch_is_on() {
     let toggle = FakeToggleSwitch::default();
-    elwindui_core::__elwindui_props_ToggleSwitch!(@set toggle, is_on, true);
+    elwindui_core::__elwindui_props_ToggleSwitch!(@extern @set toggle, is_on, true);
     assert_eq!(*toggle.is_on.borrow(), Some(true));
 }
 
 #[test]
 fn props_macro_sets_toggle_switch_enabled() {
     let toggle = FakeToggleSwitch::default();
-    elwindui_core::__elwindui_props_ToggleSwitch!(@set toggle, enabled, false);
+    elwindui_core::__elwindui_props_ToggleSwitch!(@extern @set toggle, enabled, false);
     assert_eq!(*toggle.enabled.borrow(), Some(false));
 }
 
@@ -368,7 +368,7 @@ impl FakeDropdownItem {
 #[test]
 fn props_macro_sets_dropdown_item_text() {
     let item = FakeDropdownItem::default();
-    elwindui_core::__elwindui_props_DropdownItem!(@set item, text, String::from("Large"));
+    elwindui_core::__elwindui_props_DropdownItem!(@extern @set item, text, String::from("Large"));
     assert_eq!(*item.text.borrow(), "Large");
 }
 
@@ -393,14 +393,14 @@ impl FakeDropdown {
 #[test]
 fn props_macro_sets_dropdown_selected_index_as_a_two_way_usize() {
     let dropdown = FakeDropdown::default();
-    elwindui_core::__elwindui_props_Dropdown!(@set dropdown, selected_index, 2usize);
+    elwindui_core::__elwindui_props_Dropdown!(@extern @set dropdown, selected_index, 2usize);
     assert_eq!(*dropdown.selected_index.borrow(), Some(2));
 }
 
 #[test]
 fn props_macro_sets_dropdown_enabled() {
     let dropdown = FakeDropdown::default();
-    elwindui_core::__elwindui_props_Dropdown!(@set dropdown, enabled, false);
+    elwindui_core::__elwindui_props_Dropdown!(@extern @set dropdown, enabled, false);
     assert_eq!(*dropdown.enabled.borrow(), Some(false));
 }
 
@@ -434,15 +434,15 @@ impl FakeSlider {
 #[test]
 fn props_macro_sets_slider_value_as_a_two_way_f32() {
     let slider = FakeSlider::default();
-    elwindui_core::__elwindui_props_Slider!(@set slider, value, 0.25f32);
+    elwindui_core::__elwindui_props_Slider!(@extern @set slider, value, 0.25f32);
     assert_eq!(*slider.value.borrow(), Some(0.25));
 }
 
 #[test]
 fn props_macro_sets_slider_min_and_max() {
     let slider = FakeSlider::default();
-    elwindui_core::__elwindui_props_Slider!(@set slider, min, -10.0f32);
-    elwindui_core::__elwindui_props_Slider!(@set slider, max, 10.0f32);
+    elwindui_core::__elwindui_props_Slider!(@extern @set slider, min, -10.0f32);
+    elwindui_core::__elwindui_props_Slider!(@extern @set slider, max, 10.0f32);
     assert_eq!(*slider.min.borrow(), Some(-10.0));
     assert_eq!(*slider.max.borrow(), Some(10.0));
 }
@@ -450,7 +450,7 @@ fn props_macro_sets_slider_min_and_max() {
 #[test]
 fn props_macro_sets_slider_enabled() {
     let slider = FakeSlider::default();
-    elwindui_core::__elwindui_props_Slider!(@set slider, enabled, false);
+    elwindui_core::__elwindui_props_Slider!(@extern @set slider, enabled, false);
     assert_eq!(*slider.enabled.borrow(), Some(false));
 }
 
@@ -460,9 +460,9 @@ fn props_macro_sets_slider_enabled() {
 fn clear_resets_a_property_declared_by_an_ancestor() {
     let button = FakeButton::default();
     // `background` belongs to `NativeControl`, not `Button` -- same forwarding as `@set`.
-    elwindui_core::__elwindui_props_Button!(@set button, background, "#336699");
+    elwindui_core::__elwindui_props_Button!(@extern @set button, background, "#336699");
     assert!(button.background.borrow().is_some());
-    elwindui_core::__elwindui_props_Button!(@clear button, background);
+    elwindui_core::__elwindui_props_Button!(@extern @clear button, background);
     assert_eq!(*button.background.borrow(), None);
 }
 
@@ -520,7 +520,7 @@ impl FakeCollection<'_> {
 fn children_go_into_a_single_slot_through_its_setter() {
     let window = FakeWindow::default();
     let body = Rc::new(FakeElement("body"));
-    elwindui_core::__elwindui_props_Window!(@children window, [body]);
+    elwindui_core::__elwindui_props_Window!(@extern @children window, [body]);
     assert_eq!(window.content.borrow().as_ref().map(|c| c.0), Some("body"));
 }
 
@@ -529,7 +529,7 @@ fn children_are_appended_to_a_collection_declared_by_an_ancestor() {
     let layout = FakeLayout::default();
     // `VerticalLayout` designates `children`; `Layout` declares it as a `UIElementCollection`, so
     // the attach shape is the `.children().add(..)` accessor loop, not a bulk setter.
-    elwindui_core::__elwindui_props_VerticalLayout!(@children layout, ["a", "b"]);
+    elwindui_core::__elwindui_props_VerticalLayout!(@extern @children layout, ["a", "b"]);
     assert_eq!(*layout.added.borrow(), vec!["a", "b"]);
 }
 
@@ -549,7 +549,7 @@ impl FakeTabView {
 #[test]
 fn children_of_a_vec_property_are_set_in_bulk() {
     let tabs = FakeTabView::default();
-    elwindui_core::__elwindui_props_TabView!(@children tabs, ["one", "two", "three"]);
+    elwindui_core::__elwindui_props_TabView!(@extern @children tabs, ["one", "two", "three"]);
     assert_eq!(*tabs.children.borrow(), vec!["one", "two", "three"]);
 }
 
@@ -557,14 +557,14 @@ fn children_of_a_vec_property_are_set_in_bulk() {
 fn content_shape_dispatch_selects_scalar_or_collection_lowering() {
     let window = FakeWindow::default();
     let body = Rc::new(FakeElement("body"));
-    elwindui_core::__elwindui_props_Window!(@content_shape
+    elwindui_core::__elwindui_props_Window!(@extern @content_shape
         { window.set_content(body.clone()); },
         { panic!("Window content must not use collection lowering"); }
     );
     assert_eq!(window.content.borrow().as_ref().map(|c| c.0), Some("body"));
 
     let layout = FakeLayout::default();
-    elwindui_core::__elwindui_props_VerticalLayout!(@content_shape
+    elwindui_core::__elwindui_props_VerticalLayout!(@extern @content_shape
         { panic!("VerticalLayout children must not use scalar lowering"); },
         { layout.children().add("child"); }
     );
@@ -573,11 +573,11 @@ fn content_shape_dispatch_selects_scalar_or_collection_lowering() {
 
 #[test]
 fn content_slot_type_dispatch_selects_scalar_or_collection_storage() {
-    let _scalar: elwindui_core::__elwindui_props_Window!(@content_slot_type
+    let _scalar: elwindui_core::__elwindui_props_Window!(@extern @content_slot_type
         dyn elwindui_core::ui::UIElementExt,
         elwindui_core::ui::DynamicChildSlot<dyn elwindui_core::ui::UIElementExt>
     ) = ();
-    let _collection: elwindui_core::__elwindui_props_VerticalLayout!(@content_slot_type
+    let _collection: elwindui_core::__elwindui_props_VerticalLayout!(@extern @content_slot_type
         dyn elwindui_core::ui::UIElementExt,
         elwindui_core::ui::DynamicChildSlot<dyn elwindui_core::ui::UIElementExt>
     ) = elwindui_core::ui::DynamicChildSlot::default();
@@ -598,7 +598,7 @@ fn routed_registers_a_zero_parameter_callback_declared_on_the_target_itself() {
     let fired2 = fired.clone();
     // `Button.on_click: fn()` -- declared directly on Button, zero parameters.
     elwindui_core::__elwindui_props_Button!(
-        @routed widget, on_click,
+        @extern @routed widget, on_click,
         Box::new(move |_payload, _args: &elwindui_core::input::RoutedEventArgs| {
             fired2.set(true);
         })
@@ -622,7 +622,7 @@ fn routed_forwards_a_one_parameter_callback_declared_two_hops_up() {
     // `on_key_down: fn(KeyEventArgs)` is declared on `UIElement`, two hops above `Button`
     // (`Button` -> `NativeControl` -> `UIElement`) -- not on `Button` itself.
     elwindui_core::__elwindui_props_Button!(
-        @routed widget, on_key_down,
+        @extern @routed widget, on_key_down,
         Box::new(move |payload, _args: &elwindui_core::input::RoutedEventArgs| {
             *seen2.borrow_mut() = Some(*payload);
         })
@@ -664,7 +664,7 @@ fn set_on_a_routed_property_accepts_a_bare_zero_parameter_closure() {
     let fired2 = fired.clone();
     // No `Box::new`, no `&RoutedEventArgs` parameter -- exactly the plain closure `elwindui-codegen`
     // already builds today for `Button.on_click: fn()`'s own DSL syntax (`on_click: || { .. }`).
-    elwindui_core::__elwindui_props_Button!(@set widget, on_click, move || { fired2.set(true); });
+    elwindui_core::__elwindui_props_Button!(@extern @set widget, on_click, move || { fired2.set(true); });
     let node: std::rc::Rc<dyn UIElementExt> = widget.clone();
     elwindui_core::ui::dispatch_routed(
         &node,
@@ -681,7 +681,7 @@ fn set_on_a_routed_property_accepts_a_bare_one_parameter_closure() {
     let widget = elwindui_core::ui::VerticalLayout::new();
     let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
     let seen2 = seen.clone();
-    elwindui_core::__elwindui_props_Button!(@set widget, on_key_down, move |e| { *seen2.borrow_mut() = Some(e); });
+    elwindui_core::__elwindui_props_Button!(@extern @set widget, on_key_down, move |e| { *seen2.borrow_mut() = Some(e); });
     let args = elwindui_core::input::KeyEventArgs {
         key: elwindui_core::input::Key::Escape,
         modifiers: elwindui_core::input::KeyModifiers::default(),
@@ -703,7 +703,7 @@ fn attached_set_stores_a_value_readable_back_through_get_attached() {
     let widget = elwindui_core::ui::VerticalLayout::new();
     // `Grid::row: i32` -- the turbofish on `set_attached::<i32>` comes from `#[prop(attached, row:
     // i32 = 0)]`'s own declared type, not anything elwindui-codegen still knows.
-    elwindui_core::__elwindui_props_Grid!(@attached_set row, widget, 2);
+    elwindui_core::__elwindui_props_Grid!(@extern @attached_set row, widget, 2);
     assert_eq!(
         widget.as_ui_element().get_attached::<i32>("Grid", "row", 0),
         2

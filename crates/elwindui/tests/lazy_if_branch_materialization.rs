@@ -26,11 +26,6 @@
 //! every own-property change, regardless of which attribute/condition depends on it or whether the
 //! component is composed.
 
-// Required in the crate root of anything using `#[elwindui_macros::class]` (which every
-// `inherits`-carrying component becomes) — see docs/specs/macro_class_spec.md §10 and
-// `examples/viewmodel-attr-demo/src/main.rs`'s identical top-of-file comment.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 
 use elwindui::core::ui::{ControlExt as _, UIElementExt as _};

@@ -55,8 +55,8 @@ mod tray_icon;
 mod vertical_layout;
 mod window;
 
-// Globs, never named lists — each class's companion `__elwindui_macros_of_*` alias has to travel
-// up to `elwindui::ui::` for downstream `#[component(inherits ..)]` to resolve it.
+// Globs, never named lists — each class's companion modules (`__elwindui_macros_of_*`, `__elwindui_shape_of_*`)
+// have to travel up to `elwindui::ui::` for downstream `#[component(inherits ..)]` to resolve it.
 pub use application_menu::*;
 pub use button::*;
 pub use check_box::*;

@@ -12,7 +12,7 @@
 //! own `__elwindui_props_*!`/`__elwindui_inherit_*!` macros do (`docs/design/tools/
 //! class_macro_design.md` "Shape macro protocol"), mirrored down to a single flat macro per Key
 //! (no ancestor-chain forwarding is needed here, so — unlike `#[class]`'s macros — this one needs
-//! no catch-all arm and no `#[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]`).
+//! no catch-all arm and no entrance, see `crate::macro_route`).
 //!
 //! See `docs/specs/theme_environment_spec.md` §2 and `docs/specs/dsl_spec.md` §4/§5.
 

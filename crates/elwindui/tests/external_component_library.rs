@@ -1,7 +1,5 @@
 //! Downstream-style coverage for qualified external generated-component paths (Issue #191).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::rc::Rc;
 
 use elwindui::component;

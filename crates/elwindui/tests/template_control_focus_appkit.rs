@@ -10,8 +10,6 @@
 //! `control_template_window_rt4.rs`. It needs a real macOS host session (see
 //! docs/agents/testing.md, "Verification execution context").
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[cfg(all(target_os = "macos", feature = "backend-appkit"))]
 use std::cell::{Cell, RefCell};
 

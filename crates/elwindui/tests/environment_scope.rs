@@ -8,8 +8,6 @@
 //! override behavior from two different vantage points in a single component tree), but no other
 //! test file in the workspace touches `EnvironmentScopeLocale`.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::RefCell;
 
 use elwindui::core::ui::UIElementExt as _;

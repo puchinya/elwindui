@@ -1,7 +1,5 @@
 //! `Path` authored in `view!`: its contour, stretch and brushes follow the component's properties.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::{Rect, Size};
 use elwindui::core::graphics::{
     Brush, Color, FillRule, PathBuilder, RenderCommand, RenderTree, Stretch,

@@ -5,8 +5,6 @@
 //!   replaced items or an unbounded height.
 //! - Selection, keyboard, pointer, wheel and scrollbar input, and following of `Rc` items.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 

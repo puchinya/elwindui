@@ -3,8 +3,6 @@
 //! crate root, and nothing here imports a generated trait: the generated code must resolve the
 //! inherited accessors by itself. Do not add `pub use panels::*;` to this file.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 mod panels {
     mod panel {
         #[elwindui::component(inherits VerticalLayout)]

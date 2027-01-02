@@ -12,8 +12,6 @@
 //! foreground/background/fill/stroke. These values re-resolve when a different Theme is applied;
 //! automatic native-control appearance remains separate work tracked by #98.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::environment::application_environment;
 use elwindui::core::graphics::{Brush, Color, FontWeight};
 use elwindui::core::theme::{BrushStyle, Theme};

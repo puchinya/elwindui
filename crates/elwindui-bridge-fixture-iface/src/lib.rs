@@ -10,10 +10,6 @@
 //! Not published; workspace-internal only — see `elwindui-environment-key-fixture` for the same
 //! dev-dependency pattern applied to Issue #129.
 
-// See `crates/elwindui-macros/src/class.rs`'s own doc comment on `inherit_macro_self_ref_path` —
-// every crate using `#[class]` needs this.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 /// A root-mode base class. `elwindui-bridge-fixture-backend::BridgeFixtureConcrete` inherits it from
 /// another crate, and `as_ui_element` must still reach this storage from a third one.
 #[elwindui_macros::class]

@@ -3,8 +3,6 @@
 //! for `@required_params` — on a root (no `inherits`), with an explicit empty
 //! `#[constructor_inputs()]`, and across crates.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::RefCell;
 
 use elwindui::core::ui::UIElementExt;
@@ -70,9 +68,14 @@ macro_rules! required_names {
     };
 }
 
+/// Generated macros of this crate are reached through a module, never by their crate-root path.
+mod entrance {
+    pub(crate) use crate::*;
+}
+
 // Before the review fix neither root emitted `__elwindui_props_<Name>!`, so these did not resolve.
-crate::__elwindui_props_InputsOnlyRoot!(@required_params required_names, { const ROOT_INPUTS; });
-crate::__elwindui_props_EmptyInputsRoot!(@required_params required_names, { const EMPTY_INPUTS; });
+entrance::__elwindui_props_InputsOnlyRoot!(@required_params [entrance] required_names, { const ROOT_INPUTS; });
+entrance::__elwindui_props_EmptyInputsRoot!(@required_params [entrance] required_names, { const EMPTY_INPUTS; });
 
 #[test]
 fn a_constructor_inputs_only_root_publishes_its_property_shape() {

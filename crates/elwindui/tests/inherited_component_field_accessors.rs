@@ -2,8 +2,6 @@
 //! user-defined ancestor through one unambiguous accessor path (Model A — the declaring Component
 //! owns storage, accessors and notification), compiled by real rustc.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::Point;
 use elwindui::core::reactive::ObservableExt;
 use elwindui::core::ui::UIElementExt;
@@ -408,16 +406,21 @@ fn compound_assignment_on_inherited_prop_keeps_add_assign_requirement() {
     assert_eq!(text_of(&raw.raw_op_label()), "3");
 }
 
+/// Generated macros of this crate are reached through a module, never by their crate-root path.
+mod entrance {
+    pub(crate) use crate::*;
+}
+
 #[test]
 fn compound_assignment_fallback_preserves_original_operator_for_undeclared_names() {
     // A name no ancestor declares expands back to the authored `name op= value` verbatim, so a
     // local whose type implements only `AddAssign<i32>` still compiles and mutates in place.
     let base = OpAssignBase::new();
     let mut walked = Meters(10);
-    crate::__elwindui_props_OpAssignBase!(@inherited_op_assign base, walked, +=, 5);
+    entrance::__elwindui_props_OpAssignBase!(@inherited_op_assign [entrance] base, walked, +=, 5);
     assert_eq!(walked, Meters(15));
     // A declared property through the same arm keeps `AddAssign` too.
-    crate::__elwindui_props_OpAssignBase!(@inherited_op_assign base, distance, +=, 4);
+    entrance::__elwindui_props_OpAssignBase!(@inherited_op_assign [entrance] base, distance, +=, 4);
     assert_eq!(base.distance(), Meters(5));
 }
 

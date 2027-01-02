@@ -1,8 +1,6 @@
 //! End-to-end DSL, lifecycle, and popup/menu integration tests for `elwindui::ui::TrayIcon`
 //! (Issue #401).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::Rect;
 use elwindui::core::graphics::{IconSource, SystemIcon};
 use elwindui::core::ui::native::{

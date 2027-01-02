@@ -2,8 +2,6 @@
 //! owner paths, outer items — and follow them while they are on screen, without being rebuilt.
 //! `elwindui-custom-controls/tests/for_row_component_state.rs` covers rows built on demand.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 

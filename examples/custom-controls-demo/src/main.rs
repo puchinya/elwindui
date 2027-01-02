@@ -3,8 +3,6 @@
 //! The complete demo surface—including the reusable custom controls and their content—is authored
 //! with `view!` so the example exercises the same declarative composition path as application code.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::graphics::{FontWeight, TextWrapping};
 use elwindui::core::input::{MouseButton, PointerEventArgs, TappedEventArgs};
 use elwindui::core::layout::GridLength;

@@ -1,6 +1,6 @@
 //! Issue #468: `if let` and `match` on a value that a standalone `template_view!` captures.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths, dead_code)]
+#![allow(dead_code)]
 
 use std::rc::Rc;
 

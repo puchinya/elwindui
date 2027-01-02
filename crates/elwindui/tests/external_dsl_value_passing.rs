@@ -1,6 +1,5 @@
 //! Issue #464: `dsl_value_passing.rs` for a base that another crate declares.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use std::rc::Rc;
 

@@ -25,11 +25,23 @@ pathの解決も、全体を通じて同じ規律に従う。各呼び出し側�
 どちらの仕組みも、`same_crate_classes` や、他の同じcrate専用のregistryを参照しない。また、再帰している特定のancestorと無関係に、汎用引数を一律に付け足すことも、落とすこともない。
 
 **再帰的な転送も振り分けの方針を使う: `AncestorRoute`（PR #164の指摘A6）**: 前述のA5が扱うのは、*直近*の `inherits = ..` の辺だけである（`expand_impl` 自身の前置き。classごとに、そのclass自身の生成時に1回解決する）。しかし `build_inherit_macros` は、将来のあらゆる深さの子孫が*再利用*する、分類のmacroを生成する。class `D`（`inherits = Concrete<T>`）自身の分類の処理が、後の子孫 `E`（`inherits = D`）のために終端に達したとき、その終端は、`D` を*越えて*、`Concrete` 自身の本物のinterfaceへ転送する必要がある。以前の版は、そこでも、A5が直近の段について置き換えたのと同じ、同じcrateのregistryによる推測で、解決したtraitをリテラルのtokenとして埋め込んでいた。これは、`Concrete` がたまたま `D` と同じcrateにあるときだけ正しかった。
-- `build_ancestor_route` は、以前の `(next_trait, next_concrete)` の組の代わりに、`AncestorRoute` を構築する（意図的に未解決のままにした `own_ext_prefix`/`concrete_args`/`concrete`/`policy_path`。すべて `rewrite_crate_segment` で処理する）。
+- `AncestorRoute` は、親の名前と `concrete_args`（`rewrite_crate_segment` で処理した、`inherits` の末尾の汎用引数）だけを持つ。親のtrait、型、macroのpathは埋め込まず、次の「型の隣のmoduleの連鎖」で到達する。
 - `build_inherit_macros` は、それを使って、classごとに1回だけの固定の継続macro `__elwindui_continue_recursive_inherits_of_<bare_name>` を生成する。将来いくつの子孫が到達しても、classごとに*1回*だけ生成する。呼び出しごとの名前では、別の子孫が同じ段に2回目に到達したときに衝突する。
-- 分類自身の終端の本体は、この継続macroを、`Concrete` 自身の方針macro `__elwindui_apply_own_ext_*!` を通じて呼び出す。方針macroは、継続のpathとともに `$SubType` と末尾のoverrideのtokenを受け付ける、2つ目のarmで拡張した。これらは、`D` 自身のproc-macro時ではなく、実際の子孫の連鎖がこの段に到達して初めて分かるためである。
+- 分類自身の終端の本体は、この継続macroを、`Concrete` 自身の方針macro `__elwindui_apply_own_ext_*!` を通じて呼び出す。方針macroは、継続のpathとともに、`D` 自身のmoduleのpath、`$SubType`、末尾のoverrideのtokenを受け付ける2つ目のarmを持つ。これらは、`D` 自身のproc-macro時ではなく、実際の子孫の連鎖がこの段に到達して初めて分かるためである。
 - registryに依存した以前の解決 `ancestor_own_trait` は、完全に削除した。
 - 回帰の対象範囲: `crates/elwindui/tests/class_chain_cross_crate.rs` の `GenericOrdinaryDeepDerived`（汎用の通常のancestorの下の*2つ目*の段、T20）と、生成した再帰の情報が、解決したtraitを埋め込まずに方針macroを呼ぶことを示す、macro展開レベルのテスト（`class.rs` 自身の `recursive_forwarding_metadata_uses_the_next_ancestors_own_policy_macro`、T21）。
+
+**型の隣のmoduleの連鎖（#143）**: 継承の連鎖のmacroは、どれも先頭に `[そのclass自身のmoduleのpath]` を受け取る。classのpathがどこから見えるかは、呼び出し側だけが知っているためである。`__elwindui_macros_of_<Name>` は、連鎖のmacroに加えて次を再exportする。
+- `__elwindui_parent`: 親の `__elwindui_macros_of_<Parent>`。
+- `__ElwindUIConcrete`: class自身の型の別名（`pub type`）。再exportではないので、classの可視性がmoduleより狭くてもよい。
+
+各段は `<module>::__elwindui_inherit_Name_classify!` のように自分のmacroを呼び、親へは `<module>::__elwindui_parent` を渡して進む。`__elwindui_parent`の元は、classの隣に置く`__elwindui_parent_of_<Name>`である。`inherits`のpathは、利用者が書いた場所でしか解決できないためである（`use some_crate as external;`の別名や、crateと同じ名前のmodule）。この`use`と、classの`__elwindui_macros_of_<Name>`は、親の方針macroの`@link`が書く。pathの最後のmoduleに基底がないとき、見つからない`__elwindui_macros_of_<Parent>`などの名前がエラーに出る。途中のmoduleがないときは、そのmoduleの名前を挙げる`unresolved import`も出る。
+
+親が自分のcrateのclassかどうかは、`inherits`のpathが`crate`から始まり、かつ同じ名前のclassが自分のcrateに登録済みであることで決める。別のcrateに同じ名前のclassがあっても取り違えない。自分のcrateのclassを`self`、`super`、`extern crate self as me;`の別名から書いた誤りは、`#[class]`が報告する。`use`で付けた別名と、`w::Base`のような相対pathの`w`は、自分のcrateのmoduleか別のcrateかをmacroからは見分けられないので、別のcrateとして扱い、rustcに確かめさせる。各classの`__elwindui_macros_of_<Name>`は、`pub(crate)`の定数`OF_THIS_CRATE`を持つmodule `__elwindui_origin`を持つ。派生classは、このmoduleをglobで取り込む定数式を生成する。`OF_THIS_CRATE`が見えれば基底は自分のcrateのclassなので、`crate::`から書くように求めるエラーを、書いたpathの位置に出す(`base_path_check`)。別のcrateからは見えないので、別crateの別名は通る。
+
+ただし、別crateの別名は、そのclassを`view!`の要素に使う場所でも同じ名前が見えている必要がある。props macroは親のpathを書かれたとおりに持ち、使う場所で解決するためである。
+
+途中の型のpathを埋め込まないので、基底が非公開のmoduleにあっても、その派生が見える場所なら、同じcrateからも別のcrateからも継承できる。crate rootのpathも使わない。
 
 **rootの子孫（PR #164の指摘C2）**: root class（`inherits` がまったくないclass。例えば `UIElement`）は、`as_ui_element(&self) -> &Self` を公開する。戻り値の型がroot自身の具象型に固定された、必須のtrait methodである。すべての子孫の分類macroは、別に受け渡す `$RootConcrete` macro引数（root自身の具象のpath。`#[macro_export]` した本体は自身でそれを名指しできないため、各呼び出し側が、自身の完全修飾の `inherits=` の文字列からその都度与える）を通じて、それを `self.base.as_ui_element()` へ転送する。実行時の対象範囲: `crates/elwindui/tests/class_chain_cross_crate.rs` の `BridgeFixtureRoot` -> `BridgeFixtureConcrete` -> `BridgeFixtureDerived`（crateをまたぐ）。
 
@@ -50,6 +62,8 @@ pathの解決も、全体を通じて同じ規律に従う。各呼び出し側�
 項目をまたぐclassの情報は、コンパイル単位のregistryに保存する。別々の利用側のcrateが互いを汚染しないように、キーを付ける。ソースの順序への依存は最小にするが、rust-analyzerは、通常のrustcでは起きない順序で、不完全なファイルを展開することがある。
 
 rust-analyzer用のshadowの展開は、rustcの出力を変えずに、名前解決に十分な生成の構造を提供する。利用者の宣言のspanは、可能な範囲で、生成した公開の項目と転送の呼び出しに維持する。このため、診断とbreakpointはソースを指す。
+
+rust-analyzer用の`Deref`は`base_deref`が作る。基底は派生より可視性が狭くてもよいが、`type Target`に基底の型を直接書くと、その場合にE0446になる。そこで、基底の型はprivateなtraitの関連型に置き、`Target`にはそのtraitの境界で決まる型パラメータを書く。
 
 ## 形状macroのprotocol（`__elwindui_props_*!`）
 
@@ -170,7 +184,7 @@ struct、`construct`だけで判定されるstruct)を、引数を`#[class]`の�
   - 手書きのclassは `None` を答える。`cfg(rust_analyzer)` のmacroも `None` を答える。
 - `@delegate $target, $via, [skip..]` / `@delegate_key` / `@unless_bridged name { tokens }`: 通常のrustcだけ（Issue #310の選択肢C）。生成componentは、自身が橋渡ししたキーを、隠し引数 `__template_bridge(name = writable, ..)` で記録する。その `@delegate` のarmは、`skip` にない自身のキーごとに、`&self.base` を通じて `$via` へ委ねる、`$target` に対する本物の `TemplateProperty`/`WritableTemplateProperty` のimplを出力する。その後、自身のキーを `skip` に追加して、親へ転送する。`@unless_bridged` は、生成した連鎖が橋渡しするキーについて、`tokens` を捨てる。手書きのclassは、`@delegate` を終端し、`@unless_bridged` のtokenをそのまま通す。
 
-親への転送は、同じcrateの親には `$crate::` を、外部の親には、このmacroを再exportする、親の `__elwindui_macros_of_{Name}` moduleを使う。`__elwindui_inherit_*!` と同じ経路である。生成componentは、両方のarmを、自身の `#[class]` の展開（通常のrustc）またはcomponentのshadow（rust-analyzer）を通じて、直近の基底へ転送する。
+親への転送は、同じcrateの親には `$crate::` を、外部の親には、このmacroを再exportする、親の `__elwindui_shape_of_{Name}` moduleを使う。継承の連鎖は `__elwindui_macros_of_{Name}` moduleを使う。moduleを分けるのは、前者をstructの展開が、後者をimplの展開が出力するためである。`crate::`/`$crate::` の呼び出しは、最後に入口moduleの経路へ書き換わる（[`codegen_design.md`](codegen_design.md) の「生成macroの呼び出し経路」）。生成componentは、両方のarmを、自身の `#[class]` の展開（通常のrustc）またはcomponentのshadow（rust-analyzer）を通じて、直近の基底へ転送する。
 
 ## 検証の境界
 

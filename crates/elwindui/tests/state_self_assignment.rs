@@ -1,8 +1,6 @@
 //! A click closure that assigns a state from its own current value (`n = 1 - n`) must not
 //! keep the state's `RefCell` borrowed while the setter runs.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::accessibility::AccessibilityAction;
 use elwindui::core::ui::UIElementExt;
 

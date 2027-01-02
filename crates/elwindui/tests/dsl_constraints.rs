@@ -1,7 +1,5 @@
 //! Issue #468: `#[range]`, `#[step]` and `#[length]` (`docs/specs/dsl_spec.md` §6).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;

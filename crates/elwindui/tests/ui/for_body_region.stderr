@@ -1,39 +1,39 @@
 error: LetInRow: `shared` is declared with `let`, so it exists once and a `for` cannot repeat it (docs/specs/dsl_spec.md §5); write the element itself in the row
- --> tests/ui/for_body_region.rs:7:1
+ --> tests/ui/for_body_region.rs:6:1
   |
-7 | #[elwindui::component(inherits VerticalLayout)]
+6 | #[elwindui::component(inherits VerticalLayout)]
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   |
   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: LetInRow: no `#[elwindui::component] struct LetInRow { .. }` was expanded before this `impl` block — declare the struct first
-  --> tests/ui/for_body_region.rs:21:1
+  --> tests/ui/for_body_region.rs:20:1
    |
-21 | #[elwindui::component]
+20 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: LetInBranchOfRow: `shared` is declared with `let`, so it exists once and a `for` cannot repeat it (docs/specs/dsl_spec.md §5); write the element itself in the row
-  --> tests/ui/for_body_region.rs:24:1
+  --> tests/ui/for_body_region.rs:23:1
    |
-24 | #[elwindui::component(inherits VerticalLayout)]
+23 | #[elwindui::component(inherits VerticalLayout)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: LetInBranchOfRow: no `#[elwindui::component] struct LetInBranchOfRow { .. }` was expanded before this `impl` block — declare the struct first
-  --> tests/ui/for_body_region.rs:39:1
+  --> tests/ui/for_body_region.rs:38:1
    |
-39 | #[elwindui::component]
+38 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: a dynamic branch cannot be empty for scalar content
-  --> tests/ui/for_body_region.rs:56:1
+  --> tests/ui/for_body_region.rs:55:1
    |
-56 | #[elwindui::component]
+55 | #[elwindui::component]
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

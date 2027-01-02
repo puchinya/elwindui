@@ -12,8 +12,6 @@
 //! required by `#[class]`'s own `__elwindui_props_*!`/`__elwindui_inherit_*!` cross-crate builtin
 //! resolution (`TextBlock`/`VerticalLayout` are declared in a different crate, `elwindui-core`).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[elwindui::component(inherits VerticalLayout)]
 struct EnvironmentFieldCrossCrateView {
     #[environment(elwindui_environment_key_fixture::fixture_locale)]

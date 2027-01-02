@@ -1,7 +1,6 @@
 // Issue #313: `trait_only`, `struct_only`, `abi_props` and `no_ancestor_forward` were removed. Each
 // is a compile error that names the mode, on both `#[component]` and `#[class]`, and a `trait`
 // item is no longer a class shape.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 #[elwindui::component(trait_only)]

@@ -10,8 +10,6 @@
 //! `visual_children()`: their exact text/order proves that each region's content was applied to
 //! `Self.base` at the correct offset, with no extra synthesized wrapper root in between.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 

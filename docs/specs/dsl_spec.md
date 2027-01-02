@@ -283,7 +283,15 @@ impl Dashboard {}
 3. **`Base`が自前の通常`body`を持つ論理コンポーネント**(builtinでもユーザー定義でも) — フィールドと通常のcomponent compositionを既存の継承規則に従って扱う。Control-derived componentの既定の視覚ツリーはこの暗黙継承では作らず、`template: template_view!(|alias: Self| { ... })`で型付き`ControlTemplate<Self>`を明示する。基底型のControlTemplateを派生型へ共変変換したり、基底型Environment slotを派生型へ自動適用したりしない。
 4. **`Base`がネイティブ実装のみの末端要素**(例:`Button`) — 継承不可。生成されるRustコードを持たないため、委譲先が存在しない。
 
-`Base`の書き方は、それが組み込み(builtin)かユーザー定義かで異なる:組み込みは裸の名前(`inherits Control`/`inherits ContentControl`のように)、ユーザー定義コンポーネントはクレートルート起点の完全修飾パス(`inherits crate::ui::LabeledPanel`)で書く。これは`#[elwindui_macros::class]`の`inherits = ..`引数が同一クレート内でも常に完全修飾パスを要求するのと同じ理由による(`docs/specs/macro_class_spec.md`§3、理由は[`class_macro_design.md`](../design/tools/class_macro_design.md)参照)。ユーザー定義の`Base`を裸名で書くと静的エラーになる。あわせて、`Base`を公開するモジュールは名前を列挙した再エクスポートではなく、必ずグロブ再エクスポート(`pub use some_module::*;`)にすること。名前を列挙した再エクスポートでは継承できない。
+`Base`の書き方は、それが組み込み(builtin)かユーザー定義かで異なる:組み込みは裸の名前(`inherits Control`/`inherits ContentControl`のように)、ユーザー定義コンポーネントはクレートルート起点の完全修飾パス(`inherits crate::ui::LabeledPanel`)で書く。これは`#[elwindui_macros::class]`の`inherits = ..`引数が同一クレート内でも常に完全修飾パスを要求するのと同じ理由による(`docs/specs/macro_class_spec.md`§3、理由は[`class_macro_design.md`](../design/tools/class_macro_design.md)参照)。ユーザー定義の`Base`を裸名で書くと静的エラーになる。あわせて、`Base`を公開するモジュールは名前を列挙した再エクスポートではなく、必ずグロブ再エクスポート(`pub use some_module::*;`)にすること。名前を列挙した再エクスポートでは継承できない。`Name`には、`Base`やその祖先と同じ名前を付けられない(`struct Card`は、別crateの`liba::Card`も継承できない)。`Base`と同じ名前と、循環する継承は静的エラーになる。
+
+組み込みと同じ名前(`struct Grid`)は付けられる。`view!`の中と`inherits`の裸の`Grid`は、そのコンポーネント自身の`view!`の中でも組み込みを指し、そのコンポーネントはパス(`crate::ui::Grid`)で書く。`new!`の裸の`Grid`は、自分のcrateに同じ名前のコンポーネントがあればそれを、なければ組み込みを指す。
+
+別crateの`Base`も、crateの名前から書く(`liba::Card`)。`use liba as l;`の別名で`l::Card`と書いたコンポーネントは、`l`が見える場所でしか`view!`の要素に使えない。
+
+別crateのコンポーネントを使うcrateは、そのコンポーネントが直接・間接に継承するユーザー定義コンポーネントのcrateにも、同じ名前で依存する必要がある(`libb::Card`が`liba::Panel`を継承するなら、`libb::Card`を使うcrateの`Cargo.toml`に`liba`も書く)。
+
+`new!`と`view!`の要素では、自分のcrateの型を、crate rootの`extern crate self as me;`で付けた別名からも書ける(`me::ui::Card`)。`use crate as me;`の別名は使えない。この別名と同じ名前は、どのモジュールでも、`extern crate`に付けた`#[cfg]`が外れる構成でも、別のcrateを指す名前として使ってはならない。`inherits`の`Base`が自分のcrateの型なら、別名ではなく`crate::`から書く。
 
 ```rust
 #[elwindui::component(inherits Control)]
@@ -386,6 +394,8 @@ impl ContentControl {
 - `#[overrides] fn name(...) { ... }` — 基底の同名`#[overridable]`メソッドと同じシグネチャで上書きする(シグネチャ不一致は静的エラー)
 - `base::name(...)` — オーバーライドした本体から基底実装を呼び出す。同じ書き方で`on_mount`/`on_unmount`(`docs/design/runtime/ui_tree_design.md`)内から基底のライフサイクルフックを呼ぶこともできる
 - `#[overrides]`したメソッドは、さらに派生したcomponentでも`#[overrides]`できる。`base::name(...)`はいつも直接の`inherits`先の実装を呼ぶ(Issue #468)
+- `base::name(...)`の`name`は、呼び出しを書いたメソッドと同じ名前でなくてよい。自分が上書きしていないメソッドも呼べる。本体を派生componentが継承しても、その本体を書いたcomponentの`inherits`先の実装を呼ぶ
+- 本体の`self.name(...)`は、もっとも派生した上書きを呼ぶ。ただし、基底が別crateにあるときは、基底のcrateで書いた本体の`self.name(...)`は基底のcrateの実装を呼び、派生側の上書きには届かない
 - `impl`側の`#[elwindui::component]`は**引数なし**で書く。`#[class]`と同じく、対応する`struct`が同一ソース上で先に宣言されている必要がある
 - **`impl`ブロックはメソッドが無くても必須**。型を生成するのは`impl`側であり、`struct`側は宣言を登録するだけである(`#[class]`が`struct`側で引数を保存し`impl`側で生成するのと同じ分担)。メソッドを持たないコンポーネントも`#[elwindui::component] impl Name {}`を書く
 - `fn`には`#[overridable]`か`#[overrides]`のいずれかが必須。`&self`レシーバ・プレーンな識別子引数のみで、ジェネリクス・`where`句・`async`/`unsafe`・トレイト`impl`は受け付けない(通常の`impl`ブロックに書く)

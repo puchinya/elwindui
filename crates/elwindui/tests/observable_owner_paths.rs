@@ -7,8 +7,6 @@
 //! harness. Each displayed value is routed into a `Probe` child's `#[prop]`; counting the probe's
 //! own property-change notifications shows exactly when the owning view re-evaluated it.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 

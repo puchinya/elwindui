@@ -10,18 +10,21 @@
 //! whose generated components inherit the framework's `Control` by bare name.
 //! `elwindui-template-capability-fixture` inherits these classes across a real crate boundary.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
-/// Evaluates to whether `$query` (a template-capability macro path) answers the
+/// Evaluates to whether the template-capability macro `$query` of the crate at `$root` answers the
 /// `template_properties` capability, at compile time.
 #[macro_export]
 macro_rules! has_template_capability {
-    ($($query:ident)::+) => {{
+    ($($root:ident)::+ => $query:ident) => {{
         #[allow(unused_mut, unused_assignments)]
         let mut declared = false;
-        $($query)::+!(@if_capability template_properties { declared = true; });
+        $($root::)+ $query!(@if_capability [$($root)::+] template_properties { declared = true; });
         declared
     }};
+}
+
+/// Generated macros of this crate are reached through a module, never by their crate-root path.
+mod entrance {
+    pub(crate) use crate::*;
 }
 
 /// Compile-time trait probes for [`has_template_property!`]/[`has_writable_template_property!`].
@@ -151,31 +154,31 @@ impl TemplatableGrandChild {
 }
 
 const _: () = assert!(!has_template_capability!(
-    crate::__elwindui_template_capabilities_Control
+    entrance => __elwindui_template_capabilities_Control
 ));
 const _: () = assert!(!has_template_capability!(
-    crate::__elwindui_template_capabilities_UnmarkedChild
+    entrance => __elwindui_template_capabilities_UnmarkedChild
 ));
 const _: () = assert!(has_template_capability!(
-    crate::__elwindui_template_capabilities_Templatable
+    entrance => __elwindui_template_capabilities_Templatable
 ));
 const _: () = assert!(has_template_capability!(
-    crate::__elwindui_template_capabilities_TemplatableChild
+    entrance => __elwindui_template_capabilities_TemplatableChild
 ));
 const _: () = assert!(has_template_capability!(
-    crate::__elwindui_template_capabilities_TemplatableGrandChild
+    entrance => __elwindui_template_capabilities_TemplatableGrandChild
 ));
 // The framework's own `Control` declares the capability; its descendants inherit it, while a
 // layout outside that chain does not.
 const _: () = assert!(has_template_capability!(
-    elwindui::core::__elwindui_template_capabilities_Control
+    elwindui::core => __elwindui_template_capabilities_Control
 ));
 const _: () = assert!(has_template_capability!(
-    elwindui::core::__elwindui_template_capabilities_ContentControl
+    elwindui::core => __elwindui_template_capabilities_ContentControl
 ));
 const _: () = assert!(!has_template_capability!(
-    elwindui::core::__elwindui_template_capabilities_HorizontalLayout
+    elwindui::core => __elwindui_template_capabilities_HorizontalLayout
 ));
 const _: () = assert!(!has_template_capability!(
-    elwindui::core::__elwindui_template_capabilities_UIElement
+    elwindui::core => __elwindui_template_capabilities_UIElement
 ));

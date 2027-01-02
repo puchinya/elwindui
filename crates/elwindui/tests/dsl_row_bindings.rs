@@ -1,7 +1,6 @@
 //! Issue #468: `<=>` in a `for` row writes back, and a row that is removed or unmounted leaves
 //! nothing on its item.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use std::rc::Rc;
 

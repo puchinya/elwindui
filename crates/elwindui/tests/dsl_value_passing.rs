@@ -1,7 +1,6 @@
 //! Issue #464: a value can be passed and read any number of times, in any order, and an `Option`,
 //! a captured value and an arm binding can be passed on wherever the language allows them.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use std::rc::Rc;
 

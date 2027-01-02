@@ -9,8 +9,6 @@
 //! `environment_field_cross_crate.rs`'s own module doc comment for why it's still needed here
 //! (`#[class]`'s pre-existing cross-crate builtin resolution, not this file's own qualified keys).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::RefCell;
 
 thread_local! {

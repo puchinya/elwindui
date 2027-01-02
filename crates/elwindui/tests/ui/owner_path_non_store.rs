@@ -1,7 +1,6 @@
 // Issue #138: `Type::instance().field` is resolved through `StoreInstance`, so a type that merely
 // has an inherent `instance()` (and is not a `#[elwindui::store]`) is rejected by rustc's trait
 // check rather than by a type-name heuristic.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 pub struct NotAStore;

@@ -1,8 +1,6 @@
 //! Issue #439: `#[computed]` fields that read an `#[environment]` field, and sibling field
 //! references inside an action body's `format!` arguments (docs/specs/dsl_spec.md §3, §4).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::environment::application_environment;
 use std::cell::RefCell;
 use std::rc::Rc;

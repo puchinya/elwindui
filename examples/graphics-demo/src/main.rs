@@ -26,12 +26,6 @@
 //! `arc_center` (AppKit's `path_to_cgpath` skips raw `PathCommand::ArcTo` entirely — see that
 //! function's own doc comment) — a demo cell for it would just render blank.
 
-// See `examples/notepad-inline/src/main.rs`'s own copy of this line for the full explanation
-// (`crates/elwindui-macros/src/class.rs`'s `inherit_macro_self_ref_path` doc comment) — needed by
-// any crate using `#[class]` (directly, as `GraphicsDemoCanvas` does here, or via
-// `#[elwindui::component]`, as `GraphicsDemoWindow` does) with a cross-crate `inherits` target.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::{AffineTransform, CornerRadius, Point, Rect};
 use elwindui::core::graphics::{
     BitmapImage, Brush, Clip, Color, ComputedTextStyle, FillRule, GeometryCombineMode,

@@ -2,8 +2,6 @@
 //! four Brush-valued DSL properties. These tests compile the generated Rust and exercise live
 //! Environment-driven re-resolution rather than checking generated token strings only.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::graphics::{Brush, Color};
 use elwindui::core::theme::{BrushStyle, ResolvedValue, Theme};
 use elwindui::core::ui::{ControlExt as _, LayoutExt as _, TextStyleOwner as _, UIElementExt as _};

@@ -11,6 +11,40 @@ use crate::ast::*;
 use proc_macro2::TokenStream;
 use syn::parse::{Parse, ParseStream};
 
+thread_local! {
+    static OWN_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Before the name of a builtin that is written as a path.
+pub(crate) const BUILTIN_MODULE: &str = "elwindui::ui::";
+
+/// The component whose view is being parsed. If it is named like a builtin, an element written with
+/// that bare name is still the builtin, and gets its path here: everything after the parser finds
+/// the component itself by its bare name.
+pub(crate) struct OwnNameScope;
+
+impl OwnNameScope {
+    pub(crate) fn enter(name: &str) -> Self {
+        OWN_NAMES.with_borrow_mut(|names| names.push(name.to_string()));
+        Self
+    }
+
+    pub(crate) fn path(written: String) -> String {
+        let hidden = crate::component_frontend::BUILTIN_NAMES.contains(&written.as_str())
+            && OWN_NAMES.with_borrow(|names| names.contains(&written));
+        match hidden {
+            true => format!("{BUILTIN_MODULE}{written}"),
+            false => written,
+        }
+    }
+}
+
+impl Drop for OwnNameScope {
+    fn drop(&mut self) {
+        OWN_NAMES.with_borrow_mut(|names| names.pop());
+    }
+}
+
 /// Structured input for the public lambda-style `template_view!` macro. The header is parsed as
 /// Rust syntax once and its body is preserved as tokens for the shared DSL parser; no string
 /// splitting or expected-type target discovery is involved because the target is declared in the
@@ -515,7 +549,7 @@ impl<'a> Parser<'a> {
                 self.expect_char(':')?;
                 self.skip_trivia();
                 let value = self.parse_view_expr()?;
-                attached.push((ident, field, value));
+                attached.push((OwnNameScope::path(ident), field, value));
             } else if self.peek_str("?:") {
                 // Issue #138: `EnvironmentScope { key?: optional }` — an override that is present
                 // while `optional` is `Some` and cleared while it is `None`
@@ -1310,7 +1344,7 @@ impl<'a> Parser<'a> {
             path.push_str("::");
             path.push_str(&self.parse_ident()?);
         }
-        Ok(path)
+        Ok(OwnNameScope::path(path))
     }
 
     fn looks_like_macro_call(&mut self) -> bool {

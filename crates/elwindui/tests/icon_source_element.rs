@@ -1,7 +1,5 @@
 //! Issue #176: cross-crate DSL and public-class coverage for `IconSourceElement`.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::graphics::{Brush, Color, IconSource, SystemIcon};
 use elwindui::core::ui::{IconElementExt as _, IconSourceElementExt as _};
 

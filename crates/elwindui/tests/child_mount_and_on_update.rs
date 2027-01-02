@@ -4,8 +4,6 @@
 //! directly-owned field. `on_update(field, ...)` codegen was also implemented for the first time
 //! (previously parsed nowhere, silently a no-op).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 

@@ -1,7 +1,5 @@
 //! Small declarative consumer for the separate `elwindui-docking` crate.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::environment::application_environment;
 use elwindui::core::graphics::{Brush, Color};
 use elwindui::core::theme::{BrushStyle, Theme};
@@ -463,8 +461,6 @@ struct DockingDemoWindow {
 #[elwindui::component]
 impl DockingDemoWindow {}
 
-/// Content of the toolbar's custom popup: a native Button left at its default appearance, so the
-/// popup's native light/dark appearance is visible.
 thread_local! {
     /// The `follow_system_theme` handle while **System appearance** is active.
     static OS_THEME_FOLLOWER: std::cell::RefCell<Option<elwindui::core::reactive::Subscription>> =
@@ -486,6 +482,8 @@ fn apply_fixed_theme(theme: &dyn Theme) {
     theme.apply(&application_environment());
 }
 
+/// Content of the toolbar's custom popup: a native Button left at its default appearance, so the
+/// popup's native light/dark appearance is visible.
 fn build_appearance_popup(_context: ViewBuildContext) -> Option<std::rc::Rc<dyn UIElementExt>> {
     use elwindui::core::ui::ButtonExt as _;
     let button = elwindui::ui::Button::new();

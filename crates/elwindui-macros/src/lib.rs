@@ -102,6 +102,11 @@ pub fn store(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// docs/specs/dsl_spec.md §3 and `elwindui_codegen::generate_component_methods_from_item_impl`.
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let scope = item_scope("component", item.clone());
+    route_items(expand_component(attr, item), &scope)
+}
+
+fn expand_component(attr: TokenStream, item: TokenStream) -> TokenStream {
     // The companion form: `#[elwindui::component] impl Name { .. }`, carrying the
     // `#[overridable]`/`#[overrides]` methods for an already-declared `struct Name`. Tried first
     // because an `impl` never parses as an `ItemStruct`, so there's no ambiguity to resolve.
@@ -191,7 +196,7 @@ pub fn __component_with_base_params(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn template_view(input: TokenStream) -> TokenStream {
     match elwindui_codegen::generate_template_view_expression(input.into()) {
-        Ok(tokens) => tokens.into(),
+        Ok(tokens) => elwindui_codegen::macro_route::route_expression(tokens).into(),
         Err(error) => {
             let message = format!("template_view!: {error}");
             quote::quote! { compile_error!(#message); }.into()
@@ -230,12 +235,20 @@ impl Parse for NewArgument {
 }
 
 struct NewInput {
+    /// How many rounds this `new!` has waited for its component (`elwindui_codegen::new_waits`).
+    waited: usize,
     target: Path,
     args: Punctuated<NewArgument, Token![,]>,
 }
 
 impl Parse for NewInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let waited = if input.peek(Token![@]) {
+            input.parse::<Token![@]>()?;
+            input.parse::<syn::LitInt>()?.base10_parse()?
+        } else {
+            0
+        };
         let target: Path = input.parse()?;
         let content;
         parenthesized!(content in input);
@@ -252,23 +265,38 @@ impl Parse for NewInput {
                 ));
             }
         }
-        Ok(Self { target, args })
+        Ok(Self {
+            waited,
+            target,
+            args,
+        })
     }
 }
 
 #[proc_macro]
 pub fn new(input: TokenStream) -> TokenStream {
+    let authored = proc_macro2::TokenStream::from(input.clone());
     let input = match syn::parse::<NewInput>(input) {
         Ok(input) => input,
         Err(error) => return error.into_compile_error().into(),
     };
+    if elwindui_codegen::new_waits(&input.target, input.waited) {
+        let waited = input.waited + 1;
+        let skipped = if input.waited == 0 { 0 } else { 2 };
+        let authored = authored.into_iter().skip(skipped);
+        return quote::quote! {{
+            use elwindui::new as __elwindui_new;
+            __elwindui_new!(@#waited #(#authored)*)
+        }}
+        .into();
+    }
     let args: Vec<_> = input
         .args
         .into_iter()
         .map(|argument| (argument.name, argument.value))
         .collect();
     match elwindui_codegen::codegen::generate_new_expression(&input.target, &args) {
-        Ok(tokens) => tokens.into(),
+        Ok(tokens) => elwindui_codegen::macro_route::route_expression(tokens).into(),
         Err(error) => {
             let message = format!("new!: {error}");
             quote::quote! { compile_error!(#message); }.into()
@@ -413,7 +441,8 @@ fn path_to_string(path: &syn::Path) -> String {
 /// versus a fully generic cross-crate manifest system.
 #[proc_macro_attribute]
 pub fn class(attr: TokenStream, item: TokenStream) -> TokenStream {
-    class::expand(attr.into(), item.into()).into()
+    let scope = item_scope("class", item.clone());
+    route_items(class::expand(attr.into(), item.into()).into(), &scope)
 }
 
 /// Defines the process entry point for an elwindui application.
@@ -552,4 +581,13 @@ mod new_parser_tests {
         assert!(syn::parse_str::<NewInput>("Card(value)").is_err());
         assert!(syn::parse_str::<NewInput>("Card(title: value) { child }").is_err());
     }
+}
+
+/// Routes the calls that a finished expansion makes to generated macros (Issue #143).
+fn route_items(tokens: TokenStream, scope: &str) -> TokenStream {
+    elwindui_codegen::macro_route::route_items(tokens.into(), scope).into()
+}
+
+fn item_scope(attribute: &str, item: TokenStream) -> String {
+    elwindui_codegen::macro_route::item_scope(attribute, item.into())
 }

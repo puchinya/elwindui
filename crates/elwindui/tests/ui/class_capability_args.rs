@@ -1,6 +1,5 @@
 // Issue #310: `capabilities(..)` accepts only known capabilities, each at most once, in a single
 // argument. Every misuse is a compile error, never a silent fallback.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 #[elwindui::class(capabilities(templates))]

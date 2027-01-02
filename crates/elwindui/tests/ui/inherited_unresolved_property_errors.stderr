@@ -1,54 +1,43 @@
 error: `GeneratedLabelLeaf` (or any of its ancestors) has no such property: no_such_property
-  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
+  --> tests/ui/inherited_unresolved_property_errors.rs:6:32
    |
- 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+ 6 | #[elwindui::component(inherits elwindui::core::ui::Control)]
    |                                ^^^^^^^^
 ...
-42 | #[elwindui::component]
+41 | #[elwindui::component]
    | ---------------------- in this attribute macro expansion
    |
-   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: `GeneratedLabelLeaf` (or any of its ancestors) has no such property: no_such_property
-  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
-   |
- 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
-   |                                ^^^^^^^^
-...
-42 | #[elwindui::component]
-   | ---------------------- in this attribute macro expansion
-   |
-   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `elwindui::core::ui::__elwindui_shape_of_Control::__elwindui_root::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: `no_such_property` is not a property this class or an ancestor declares
-  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
+  --> tests/ui/inherited_unresolved_property_errors.rs:6:32
    |
- 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+ 6 | #[elwindui::component(inherits elwindui::core::ui::Control)]
    |                                ^^^^^^^^
 ...
-42 | #[elwindui::component]
+41 | #[elwindui::component]
    | ---------------------- in this attribute macro expansion
    |
-   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `elwindui::core::ui::__elwindui_shape_of_Control::__elwindui_root::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: property `label` does not support two-way binding
-  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
+  --> tests/ui/inherited_unresolved_property_errors.rs:6:32
    |
- 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+ 6 | #[elwindui::component(inherits elwindui::core::ui::Control)]
    |                                ^^^^^^^^
 ...
-55 | #[elwindui::component]
+54 | #[elwindui::component]
    | ---------------------- in this attribute macro expansion
    |
-   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `elwindui::core::ui::__elwindui_shape_of_Control::__elwindui_root::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: property `label` does not support two-way binding
-  --> tests/ui/inherited_unresolved_property_errors.rs:7:32
+  --> tests/ui/inherited_unresolved_property_errors.rs:6:32
    |
- 7 | #[elwindui::component(inherits elwindui::core::ui::Control)]
+ 6 | #[elwindui::component(inherits elwindui::core::ui::Control)]
    |                                ^^^^^^^^
 ...
-88 | #[elwindui::component]
+87 | #[elwindui::component]
    | ---------------------- in this attribute macro expansion
    |
-   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `elwindui::core::ui::__elwindui_shape_of_Control::__elwindui_root::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

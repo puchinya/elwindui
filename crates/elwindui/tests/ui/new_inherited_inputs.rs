@@ -1,5 +1,4 @@
 // Issue #464: `new!` names the inherited input that is missing, unknown, given twice or not one.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 use elwindui::component;

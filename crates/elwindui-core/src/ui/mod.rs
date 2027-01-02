@@ -86,10 +86,9 @@ pub enum SurfaceBackdrop {
 
 // Submodule declaration order is load-bearing. `#[elwindui_macros::class]` registers each class in
 // a cross-invocation "same crate classes" table as it expands, and a derived class that expands
-// *before* its base is registered falls back to emitting
-// `crate::ui::__elwindui_macros_of_Base::__elwindui_props_Base` — a path that does not exist, since
-// that wrapper module only re-exports the inherit macros. So bases must be declared before anything that `inherits` them. (`pub use` order below is
-// irrelevant — only `mod` order drives expansion order.)
+// *before* its base is registered takes it for another crate's class. So bases must be declared
+// before anything that `inherits` them. (`pub use` order below is irrelevant — only `mod` order
+// drives expansion order.)
 //
 // The submodules deliberately open with `use super::*;` rather than repeating this file's import
 // block, which is what let the original single-file `ui.rs` be split as a pure code move.
@@ -113,8 +112,8 @@ mod text_style;
 #[cfg(test)]
 pub(crate) mod testsupport;
 
-// Glob re-exports, never named lists: `#[class]` emits a companion `__elwindui_macros_of_*` module
-// next to each class, which downstream `#[component(inherits ..)]` resolves as
+// Glob re-exports, never named lists: `#[class]` emits companion modules (`__elwindui_macros_of_*`,
+// `__elwindui_shape_of_*`) next to each class, which downstream `#[component(inherits ..)]` resolves as
 // `elwindui::ui::__elwindui_macros_of_Window`. Naming only the types here would strand those
 // aliases in the submodule and break every inheriting user component — the same constraint
 // `elwindui-backend-appkit`'s `native_ui/mod.rs` documents for its own split.

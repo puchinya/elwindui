@@ -7,8 +7,6 @@
 //! only literals. That makes it a standing end-to-end check for codegen's owned-value dispatch to
 //! `TextStyleOwner`, as well as each backend's native style synchronization.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::graphics::{Brush, Color, FontFamily, FontStretch, FontStyle, FontWeight};
 use elwindui::core::ui::WindowExt;
 

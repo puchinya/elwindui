@@ -10,8 +10,6 @@
 //!   right click opens menu).
 //! - Explicit clean exit via `elwindui::application::exit()`.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::application::ActivationPolicy;
 use elwindui::core::base::{AffineTransform, Point, Rect, Size};
 use elwindui::core::graphics::{

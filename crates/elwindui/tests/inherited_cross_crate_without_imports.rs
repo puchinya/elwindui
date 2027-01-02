@@ -8,8 +8,6 @@
 //! resolve. The test-side checks call ancestor accessors through fully qualified UFCS, so they
 //! never put a trait into scope for the generated code either.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 fn text_of(block: &elwindui::ui::TextBlock) -> String {
     block.text.borrow().clone()
 }

@@ -2,8 +2,6 @@
 //! not tests: rust-analyzer skips `#[test]` bodies, so only code like this shows whether its
 //! expansion has the accessors too.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::ui::UIElementExt as _;
 #[allow(unused_imports)]
 use elwindui_external_component_fixture::{ExternalProbeItem, ExternalProbeItemExt as _};

@@ -1,5 +1,3 @@
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::{Point, Rect, Size};
 use elwindui::core::graphics::{Brush, RenderCommand, RenderContext, RenderTree};
 use elwindui::core::ui::{UIElementExt, hit_test, layout_root};

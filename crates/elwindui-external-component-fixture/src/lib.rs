@@ -5,11 +5,7 @@
 //! same qualified path and defining-crate props-macro boundary as an application that depends on
 //! both crates.
 
-#![allow(
-    macro_expanded_macro_exports_accessed_by_absolute_paths,
-    non_camel_case_types,
-    non_snake_case
-)]
+#![allow(non_camel_case_types, non_snake_case)]
 
 use std::rc::Rc;
 
@@ -236,6 +232,25 @@ impl ExternalInheritBase {}
 
 /// Issue #166: a view-less middle ancestor in the defining crate; `heading` stays declared only on
 /// `ExternalInheritBase`, two hops above a downstream leaf.
+#[component(inherits VerticalLayout)]
+pub struct ExternalDescribed {
+    #[prop(default = 1)]
+    cells: i32,
+}
+
+#[component]
+impl ExternalDescribed {
+    #[overridable]
+    fn describe(&self, mark: &str) -> String {
+        format!("{}{mark}", self.name())
+    }
+
+    #[overridable]
+    fn name(&self) -> String {
+        "external".to_string()
+    }
+}
+
 #[component(inherits crate::ExternalInheritBase)]
 pub struct ExternalInheritMiddle {
     #[prop(default = 0)]
@@ -531,3 +546,28 @@ pub enum ExternalMode {
     #[label("the second")]
     Second,
 }
+
+/// Issue #143: a public component whose base is in a private module.
+mod private_base {
+    use super::*;
+
+    #[component(inherits VerticalLayout)]
+    pub struct ExternalPrivateBase {
+        #[prop(default = 1)]
+        depth: i32,
+        body: view! {
+            TextBlock { text: format!("{depth}") }
+        },
+    }
+
+    #[component]
+    impl ExternalPrivateBase {}
+}
+
+pub use private_base::ExternalPrivateBaseExt;
+
+#[component(inherits crate::private_base::ExternalPrivateBase)]
+pub struct ExternalOverPrivateBase {}
+
+#[component]
+impl ExternalOverPrivateBase {}

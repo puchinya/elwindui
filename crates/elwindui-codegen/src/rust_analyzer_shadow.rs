@@ -47,7 +47,13 @@
 //! lifecycle code; read-only fields receive no writable impl.
 
 use crate::ast::{self, ComponentDef};
-use crate::codegen::is_external_host_composition_base;
+use crate::codegen::{
+    dsl_type_ident, is_external_host_composition_base, own_type_alias, own_type_alias_ident,
+};
+use crate::macro_route::{
+    concrete_alias, concrete_alias_ident, inheritance_macros, own_ext_bound_trait_ident,
+    own_ext_policy_ident, parent_link_ident, parent_module_ident, sealed_check_ident,
+};
 // `ComponentPublicShape` is not named directly in this file (only `component_public_shape`'s return
 // value, used structurally) but is re-exported as part of this module's own documented surface
 // (`docs/design/tools/codegen_design.md` §3.2a) alongside the function/enum this file does use.
@@ -217,8 +223,8 @@ fn template_capability_macro_ident(name: &str) -> syn::Ident {
 /// Component registry (`component_frontend::same_crate_components`) real generation depends on, so it
 /// resolves identically regardless of rust-analyzer's own macro expansion order.
 ///
-/// `base` is `component.base.as_deref()` — the bare ancestor name (a builtin or, when
-/// `component.base_path` is set, a same-crate user component), when this component declares one.
+/// `base` is `component.base.as_deref()` — the ancestor's name, when this component declares one: bare for
+/// a builtin and for a component of this crate, the whole path for one of another crate.
 /// Emits a `Deref<Target = <ancestor>>` for it (matching `class.rs`'s own `deref_shadow`) so
 /// rust-analyzer's autoderef-based method resolution can still walk to the ancestor's own methods —
 /// `codegen::immediate_base_qualified_path` is reused unchanged for a same-crate user ancestor's own
@@ -260,9 +266,20 @@ pub(crate) fn build_component_struct_shadow(
         pub fn new(#ctor_params) -> Self {
             unreachable!()
         }
+
+        /// What `new!` in another crate evaluates to (`constructor_macro_shadow`).
+        #[doc(hidden)]
+        pub fn __elwindui_constructed() -> Self {
+            unreachable!()
+        }
     };
     let rc_constructors = quote! {
         pub fn new(#ctor_params) -> std::rc::Rc<Self> {
+            unreachable!()
+        }
+
+        #[doc(hidden)]
+        pub fn __elwindui_constructed() -> std::rc::Rc<Self> {
             unreachable!()
         }
 
@@ -429,7 +446,6 @@ pub(crate) fn build_component_struct_shadow(
     let capability_macro = quote! {
         #[doc(hidden)]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #capability_macro_ident {
             (@impl $target:ty) => {
                 #macro_capability_impls
@@ -447,12 +463,11 @@ pub(crate) fn build_component_struct_shadow(
     let deref_shadow = match base {
         Some(base_name) => {
             let target = base_type_path(component, base_name);
-            Some(quote! {
-                impl std::ops::Deref for #ident {
-                    type Target = #target;
-                    fn deref(&self) -> &Self::Target { unreachable!() }
-                }
-            })
+            let generics = syn::Generics::default();
+            let body = quote! { unreachable!() };
+            Some(crate::macro_route::base_deref(
+                ident, &generics, &target, body,
+            ))
         }
         None => None,
     };
@@ -504,36 +519,74 @@ pub(crate) fn build_component_struct_shadow(
             if component.base_path.is_none() && is_external_host_composition_base(base_name) {
                 host_extension_forward_impl(base_name, quote! { $SubType })
             } else {
-            // These paths are spliced into an exported `macro_rules!` that downstream crates
-            // expand, so a crate-relative base path must name the defining crate (`$crate`).
-            let base_macro = exported_macro_path(base_inherit_macro_path(component, base_name));
-            let base_alias = exported_macro_path(base_own_trait_alias_path(component, base_name));
-            let base_concrete = exported_macro_path(base_type_path(component, base_name));
+            // Through this class's own module: its base may be in a module that the caller cannot name.
+            let inherit = format_ident!("__elwindui_inherit_{}", dsl_type_ident(base_name));
+            let parent = parent_module_ident();
+            let concrete = concrete_alias_ident();
             quote! {
-                #base_macro!(
-                    $SubType,
-                    #base_alias,
-                    #base_concrete,
-                    #base_concrete;
+                $($module)*::#parent::#inherit!(
+                    [$($module)*::#parent] $SubType,
+                    $($module)*::#parent::__ElwindUIOwnExt,
+                    $($module)*::#parent::#concrete,
+                    $($module)*::#parent::#concrete;
                 );
             }
         };
+        let concrete = concrete_alias(ident, &item_struct.generics);
+        let of_host = component.base_path.is_none() && is_external_host_composition_base(base_name);
+        let link = parent_link_ident(&ident.to_string());
+        let (parent_link, parent_module): (Option<_>, Option<_>) = (!of_host)
+            .then(|| {
+                let path = base_macro_module_prefix(component, base_name);
+                let name = parent_module_ident();
+                (
+                    quote! {
+                        #[doc(hidden)]
+                        #[allow(unused_imports)]
+                        pub use #path as #link;
+                    },
+                    quote! { pub use super::#link as #name; },
+                )
+            })
+            .unzip();
+        let inheritance = inheritance_macros(&ident.to_string());
+        let (sealed, policy) = (sealed_check_ident(&ident.to_string()), own_ext_policy_ident(&ident.to_string()));
+        let bound = own_ext_bound_trait_ident(&ident.to_string());
         quote! {
+            // What a `#[class]` that inherits this component uses.
+            #(#inheritance)*
+            #[doc(hidden)]
+            pub trait #bound: #component_ext_ident {}
+            impl<T: #component_ext_ident> #bound for T {}
+            impl #ident {
+                #[doc(hidden)]
+                pub fn __class_construct(
+                    _self_weak: std::rc::Weak<dyn #component_ext_ident>,
+                    #ctor_params
+                ) -> Self {
+                    unreachable!()
+                }
+            }
+
             #[doc(hidden)]
             #[macro_export]
-            #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
             macro_rules! #component_inherit_ident {
-                ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
+                ([$($module:tt)*] $SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
                     impl $OwnTrait for $SubType {}
                     #base_forward
                 };
             }
 
+            #parent_link
             #[doc(hidden)]
-            #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
             pub mod #component_macro_mod_ident {
-                pub use crate::#component_inherit_ident;
+                pub use #component_inherit_ident;
+                pub use #sealed;
+                pub use #policy;
+                pub use super::#bound;
                 pub use super::#component_ext_ident as __ElwindUIOwnExt;
+                #parent_module
+                #concrete
             }
         }
     });
@@ -550,9 +603,10 @@ pub(crate) fn build_component_struct_shadow(
             let base_path = base_type_path(component, base_name);
             let inherit_macro = base_inherit_macro_path(component, base_name);
             let own_trait_alias = base_own_trait_alias_path(component, base_name);
+            let base_module = base_macro_module_prefix(component, base_name);
             quote! {
                 #inherit_macro!(
-                    #ident,
+                    [#base_module] #ident,
                     #own_trait_alias,
                     #base_path,
                     #base_path;
@@ -562,7 +616,12 @@ pub(crate) fn build_component_struct_shadow(
 
     let id_accessors = id_accessor_shadow(ident, view)?;
 
+    let constructor_macro =
+        constructor_macro_shadow(ident, quote! { <$target>::__elwindui_constructed() });
+
     gate_shadow_items(quote! {
+        #constructor_macro
+
         pub struct #ident {
             #base_field
         }
@@ -615,11 +674,14 @@ fn id_accessor_shadow(
     }
     let qualified = (!qualified.is_empty()).then(|| quote! { impl #ident { #qualified } });
     let unqualified = (!unqualified.is_empty()).then(|| {
+        let own = own_type_alias_ident(&ident.to_string());
+        let alias = own_type_alias(ident, false);
         quote! {
+            #alias
             const _: () = {
                 #[allow(unused_imports)]
                 use elwindui::ui::*;
-                impl #ident { #unqualified }
+                impl #own { #unqualified }
             };
         }
     });
@@ -676,23 +738,9 @@ fn base_ext_trait_path(component: &ComponentDef, base_name: &str) -> TokenStream
     quote! { #path }
 }
 
-/// Rewrites a leading `crate` path segment to `$crate` for use inside an exported
-/// `macro_rules!` body, which may be expanded in another crate.
-fn exported_macro_path(path: TokenStream) -> TokenStream {
-    let mut tokens = path.into_iter().peekable();
-    let mut out = TokenStream::new();
-    if let Some(proc_macro2::TokenTree::Ident(first)) = tokens.peek() {
-        if first == "crate" {
-            out.extend(quote! { $ });
-        }
-    }
-    out.extend(tokens);
-    out
-}
-
 fn base_inherit_macro_path(component: &ComponentDef, base_name: &str) -> TokenStream {
     let prefix = base_macro_module_prefix(component, base_name);
-    let ident = format_ident!("__elwindui_inherit_{base_name}");
+    let ident = format_ident!("__elwindui_inherit_{}", dsl_type_ident(base_name));
     quote! { #prefix :: #ident }
 }
 
@@ -710,7 +758,8 @@ fn base_macro_module_prefix(component: &ComponentDef, base_name: &str) -> TokenS
     };
     path.segments.pop();
     path.segments.push(syn::PathSegment::from(format_ident!(
-        "__elwindui_macros_of_{base_name}"
+        "__elwindui_macros_of_{}",
+        dsl_type_ident(base_name)
     )));
     quote! { #path }
 }
@@ -724,6 +773,28 @@ fn snake_case_ident(name: &str) -> String {
         out.extend(ch.to_lowercase());
     }
     out
+}
+
+/// The constructor macro as `new!` in another crate calls it: it uses every value and gives the
+/// result its type.
+pub fn constructor_macro_shadow(ident: &syn::Ident, constructed: TokenStream) -> TokenStream {
+    let name = format_ident!("__elwindui_ctor_{ident}");
+    quote! {
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #name {
+            (@new $target:ty, props = [$(($name:ident => $value:expr)),* $(,)?]) => {{
+                $(let _ = &($value);)*
+                #constructed
+            }};
+            (@environment $target:ty) => { () };
+            (@if_text_input $name:ident, { $($text:tt)* }, { $($other:tt)* }) => { $($other)* };
+            (@new_initial_params $value:expr, props = [$($props:tt)*], environment = $environment:expr) => {
+                let _ = $environment;
+            };
+            ($($other:tt)*) => {};
+        }
+    }
 }
 
 fn host_extension_forward_impl(base_name: &str, target: TokenStream) -> TokenStream {
@@ -1018,7 +1089,7 @@ mod tests {
         );
         assert!(s.contains("std :: rc :: Rc < Self >"), "{s}");
         assert!(s.contains("fn layout_spacing (& self) -> f32"), "{s}");
-        assert!(s.contains("impl std :: ops :: Deref for ShadowDemo"), "{s}");
+        assert!(s.contains("std :: ops :: Deref for ShadowDemo"), "{s}");
         assert!(s.contains("elwindui :: ui :: Window"), "{s}");
         assert!(
             !s.contains("__view_owner"),
@@ -1084,7 +1155,7 @@ mod tests {
                 .expect("tray struct shadow should build");
         parses_as_items(&shadow);
         let s = shadow.to_string();
-        assert!(s.contains("impl std :: ops :: Deref for ShadowDemo"), "{s}");
+        assert!(s.contains("std :: ops :: Deref for ShadowDemo"), "{s}");
         assert!(s.contains("elwindui :: ui :: TrayIcon"), "{s}");
         assert!(
             s.contains("impl elwindui :: core :: ui :: TrayIconExt for ShadowDemo"),

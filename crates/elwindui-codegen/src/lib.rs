@@ -26,10 +26,12 @@ pub mod component_frontend;
 pub mod constraints;
 pub mod environment_frontend;
 mod free_names;
+pub mod macro_route;
 mod macro_scope;
 pub mod owner_path;
 pub mod parser;
 mod rust_analyzer_shadow;
+pub use rust_analyzer_shadow::constructor_macro_shadow;
 mod std_macros;
 #[cfg(test)]
 mod testdata;
@@ -668,6 +670,7 @@ fn control_target_knowledge(base: Option<&str>) -> ControlTargetKnowledge {
 
 fn same_crate_control_target(name: &str) -> Option<bool> {
     fn visit(name: &str, visited: &mut HashSet<String>) -> Option<bool> {
+        let name = name.strip_prefix(parser::BUILTIN_MODULE).unwrap_or(name);
         match name {
             "Control" | "ContentControl" => return Some(true),
             "UIElement" | "Layout" | "Shape" | "NativeControl" | "Window" | "TrayIcon"
@@ -676,6 +679,9 @@ fn same_crate_control_target(name: &str) -> Option<bool> {
                 return Some(false);
             }
             _ => {}
+        }
+        if component_frontend::BUILTIN_NAMES.contains(&name) {
+            return Some(false);
         }
         if !visited.insert(name.to_string()) {
             return None;
@@ -1850,6 +1856,11 @@ pub fn generate_component_from_item_struct(
     let (component_def, view_def) =
         component_frontend::component_and_view_from_item_struct(base.clone(), item_struct)?;
 
+    let base_name_error = |base| component_frontend::base_name_error(&component_def.name, base);
+    if let Some(error) = base.as_deref().and_then(base_name_error) {
+        return Err(error);
+    }
+
     let shadow = rust_analyzer_shadow::build_component_struct_shadow(
         component_def.base.as_deref(),
         item_struct,
@@ -1971,6 +1982,11 @@ fn register_component_struct_real(
     view_def: Option<ast::ViewDef>,
 ) -> Result<(), ComponentGenerationFailure> {
     let name = component_def.name.clone();
+    if component_frontend::inherits_itself(&name, base.as_deref()) {
+        return Err(ComponentGenerationFailure::RegistryDependent(format!(
+            "`{name}`: a component cannot inherit itself through its bases"
+        )));
+    }
     if view_def.as_ref().is_some_and(|view| view.is_template) {
         // PR #169 review remediation, round 2 (AD-R2-2): whether this is a Control-target mistake
         // is only genuinely registry-dependent when the base is a same-crate *user* Component
@@ -2189,9 +2205,9 @@ fn generate_component_impl_real(
                 "{name}: inherits `{base}`, but `{base}` is a user-defined component — write a \
                  full crate-root-qualified path instead of a bare name (e.g. `inherits \
                  crate::ui::{base}`). Also make sure the module exposing `{base}` re-exports it \
-                 with a glob (`pub use some_module::*;`), not a named list — #[class] generates a \
-                 companion `__elwindui_macros_of_{base}` alongside `{base}` itself that a named \
-                 re-export would strand (docs/specs/dsl_spec.md §3)."
+                 with a glob (`pub use some_module::*;`), not a named list — #[class] generates \
+                 companion modules (`__elwindui_macros_of_{base}`, `__elwindui_shape_of_{base}`) \
+                 alongside `{base}` itself that a named re-export would strand (docs/specs/dsl_spec.md §3)."
             )));
         }
     }
@@ -2207,19 +2223,58 @@ fn generate_component_impl_real(
         let deferred_base =
             codegen::is_external_base(&table, &module, base, base_path) || local_deferred.is_some();
         if deferred_base && codegen::external_base_params(&name).is_none() {
+            // A base of this crate has already answered. Asking its macro would put this component's
+            // macros off to rustc's next round, where a `new!` may look for them first and fail.
+            let known = local_deferred.and_then(|_| {
+                component_frontend::constructor_inputs(
+                    codegen::dsl_type_ident(base).to_string().as_str(),
+                )
+            });
+            if let Some(inputs) = known {
+                let _scope = codegen::ExternalBaseParamsScope::enter(&name, inputs);
+                return generate_component_impl_real(item_impl);
+            }
             let shape_macro = codegen::dsl_props_macro_path(base_path, local_deferred);
             // Phase two resolves its generated tokens at this attribute expansion's own context
             // (not the base crate's macro expansion that invokes it), so lints and `$crate` behave
             // exactly as for a Component generated directly here.
             let anchor = format_ident!("__elwindui_resolution_anchor");
+            // rustc places what phase two generates at the base's macro, and so reports an error in it
+            // at the use site, only if no other argument of this call has the callback's span. The
+            // entrance that `macro_route` adds has the call site's.
+            let callback_span = proc_macro2::Span::call_site()
+                .located_at(syn::spanned::Spanned::span(&item_impl.self_ty));
+            let callback = quote::quote_spanned! {callback_span=>
+                elwindui::__component_with_base_params
+            };
             return Ok(quote::quote! {
-                #shape_macro!(@required_params elwindui::__component_with_base_params, { #anchor #item_impl });
+                #shape_macro!(@required_params #callback, { #anchor #item_impl });
             });
         }
     }
     let generated = codegen::generate_module(&module, &table);
     component_frontend::register_same_crate_component_methods(&name, item_impl);
     Ok(generated)
+}
+
+/// Whether a `new!` of `target` has to wait for the next round of macro expansion.
+///
+/// rustc looks for a macro at the crate root once: if it is not there, and nothing at the root
+/// itself is left to expand, the call fails, although a component in another module may still be
+/// about to define it. So a `new!` of a component that is not expanded yet expands to itself,
+/// through an import, which rustc resolves only at the end of a round. After `NEW_WAIT_LIMIT` rounds
+/// the component has an error of its own, or no `impl`. Another crate's component that shares the
+/// name waits too, which changes nothing else.
+pub fn new_waits(target: &syn::Path, waited: usize) -> bool {
+    const NEW_WAIT_LIMIT: usize = 32;
+    let Some(name) = target.segments.last() else {
+        return false;
+    };
+    let name = name.ident.to_string();
+    waited < NEW_WAIT_LIMIT
+        && component_frontend::is_same_crate_component_pending(&name)
+        // rust-analyzer expands in an order of its own.
+        && macro_route::is_rustc()
 }
 
 /// Re-resolves every token of `tokens` (recursively) at `anchor`'s name-resolution context,
@@ -2290,7 +2345,9 @@ pub fn generate_component_with_base_params(
     let anchor = anchor.span();
     match generate_component_impl_real(&item_impl) {
         Ok(real) => {
-            rust_analyzer_shadow::gate_real_items_for_rustc(resolve_tokens_at(real, anchor))
+            let scope = macro_route::item_scope("component_inputs", quote::quote!(#item_impl));
+            let routed = macro_route::route_items(real, &scope);
+            rust_analyzer_shadow::gate_real_items_for_rustc(resolve_tokens_at(routed, anchor))
         }
         Err(ComponentGenerationFailure::ItemLocal(error))
         | Err(ComponentGenerationFailure::RegistryDependent(error)) => Err(error),

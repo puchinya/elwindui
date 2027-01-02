@@ -279,7 +279,7 @@ pub struct TypeInfo {
 enum DslTypeOrigin {
     Builtin,
     Local,
-    ExternalQualified { crate_prefix: syn::Ident },
+    ExternalQualified { crate_prefix: TokenStream },
     UnresolvedUnqualified,
 }
 
@@ -298,9 +298,12 @@ fn dsl_type_origin(type_path: &str, info: Option<&TypeInfo>) -> DslTypeOrigin {
         return match first.ident.to_string().as_str() {
             "elwindui" => DslTypeOrigin::Builtin,
             "crate" | "self" | "super" => DslTypeOrigin::Local,
-            _ => DslTypeOrigin::ExternalQualified {
-                crate_prefix: first.ident.clone(),
-            },
+            _ => {
+                let (separator, name) = (&path.leading_colon, &first.ident);
+                DslTypeOrigin::ExternalQualified {
+                    crate_prefix: quote! { #separator #name },
+                }
+            }
         };
     }
 
@@ -311,8 +314,12 @@ fn dsl_type_origin(type_path: &str, info: Option<&TypeInfo>) -> DslTypeOrigin {
     }
 }
 
-fn dsl_type_ident(type_path: &str) -> syn::Ident {
-    let name = type_path.rsplit("::").next().unwrap_or(type_path);
+pub(crate) fn dsl_type_name(type_path: &str) -> &str {
+    type_path.rsplit("::").next().unwrap_or(type_path)
+}
+
+pub(crate) fn dsl_type_ident(type_path: &str) -> syn::Ident {
+    let name = dsl_type_name(type_path);
     format_ident!("{name}")
 }
 
@@ -640,13 +647,17 @@ fn node_ctor_macro_path(
 /// The constructor ABI of an element type: an external generated Component's, or (PR #312,
 /// contract v3) a same-crate class-backed Component's — a qualified local path with no symbol-table
 /// entry (`crate::RawMiddle`) whose `#[component]` registered the `crate::__elwindui_ctor_<Name>!`
-/// it publishes. A same-crate low-level `#[class]` publishes no constructor ABI, so it is never
+/// it publishes. So is a generated Component of this crate written by its path, if it has a
+/// `#[param]`, which only the constructor can set. A same-crate low-level `#[class]` publishes no constructor ABI, so it is never
 /// inferred from the path shape alone: it keeps the `Type::new()` + property-shape path.
 fn element_ctor_macro_path(type_path: &str, info: Option<&TypeInfo>) -> Option<TokenStream> {
     dsl_ctor_macro_path(type_path, None).or_else(|| {
         let local = matches!(dsl_type_origin(type_path, None), DslTypeOrigin::Local);
-        (info.is_none() && local && has_class_backed_constructor(type_path))
-            .then(|| external_ctor_macro_path(type_path))
+        let by_constructor = || {
+            has_class_backed_constructor(type_path)
+                || crate::component_frontend::takes_params(type_path)
+        };
+        (info.is_none() && local && by_constructor()).then(|| external_ctor_macro_path(type_path))
     })
 }
 
@@ -1525,7 +1536,7 @@ pub fn generate_new_expression(
     // origin classifier remains the only policy for deciding local/builtin/external routing.
     let sibling_modules = crate::component_frontend::sibling_component_modules("");
     let table = build_symbol_table(&sibling_modules);
-    let info = table.resolve_unqualified(&type_name);
+    let info = table.resolve_unqualified(&crate::component_frontend::table_name(&type_name));
     // A same-crate class-backed `#[component]` (contract v3, D3) is not a generated Component:
     // it is built through the constructor ABI it registered, under either spelling.
     let target_spelling = target.to_token_stream().to_string();
@@ -1857,7 +1868,6 @@ pub fn unconstructible_class_abi(type_name: &str, reason: &str) -> TokenStream {
     quote! {
         #[doc(hidden)]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
         macro_rules! #macro_ident {
             ($($tokens:tt)*) => { compile_error!(#message) };
         }
@@ -2648,7 +2658,6 @@ fn build_constructor_macro(
         #[doc(hidden)]
         #[doc = #return_doc]
         #[macro_export]
-        #[allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
             macro_rules! #macro_ident {
             (@new $target:path, props = [$($props:tt)*]) => {{
                 $crate::#macro_ident!(@validate_new props = [$($props)*]);
@@ -4316,12 +4325,6 @@ fn collect_template_parent_field_names_in_rust_block(
     .visit_block(block);
 }
 
-/// Recursively flattens `c`'s effective method list: its base's own effective methods (an
-/// `#[override]`n one is kept alongside under a mangled `__base_<name>` so the override's body can
-/// still reach it via `base::name(...)`, rewritten by `rewrite_base_calls`), followed by `c`'s own
-/// methods (an override's body rewritten the same way). See `ComponentDef`'s doc comment. Only one
-/// `inherits` hop's worth of `base::` chaining is guaranteed correct — see `generate_view`'s doc
-/// comment on `own_on_mount`/`own_on_unmount` for the same limitation applied to lifecycle hooks.
 /// Resolves the `#[content(field_name)]` slot a component's bare nested children go into: its own
 /// declaration if it has one, otherwise its base's (recursively).
 ///
@@ -4345,92 +4348,128 @@ fn resolve_content_field(module: &Module, c: &ComponentDef, modules: &[Module]) 
     resolve_content_field(base_module, base_c, modules)
 }
 
-/// Before the name of the private copy of a base's method, once for each override of it.
+/// Before the name of the private copy of a base's method.
 const BASE_SHADOW: &str = "__base_";
 
-/// `body`, which now belongs to the next derived class: what it called `__base_<name>` is called
-/// `__base___base_<name>` there.
-fn shift_base_shadow_calls(body: syn::Block, name: &str) -> syn::Block {
-    fn shift(tokens: TokenStream, name: &str) -> TokenStream {
-        tokens
-            .into_iter()
-            .map(|tree| match tree {
-                proc_macro2::TokenTree::Ident(ident) => {
-                    let text = ident.to_string();
-                    let is_shadow = text != name && text.trim_start_matches(BASE_SHADOW) == name;
-                    let ident = match is_shadow {
-                        true => syn::Ident::new(&format!("{BASE_SHADOW}{text}"), ident.span()),
-                        false => ident,
-                    };
-                    proc_macro2::TokenTree::Ident(ident)
-                }
-                proc_macro2::TokenTree::Group(group) => {
-                    let mut shifted =
-                        proc_macro2::Group::new(group.delimiter(), shift(group.stream(), name));
-                    shifted.set_span(group.span());
-                    proc_macro2::TokenTree::Group(shifted)
-                }
-                other => other,
-            })
-            .collect()
-    }
-    let shifted = shift(quote! { #body }, name);
-    syn::parse2(shifted).expect("only names of methods were replaced")
-}
-
+/// The methods that `c` has: each one it declares or inherits from a component of this crate, in
+/// the version nearest to `c`, and the private copies that `base::<name>(..)` in them needs.
+///
+/// A body is copied to every derived component, so that what it calls on `self` reaches the
+/// overrides there. Its `base::<name>(..)` means the base of the component that wrote it, so the
+/// copy it calls is named after that component: `__base_<Component>_<name>`, and `__base_<name>` for
+/// `c` itself. An implementation in another crate cannot be copied. It is called on the base
+/// object of that crate, `self.base.base`.
 pub(crate) fn resolve_effective_methods<'m>(
     from: &'m Module,
-    c: &ComponentDef,
+    c: &'m ComponentDef,
     modules: &'m [Module],
 ) -> Vec<MethodDef> {
+    let chain = component_chain(from, c, modules);
+    let implementor = |level: usize, name: &str| {
+        (level..chain.len()).find(|level| chain[*level].methods.iter().any(|m| m.name == name))
+    };
+    let other_crate = std::iter::repeat_n(quote! { .base }, chain.len());
+    let other_crate = quote! { self #(#other_crate)* };
+    // By the level that wrote `base::<name>(..)`.
+    let mut shadows: Vec<(usize, String)> = Vec::new();
+    let lower = |level: usize, body: &syn::Block, shadows: &mut Vec<(usize, String)>| {
+        let overrides = |name: &str| level == 0 && c.methods.iter().any(|m| m.name == name);
+        rewrite_base_calls_to(body.clone(), &mut |name| {
+            let text = name.to_string();
+            if implementor(level + 1, &text).is_none() && !overrides(&text) {
+                return quote! { #other_crate.#name };
+            }
+            let shadow = base_shadow_ident(&chain, level, &text);
+            if !shadows.contains(&(level, text.clone())) {
+                shadows.push((level, text));
+            }
+            quote! { self.#shadow }
+        })
+    };
     let mut result = Vec::new();
-    if let Some(base) = c.base.as_deref() {
-        if base != "NativeControl" {
-            if let Some((base_module, base_c)) = find_component_and_module(from, base, modules) {
-                let base_methods = resolve_effective_methods(base_module, base_c, modules);
-                let overridden: HashSet<&str> = c
-                    .methods
-                    .iter()
-                    .filter(|m| m.is_override)
-                    .map(|m| m.name.as_str())
-                    .collect();
-                for mut bm in base_methods {
-                    // Keep the base body reachable as a private `__base_<name>` shadow (what a
-                    // `base::<name>(..)` call is rewritten onto), but do *not* also keep the
-                    // original under its own name: `c`'s own override is appended below under
-                    // that exact name, and two inherent methods with one name don't compile. The
-                    // shadow an intermediate override already made of its own base moves one
-                    // further, `__base___base_<name>`, together with the calls to it.
-                    let original = bm.name.trim_start_matches(BASE_SHADOW);
-                    if overridden.contains(original) {
-                        bm.body = shift_base_shadow_calls(bm.body, original);
-                        bm.name = format!("{BASE_SHADOW}{}", bm.name);
-                        bm.is_virtual = false;
-                        bm.is_override = false;
-                    }
-                    result.push(bm);
-                }
+    for (level, component) in chain.iter().enumerate().rev() {
+        for method in &component.methods {
+            // A lifecycle hook of `c` may call the version below its own override too.
+            if level == 0 && method.is_override {
+                shadows.push((0, method.name.clone()));
+            }
+            if implementor(0, &method.name) == Some(level) {
+                result.push(MethodDef {
+                    body: lower(level, &method.body, &mut shadows),
+                    ..method.clone()
+                });
             }
         }
     }
-    for m in &c.methods {
-        let mut m = m.clone();
-        if m.is_override {
-            m.body = rewrite_base_calls(m.body, &format_ident!("self"));
+    let mut next = 0;
+    while let Some((level, name)) = shadows.get(next).cloned() {
+        next += 1;
+        let source = implementor(level + 1, &name);
+        let Some(method) = chain[source.unwrap_or(level)]
+            .methods
+            .iter()
+            .find(|method| method.name == name)
+        else {
+            continue;
+        };
+        let body = match source {
+            Some(source) => lower(source, &method.body, &mut shadows),
+            // `emit_class_methods` writes the call for an immediate base.
+            None if chain.len() == 1 => continue,
+            None => {
+                let name = format_ident!("{name}");
+                let arguments = method
+                    .params
+                    .iter()
+                    .map(|(name, _)| format_ident!("{name}"));
+                syn::parse_quote! { { #other_crate.#name(#(#arguments),*) } }
+            }
+        };
+        let shadow = MethodDef {
+            name: base_shadow_ident(&chain, level, &name).to_string(),
+            is_virtual: false,
+            is_override: false,
+            body,
+            ..method.clone()
+        };
+        if !result.iter().any(|known| known.name == shadow.name) {
+            result.push(shadow);
         }
-        result.push(m);
     }
     result
 }
 
-/// Resolves `c`'s effective component view: its own literal `view` if it wrote one, otherwise its
-/// base's effective ordinary `view` (recursively), retargeted to `c.name`. A base component's typed
-/// `template: template_view!` declaration is not copied into a derived target (its body is typed by
-/// the base); instead the derived component gets the same empty implicit composition over its base
-/// that Issue #166 synthesizes across crates (Issue #310 addendum D1), so it is still generated as a
-/// composed Control. Its presentation is then the nearest ancestor's default template,
-/// instantiated for the derived type through `@default_template` (addendum D2); Environment
-/// template lookup stays exact-type.
+/// `c` and the components of this crate that it inherits, nearest first.
+fn component_chain<'m>(
+    mut from: &'m Module,
+    c: &'m ComponentDef,
+    modules: &'m [Module],
+) -> Vec<&'m ComponentDef> {
+    let mut chain = vec![c];
+    while let Some(base) = chain[chain.len() - 1].base.as_deref()
+        && base != "NativeControl"
+        && let Some((base_module, base)) = find_component_and_module(from, base, modules)
+        && !base.native
+        && !chain.iter().any(|known| std::ptr::eq(*known, base))
+    {
+        from = base_module;
+        chain.push(base);
+    }
+    chain
+}
+
+/// The private copy of what `base::<name>(..)` means in the component at `level` of `chain`.
+fn base_shadow_ident(chain: &[&ComponentDef], level: usize, name: &str) -> syn::Ident {
+    match level {
+        0 => format_ident!("{BASE_SHADOW}{name}"),
+        _ => format_ident!("{BASE_SHADOW}{}_{name}", dsl_type_ident(&chain[level].name)),
+    }
+}
+
+/// Resolves `c`'s effective component view: its own literal `view` if it wrote one, otherwise an
+/// empty implicit composition over its base, if that has a view. The base builds its own view, or
+/// (Issue #310 addendum D2) the nearest ancestor's default template is instantiated for the derived
+/// type through `@default_template`; Environment template lookup stays exact-type.
 /// Returns `None` when there's no view anywhere in the chain — a plain data component, or one
 /// inheriting a primitive shape family with no `view` of its own (`Control`/`Rectangle`; those
 /// still require an explicit hand-written `view` — see `validate::validate_inherits`).
@@ -4447,31 +4486,24 @@ pub(crate) fn resolve_view_for<'m>(
         return None;
     }
     let (base_module, base_c) = find_component_and_module(from, base, modules)?;
-    let base_view = resolve_view_for(base_module, base_c, modules)?;
-    if base_view.is_template {
-        // Issue #310 addendum D1: the same synthesized `view! {}` the component frontend gives a
-        // view-less component over an external generated base (Issue #166).
-        return Some(ViewDef {
-            target: c.name.clone(),
-            is_template: false,
-            on_mount: None,
-            on_unmount: None,
-            template_header: None,
-            on_update: None,
-            lets: Vec::new(),
-            root: ViewBody {
-                attributes: Vec::new(),
-                attached: Vec::new(),
-                attribute_shortcuts: Vec::new(),
-                children: Vec::new(),
-            },
-            implicit_owner: None,
-        });
-    }
+    resolve_view_for(base_module, base_c, modules)?;
+    // The same synthesized `view! {}` that the component frontend gives a view-less component over
+    // an external generated base (Issue #166).
     Some(ViewDef {
         target: c.name.clone(),
         is_template: false,
-        ..base_view
+        on_mount: None,
+        on_unmount: None,
+        template_header: None,
+        on_update: None,
+        lets: Vec::new(),
+        root: ViewBody {
+            attributes: Vec::new(),
+            attached: Vec::new(),
+            attribute_shortcuts: Vec::new(),
+            children: Vec::new(),
+        },
+        implicit_owner: None,
     })
 }
 
@@ -4601,28 +4633,33 @@ fn resolve_effective_root_type(
 /// call into its immediate base's implementation of the same name (§3) — to `#receiver.__base_name
 /// (args)`, the shadow copy `resolve_effective_methods`/`generate_view` emit alongside an
 /// `#[override]`. Structurally identical to `rewrite_field_refs`'s own `VisitMut` idiom.
-fn rewrite_base_calls(mut block: syn::Block, receiver: &syn::Ident) -> syn::Block {
+fn rewrite_base_calls(block: syn::Block, receiver: &syn::Ident) -> syn::Block {
+    rewrite_base_calls_to(block, &mut |name| {
+        let method = format_ident!("{BASE_SHADOW}{name}");
+        quote! { #receiver.#method }
+    })
+}
+
+/// Replaces the `base::<name>` of each call with `callee(<name>)`.
+fn rewrite_base_calls_to(
+    mut block: syn::Block,
+    callee: &mut dyn FnMut(&syn::Ident) -> TokenStream,
+) -> syn::Block {
     struct Rewriter<'a> {
-        receiver: &'a syn::Ident,
+        callee: &'a mut dyn FnMut(&syn::Ident) -> TokenStream,
     }
     impl VisitMut for Rewriter<'_> {
         fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
             if let syn::Expr::Call(call) = node {
                 if let syn::Expr::Path(p) = &*call.func {
-                    let segs: Vec<String> = p
-                        .path
-                        .segments
-                        .iter()
-                        .map(|s| s.ident.to_string())
-                        .collect();
-                    if let [base_seg, name] = segs.as_slice() {
-                        if base_seg == "base" {
-                            let receiver = self.receiver;
-                            let method = format_ident!("__base_{}", name);
-                            let args = &call.args;
-                            *node = syn::parse_quote! { #receiver.#method(#args) };
-                            return;
-                        }
+                    let mut segments = p.path.segments.iter().map(|segment| &segment.ident);
+                    if let (Some(base), Some(name), None) =
+                        (segments.next(), segments.next(), segments.next())
+                        && base == "base"
+                    {
+                        let callee = (self.callee)(name);
+                        let args = &call.args;
+                        *node = syn::parse_quote! { #callee(#args) };
                     }
                 }
             }
@@ -4635,11 +4672,11 @@ fn rewrite_base_calls(mut block: syn::Block, receiver: &syn::Ident) -> syn::Bloc
         /// Rewrite at the token level instead: `base :: name ( args )` -> `receiver . __base_name (
         /// args )`, recursing into every nested group so it works at any depth.
         fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
-            node.tokens = rewrite_base_calls_in_tokens(node.tokens.clone(), self.receiver);
+            node.tokens = rewrite_base_calls_in_tokens(node.tokens.clone(), self.callee);
             syn::visit_mut::visit_macro_mut(self, node);
         }
     }
-    let mut rewriter = Rewriter { receiver };
+    let mut rewriter = Rewriter { callee };
     rewriter.visit_block_mut(&mut block);
     block
 }
@@ -4716,7 +4753,7 @@ fn block_calls_base_hook(block: &syn::Block, hook: &str) -> bool {
 /// argument group and into any other group it passes over.
 fn rewrite_base_calls_in_tokens(
     tokens: proc_macro2::TokenStream,
-    receiver: &syn::Ident,
+    callee: &mut dyn FnMut(&syn::Ident) -> TokenStream,
 ) -> proc_macro2::TokenStream {
     use proc_macro2::{Delimiter, Group, TokenTree};
     let flat: Vec<TokenTree> = tokens.into_iter().collect();
@@ -4742,16 +4779,16 @@ fn rewrite_base_calls_in_tokens(
                 && colon2.as_char() == ':'
                 && args.delimiter() == Delimiter::Parenthesis
             {
-                let method = format_ident!("__base_{}", name.to_string());
-                let inner = rewrite_base_calls_in_tokens(args.stream(), receiver);
-                out.extend(quote! { #receiver.#method(#inner) });
+                let called = callee(name);
+                let inner = rewrite_base_calls_in_tokens(args.stream(), callee);
+                out.extend(quote! { #called(#inner) });
                 i += 5;
                 continue;
             }
         }
         match &flat[i] {
             TokenTree::Group(g) => {
-                let inner = rewrite_base_calls_in_tokens(g.stream(), receiver);
+                let inner = rewrite_base_calls_in_tokens(g.stream(), callee);
                 let mut replaced = Group::new(g.delimiter(), inner);
                 replaced.set_span(g.span());
                 out.extend(std::iter::once(TokenTree::Group(replaced)));
@@ -4955,6 +4992,9 @@ fn resolve_composed_shape(
 /// The top-level hosts of `elwindui-core` that are not a `UIElement`: a component inheriting one is
 /// a host composition.
 pub(crate) fn is_external_host_composition_base(name: &str) -> bool {
+    let name = name
+        .strip_prefix(crate::parser::BUILTIN_MODULE)
+        .unwrap_or(name);
     matches!(name, "Window" | "TrayIcon" | "ApplicationMenu")
 }
 
@@ -6350,8 +6390,8 @@ fn environment_key_prefix(f: &FieldDef) -> Option<&str> {
 /// referenced via an absolute path from *other* macro-generated code, which trips rustc's
 /// deny-by-default `macro_expanded_macro_exports_accessed_by_absolute_paths` future-incompatible
 /// lint (confirmed by an isolated multi-crate repro before this function was written — this is
-/// exactly the lint Issue #129's own constraints section rules out depending on, unlike `#[class]`'s
-/// own `__elwindui_inherit_*!`/`__elwindui_props_*!`, which use `#[allow(..)]` for it). Instead this
+/// exactly the lint Issue #129's own constraints section rules out depending on; `#[class]`'s own
+/// macros, which forward along a chain, avoid it through `crate::macro_route`). Instead this
 /// emits `preamble = "use #prefix::#macro; type #alias = #macro!();"` (a local item pair — a
 /// `use`-import followed by a bare, unqualified macro call, not an absolute-path one) and returns
 /// `key_type = #alias`, a plain local type identifier the caller splices in place of the type it
@@ -6404,6 +6444,30 @@ fn environment_key_type_by_name(
                     .expect("registered environment key type name must parse"),
             )
         }
+    }
+}
+
+/// The name by which a generated component's own code refers to its type. Code that builds elements
+/// imports `elwindui::ui::*` in its own block, where a component named like something there
+/// (`Grid`) would otherwise be hidden. The trait's is the same with `Ext`.
+pub(crate) fn own_type_alias_ident(name: &str) -> syn::Ident {
+    format_ident!("__ElwindUIOwn_{name}")
+}
+
+/// Declares `own_type_alias_ident` beside the component, and the trait's if it has one.
+pub(crate) fn own_type_alias(name: &syn::Ident, has_ext: bool) -> TokenStream {
+    let alias = own_type_alias_ident(&name.to_string());
+    let ext = has_ext.then(|| {
+        let (ext, alias) = (format_ident!("{name}Ext"), format_ident!("{alias}Ext"));
+        quote! {
+            #[allow(unused_imports)]
+            use #ext as #alias;
+        }
+    });
+    quote! {
+        #[allow(dead_code, non_camel_case_types)]
+        type #alias = #name;
+        #ext
     }
 }
 
@@ -7059,8 +7123,9 @@ fn generate_view(
     };
     let view = &isolated_view;
     let target_name = view.target.clone();
-    let target = format_ident!("{}", target_name);
-    let target_ext = format_ident!("{}Ext", target_name);
+    let struct_ident = format_ident!("{}", target_name);
+    let target = own_type_alias_ident(&target_name);
+    let target_ext = format_ident!("{}Ext", target);
     let has_own_view = find_view(from, &target_name).is_some();
     // A component-level `template: template_view!` is an explicit typed template declaration.
     // Environment selection is performed through the generic ControlTemplate<C> slot; no
@@ -7150,7 +7215,6 @@ fn generate_view(
             view
         };
     // `#[class]` derives an `XExt` trait from the component struct `X`.
-    let struct_ident = target.clone();
 
     // The component's own `#[param]`-shaped fields (no initializer) become `new`'s positional
     // arguments and private struct fields — e.g. `NotepadWindow`'s `#[param] #[inject] vm:
@@ -7682,12 +7746,19 @@ fn generate_view(
     // leading slice. Forwarded verbatim to the base's own `create_<snake case>(..)` factory to build
     // this component's `base` field; the (usually empty) remainder are this component's own extra
     // struct fields, unrelated to the base.
-    let base_param_count = component
-        .base
-        .as_deref()
-        .and_then(|base| table.resolve(from, base))
-        .map(|info| info.param_fields.len())
-        .unwrap_or(0);
+    let base_param_count = match external_base_params(&component.name) {
+        // A same-crate base whose own base is in another crate: its table entry does not list them.
+        Some(required) => param_names
+            .iter()
+            .take_while(|name| required.iter().any(|known| *name == known))
+            .count(),
+        None => component
+            .base
+            .as_deref()
+            .and_then(|base| table.resolve(from, base))
+            .map(|info| info.param_fields.len())
+            .unwrap_or(0),
+    };
     let forward_param_names = &param_names[..base_param_count.min(param_names.len())];
     // For `is_inherited_view_composition`: the forwarded params above are fully consumed building `base`
     // (`field_inits`'s `base: create_<base>(..)`) — storing them *again* as this component's own
@@ -8639,7 +8710,9 @@ fn generate_view(
     // unlike `own_default_construct_stmts`'s own sibling-dependent expressions).
     let mut own_field_locals = TokenStream::new();
     for own_field_name in ctx.own_fields.keys() {
-        if own_field_name.starts_with("on_") {
+        // The view that reads an inherited one is the base's, which builds it.
+        if own_field_name.starts_with("on_") || inherited_view_field_names.contains(own_field_name)
+        {
             continue;
         }
         let own_field_ident = format_ident!("{}", own_field_name);
@@ -11127,6 +11200,16 @@ fn generate_view(
             let own = own_bindable_names(source_component);
             let inherited = ancestor_bindables(source_component, from, table);
             let bindables: std::collections::BTreeSet<String> = own.chain(inherited).collect();
+            crate::component_frontend::register_constructor_inputs(
+                &source_component.name,
+                ExternalBaseInputs {
+                    required: ctor_param_names
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect(),
+                    bindables: bindables.iter().cloned().collect(),
+                },
+            );
             let bindables = bindables.iter().map(|name| format_ident!("{}", name));
             quote! {
                 #[constructor_inputs(#(#ctor_param_names),*)]
@@ -12537,6 +12620,7 @@ fn generate_view(
         generated_props_macro,
     );
 
+    let own_type_alias = own_type_alias(&struct_ident, is_composed);
     let generated = if is_composed {
         // A component-level template takes the specialized path above and returns from
         // `__build_view`; it has no ordinary authored-view construction to emit after that path.
@@ -12719,7 +12803,7 @@ fn generate_view(
             #(#generated_class_fixed_decls)*
             #generated_class_constructor_inputs
             #generated_class_content_decl
-            pub struct #target {
+            pub struct #struct_ident {
                 #(#plain_required_names: #plain_required_types,)*
                 #cell_required_field_decls
                 #own_default_field_decls
@@ -12757,8 +12841,9 @@ fn generate_view(
             #root_input_errors
             #computed_override_checks
 
+            #own_type_alias
             #[elwindui::class]
-            impl #target {
+            impl #struct_ident {
                 #class_construct
 
                 // Runs automatically, exactly once, right after `#[class]`'s auto-generated `new()`
@@ -12876,6 +12961,7 @@ fn generate_view(
             }
         };
         quote! {
+            #own_type_alias
             #[allow(non_camel_case_types)]
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             pub enum #component_property_enum {
@@ -20219,7 +20305,7 @@ fn emit_deferred_view_value(
              (Issue #162 Step 6 / PR #165 A3) — this is an elwindui-codegen bug, not a user error"
         )
     });
-    let target = format_ident!("{}", lexical_owner_name);
+    let target = own_type_alias_ident(lexical_owner_name);
     // PR #165 review remediation, A3 (second half): when this factory expression is itself being
     // emitted *inside an already-lowered hidden Component* (`ctx.implicit_owner.is_some()` — a
     // `DeferredView` nested inside another `DeferredView`'s own body), `self` here is that outer
@@ -22593,7 +22679,7 @@ fn build_component_value(
         external_base_params(&component.name),
         component.base_path.as_deref(),
     ) {
-        if component.base.as_deref() == Some(dsl_type_ident(&node.type_path).to_string().as_str()) {
+        if component.base.as_deref().map(dsl_type_ident) == Some(dsl_type_ident(&node.type_path)) {
             let ctor_macro = external_ctor_macro_path(base_path);
             let type_path: syn::Path =
                 syn::parse_str(base_path).expect("inherits path must be a Rust path");
@@ -30180,7 +30266,7 @@ mod tests {
         let cache_key = crate::template_property_key("cache");
         let cache_impl = rendered
             .find(&format!(
-                "TemplateProperty < {cache_key}u64 > for GatedLayout"
+                "TemplateProperty < {cache_key}u64 > for __ElwindUIOwn_GatedLayout"
             ))
             .expect("the gated tokens keep the existing bridge");
         assert!(layout_gate < cache_impl, "{rendered}");
@@ -30191,7 +30277,7 @@ mod tests {
         let extra_key = crate::template_property_key("extra");
         let extra_impl = rendered
             .find(&format!(
-                "TemplateProperty < {extra_key}u64 > for ExplicitTemplate"
+                "TemplateProperty < {extra_key}u64 > for __ElwindUIOwn_ExplicitTemplate"
             ))
             .expect("an explicit template keeps its bridge");
         assert!(
@@ -32826,7 +32912,7 @@ struct NotepadWindow {
         // wiring closure captures an owned `Rc<NotepadWindow>` rather than trying to move a
         // borrowed `&self` into a `'static` closure.
         assert!(window_str.contains("__self_weak"));
-        assert!(window_str.contains("downcast :: < NotepadWindow >"));
+        assert!(window_str.contains("downcast :: < __ElwindUIOwn_NotepadWindow >"));
     }
 
     /// Unlike `viewmodel_module_from_rust` (used by other tests), registers the viewmodel module at
@@ -33610,18 +33696,18 @@ struct NotepadWindow {
         );
         assert!(
             generated.contains(&format!(
-                "__ElwinduiInheritedTemplateTarget : elwindui :: core :: ui :: TemplateProperty < {title}u64 , Value = < TplBase as elwindui :: core :: ui :: TemplateProperty < {title}u64 >> :: Value , >"
+                "__ElwinduiInheritedTemplateTarget : elwindui :: core :: ui :: TemplateProperty < {title}u64 , Value = < __ElwindUIOwn_TplBase as elwindui :: core :: ui :: TemplateProperty < {title}u64 >> :: Value , >"
             )),
             "{generated}"
         );
         assert!(
-            generated.contains("! (@ default_template TplLeaf ,"),
+            generated.contains("! (@ default_template __ElwindUIOwn_TplLeaf ,"),
             "the view-less descendant installs the inherited template: {generated}"
         );
         // D2/D6: one factory. The declaring component's own default is the generic factory
         // instantiated for itself, and no second concrete factory body is emitted.
         assert!(
-            generated.contains("< TplBase > :: __elwindui_default_template :: < TplBase > ()"),
+            generated.contains("< __ElwindUIOwn_TplBase > :: __elwindui_default_template :: < __ElwindUIOwn_TplBase > ()"),
             "{generated}"
         );
         assert_eq!(

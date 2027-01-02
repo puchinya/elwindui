@@ -1,6 +1,5 @@
 // PR #312 contract v3 (D1, T11): the hand-written-storage shape and the declarative shape are never
 // guessed when mixed, and there is no `manual` flag.
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 #![allow(unexpected_cfgs)]
 
 #[elwindui::component(inherits VerticalLayout)]

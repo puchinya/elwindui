@@ -12,8 +12,6 @@
 //!   changes — also when the regions sit directly in the view root rather than in one root
 //!   element.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 

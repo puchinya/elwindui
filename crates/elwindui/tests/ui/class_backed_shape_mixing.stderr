@@ -1,19 +1,19 @@
 error: `ClassShapeWithParam` has hand-written storage (a struct-level class shape attribute); its fields are plain Rust storage, so a field-level DSL attribute cannot be mixed in — declare properties at the struct level (`#[prop(name: Type)]`) instead
- --> tests/ui/class_backed_shape_mixing.rs:9:5
+ --> tests/ui/class_backed_shape_mixing.rs:8:5
   |
-9 |     #[param]
+8 |     #[param]
   |     ^
 
 error: `ClassShapeWithView` has hand-written storage (a struct-level class shape attribute), so it cannot also declare a `view!`/`template_view!` field
-  --> tests/ui/class_backed_shape_mixing.rs:16:5
+  --> tests/ui/class_backed_shape_mixing.rs:15:5
    |
-16 |     body: view! {
+15 |     body: view! {
    |     ^^^^
 
 error: #[elwindui::component]: unknown argument `manual`; expected `inherits <Base>`, `abstract_class` or `sealed`
-  --> tests/ui/class_backed_shape_mixing.rs:21:1
+  --> tests/ui/class_backed_shape_mixing.rs:20:1
    |
-21 | #[elwindui::component(manual, inherits VerticalLayout)]
+20 | #[elwindui::component(manual, inherits VerticalLayout)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

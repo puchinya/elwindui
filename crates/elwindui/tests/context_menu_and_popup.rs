@@ -1,7 +1,5 @@
 //! Issue #152: Integration and type-check tests for Context Menu, Custom Context Menu presentation, and rich Context Popup.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::core::base::{Point, Rect, Size};
 use elwindui::core::ui::popup::{
     ContextMenuService, ContextRequest, PopupAnchor, PopupDismissAction, PopupHost, PopupRequest,

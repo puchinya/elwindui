@@ -1,7 +1,6 @@
 //! Issue #468: an `if let`/`match` arm shows its value wherever it stands, an attribute takes any
 //! Rust expression whose inputs are known, and the expression body of a handler reads owner paths.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use std::cell::RefCell;
 use std::rc::Rc;

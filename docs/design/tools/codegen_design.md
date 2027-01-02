@@ -409,13 +409,25 @@ generatorは検証済みASTから次を組み立てる。
 
 `view!` のリテラルの検査は `codegen/literal_checks.rs` が、書いたcomponentの要素を1回だけたどって行う（#468）。属性が色かどうかは宣言したclassだけが知っているので、props macroに `@if_color` で尋ねる。`impl` の展開に届くDSLの文字列は位置を失っているため、`struct` の展開が、不正な文字列ごとに元の位置でエラーを出すmacro（`__elwindui_literal_span_<Name>`）を生成しておく。
 
-`view` を持たないcomponentの継承は、内部にbaseを持たず、祖先のフィールドとメソッドを1つの型へ並べる（#468）。上書きされた本体は `__base_<name>` として残り、さらに上書きされるたびに `__base_` が1つ増える。`#[overrides] #[computed]` は、並べたフィールドの式を差し替える。
+`view` を持たないcomponentの継承は、内部にbaseを持たず、祖先のフィールドとメソッドを1つの型へ並べる（#468）。上書きされた本体の残し方は、3.5の「componentのoverrideの橋渡し」と同じである。`#[overrides] #[computed]` は、並べたフィールドの式を差し替える。
 
 event名とpayload型は宣言metadataから導出する。特定event名をcode generatorへ追加して意味を決める方式は採らない。
+
+#### ビルトインと同じ名前のcomponent
+
+`view!`の要素と`inherits`の裸の名前は、`BUILTIN_NAMES`(`elwindui-core`のclassの名前と一致することを単体テストで確かめる)に
+あればビルトインである。symbol tableは型名で引くので、同じ名前のcomponentは、取り違えないように次のように登録する。
+
+- 他のcomponentを生成するとき、`Grid`という名前のcomponentは`crate::Grid`として登録する(`table_name`)。そのpathを`inherits`に
+  書いたcomponentの`ComponentDef::base`も`crate::Grid`になる。
+- そのcomponent自身を生成するときは、自分は裸の名前のまま登録し、自分と兄弟のviewと`inherits`にある裸の同じ名前を、parserが
+  `elwindui::ui::Grid`へ書き換える(`OwnNameScope`)。
 
 #### Facadeと裸のビルトイン名
 
 `elwindui`(`crates/elwindui/src/lib.rs`)は、有効なbackend crateと`elwindui_core::ui`を1つの`elwindui::ui`へ再エクスポートする。このため正準パスはbackendに依存しない。`view!`の中の裸のビルトイン名は、生成コードの各構築blockが先頭に持つ`use elwindui::ui::*;`で解決する。DSL独自の名前解決規則ではない。
+
+componentはビルトインと同じ名前(`struct Grid`)でもよい。そのため、生成コードはcomponent自身の型とtraitを元の名前で書かない。componentの隣に別名`__ElwindUIOwn_<Name>`と`__ElwindUIOwn_<Name>Ext`を置き(`own_type_alias`)、それで指す。元の名前で書くのは、型の宣言と`#[class] impl`の対象だけである。
 
 #### Attached property
 
@@ -528,7 +540,8 @@ accessorを呼ぶ。
   実装するため、生成コードの内部呼び出しは`<Target as TargetExt>::__refresh_dynamic_regions(..)`
   (`ViewCtx::refresh_call`)と`elwindui::core::ui::UIElementExt::invalidate(..)`で明示的に修飾する。
 - 修飾パスで書かれ、ローカル`TypeInfo`を持たない外部生成componentを`inherits`した場合、合成rootの
-  型パスは修飾パス(`ComponentDef::base_path`)のまま保持し、shape/ctor macro・`*Ext`パスを
+  型パスは修飾パス(`ComponentDef::base_path`)のまま保持し、symbol tableを引く名前(`ComponentDef::base`)もパス全体とする。
+  末尾の名前だけで引くと、同じ名前の自分のcrateのcomponentを基底と取り違えるためである。shape/ctor macro・`*Ext`パスを
   定義側クレートで解決させる(裸名のままだとbuiltinの`elwindui::core`/`elwindui::ui`へ誤って
   解決される)。そのような外部生成componentを`inherits`する**`view`を持たない**componentには、
   frontend(`component_frontend::component_and_view_from_item_struct`)が空の暗黙合成body
@@ -675,7 +688,8 @@ accessorを呼ぶ。
 - 1段目の基底問い合わせ(`is_external_base`)は、symbol tableで解決できない修飾pathの基底を対象にし、そのshape
   macroの`@required_params`を正本にする。同一クレートの修飾pathは、上の登録がある手書きストレージcomponentだけを
   対象にする。viewの要素・resync・semantic brushの問い合わせも、そうした型はconstructor ABI
-  (`element_ctor_macro_path`)を通す。`new!`も、登録がある型なら修飾名でも裸名でも`crate::__elwindui_ctor_<Name>!`
+  (`element_ctor_macro_path`)を通す。`#[param]`を持つ生成componentを、viewの要素として修飾pathで書いたときも同じである
+  (`#[param]`はconstructorでしか渡せない)。`new!`も、登録がある型なら修飾名でも裸名でも`crate::__elwindui_ctor_<Name>!`
   で構築する。登録は展開順に依存するので、同一クレートで使う側より前に型を定義する(生成componentの登録と同じ)。
   `#[fixed]`の入力はclassのshape macroでも`@is_semantic_brush`に`false`を返す。
 - 手書きストレージのcomponentで`inherits`を持つものは、`EmbeddedViewSync`を自分の`base`へそのまま転送する
@@ -683,6 +697,58 @@ accessorを呼ぶ。
   `on_constructed`で登録したmount hook(最初のvisual parentが付いたとき1回)で、自分を起点に
   `mount_as_base`/`wire_embedded`/`mount_embedded`を行う。これで生成→手書き→生成の多段でも、
   手書きの段の下の生成componentのviewが組み立てられる。
+
+#### 生成macroの呼び出し経路（入口module、#143）
+
+`#[class]`と`#[component]`は`#[macro_export]`のmacro(`__elwindui_props_*`、`__elwindui_ctor_*`、
+`__elwindui_template_capabilities_*`、継承の連鎖の`__elwindui_inherit_*`など)を生成する。rustcの
+`macro_expanded_macro_exports_accessed_by_absolute_paths`(既定でdeny)は、macroの展開で作られた`#[macro_export]`の
+macroを、同じcrateの中からcrate rootのpath(`crate::N!`、定義crateの中での`$crate::N!`)で名指しすることを禁じる。
+crate rootをglobで取り込んだmoduleを通す名指しは対象にならない。利用者にcrate rootの`#![allow(..)]`を書かせないため、
+生成コードは次の形で呼ぶ。
+
+- **入口**: 同一crateの生成macroを呼ぶ展開は、`mod __elwindui_root_<scope> { pub(crate) use crate::*; }`を1つ持ち、
+  `__elwindui_root_<scope>::N!(..)`と呼ぶ。`<scope>`は属性名・`struct`/`impl`・型名で、同じmoduleの展開どうしで
+  重ならない。式のmacro(`new!`、`template_view!`)は、展開をブロックにして、その中に入口を置く。
+- **入口の受け渡し**: exportしたmacroの本体は、どの入口から呼ばれたかを知らない。そこで呼び出し側が入口を
+  `(@name [入口] ..)`の形で渡し、本体は自分のcrateのmacroを`$($__elwindui_root)*::N!`で呼んで、同じ入口を渡していく。
+  macroの本体に入口moduleを置かない。`$crate`を使う`use`が、型の位置や複数回の展開で使えないためである。
+- **型の隣のmodule**: `__elwindui_shape_of_<Name>`は、propsとcapabilityのmacroを型と同じ場所で`pub use`し、そのcrateの
+  入口`__elwindui_root`も持つ。別crateの親へは`<module>::N!(@name [<module>::__elwindui_root] ..)`で直接進む。中継の展開を
+  挟まないので、エラーの位置は、値を書いたcomponentのままになる。継承の連鎖のmacroは入口を使わず、
+  `__elwindui_macros_of_<Name>`をたどる([`class_macro_design.md`](class_macro_design.md)の「型の隣のmoduleの連鎖」)。
+- **別crateのroot**: `new!`とviewの要素は、別crateのmacroを`some_crate::N!(@extern @name ..)`と呼ぶ。`some_crate`は、定義crateを
+  再exportするだけのcrateのことがあるので、macroが`$crate`を入口として自分を呼び直す。別crateからの展開では`$crate`の名指しは
+  禁止の対象にならない。`elwindui::core::N!`だけは、Coreが定義crateなので`[elwindui::core]`を直接渡し、呼び直しの1段を省く。
+- **自分のcrateの別名**: crate rootに`extern crate self as me;`があると、`me::Foo`は自分のcrateの型か、このcrateが再exportする
+  別crateの型である。rustcのcommand lineにあるcrate rootのsourceを1回読み、この形の宣言から別名を集める。別名のrootのmacroは、
+  入口を通して`<入口>::N!(@extern __elwindui_crate_<呼び出し側のcrate名> [<入口>] @name ..)`と呼ぶ。macroは、生成時のcrate名と
+  同じなら渡された入口を、違えば`$crate`を使う。`inherits`での別名は、基底が自分のcrateの型なら`#[class]`がエラーにする。
+  `use crate as me;`のような`use`で付けた別名は集めないので、rustcの禁止にかかる。
+- **2段階で生成するcomponentのspan**: 基底の必須入力を別crateのmacroに問い合わせるcomponentは、基底のmacroが
+  `__component_with_base_params`を呼び返して生成する。書き換えは、生成したtokenを1段目の文脈に付け直す前に行う。後に行うと、
+  追加したtokenの`$crate`が基底のcrateを指す。呼び返すmacroのpathには、入口と異なる位置のspanを付ける。同じspanだと、rustcが
+  生成物の位置をcomponent自身とみなし、エラーの位置が、値を書いたcomponentではなく途中のcomponentになる。
+
+- **必須入力の登録**: 基底の必須入力は、基底が同じcrateで生成済みなら、macroに問い合わせず、生成時の登録
+  (`register_constructor_inputs`)から読む。問い合わせると派生のmacroの定義がrustcの次の展開roundへ遅れ、先に展開される
+  `new!`が見つけられないためである。
+- **`new!`の待ち合わせ**: rustcは、crate rootのmoduleに未展開のmacroがなければ、rootにないmacroをその場でエラーにする。別の
+  moduleのcomponentがこれから定義する場合も同じである。そこで、`struct`だけが展開済みで`impl`がまだのcomponentの`new!`は、
+  次のroundで展開される自分自身へ展開する(`new_waits`、最大32回)。
+
+生成器は`crate::N!(..)`と`$crate::N!(..)`をそのまま書く。`macro_route`が、proc-macroの入口で、完成した展開を1回だけ
+書き換える。利用者が書いた別名のmacroには触れない。生成した`#[class]`は2回この書き換えを通るので、すでに入口を渡している
+呼び出しは変えない。
+
+関数の中で定義した型のmacroも、入口から見つかる(`#[macro_export]`は常にcrate rootに置かれる)。ただし、型の隣の
+moduleは`super`で型を指し、関数の中ではそれが関数の外のmoduleになるので、`inherits`を書いたcomponentは関数の中に定義できない。
+rust-analyzerは、関数の中の型のmacroをcrate rootから見つけられない。
+
+exportしたmacroの本体にある親のpathは、展開先のcrateで解決される。そのため、`libb`のcomponentが`liba`のcomponentを継承するとき、
+`libb`のcomponentを使うcrateは`liba`にも依存する必要がある。
+
+rust-analyzer用のshadowは、別crateの`new!`のために、値を使って結果の型だけを返す`__elwindui_ctor_<Name>!`を持つ。
 
 #### componentのoverrideの橋渡し
 
@@ -695,6 +761,12 @@ runtime authorityとして利用する。viewを持たないcomponentの通常�
 も同じmetadata semanticsを保ち、component-to-componentの既存挙動を変更しない。生成された
 component型に残る同名のinherent compatibility methodは、既存の具象component APIを保つための
 直接呼出し面であり、hostのtrait-object dispatchや別のoverride chainではない。
+
+派生componentは、同じcrateの祖先のmethodの本体を写して持つ。写した本体の`self`は派生component自身なので、そこから呼ぶmethodは派生側の上書きになる(`resolve_effective_methods`)。
+
+本体の`base::f()`は、その本体を書いたcomponentの基底の`f`を指す。そのため、写し先はprivate methodを書いたcomponentごとに持つ。自分の本体の`base::f()`は`__base_f`、祖先`A`から写した本体の`base::f()`は`__base_A_f`を呼ぶ。`f`を宣言する祖先が同じcrateになければ、別crateの基底のobject(`self.base.base`のように、同じcrateの段数だけ`base`をたどった先)の`f`を呼ぶ。
+
+`#[overrides]`に対応する`#[overridable]`の検査は、同じcrateの宣言で行う。基底が別のcrateにあって宣言が見えないときは、rustcが生成物で検査する。
 
 ## 4. Diagnostic設計
 

@@ -17,8 +17,6 @@
 //! `application_environment()` — this makes isolation correct regardless of thread/scheduling
 //! luck, with no serialization needed.
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 #[elwindui::environment_key(
     name = environment_field_default_locale,
     value = String,

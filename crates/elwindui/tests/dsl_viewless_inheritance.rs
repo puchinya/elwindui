@@ -1,7 +1,5 @@
 //! Issue #468: a component without a `view!` inherits another one (`docs/specs/dsl_spec.md` §3).
 
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-
 use elwindui::component;
 
 #[component(inherits Control)]

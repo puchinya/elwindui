@@ -1,6 +1,5 @@
 //! Issue #464: a view reads an inherited `#[bindable]` as it reads one of its own.
 #![cfg(feature = "backend-appkit")]
-#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 use std::rc::Rc;
 

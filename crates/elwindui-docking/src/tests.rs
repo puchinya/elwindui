@@ -3353,10 +3353,142 @@ fn a_fixed_group_keeps_its_size_when_a_drop_splits_it_across() {
     assert_eq!(widths(), [400.0, 400.0, 200.0]);
     drop_beside("pane-1-item", "pane-2", DockSide::Bottom);
     assert_eq!(widths(), [812.0, 200.0]);
+    let close = |name: &str| {
+        let closed = docking.layout().with_item_closed(&item(name));
+        docking.set_layout(closed.unwrap());
+    };
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    assert_eq!(widths(), [400.0, 400.0, 200.0]);
+    // The declared group leaves, and the part made by the drop keeps the column's width.
+    drop_beside("pane-1-item", "pane-2", DockSide::Bottom);
+    close("pane-2-item");
+    assert_eq!(widths(), [812.0, 200.0]);
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    assert_eq!(widths(), [400.0, 400.0, 200.0]);
     // A star group split the same way still shares the rest.
     docking.set_layout(docking.layout().with_reset().unwrap());
     drop_beside("pane-2-item", "pane-0", DockSide::Bottom);
     assert_eq!(widths(), [506.0, 506.0]);
+}
+
+#[test]
+fn a_fixed_column_keeps_its_width_while_drops_divide_it() {
+    let sized = DockSize {
+        min_width: Some(150.0),
+        ..DockSize::width(200.0)
+    };
+    let docking = docking_of(&[
+        DockSize::default(),
+        DockSize::default(),
+        DockSize::default(),
+        sized,
+    ]);
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let widths = || {
+        layout_root(&root, size);
+        first_split_grid(&docking).resolved_column_sizes()
+    };
+    let page_width = |name: &str| {
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        let wrapper = realization.borrow().wrapper_for_test(&item(name)).unwrap();
+        let content = wrapper.__content_opt().unwrap();
+        SurfaceRegistry::bounds_in_host_root(&content)
+            .unwrap()
+            .width
+    };
+    let drop_beside = |name: &str, target: &str, side| {
+        let to = DockPlacement::SplitGroup {
+            group: group(target),
+            side,
+            weight: 1.0,
+        };
+        let moved = docking.layout().with_item_moved(&item(name), to);
+        docking.set_layout(moved.unwrap());
+    };
+    drop_beside("pane-1-item", "pane-3", DockSide::Bottom);
+    drop_beside("pane-2-item", "pane-3", DockSide::Right);
+    assert_eq!(widths(), [812.0, 200.0]);
+    let (left, right) = (page_width("pane-3-item"), page_width("pane-2-item"));
+    assert!((left - right).abs() < 1.0, "{left} {right}");
+    assert!(left + right < 190.0, "{left} {right}");
+
+    // A splitter drag changes the column, not below the declared minimum, and its parts follow.
+    let dragged = drag_split(&docking, size, 0, -100.0);
+    assert_eq!(dragged, [712.0, 300.0]);
+    assert_eq!(widths(), [712.0, 300.0]);
+    assert!(page_width("pane-2-item") > right);
+    let limits = first_split_grid(&docking).column_constraints.borrow()[1];
+    assert_eq!(limits.min, Some(150.0));
+    assert_eq!(drag_split(&docking, size, 0, 100.0), [812.0, 200.0]);
+    assert_eq!(widths(), [812.0, 200.0]);
+
+    // Whichever parts leave, the column keeps its width.
+    let close = |name: &str| {
+        let closed = docking.layout().with_item_closed(&item(name));
+        docking.set_layout(closed.unwrap());
+    };
+    close("pane-1-item");
+    assert_eq!(widths(), [812.0, 200.0]);
+    let (left, right) = (page_width("pane-3-item"), page_width("pane-2-item"));
+    assert!((left - right).abs() < 1.0, "{left} {right}");
+    close("pane-3-item");
+    assert_eq!(widths(), [812.0, 200.0]);
+    // The declaration is laid out as declared, apart from the width the splitter gave.
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    let sizes = widths();
+    assert_eq!((sizes.len(), sizes[3]), (4, 200.0));
+}
+
+/// Groups that drops made beside a fixed group are not parts of its column.
+#[test]
+fn a_fixed_group_beside_dropped_groups_keeps_its_own_width() {
+    let star = DockSize::default();
+    let docking = docking_of(&[star, star, star, DockSize::width(200.0)]);
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let apply = |layout: DockLayoutModel| {
+        docking.set_layout(layout);
+        layout_root(&root, size);
+    };
+    let page_width = |name: &str| {
+        let realization = docking.realization_for_test().unwrap();
+        let wrapper = realization.borrow().wrapper_for_test(&item(name)).unwrap();
+        let content = wrapper.__content_opt().unwrap();
+        SurfaceRegistry::bounds_in_host_root(&content)
+            .unwrap()
+            .width
+    };
+    layout_root(&root, size);
+    let fixed = page_width("pane-3-item");
+    let beside = DockPlacement::SplitGroup {
+        group: group("pane-0"),
+        side: DockSide::Right,
+        weight: 1.0,
+    };
+    let below = DockPlacement::RootEdge {
+        side: DockSide::Bottom,
+        weight: 1.0,
+    };
+    let layout = docking.layout();
+    apply(
+        layout
+            .with_item_moved(&item("pane-1-item"), beside)
+            .unwrap(),
+    );
+    let layout = docking.layout();
+    apply(layout.with_item_moved(&item("pane-2-item"), below).unwrap());
+    let closed = docking.layout().with_item_closed(&item("pane-0-item"));
+    apply(closed.unwrap());
+    assert_eq!(page_width("pane-3-item"), fixed);
+    assert!(page_width("pane-1-item") > 700.0);
 }
 
 /// The items whose tab shows the active marker, a visible rectangle of 4 by 16.

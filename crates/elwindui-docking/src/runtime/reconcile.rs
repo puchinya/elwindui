@@ -232,6 +232,15 @@ pub(crate) enum RuntimeNode {
     },
 }
 
+/// Whether a split's children are stacked across the axis (`width` = true) instead of along it.
+fn is_across(orientation: SnapshotOrientation, width: bool) -> bool {
+    (orientation == SnapshotOrientation::Vertical) == width
+}
+
+fn is_along(node: &RuntimeNode, width: bool) -> bool {
+    matches!(node, RuntimeNode::Split { orientation, .. } if !is_across(*orientation, width))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimePresentationOwner {
     Group(SnapshotGroupKey),
@@ -372,6 +381,10 @@ pub struct RuntimeRealization {
     /// Runtime-only fixed extents after a splitter drag resized a fixed-size track, keyed by
     /// authored group and axis (`true` = width). Never persisted in snapshots.
     fixed_overrides: BTreeMap<(DockGroupId, bool), f32>,
+    /// Runtime-only extents of the fixed columns that drops divided, keyed by the groups the drops
+    /// made and axis (`true` = width); `None` for a group made outside such a column. Never
+    /// persisted in snapshots.
+    column_extents: BTreeMap<(u64, bool), Option<f32>>,
     /// Runtime-only presentation of generated groups, chosen once by the owner's
     /// `set_on_group_created` hook from the group's first Document. Never persisted in snapshots.
     generated_group_options: std::cell::RefCell<BTreeMap<u64, crate::DockGroupOptions>>,
@@ -476,6 +489,7 @@ impl RuntimeRealization {
             surface_root,
             preferred_sides: BTreeMap::new(),
             fixed_overrides: BTreeMap::new(),
+            column_extents: BTreeMap::new(),
             generated_group_options: std::cell::RefCell::new(BTreeMap::new()),
             drag_hidden_tab: None,
             drag_shown_selection: None,
@@ -798,8 +812,29 @@ impl RuntimeRealization {
             .map(|(key, planned)| (key.clone(), planned.host.clone()))
             .collect();
 
+        let hosts = &self.group_hosts;
+        self.column_extents
+            .retain(|(id, _), _| hosts.contains_key(&SnapshotGroupKey::Generated(*id)));
+        let floating_roots = planned_floating.iter().map(|planned| &planned.node);
+        for node in root.iter().chain(floating_roots) {
+            self.record_columns(node, true);
+        }
+        for key in self.group_hosts.keys() {
+            if let SnapshotGroupKey::Generated(id) = key {
+                for width in [true, false] {
+                    self.column_extents.entry((*id, width)).or_insert(None);
+                }
+            }
+        }
+
         if let Some(root_node) = root.as_ref() {
-            let _ = self.apply_planned_node(root_node, RootKind::Main, &[], &planned_splits);
+            let _ = self.apply_planned_node(
+                root_node,
+                RootKind::Main,
+                &[],
+                &planned_splits,
+                [false; 2],
+            );
         }
         self.main_surface.auto_hide.suspend();
         self.main_surface.preview.clear();
@@ -831,8 +866,13 @@ impl RuntimeRealization {
             surface.targets.clear();
             surface.insertion_marker.clear();
             surface.reset_visual_children();
-            let element =
-                self.apply_planned_node(&planned.node, root.clone(), &[], &planned_splits);
+            let element = self.apply_planned_node(
+                &planned.node,
+                root.clone(),
+                &[],
+                &planned_splits,
+                [false; 2],
+            );
             surface.add_main_child(element);
             floating.push(FloatingRuntime {
                 node: planned.node,
@@ -1610,97 +1650,142 @@ impl RuntimeRealization {
         splitter.commit(model, cumulative_delta)
     }
 
-    /// Authored groups contained by a runtime node.
-    fn node_group_ids(&self, node: &RuntimeNode) -> Vec<DockGroupId> {
+    /// The groups contained by a runtime node.
+    fn node_keys(&self, node: &RuntimeNode) -> Vec<SnapshotGroupKey> {
         match node {
             RuntimeNode::Group { host } => self
                 .group_hosts
                 .iter()
                 .find(|(_, candidate)| Rc::ptr_eq(&candidate.container, host))
-                .and_then(|(key, _)| match key {
-                    SnapshotGroupKey::Authored(id) => Some(vec![id.clone()]),
-                    SnapshotGroupKey::Generated(_) => None,
-                })
-                .unwrap_or_default(),
+                .map(|(key, _)| key.clone())
+                .into_iter()
+                .collect(),
             RuntimeNode::Split { children, .. } => children
                 .iter()
-                .flat_map(|child| self.node_group_ids(child))
+                .flat_map(|child| self.node_keys(child))
                 .collect(),
         }
     }
 
-    /// Fixed extent of `node` along an axis (`width` = true), following the reference: a group
-    /// with an authored (or runtime-resized) size is fixed; a split perpendicular to the axis is
-    /// fixed when every child is, at the largest child extent. Children that hold only groups made
-    /// by drops declare no size and do not count, so splitting a fixed group keeps its size.
-    /// Anything else is star-sized.
-    fn node_fixed_extent(&self, node: &RuntimeNode, width: bool) -> Option<f32> {
-        match node {
-            RuntimeNode::Group { .. } => {
-                let id = self.node_group_ids(node).into_iter().next()?;
+    /// Fixed extent of a group along an axis (`width` = true): the size a splitter gave it or the
+    /// declared one, and for a group made by a drop that of the column it divided.
+    fn group_fixed_extent(&self, key: &SnapshotGroupKey, width: bool) -> Option<f32> {
+        match key {
+            SnapshotGroupKey::Authored(id) => {
                 self.fixed_overrides.get(&(id.clone(), width)).copied().or({
-                    let extent = self.registry.group_extent(&id);
+                    let extent = self.registry.group_extent(id);
                     if width { extent.width } else { extent.height }
                 })
             }
-            RuntimeNode::Split {
-                children,
-                orientation,
-                ..
-            } => {
-                let perpendicular = match orientation {
-                    SnapshotOrientation::Horizontal => !width,
-                    SnapshotOrientation::Vertical => width,
-                };
-                if !perpendicular {
-                    return None;
-                }
-                let extents: Option<Vec<f32>> = children
-                    .iter()
-                    .filter(|child| !self.node_group_ids(child).is_empty())
-                    .map(|child| self.node_fixed_extent(child, width))
-                    .collect();
-                extents?.into_iter().reduce(f32::max)
+            SnapshotGroupKey::Generated(id) => {
+                self.column_extents.get(&(*id, width)).copied().flatten()
             }
         }
     }
 
-    /// Authored minimum/maximum of `node` along an axis; a split perpendicular to the axis uses
-    /// the largest child minimum and the smallest child maximum.
-    fn node_extent_limits(&self, node: &RuntimeNode, width: bool) -> (Option<f32>, Option<f32>) {
-        match node {
-            RuntimeNode::Group { .. } => {
-                let Some(id) = self.node_group_ids(node).into_iter().next() else {
-                    return (None, None);
-                };
-                let extent = self.registry.group_extent(&id);
-                if width {
-                    (extent.min_width, extent.max_width)
-                } else {
-                    (extent.min_height, extent.max_height)
-                }
+    /// Fixed extent of `node` along an axis (`width` = true), following the reference. A split
+    /// across the axis is a column of fixed extent when every child is fixed, at the largest child
+    /// extent. A group that a drop has just made declares no size and does not count, so dividing a
+    /// fixed group keeps its size. Inside such a column, a split along the axis is a part that
+    /// drops divided, and has the extent of the column. Anything else is star-sized.
+    fn node_fixed_extent(&self, node: &RuntimeNode, width: bool) -> Option<f32> {
+        self.column_extent(node, width, false)
+    }
+
+    /// [`Self::node_fixed_extent`]; `divided` tells that the node is in a column drops divided.
+    fn column_extent(&self, node: &RuntimeNode, width: bool, divided: bool) -> Option<f32> {
+        let keys = self.node_keys(node);
+        let RuntimeNode::Split {
+            children,
+            orientation,
+            ..
+        } = node
+        else {
+            return self.group_fixed_extent(keys.first()?, width);
+        };
+        let is_drop = |key: &SnapshotGroupKey| matches!(key, SnapshotGroupKey::Generated(_));
+        let divided = divided
+            || keys
+                .iter()
+                .any(|key| is_drop(key) && self.group_fixed_extent(key, width).is_some());
+        let declared = keys.iter().filter(|key| !is_drop(key)).count();
+        if !is_across(*orientation, width) && (!divided || declared > 1) {
+            return None;
+        }
+        let is_new = |key: &SnapshotGroupKey| match key {
+            SnapshotGroupKey::Generated(id) => !self.column_extents.contains_key(&(*id, width)),
+            SnapshotGroupKey::Authored(_) => false,
+        };
+        let extents: Option<Vec<f32>> = children
+            .iter()
+            .filter(|child| !self.node_keys(child).iter().all(is_new))
+            .map(|child| self.column_extent(child, width, divided))
+            .collect();
+        extents?.into_iter().reduce(f32::max)
+    }
+
+    /// Records the extent of each fixed column for the groups that drops made in it, so that the
+    /// column keeps it when the declared group leaves. Runs before the new tree's tracks are made.
+    fn record_columns(&mut self, node: &RuntimeNode, is_root: bool) {
+        let RuntimeNode::Split {
+            children,
+            orientation,
+            ..
+        } = node
+        else {
+            return;
+        };
+        for width in [true, false] {
+            // The root fills its surface, so its children along the axis are not parts of a column.
+            if is_root && !is_across(*orientation, width) {
+                continue;
             }
-            RuntimeNode::Split {
-                children,
-                orientation,
-                ..
-            } => {
-                let perpendicular = match orientation {
-                    SnapshotOrientation::Horizontal => !width,
-                    SnapshotOrientation::Vertical => width,
-                };
-                if !perpendicular {
-                    return (None, None);
+            let Some(extent) = self.node_fixed_extent(node, width) else {
+                continue;
+            };
+            for key in self.node_keys(node) {
+                if let SnapshotGroupKey::Generated(id) = key {
+                    self.column_extents.insert((id, width), Some(extent));
                 }
-                let limits: Vec<_> = children
-                    .iter()
-                    .map(|child| self.node_extent_limits(child, width))
-                    .collect();
-                let min = limits.iter().filter_map(|(min, _)| *min).reduce(f32::max);
-                let max = limits.iter().filter_map(|(_, max)| *max).reduce(f32::min);
-                (min, max)
             }
         }
+        for child in children {
+            self.record_columns(child, false);
+        }
+    }
+
+    /// Declared minimum/maximum of `node` along an axis; a column uses the largest child minimum
+    /// and the smallest child maximum. A divided group's limits hold for its whole column.
+    fn node_extent_limits(&self, node: &RuntimeNode, width: bool) -> (Option<f32>, Option<f32>) {
+        let RuntimeNode::Split {
+            children,
+            orientation,
+            ..
+        } = node
+        else {
+            let keys = self.node_keys(node);
+            let Some(SnapshotGroupKey::Authored(id)) = keys.first() else {
+                return (None, None);
+            };
+            let extent = self.registry.group_extent(id);
+            return if width {
+                (extent.min_width, extent.max_width)
+            } else {
+                (extent.min_height, extent.max_height)
+            };
+        };
+        let fixed = self.node_fixed_extent(node, width).is_some();
+        if !fixed && !is_across(*orientation, width) {
+            return (None, None);
+        }
+        let limits: Vec<_> = children
+            .iter()
+            .filter(|child| fixed || !is_along(child, width))
+            .map(|child| self.node_extent_limits(child, width))
+            .collect();
+        let min = limits.iter().filter_map(|(min, _)| *min).reduce(f32::max);
+        let max = limits.iter().filter_map(|(_, max)| *max).reduce(f32::min);
+        (min, max)
     }
 
     fn runtime_node_at(&self, address: &SplitAddress) -> Option<&RuntimeNode> {
@@ -1740,12 +1825,20 @@ impl RuntimeRealization {
             if let GridLength::Fixed(extent) = track
                 && self.node_fixed_extent(child, width).is_some()
             {
-                for id in self.node_group_ids(child) {
-                    remembered.push(((id, width), extent));
+                for key in self.node_keys(child) {
+                    remembered.push((key, extent));
                 }
             }
         }
-        self.fixed_overrides.extend(remembered);
+        for (key, extent) in remembered {
+            match key {
+                SnapshotGroupKey::Authored(id) => self.fixed_overrides.insert((id, width), extent),
+                SnapshotGroupKey::Generated(id) => self
+                    .column_extents
+                    .insert((id, width), Some(extent))
+                    .flatten(),
+            };
+        }
     }
 
     /// Whether a surface shows the item's auto-hide pane.
@@ -2469,6 +2562,8 @@ impl RuntimeRealization {
         root_kind: RootKind,
         path: &[usize],
         splits: &BTreeMap<SplitAddress, PlannedSplit>,
+        // Whether a fixed column holds the node, for the width and for the height.
+        mut in_column: [bool; 2],
     ) -> Rc<dyn UIElementExt> {
         match node {
             RuntimeNode::Group { host } => host.clone(),
@@ -2481,6 +2576,10 @@ impl RuntimeRealization {
                     .get(&address)
                     .expect("planned split must exist during commit");
                 grid.children().clear();
+                for (width, in_column) in [true, false].into_iter().zip(&mut in_column) {
+                    *in_column |= (!path.is_empty() || is_across(planned.orientation, width))
+                        && self.node_fixed_extent(node, width).is_some();
+                }
                 match planned.orientation {
                     SnapshotOrientation::Horizontal => {
                         grid.set_row_spacing(0.0);
@@ -2491,12 +2590,18 @@ impl RuntimeRealization {
                         for (index, child) in children.iter().enumerate() {
                             columns.push(
                                 self.node_fixed_extent(child, true)
+                                    // The parts of a column share its length by weight.
+                                    .filter(|_| !in_column[0])
                                     .map(GridLength::Fixed)
                                     .unwrap_or(GridLength::Star(snapshot_split_weight(
                                         planned.weights[index],
                                     ))),
                             );
-                            let (authored_min, authored_max) = self.node_extent_limits(child, true);
+                            let (authored_min, authored_max) = if in_column[0] {
+                                (None, None)
+                            } else {
+                                self.node_extent_limits(child, true)
+                            };
                             let mut child_path = path.to_vec();
                             child_path.push(index);
                             let element = self.apply_planned_node(
@@ -2504,6 +2609,7 @@ impl RuntimeRealization {
                                 root_kind.clone(),
                                 &child_path,
                                 splits,
+                                in_column,
                             );
                             column_constraints.push(GridTrackConstraint {
                                 min: element.min_width().or(authored_min),
@@ -2528,13 +2634,18 @@ impl RuntimeRealization {
                         for (index, child) in children.iter().enumerate() {
                             rows.push(
                                 self.node_fixed_extent(child, false)
+                                    // The parts of a column share its length by weight.
+                                    .filter(|_| !in_column[1])
                                     .map(GridLength::Fixed)
                                     .unwrap_or(GridLength::Star(snapshot_split_weight(
                                         planned.weights[index],
                                     ))),
                             );
-                            let (authored_min, authored_max) =
-                                self.node_extent_limits(child, false);
+                            let (authored_min, authored_max) = if in_column[1] {
+                                (None, None)
+                            } else {
+                                self.node_extent_limits(child, false)
+                            };
                             let mut child_path = path.to_vec();
                             child_path.push(index);
                             let element = self.apply_planned_node(
@@ -2542,6 +2653,7 @@ impl RuntimeRealization {
                                 root_kind.clone(),
                                 &child_path,
                                 splits,
+                                in_column,
                             );
                             row_constraints.push(GridTrackConstraint {
                                 min: element.min_height().or(authored_min),

@@ -87,13 +87,14 @@ fn collect_authored_defaults(
 /// Where a node's declared size along one axis comes from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SizeSource {
-    /// The node's own declaration: a declared group's size, or for a split that of its children.
+    /// The node's own declaration: a declared group's size, which counts as its copy 0, or for a
+    /// split that of its children.
     #[default]
     Own,
     /// The split around the node took the size over, so the node only shares it by weight.
     Given,
-    /// The size of a declared group that a drop divided. `copy` is 0 unless the group is declared
-    /// again elsewhere while its size is still in use here.
+    /// The size of a declared group that a drop divided. `copy` is 0 unless the group came back
+    /// elsewhere while its size is still in use here.
     From { group: DockGroupId, copy: u64 },
 }
 
@@ -1557,56 +1558,78 @@ impl DockLayoutModel {
         (self.workspace.main_root.as_ref(), floating)
     }
 
-    /// Gives a declared group that came back its size under a new number, when the rest of the
-    /// split that took its size over is still in the layout, so that each can be resized alone.
-    fn separate_sizes(&mut self) {
-        fn collect(node: &Node, used: &mut BTreeSet<(DockGroupId, bool)>) {
-            for width in [true, false] {
-                if let SizeSource::From { group, copy: 0 } = node.size().along(width) {
-                    used.insert((group.clone(), width));
+    /// Whether the layouts are equal and their nodes also have their sizes from the same places.
+    pub(crate) fn is_same_with_sizes(&self, other: &Self) -> bool {
+        fn same(first: &Node, second: &Node) -> bool {
+            let sizes = [true, false]
+                .iter()
+                .all(|width| first.size().along(*width) == second.size().along(*width));
+            sizes
+                && match (first, second) {
+                    (
+                        Node::Split { children, .. },
+                        Node::Split {
+                            children: others, ..
+                        },
+                    ) => children
+                        .iter()
+                        .zip(others)
+                        .all(|(first, second)| same(&first.node, &second.node)),
+                    _ => true,
                 }
-            }
-            if let Node::Split { children, .. } = node {
-                children.iter().for_each(|child| collect(&child.node, used));
-            }
         }
-        fn separate(node: &mut Node, used: &BTreeSet<(DockGroupId, bool)>) {
+        let (main, floating) = self.roots();
+        let (other_main, other_floating) = other.roots();
+        let nodes = main.into_iter().chain(floating);
+        let others = other_main.into_iter().chain(other_floating);
+        self == other && nodes.zip(others).all(|(first, second)| same(first, second))
+    }
+
+    /// When a declared group came back while the split that took its size over is still in the
+    /// layout, numbers the size of that split anew, so that each can be resized alone. The group
+    /// keeps the number that it has whenever it is declared.
+    fn separate_sizes(&mut self) {
+        fn collect(node: &Node, own: &mut BTreeSet<(DockGroupId, bool)>) {
             match node {
                 Node::Split { children, .. } => {
-                    for child in children {
-                        separate(&mut child.node, used);
-                    }
+                    children.iter().for_each(|child| collect(&child.node, own));
                 }
                 Node::Group {
                     group: InternalDockGroupKey::Authored(group),
                     size,
                     ..
                 } => {
-                    for width in [true, false] {
-                        let size = size.along_mut(width);
-                        if *size == SizeSource::Own && used.contains(&(group.clone(), width)) {
-                            *size = SizeSource::From {
-                                group: group.clone(),
-                                copy: next_size_copy(),
-                            };
-                        }
-                    }
+                    let widths = [true, false].into_iter();
+                    let widths = widths.filter(|width| *size.along(*width) == SizeSource::Own);
+                    own.extend(widths.map(|width| (group.clone(), width)));
                 }
                 Node::Group { .. } => {}
             }
         }
-        let mut used = BTreeSet::new();
+        fn separate(node: &mut Node, own: &BTreeSet<(DockGroupId, bool)>) {
+            for width in [true, false] {
+                if let SizeSource::From { group, copy } = node.size_mut().along_mut(width)
+                    && *copy == 0
+                    && own.contains(&(group.clone(), width))
+                {
+                    *copy = next_size_copy();
+                }
+            }
+            if let Node::Split { children, .. } = node {
+                for child in children {
+                    separate(&mut child.node, own);
+                }
+            }
+        }
+        let mut own = BTreeSet::new();
         let (main, floating) = self.roots();
         main.into_iter()
             .chain(floating)
-            .for_each(|root| collect(root, &mut used));
-        if used.is_empty() {
-            return;
-        }
+            .for_each(|root| collect(root, &mut own));
         let floating = self.workspace.floating_roots.iter_mut();
         let floating = floating.map(|root| &mut root.root);
         for root in self.workspace.main_root.iter_mut().chain(floating) {
-            separate(root, &used);
+            separate(root, &own);
         }
     }
 }

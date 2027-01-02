@@ -124,7 +124,8 @@ impl StableItemRegistry {
         self.group_positions = groups;
         self.group_compact_tabs = compact_tabs;
         self.group_show_when_empty = show_when_empty;
-        self.group_extents = extents;
+        // A region that took a group's size over keeps it after the declaration is gone.
+        self.group_extents.extend(extents);
         Ok(())
     }
 
@@ -1797,7 +1798,7 @@ impl RuntimeRealization {
                 }
             }
         }
-        // A group that was declared again had the size so far; it keeps that one.
+        // What took the group's size over before the group came back keeps the size it had so far.
         for (group, copy, width) in self.all_size_owners() {
             let owner = (group, copy);
             if remembered.contains_key(&(owner.0.clone(), 0, width))

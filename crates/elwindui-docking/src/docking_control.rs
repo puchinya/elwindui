@@ -409,7 +409,7 @@ impl DockingControl {
             self.runtime_realization()
                 .is_some_and(|current| Rc::ptr_eq(runtime, &current))
         });
-        if runtime_is_current && self.last_applied_model() == *expected_model {
+        if runtime_is_current && self.last_applied_model().is_same_with_sizes(expected_model) {
             runtime_before
                 .expect("runtime was present when the staged model was prepared")
                 .borrow_mut()
@@ -500,18 +500,20 @@ impl DockingControl {
             })
         };
         self.bind_registration_callbacks(content.as_ref());
-        if model != current {
+        if !model.is_same_with_sizes(&current) {
             self.set_last_applied_model(model.clone());
             self.set_layout(model.clone());
-            if let Some(callback) = self.layout_change_callback() {
-                callback(model.clone());
-            }
+        }
+        if model != current
+            && let Some(callback) = self.layout_change_callback()
+        {
+            callback(model.clone());
         }
         self.finalize_staged_host_sync(Some(runtime_before), &model, Some(host_sync));
     }
 
     fn handle_layout_update(&self, incoming: DockLayoutModel) {
-        if incoming == self.last_applied_model() {
+        if incoming.is_same_with_sizes(&self.last_applied_model()) {
             return;
         }
         if self.applying_source() {

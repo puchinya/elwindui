@@ -3659,6 +3659,71 @@ fn a_fixed_column_keeps_its_width_through_every_change_of_its_groups() {
 }
 
 #[test]
+fn a_divided_region_and_its_group_keep_their_sizes_apart() {
+    let size = Size {
+        width: 1400.0,
+        height: 700.0,
+    };
+    let star = DockSize::default();
+    let divided = || {
+        let docking = docking_of(&[star, star, star, DockSize::width(200.0)]);
+        let to = DockPlacement::SplitGroup {
+            group: group("pane-3"),
+            side: DockSide::Bottom,
+            weight: 1.0,
+        };
+        let layout = docking.layout().with_item_moved(&item("pane-2-item"), to);
+        docking.set_layout(layout.unwrap());
+        docking
+    };
+    let last = |docking: &Rc<DockingControl>| {
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let sizes = first_split_grid(docking).resolved_column_sizes();
+        *sizes.last().unwrap()
+    };
+    let tools = item("pane-3-item");
+
+    // A layout restored from a snapshot has only the declared sizes, at once and later on.
+    let docking = divided();
+    assert_eq!(last(&docking), 200.0);
+    let restored = DockLayoutModel::from_snapshot(docking.layout().snapshot()).unwrap();
+    assert_eq!(restored, docking.layout());
+    docking.set_layout(restored);
+    let width = last(&docking);
+    assert!(width > 400.0);
+    let active = docking.layout().with_item_activated(&item("pane-1-item"));
+    docking.set_layout(active.unwrap());
+    assert_eq!(last(&docking), width);
+
+    // The group comes back beside what is left of its region, and keeps what a splitter gave it.
+    let docking = divided();
+    last(&docking);
+    let reopen = || {
+        docking.set_layout(docking.layout().with_item_closed(&tools).unwrap());
+        last(&docking);
+        docking.set_layout(docking.layout().with_item_reopened(&tools).unwrap());
+        last(&docking)
+    };
+    assert_eq!(reopen(), 200.0);
+    drag_split(&docking, size, 0, -50.0);
+    assert_eq!(last(&docking), 250.0);
+    assert_eq!(reopen(), 250.0);
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    assert_eq!(last(&docking), 250.0);
+
+    // The region keeps its size when the group is no longer declared.
+    let docking = divided();
+    last(&docking);
+    let content = docking.authored_content().unwrap();
+    let split = content.as_any().downcast_ref::<DockSplitPanel>().unwrap();
+    let mut children = split.authored_children();
+    children.pop();
+    split.set_children(children);
+    assert_eq!(last(&docking), 200.0);
+}
+
+#[test]
 fn a_declared_fixed_column_keeps_its_width_when_a_drop_divides_one_group_along_it() {
     let tools = ["upper", "lower"].map(|name| {
         let group = sized_group(name);

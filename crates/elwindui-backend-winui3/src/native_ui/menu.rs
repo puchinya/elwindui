@@ -117,12 +117,14 @@ impl MenuBarItemPeer for WinUi3MenuBarItemPeer {
     fn set_text(&self, text: &str) {
         self.inner.set_text(text);
     }
-    fn set_submenu(&self, submenu: Rc<dyn MenuPeer>) {
-        let submenu = submenu
-            .as_any()
-            .downcast_ref::<WinUi3MenuPeer>()
-            .expect("a WinUI 3 menu bar item takes a WinUI 3 menu peer");
-        self.inner.set_submenu(&submenu.inner);
+    fn set_submenu(&self, submenu: Option<Rc<dyn MenuPeer>>) {
+        let submenu = submenu.as_ref().map(|submenu| {
+            let peer = submenu.as_any().downcast_ref::<WinUi3MenuPeer>();
+            &peer
+                .expect("a WinUI 3 menu bar item takes a WinUI 3 menu peer")
+                .inner
+        });
+        self.inner.set_submenu(submenu);
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -142,6 +144,15 @@ impl WinUi3MenuBarPeer {
             current: RefCell::new(Vec::new()),
         }
     }
+}
+
+/// The native menu bar behind a pushed `MenuBarPeer`.
+pub(crate) fn menu_bar_inner(peer: &Rc<dyn MenuBarPeer>) -> &InnerMenuBar {
+    &peer
+        .as_any()
+        .downcast_ref::<WinUi3MenuBarPeer>()
+        .expect("menu_bar must be this backend's MenuBar peer")
+        .inner
 }
 
 fn menu_bar_item_inner(peer: &Rc<dyn MenuBarItemPeer>) -> &InnerMenuBarItem {
@@ -175,9 +186,15 @@ pub(crate) mod hosted_ownership_tests {
     use crate::bindings::Microsoft::UI::Xaml::Controls::MenuFlyoutItemBase;
     use elwindui_core::ui::{
         __menu_bar_peer_of, __menu_item_peer_of, __menu_peer_of, ListExt, Menu, MenuBar,
-        MenuBarItem, MenuBarItemExt, MenuItem, MenuItemExt,
+        MenuBarExt, MenuBarItem, MenuBarItemExt, MenuItem, MenuItemExt, Window, WindowExt,
     };
     use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Foundation::Collections::{
+        CollectionChange, IObservableVector, VectorChangedEventHandler,
+    };
+    use windows::core::Interface;
 
     fn bar_item_inner(item: &Rc<MenuBarItem>) -> InnerMenuBarItem {
         let peer = item.as_ui_element().__menu_bar_item_peer();
@@ -199,6 +216,94 @@ pub(crate) mod hosted_ownership_tests {
             .cloned()
             .or_else(|| error.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_default()
+    }
+
+    /// Issue #326: replacing a submenu or a window's menu bar takes the previous one out of its
+    /// native parent, a shared one is rejected before any XAML change, and a released one can be
+    /// displayed elsewhere, also after the native window has closed.
+    pub(crate) fn a_menu_and_a_menu_bar_have_one_native_parent() {
+        let entry = |text: &str| {
+            let item = MenuItem::new();
+            item.set_text(text);
+            let menu = Menu::new();
+            menu.add(item.clone());
+            let native = menu_item_inner(&__menu_item_peer_of(&*item)).xaml_base_for_test();
+            (menu, native)
+        };
+        let (menu_a, native_a) = entry("A");
+        let (menu_b, native_b) = entry("B");
+        let (first, second) = (MenuBarItem::new(), MenuBarItem::new());
+        first.set_submenu(menu_a.clone());
+        second.set_submenu(menu_b.clone());
+        let bar = MenuBar::new();
+        bar.add(first.clone());
+        bar.add(second.clone());
+        let bar_dyn: Rc<dyn MenuBarExt> = bar.clone();
+        let bar_peer = __menu_bar_peer_of(&*bar);
+        assert_eq!(native_entries(&first), vec![native_a.clone()]);
+
+        rejection(|| second.set_submenu(menu_a.clone()));
+        assert_eq!(native_entries(&second), vec![native_b.clone()]);
+        // A displayed `MenuBarItem` ignores a reset of `Items`, so the swap must not report one.
+        let resets = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&resets);
+        bar_item_inner(&first)
+            .items_for_test()
+            .cast::<IObservableVector<MenuFlyoutItemBase>>()
+            .and_then(|items| {
+                items.VectorChanged(&VectorChangedEventHandler::new(move |_, change| {
+                    let change = change.ok()?.CollectionChange()?;
+                    if change == CollectionChange::Reset {
+                        counted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }))
+            })
+            .expect("MenuBarItem.Items reports its changes");
+        first.set_submenu(Menu::new());
+        assert!(native_entries(&first).is_empty());
+        assert_eq!(resets.load(Ordering::Relaxed), 0);
+        second.set_submenu(menu_a.clone());
+        assert_eq!(native_entries(&second), vec![native_a.clone()]);
+        // The replaced menu no longer changes the entry it left.
+        menu_b.add(MenuItem::new());
+        assert_eq!(native_entries(&second), vec![native_a]);
+
+        use crate::native_ui::window::WinUi3WindowPeer;
+        let shown = || {
+            let window = Window::new();
+            window.show();
+            let peer = WinUi3WindowPeer::last_created_for_test().expect("window peer");
+            (window, peer)
+        };
+        let hosts = |peer: &WinUi3WindowPeer, bar: Option<&Rc<dyn MenuBarPeer>>| {
+            peer.inner_for_test()
+                .hosts_for_test(bar.map(menu_bar_inner))
+        };
+        let (window_a, peer_a) = shown();
+        let (window_b, peer_b) = shown();
+        window_a.set_menu_bar(Some(bar_dyn.clone()));
+        assert!(hosts(&peer_a, Some(&bar_peer)));
+        rejection(|| window_b.set_menu_bar(Some(bar_dyn.clone())));
+        assert!(hosts(&peer_a, Some(&bar_peer)) && hosts(&peer_b, None));
+
+        let other: Rc<dyn MenuBarExt> = MenuBar::new();
+        window_a.set_menu_bar(Some(other.clone()));
+        assert!(hosts(&peer_a, Some(&__menu_bar_peer_of(&*other))));
+        window_a.set_menu_bar(None);
+        assert!(hosts(&peer_a, None));
+        window_b.set_menu_bar(Some(bar_dyn.clone()));
+        assert!(hosts(&peer_b, Some(&bar_peer)));
+
+        // Only the native window closes, as from the title bar of a plain `Window`.
+        peer_b.inner_for_test().close();
+        window_a.set_menu_bar(Some(bar_dyn.clone()));
+        assert!(hosts(&peer_a, Some(&bar_peer)));
+        window_a.close();
+        let (window_c, peer_c) = shown();
+        window_c.set_menu_bar(Some(bar_dyn));
+        assert!(hosts(&peer_c, Some(&bar_peer)));
+        window_c.close();
     }
 
     /// Two realized native submenus A and B: adding A's item to B panics in Core before any

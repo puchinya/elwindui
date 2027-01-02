@@ -247,8 +247,12 @@ impl MenuBarItemPeer for MockMenuBarItem {
     fn set_text(&self, text: &str) {
         self.log.borrow_mut().push(format!("bar_item_text:{text}"));
     }
-    fn set_submenu(&self, _submenu: Rc<dyn MenuPeer>) {
-        self.log.borrow_mut().push("bar_item_submenu".to_string());
+    fn set_submenu(&self, submenu: Option<Rc<dyn MenuPeer>>) {
+        let entry = match submenu {
+            Some(_) => "bar_item_submenu",
+            None => "bar_item_submenu:none",
+        };
+        self.log.borrow_mut().push(entry.to_string());
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -909,6 +913,63 @@ fn menu_bar_realizes_entries_and_their_submenus() {
     file.set_text("Datei");
     ListExt::remove(&*bar, &(file.clone() as Rc<dyn MenuBarItemExt>));
     assert_eq!(factory.take_log(), ["bar_item_text:Datei", "bar_items:0"]);
+    clear_native_peer_factory();
+}
+
+/// Issue #326: a `Menu` is the submenu of one live `MenuBarItem`, whether or not the entries are
+/// realized, and a replaced or dropped entry frees it.
+#[test]
+fn a_menu_is_the_submenu_of_one_menu_bar_item() {
+    fn rejected(action: impl FnOnce()) {
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+            .expect_err("a submenu in use must be rejected");
+        let message = error.downcast_ref::<String>().expect("message");
+        assert!(
+            message
+                .contains("this `Menu` is already set as the `submenu` of another `MenuBarItem`"),
+            "{message}"
+        );
+    }
+
+    let factory = install_mock();
+    for realized in [false, true] {
+        let (first, second) = (MenuBarItem::new(), MenuBarItem::new());
+        let (shared, kept) = (Menu::new(), Menu::new());
+        first.set_submenu(shared.clone());
+        second.set_submenu(kept.clone());
+        let bar = MenuBar::new();
+        if realized {
+            bar.add(first.clone());
+            bar.add(second.clone());
+            __menu_bar_peer_of(&*bar);
+        }
+        factory.take_log();
+
+        rejected(|| second.set_submenu(shared.clone()));
+        first.set_submenu(shared.clone());
+        assert!(factory.take_log().is_empty(), "realized={realized}");
+        rejected(|| first.set_submenu(kept.clone()));
+
+        // Replacing frees the previous menu; the same menu can be a context menu meanwhile.
+        let target = crate::ui::Rectangle::new();
+        target.set_context_menu(Some(shared.clone()));
+        first.set_submenu(Menu::new());
+        second.set_submenu(shared.clone());
+        first.set_submenu(kept);
+        factory.take_log();
+
+        // So does the end of the entry, which detaches the native submenu.
+        bar.clear();
+        factory.take_log();
+        drop(second);
+        let expected: &[&str] = if realized {
+            &["bar_item_submenu:none"]
+        } else {
+            &[]
+        };
+        assert_eq!(factory.take_log(), expected);
+        MenuBarItem::new().set_submenu(shared);
+    }
     clear_native_peer_factory();
 }
 

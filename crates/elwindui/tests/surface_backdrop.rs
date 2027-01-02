@@ -30,7 +30,7 @@ impl WindowPeer for RecordingWindowPeer {
     fn activate(&self) {}
     fn close_active_popup(&self) {}
     fn set_title(&self, _title: &str) {}
-    fn set_menu_bar(&self, _menu_bar: Rc<dyn MenuBarPeer>) {}
+    fn set_menu_bar(&self, _menu_bar: Option<Rc<dyn MenuBarPeer>>) {}
     fn set_content(&self, _content: Rc<dyn UIElementExt>) {}
     fn set_backdrop(&self, backdrop: SurfaceBackdrop) {
         self.backdrops.borrow_mut().push(backdrop);

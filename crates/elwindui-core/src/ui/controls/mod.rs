@@ -18,6 +18,7 @@ mod native_control;
 mod shape;
 
 // Then everything that inherits one of the above (or inherits nothing at all).
+mod application_menu;
 mod button;
 mod check_box;
 mod content_control;
@@ -56,6 +57,7 @@ mod window;
 
 // Globs, never named lists — each class's companion `__elwindui_macros_of_*` alias has to travel
 // up to `elwindui::ui::` for downstream `#[component(inherits ..)]` to resolve it.
+pub use application_menu::*;
 pub use button::*;
 pub use check_box::*;
 pub use content_control::*;

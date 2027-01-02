@@ -35,7 +35,7 @@ use std::cell::OnceCell;
 /// receives only this Window's most-derived `Weak` owner and upgrades it on first show.
 #[elwindui_macros::component]
 #[prop(title: String)]
-#[prop(menu_bar: std::rc::Rc<dyn crate::ui::MenuBarExt>)]
+#[prop(menu_bar: Option<std::rc::Rc<dyn crate::ui::MenuBarExt>>)]
 #[content(content)]
 #[prop(content: std::rc::Rc<dyn crate::ui::UIElementExt>)]
 #[prop(backdrop: crate::ui::SurfaceBackdrop)]
@@ -52,7 +52,9 @@ pub struct Window {
     /// `None` until `set_title` is called: realization then leaves the platform's default title.
     /// `Some("")` is an explicit empty title and is pushed like any other (PR #318 review).
     title: RefCell<Option<String>>,
-    menu_bar: RefCell<Option<Rc<dyn MenuBarExt>>>,
+    menu_bar: MenuBarSlot,
+    closed: Cell<bool>,
+    close_in_progress: Cell<bool>,
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
     backdrop: Cell<SurfaceBackdrop>,
     transparent: Cell<bool>,
@@ -74,11 +76,23 @@ impl Window {
         }
     }
 
-    fn set_menu_bar(&self, menu_bar: Rc<dyn MenuBarExt>) {
-        *self.as_ui_element().menu_bar.borrow_mut() = Some(menu_bar.clone());
-        if let Some(peer) = self.as_ui_element().peer.get() {
-            peer.set_menu_bar(__menu_bar_peer_of(&*menu_bar));
+    /// Sets or clears the window's menu bar. A `MenuBar` belongs to one `Window` or
+    /// `ApplicationMenu` at a time. Does nothing once the window has closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics, changing nothing, when `menu_bar` is set on another live `Window` or
+    /// `ApplicationMenu`.
+    fn set_menu_bar(&self, menu_bar: Option<Rc<dyn MenuBarExt>>) {
+        let this = self.as_ui_element();
+        if this.closed.get() {
+            return;
         }
+        this.menu_bar.replace(menu_bar, |_| {
+            if let Some(peer) = this.peer.get() {
+                peer.set_menu_bar(this.menu_bar.peer());
+            }
+        });
     }
 
     fn content_element(&self) -> Option<Rc<dyn UIElementExt>> {
@@ -162,9 +176,11 @@ impl Window {
     /// Ends this Window's mount lifetime: releases the native window and (for a host-composition
     /// generated component's own `#[overrides]`) its own Environment subscriptions. See
     /// docs/design/runtime/component_lifecycle_design.md §4g. A Window that was never realized
-    /// has no native window to close.
+    /// has no native window to close. The menu bar is detached first, so it can be used elsewhere.
     #[overridable]
     fn close(&self) {
+        let _closing = self.as_ui_element().__begin_close();
+        self.as_ui_element().release_menu_bar();
         if let Some(peer) = self.as_ui_element().peer.get() {
             peer.close();
         }
@@ -268,7 +284,9 @@ impl Window {
             self_weak: __self_weak.clone(),
             peer: OnceCell::new(),
             title: RefCell::new(None),
-            menu_bar: RefCell::new(None),
+            menu_bar: MenuBarSlot::new(),
+            closed: Cell::new(false),
+            close_in_progress: Cell::new(false),
             content: RefCell::new(None),
             backdrop: Cell::new(SurfaceBackdrop::System),
             transparent: Cell::new(false),
@@ -308,9 +326,8 @@ impl Window {
         if let Some(title) = title {
             peer.set_title(&title);
         }
-        let menu_bar = self.menu_bar.borrow().clone();
-        if let Some(menu_bar) = menu_bar {
-            peer.set_menu_bar(__menu_bar_peer_of(&*menu_bar));
+        if let Some(menu_bar) = self.menu_bar.peer() {
+            peer.set_menu_bar(Some(menu_bar));
         }
         let effective_backdrop = self.effective_backdrop();
         if effective_backdrop != SurfaceBackdrop::System {
@@ -362,6 +379,36 @@ impl Window {
         self.peer.get().is_some()
     }
 
+    /// Called by the backend's retention registry when the native window has closed, just before it
+    /// lets go of this Window: a close that did not go through [`WindowExt::close`] (a plain
+    /// `Window` closed from its title bar) frees the menu bar too.
+    #[doc(hidden)]
+    pub fn __native_closed(&self) {
+        self.release_menu_bar();
+    }
+
+    /// Marks a `close()` as running until the returned value is dropped. A generated `close()` holds
+    /// it from before the unmount to the end, so `application::exit()` waits for the whole teardown.
+    #[doc(hidden)]
+    pub fn __begin_close(&self) -> WindowClosing<'_> {
+        WindowClosing {
+            in_progress: &self.close_in_progress,
+            outer: self.close_in_progress.replace(true),
+        }
+    }
+
+    /// Whether a `close()` of this window is running on the call stack.
+    #[doc(hidden)]
+    pub fn __is_close_in_progress(&self) -> bool {
+        self.close_in_progress.get()
+    }
+
+    /// Detaches the menu bar for good: a closed window must not keep one from being used elsewhere.
+    fn release_menu_bar(&self) {
+        self.set_menu_bar(None);
+        self.closed.set(true);
+    }
+
     /// Applies a complete native rectangle in one operation where the backend supports it. A
     /// framework hook for retained floating hosts (Docking); ordinary Window code keeps the
     /// individual bound properties.
@@ -376,10 +423,24 @@ impl Window {
         }
     }
 
-    /// Framework-only floating host appearance (Docking). Realizes the native window.
+    /// Makes this the window of a floating pane (Docking). Realizes the native window.
     #[doc(hidden)]
-    pub fn __configure_floating_title(&self) -> Result<(), String> {
-        self.__window_peer().configure_floating_title()
+    pub fn __configure_floating_host(&self) -> Result<(), String> {
+        self.__window_peer().configure_floating_host()
+    }
+}
+
+/// See [`Window::__begin_close`].
+#[doc(hidden)]
+#[must_use]
+pub struct WindowClosing<'a> {
+    in_progress: &'a Cell<bool>,
+    outer: bool,
+}
+
+impl Drop for WindowClosing<'_> {
+    fn drop(&mut self) {
+        self.in_progress.set(self.outer);
     }
 }
 
@@ -516,7 +577,7 @@ mod tests {
         fn set_title(&self, title: &str) {
             self.record(format!("title:{title}"));
         }
-        fn set_menu_bar(&self, _menu_bar: Rc<dyn crate::ui::native::MenuBarPeer>) {
+        fn set_menu_bar(&self, _menu_bar: Option<Rc<dyn crate::ui::native::MenuBarPeer>>) {
             self.record("menu_bar");
         }
         fn set_content(&self, _content: Rc<dyn UIElementExt>) {

@@ -320,13 +320,14 @@ impl InnerMenuBarItem {
     pub(crate) fn set_text(&self, text: &str) {
         self.ns.setTitle(&NSString::from_str(text));
     }
-    pub(crate) fn set_submenu(&self, submenu: &InnerMenu) {
-        self.ns.setSubmenu(Some(&submenu.ns));
+    /// Replacing or clearing detaches the previous `NSMenu`.
+    pub(crate) fn set_submenu(&self, submenu: Option<&InnerMenu>) {
+        self.ns.setSubmenu(submenu.map(|submenu| &*submenu.ns));
     }
 }
 
-/// The whole top menu bar, installed via `WindowPeer::set_menu_bar` (`native_ui::window`) — composed by
-/// the menu bar peer (`native_ui::menu`).
+/// A whole top menu bar of a `Window` or `ApplicationMenu`, composed by the menu bar peer
+/// (`native_ui::menu`) and displayed by `inner::main_menu`.
 #[derive(Clone)]
 pub(crate) struct InnerMenuBar {
     pub(crate) ns: Retained<NSMenu>,

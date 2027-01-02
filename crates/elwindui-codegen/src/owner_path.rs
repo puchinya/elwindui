@@ -735,7 +735,7 @@ mod tests {
                 "crate::app::Store::instance().count",
                 "x.vm.count"
             ],
-            "`vm.save()` is a call and `self.a.b` is never an owner; `x.vm.count` is found as an              `x`-rooted chain (codegen decides whether `x` is an owner)"
+            "`vm.save()` is a call and `self.a.b` is never an owner; `x.vm.count` is found as an `x`-rooted chain (codegen decides whether `x` is an owner)"
         );
     }
 

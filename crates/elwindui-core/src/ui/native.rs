@@ -17,7 +17,8 @@ use crate::graphics::IconSource;
 use crate::graphics::{Brush, CascadedTextStyle};
 use crate::ui::popup::{PopupAnchor, PopupHost};
 use crate::ui::{
-    ButtonRole, CheckState, TabViewItemExt, TextAlignment, TrayIconExt, UIElementExt, WindowExt,
+    ApplicationMenuExt, ButtonRole, CheckState, TabViewItemExt, TextAlignment, TrayIconExt,
+    UIElementExt, WindowExt,
 };
 use std::any::Any;
 use std::cell::RefCell;
@@ -310,17 +311,18 @@ pub trait MenuPeer {
 pub trait MenuBarItemPeer {
     /// Sets the caption.
     fn set_text(&self, text: &str);
-    /// Installs the submenu.
-    fn set_submenu(&self, submenu: Rc<dyn MenuPeer>);
+    /// Detaches the current submenu, if any, then installs `submenu`.
+    fn set_submenu(&self, submenu: Option<Rc<dyn MenuPeer>>);
     /// The concrete peer, for backend-internal downcasts.
     fn as_any(&self) -> &dyn Any;
 }
 
-/// The native application menu bar behind `elwindui::ui::MenuBar`.
+/// The native menu bar behind `elwindui::ui::MenuBar`.
 pub trait MenuBarPeer {
     /// Reconciles the native top-level entries with `items`, in order, by peer identity.
     fn set_items(&self, items: &[Rc<dyn MenuBarItemPeer>]);
-    /// The concrete peer, for backend-internal downcasts (the Window installs it).
+    /// The concrete peer, for backend-internal downcasts (its `Window` or `ApplicationMenu`
+    /// installs it).
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -348,8 +350,9 @@ pub trait WindowPeer {
     fn close_active_popup(&self);
     /// Sets the title-bar text.
     fn set_title(&self, title: &str);
-    /// Installs the menu bar.
-    fn set_menu_bar(&self, menu_bar: Rc<dyn MenuBarPeer>);
+    /// Detaches the current menu bar, if any, then installs `menu_bar`. The content stays as it is.
+    /// May be called after the native window has closed.
+    fn set_menu_bar(&self, menu_bar: Option<Rc<dyn MenuBarPeer>>);
     /// Hosts `content` as the window's root element.
     fn set_content(&self, content: Rc<dyn UIElementExt>);
     /// Applies the window's effective surface backdrop (`SurfaceBackdrop`).
@@ -385,12 +388,35 @@ pub trait WindowPeer {
     fn set_close_request_handler(&self, handler: Option<Rc<dyn Fn() -> bool>>);
     /// Installs or clears the native move/resize bridge.
     fn set_bounds_changed_handler(&self, handler: Option<Rc<dyn Fn(Rect)>>);
-    /// Framework-only floating-host title-bar setup (Docking). The default does nothing.
-    fn configure_floating_title(&self) -> Result<(), String> {
+    /// Makes this the window of a floating pane (Docking): its title bar where the backend draws
+    /// one, and no influence on an application-wide menu bar. The default does nothing.
+    fn configure_floating_host(&self) -> Result<(), String> {
         Ok(())
     }
     /// Releases every callback registration this peer owns. Called exactly once by Core when the
-    /// owning `Window` is dropped; no Core handler may run afterwards. Must be idempotent.
+    /// owning `Window` is dropped; no Core handler may run afterwards. Also detaches the menu bar,
+    /// which may be used elsewhere. Must be idempotent.
+    fn dispose(&self) {}
+}
+
+/// The native side of `elwindui::ui::ApplicationMenu`.
+///
+/// Created lazily by Core on the first `show()` through
+/// [`NativePeerFactory::create_application_menu`]. The backend keeps its own retention registry: the
+/// `owner` is upgraded on the first `show()` and released on `close()` / `dispose()`.
+pub trait ApplicationMenuPeer {
+    /// Whether the platform shows an application-wide menu bar. When it does not, Core never calls
+    /// [`Self::set_menu_bar`] and does not realize the menu bar.
+    fn presents_menu_bar(&self) -> bool;
+    /// Detaches the current menu bar, if any, then installs `menu_bar`.
+    fn set_menu_bar(&self, menu_bar: Option<Rc<dyn MenuBarPeer>>);
+    /// Makes this the application menu in use. The first call retains the owner.
+    fn show(&self);
+    /// Stops using this application menu without releasing it.
+    fn hide(&self);
+    /// Permanently stops using this application menu and releases the retention entry.
+    fn close(&self);
+    /// Releases every native resource this peer owns. Idempotent.
     fn dispose(&self) {}
 }
 
@@ -551,6 +577,16 @@ pub trait NativePeerFactory {
     fn create_tray_icon(&self, owner: Weak<dyn TrayIconExt>) -> Rc<dyn TrayIconPeer> {
         let _ = owner;
         unsupported_native_control(self.backend_name(), "TrayIcon")
+    }
+
+    /// Creates the peer for an `ApplicationMenu`. `owner` is the most-derived one (a generated
+    /// host-composition component when there is one).
+    fn create_application_menu(
+        &self,
+        owner: Weak<dyn ApplicationMenuExt>,
+    ) -> Rc<dyn ApplicationMenuPeer> {
+        let _ = owner;
+        unsupported_native_control(self.backend_name(), "ApplicationMenu")
     }
 }
 

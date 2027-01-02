@@ -1,6 +1,6 @@
 //! The WinUI3 peer behind `elwindui::ui::Window` (a Core-owned Component, Issue #313).
 
-use super::menu::WinUi3MenuBarPeer;
+use super::menu::menu_bar_inner;
 use crate::inner::InnerWindow;
 use elwindui_core::base::Rect;
 use elwindui_core::ui::native::{MenuBarPeer, WindowPeer};
@@ -69,12 +69,9 @@ impl WindowPeer for WinUi3WindowPeer {
     fn set_title(&self, title: &str) {
         self.inner.set_title(title);
     }
-    fn set_menu_bar(&self, menu_bar: Rc<dyn MenuBarPeer>) {
-        let menu_bar = menu_bar
-            .as_any()
-            .downcast_ref::<WinUi3MenuBarPeer>()
-            .expect("Window::set_menu_bar: menu_bar must be this backend's MenuBar peer");
-        self.inner.set_menu_bar(&menu_bar.inner);
+    fn set_menu_bar(&self, menu_bar: Option<Rc<dyn MenuBarPeer>>) {
+        self.inner
+            .set_menu_bar(menu_bar.as_ref().map(menu_bar_inner));
     }
     fn set_content(&self, content: Rc<dyn UIElementExt>) {
         self.inner.set_content(content);
@@ -119,15 +116,16 @@ impl WindowPeer for WinUi3WindowPeer {
     fn set_bounds_changed_handler(&self, handler: Option<Rc<dyn Fn(Rect)>>) {
         self.inner.set_bounds_changed_handler(handler);
     }
-    fn configure_floating_title(&self) -> Result<(), String> {
+    fn configure_floating_host(&self) -> Result<(), String> {
         self.inner
             .configure_floating_title()
             .map_err(|error| error.to_string())
     }
-    /// Clears both Core handlers so no native close or bounds event reaches Core afterwards. The
-    /// native registrations themselves are owned by `InnerWindow`'s `UiCallbackRegistryOwner` and
-    /// are released when the peer drops.
+    /// Releases the menu bar for another window and clears both Core handlers, so no native close or
+    /// bounds event reaches Core afterwards. The native registrations themselves are owned by
+    /// `InnerWindow`'s `UiCallbackRegistryOwner` and are released when the peer drops.
     fn dispose(&self) {
+        let _ = self.inner.detach_menu_bar();
         self.inner.set_close_request_handler(None);
         self.inner.set_bounds_changed_handler(None);
     }

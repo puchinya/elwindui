@@ -7,6 +7,7 @@ pub(crate) mod backdrop;
 pub(crate) mod button;
 mod check_box;
 mod dropdown;
+pub(crate) mod main_menu;
 mod menu;
 pub(crate) mod popup;
 mod radio_button;

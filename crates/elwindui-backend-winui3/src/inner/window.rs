@@ -2,12 +2,15 @@
 
 use super::InnerMenuBar;
 use super::backdrop::{WinUI3SurfaceKind, apply_xaml_window_backdrop};
+use super::menu::structural;
 use crate::bindings;
 use crate::bindings::Microsoft::UI::Xaml::Controls::Canvas;
-use crate::bindings::Microsoft::UI::Xaml::{Window as XamlWindow, WindowSizeChangedEventArgs};
+use crate::bindings::Microsoft::UI::Xaml::{
+    Window as XamlWindow, WindowEventArgs, WindowSizeChangedEventArgs,
+};
 use crate::ffi::{
     UiCallbackRegistryOwner, invoke_ui_bool_event_callback, invoke_ui_bounds_event_callback,
-    invoke_ui_size_event_callback,
+    invoke_ui_event_callback, invoke_ui_size_event_callback,
 };
 use crate::host::{TreeHost, TreeHostViewport};
 use elwindui_core::base::Rect;
@@ -120,6 +123,10 @@ pub(crate) struct InnerWindow {
     /// menu bar is set). Shared with the `Window.SizeChanged` handler for the same reason as
     /// `menu_wrapper`.
     top_inset: Rc<Cell<f64>>,
+    /// Whether `menu_wrapper` holds a menu bar (a floating title uses the same wrapper).
+    has_menu_bar: Cell<bool>,
+    /// Set by `Window.Closed`: `Window.Content` can no longer be changed.
+    native_closed: Rc<Cell<bool>>,
     retained: Cell<bool>,
     always_on_top: Cell<bool>,
     floating_title: RefCell<Option<bindings::Microsoft::UI::Xaml::Controls::TextBlock>>,
@@ -210,12 +217,28 @@ impl InnerWindow {
             let _ = xaml.SizeChanged(&handler);
         }
 
+        let native_closed = Rc::new(Cell::new(false));
+        {
+            let native_closed = Rc::clone(&native_closed);
+            let callback_id =
+                callback_owner.register_event(Rc::new(move || native_closed.set(true)));
+            let handler = windows::Foundation::TypedEventHandler::new(
+                move |_sender, _args: windows::core::Ref<'_, WindowEventArgs>| {
+                    invoke_ui_event_callback(callback_id);
+                    Ok(())
+                },
+            );
+            let _ = xaml.Closed(&handler);
+        }
+
         let inner = Self {
             owner,
             xaml,
             content_host,
             menu_wrapper,
             top_inset,
+            has_menu_bar: Cell::new(false),
+            native_closed,
             retained: Cell::new(false),
             always_on_top: Cell::new(false),
             floating_title: RefCell::new(None),
@@ -431,7 +454,6 @@ impl InnerWindow {
     /// Docking integration: a native drag surface above the body, with no OS caption.
     /// The drag callbacks only move the AppWindow; no Core document gesture is involved.
     pub(crate) fn configure_floating_title(&self) -> windows::core::Result<()> {
-        use crate::ffi::invoke_ui_event_callback;
         use bindings::Microsoft::UI::Windowing::OverlappedPresenter;
         use bindings::Microsoft::UI::Xaml::Controls::Primitives::{
             DragCompletedEventHandler, DragDeltaEventHandler, DragStartedEventHandler, Thumb,
@@ -585,40 +607,56 @@ impl InnerWindow {
         Ok(())
     }
 
-    /// `Microsoft.UI.Xaml.Controls.MenuBar` is placed as a real element *above* the content host,
-    /// unlike AppKit's single global `NSApplication.mainMenu` — this repacks `Window`'s content
-    /// into a two-row layout (`MenuBar`, then the existing content host) the first time a menu bar
-    /// is set. `VerticalLayout`/`HorizontalLayout` aren't available here (no backend struct — see
-    /// the crate's module doc comment), so this uses a plain `Canvas`-less stack: a small dedicated
-    /// host `Grid` with two rows would be the idiomatic XAML way to do this; simplified here to
-    /// stacking two elements inside a fresh outer `Canvas` sized/positioned manually, mirroring
-    /// `TreeHost`'s own "don't trust native auto-layout, position everything explicitly"
-    /// approach.
+    /// Places the XAML `MenuBar` above the content host, or removes it. Both elements live in an
+    /// outer `Canvas` only while there is a menu bar; a XAML element has one parent, so they always
+    /// leave the previous `Canvas` first (Issue #326).
     ///
-    /// Issue #225: a plain `Canvas`'s children do not stretch to fill it the way `Window.Content`
-    /// stretches to fill the window, so this outer wrapper `Canvas` needs the same explicit
-    /// sizing `content_host` does in the no-menu-bar case. Rather than this method owning its own
-    /// independent `SizeChanged` handler (the previous approach — a second, competing sizing
-    /// authority alongside the one `new()` already registers on `Window` itself, and one this
-    /// investigation never actually confirmed fires reliably either, for the same "plain `Canvas`
-    /// set as `Window.Content`" reason the no-menu-bar path's own `Canvas.SizeChanged` does not),
-    /// this stores `outer` in `menu_wrapper` and the height inset in `top_inset` — the single
-    /// `Window.SizeChanged` handler `new()` already registered picks both up on the very next
-    /// resize, and `sync_content_host_to_window_bounds` (called below) applies the current
-    /// `Window.Bounds` immediately.
-    pub(crate) fn set_menu_bar(&self, menu_bar: &InnerMenuBar) {
+    /// Issue #225: a `Canvas` does not stretch its children the way `Window.Content` stretches, so
+    /// the outer one is stored in `menu_wrapper` and the reserved height in `top_inset`, and the one
+    /// `Window.SizeChanged` handler that `new()` registers sizes everything
+    /// (`apply_window_viewport`). `sync_content_host_to_window_bounds` applies the current bounds.
+    pub(crate) fn set_menu_bar(&self, menu_bar: Option<&InnerMenuBar>) {
         const MENU_BAR_HEIGHT: f64 = 32.0;
-        let outer = Canvas::new().expect("Canvas::new");
-        if let Ok(children) = outer.Children() {
-            let _ = children.Append(&menu_bar.xaml);
-            let _ = children.Append(&self.content_host.as_element());
-            let _ = Canvas::SetTop(&self.content_host.as_element(), MENU_BAR_HEIGHT);
+        let detached = self.detach_menu_bar();
+        if self.native_closed.get() {
+            return;
         }
-        self.top_inset.set(MENU_BAR_HEIGHT);
-        *self.menu_wrapper.borrow_mut() = Some(outer.clone());
-        let _ = self.xaml.SetContent(&outer);
-        crate::appearance::register_root(&outer);
+        structural(detached, "Canvas.Children().Clear");
+        let content = self.content_host.as_element();
+        let top_inset = if menu_bar.is_some() {
+            MENU_BAR_HEIGHT
+        } else {
+            0.0
+        };
+        structural(Canvas::SetTop(&content, top_inset), "Canvas.SetTop");
+        self.top_inset.set(top_inset);
+        if let Some(menu_bar) = menu_bar {
+            let outer = structural(Canvas::new(), "Canvas");
+            let children = structural(outer.Children(), "Canvas.Children");
+            structural(children.Append(&menu_bar.xaml), "Canvas.Children().Append");
+            structural(children.Append(&content), "Canvas.Children().Append");
+            structural(self.xaml.SetContent(&outer), "Window.SetContent");
+            crate::appearance::register_root(&outer);
+            *self.menu_wrapper.borrow_mut() = Some(outer);
+            self.has_menu_bar.set(true);
+        } else {
+            structural(self.xaml.SetContent(&content), "Window.SetContent");
+        }
         self.sync_content_host_to_window_bounds();
+    }
+
+    /// Takes the menu bar and the content host out of the outer `Canvas`, so that the menu bar can
+    /// be used by another window. Also valid after the native window has closed. A caller that is
+    /// tearing the window down ignores a failure: it may run inside `Drop`, where a panic aborts.
+    pub(crate) fn detach_menu_bar(&self) -> windows::core::Result<()> {
+        if !self.has_menu_bar.replace(false) {
+            return Ok(());
+        }
+        let outer = self.menu_wrapper.borrow_mut().take();
+        match outer {
+            Some(outer) => outer.Children()?.Clear(),
+            None => Ok(()),
+        }
     }
 
     /// Shows the window and, on the first call, hands the final Window owner to
@@ -692,6 +730,23 @@ impl InnerWindow {
             .Title()
             .map(|title| title.to_string())
             .unwrap_or_default()
+    }
+
+    /// Whether `menu_bar` is displayed above the content host, and the content host is displayed.
+    #[cfg(test)]
+    pub(crate) fn hosts_for_test(&self, menu_bar: Option<&InnerMenuBar>) -> bool {
+        let content = self.xaml.Content().expect("Window.Content");
+        let host = self.content_host.as_element();
+        let Some(menu_bar) = menu_bar else {
+            return content == host.cast().expect("UIElement");
+        };
+        let children = content
+            .cast::<Canvas>()
+            .and_then(|outer| outer.Children())
+            .expect("the outer Canvas");
+        children.Size() == Ok(2)
+            && children.GetAt(0) == menu_bar.xaml.cast()
+            && children.GetAt(1) == host.cast()
     }
 
     #[cfg(test)]

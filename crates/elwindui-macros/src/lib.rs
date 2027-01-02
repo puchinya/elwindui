@@ -107,7 +107,7 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     // because an `impl` never parses as an `ItemStruct`, so there's no ambiguity to resolve.
     if let Ok(item_impl) = syn::parse::<syn::ItemImpl>(item.clone()) {
         if !attr.is_empty() {
-            let msg = "#[elwindui::component]: the `impl` form takes no arguments — `inherits Base`                        belongs on the `struct`";
+            let msg = "#[elwindui::component]: the `impl` form takes no arguments — `inherits Base` belongs on the `struct`";
             return quote::quote! { compile_error!(#msg); }.into();
         }
         // PR #312 contract v3 (D1/D2): the impl of a Component with hand-written storage goes to

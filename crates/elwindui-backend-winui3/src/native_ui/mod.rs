@@ -11,9 +11,9 @@
 pub use elwindui_core::ui::NativeControlExt;
 
 use elwindui_core::ui::native::{
-    ButtonPeer, CheckBoxPeer, DropdownPeer, MenuBarItemPeer, MenuBarPeer, MenuItemPeer, MenuPeer,
-    NativePeerFactory, PasswordBoxPeer, RadioButtonPeer, ScrollViewPeer, SliderPeer, TabViewPeer,
-    TextAreaPeer, TextBoxPeer, ToggleSwitchPeer, TrayIconPeer, WindowPeer,
+    ApplicationMenuPeer, ButtonPeer, CheckBoxPeer, DropdownPeer, MenuBarItemPeer, MenuBarPeer,
+    MenuItemPeer, MenuPeer, NativePeerFactory, PasswordBoxPeer, RadioButtonPeer, ScrollViewPeer,
+    SliderPeer, TabViewPeer, TextAreaPeer, TextBoxPeer, ToggleSwitchPeer, TrayIconPeer, WindowPeer,
 };
 use std::rc::{Rc, Weak};
 
@@ -78,6 +78,12 @@ impl NativePeerFactory for WinUi3PeerFactory {
     ) -> Rc<dyn TrayIconPeer> {
         Rc::new(tray_icon::WinUi3TrayIconPeer::new(owner))
     }
+    fn create_application_menu(
+        &self,
+        owner: Weak<dyn elwindui_core::ui::ApplicationMenuExt>,
+    ) -> Rc<dyn ApplicationMenuPeer> {
+        Rc::new(application_menu::WinUi3ApplicationMenuPeer::new(owner))
+    }
 }
 
 /// Converts a native control into this backend's [`crate::AnyView`], realizing its peer if
@@ -103,6 +109,7 @@ impl<T: NativeControlExt + ?Sized> __IntoAnyView for Rc<T> {
     }
 }
 
+mod application_menu;
 mod button;
 mod check_box;
 mod control;

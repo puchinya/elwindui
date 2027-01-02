@@ -66,11 +66,11 @@ fn create_platform_host() -> Result<Rc<dyn FloatingWindowHost>, DockLayoutError>
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let window = crate::core::ui::Window::new();
-        // Realizes the native window; only WinUI3 configures a custom floating title today.
-        if let Err(error) = window.__configure_floating_title() {
+        // Realizes the native window.
+        if let Err(error) = window.__configure_floating_host() {
             window.close();
             return Err(DockLayoutError::FloatingHostUnavailable {
-                reason: format!("floating title configuration failed: {error}"),
+                reason: format!("floating window configuration failed: {error}"),
             });
         }
         Ok(Rc::new(PlatformFloatingHost { window }))

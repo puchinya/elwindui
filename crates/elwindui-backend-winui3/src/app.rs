@@ -46,9 +46,14 @@ thread_local! {
     static NEXT_WINDOW_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TRAYS: RefCell<Vec<RetainedTrayIcon>> = const { RefCell::new(Vec::new()) };
     static NEXT_TRAY_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static APP_MENUS: RefCell<Vec<(u64, Rc<dyn elwindui_core::ui::ApplicationMenuExt>)>> =
+        const { RefCell::new(Vec::new()) };
+    static NEXT_APP_MENU_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACTIVATION_POLICY: std::cell::Cell<ActivationPolicy> =
         const { std::cell::Cell::new(ActivationPolicy::Regular) };
     static EXITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `exit()` was called from the teardown of an owner that is still closing.
+    static EXIT_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     static TERMINATE_HOOK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     #[cfg(test)]
@@ -196,11 +201,91 @@ fn exit_if_idle() {
     if EXITING.with(std::cell::Cell::get) {
         return;
     }
+    if EXIT_DEFERRED.with(std::cell::Cell::get) {
+        // An `exit()` that waited for the owner just released continues.
+        return exit();
+    }
     let is_empty = WINDOWS.with(|windows| windows.borrow().is_empty())
         && TRAYS.with(|trays| trays.borrow().is_empty());
     if is_empty {
         trigger_exit();
     }
+}
+
+/// Retains a shown `ApplicationMenu` until [`release_application_menu`]. It never keeps the
+/// application running.
+pub(crate) fn retain_application_menu(owner: Rc<dyn elwindui_core::ui::ApplicationMenuExt>) -> u64 {
+    let id = NEXT_APP_MENU_ID.with(|next| next.replace(next.get().wrapping_add(1)));
+    APP_MENUS.with(|menus| menus.borrow_mut().push((id, owner)));
+    id
+}
+
+/// Releases a retained `ApplicationMenu` outside any `RefCell` borrow.
+pub(crate) fn release_application_menu(id: u64) {
+    let removed = APP_MENUS.with(|menus| {
+        let mut menus = menus.borrow_mut();
+        let index = menus.iter().position(|(retained, _)| *retained == id);
+        index.map(|index| menus.remove(index))
+    });
+    drop(removed);
+
+    if EXIT_DEFERRED.with(std::cell::Cell::get) {
+        exit_if_idle();
+    }
+}
+
+/// Closes one retained owner whose `close()` is not running yet. Returns whether there was one.
+fn close_next<E, T: ?Sized>(
+    registry: &'static std::thread::LocalKey<RefCell<Vec<E>>>,
+    entry: fn(&E) -> (u64, &Rc<T>),
+    is_closing: fn(&T) -> bool,
+    close: fn(&T),
+) -> bool {
+    let next = registry.with_borrow(|owners| {
+        let mut entries = owners.iter().map(entry);
+        let next = entries.find(|(_, owner)| !is_closing(owner));
+        next.map(|(id, owner)| (id, Rc::clone(owner)))
+    });
+    let Some((id, owner)) = next else {
+        return false;
+    };
+    close(&owner);
+    if !is_closing(&owner) {
+        // Nothing to remove after an ordinary close; a custom override may not release itself.
+        let removed = registry.with_borrow_mut(|owners| {
+            let index = owners.iter().position(|retained| entry(retained).0 == id);
+            index.map(|index| owners.remove(index))
+        });
+        drop(removed);
+    }
+    true
+}
+
+/// Closes every retained owner, including one shown while another closes. An owner whose `close()`
+/// is running on the call stack stays retained and releases itself when that `close()` ends.
+fn close_all_owners() {
+    while close_next(
+        &TRAYS,
+        |tray| (tray.id, &tray.owner),
+        |tray| tray.as_ui_element().__is_close_in_progress(),
+        |tray| tray.close(),
+    ) || close_next(
+        &WINDOWS,
+        |window| (window.id, &window.owner),
+        |window| window.as_ui_element().__is_close_in_progress(),
+        |window| window.close(),
+    ) || close_next(
+        &APP_MENUS,
+        |(id, menu)| (*id, menu),
+        |menu| menu.as_ui_element().__is_closed(),
+        |menu| menu.close(),
+    ) {}
+}
+
+fn has_retained_owner() -> bool {
+    TRAYS.with_borrow(|trays| !trays.is_empty())
+        || WINDOWS.with_borrow(|windows| !windows.is_empty())
+        || APP_MENUS.with_borrow(|menus| !menus.is_empty())
 }
 
 /// Issue #254 §2.4/§2.7: the removed `RetainedWindow` (and the `Rc<dyn WindowExt>` owner it
@@ -216,6 +301,9 @@ pub(crate) fn release_window(id: u64) {
         let index = windows.iter().position(|entry| entry.id == id);
         index.map(|index| windows.remove(index))
     });
+    if let Some(window) = &removed {
+        window.owner.as_ui_element().__native_closed();
+    }
     drop(removed);
 
     exit_if_idle();
@@ -235,80 +323,22 @@ pub(crate) fn release_tray_icon(id: u64) {
     exit_if_idle();
 }
 
-/// Cleanly closes every retained `TrayIcon` and `Window` (removing all `Shell_NotifyIconW`
-/// entries so no ghost icons remain) and exits the WinUI 3 application loop.
+/// Cleanly closes every retained `TrayIcon`, `Window` and `ApplicationMenu` (removing all
+/// `Shell_NotifyIconW` entries so no ghost icons remain) and exits the WinUI 3 application loop.
 pub fn exit() {
     if EXITING.with(|flag| flag.replace(true)) {
         return;
     }
 
-    let mut deferred_tray_ids = Vec::new();
-    loop {
-        let next = TRAYS.with(|trays| {
-            trays
-                .borrow()
-                .iter()
-                .find(|entry| !deferred_tray_ids.contains(&entry.id))
-                .map(|entry| (entry.id, Rc::clone(&entry.owner)))
-        });
-        let Some((id, tray)) = next else {
-            break;
-        };
-        let before = TRAYS.with(|trays| trays.borrow().len());
-        tray.close();
-        let after = TRAYS.with(|trays| trays.borrow().len());
-        if after >= before {
-            if tray.as_ui_element().__is_close_in_progress() {
-                // Close teardown (popup dismiss/unwind, `tray:on_unmount`, or `peer.close()`) is
-                // actively in progress on the call stack; leave this tray retained so its own
-                // `release_tray_icon` exits strictly after teardown completes.
-                deferred_tray_ids.push(id);
-            } else {
-                let removed = TRAYS.with(|trays| {
-                    let mut trays = trays.borrow_mut();
-                    let index = trays.iter().position(|entry| entry.id == id);
-                    index.map(|i| trays.remove(i))
-                });
-                drop(removed);
-            }
-        }
-    }
-
-    loop {
-        let window = WINDOWS.with(|windows| {
-            windows
-                .borrow()
-                .first()
-                .map(|entry| Rc::clone(&entry.owner))
-        });
-        let Some(window) = window else {
-            break;
-        };
-        let before = WINDOWS.with(|windows| windows.borrow().len());
-        window.close();
-        let after = WINDOWS.with(|windows| windows.borrow().len());
-        if after >= before {
-            let removed = WINDOWS.with(|windows| {
-                let mut windows = windows.borrow_mut();
-                if windows.is_empty() {
-                    None
-                } else {
-                    Some(windows.remove(0))
-                }
-            });
-            drop(removed);
-        }
-    }
-
-    let has_pending_trays = TRAYS.with(|trays| !trays.borrow().is_empty());
-    if has_pending_trays {
-        // Re-arm `exit_if_idle()` so `release_tray_icon` exits once the closing tray finishes
-        // unwinding its popup, host teardown, and native disposal.
-        EXITING.with(|flag| flag.set(false));
+    EXIT_DEFERRED.with(|flag| flag.set(false));
+    close_all_owners();
+    if has_retained_owner() {
+        // Each of them is closing further up the call stack; its release calls `exit()` again.
+        EXIT_DEFERRED.with(|flag| flag.set(true));
     } else {
         trigger_exit();
-        EXITING.with(|flag| flag.set(false));
     }
+    EXITING.with(|flag| flag.set(false));
 }
 
 /// Records the process-wide [`ActivationPolicy`]. On Windows, taskbar presence is per-window (zero
@@ -325,6 +355,8 @@ pub fn activation_policy() -> ActivationPolicy {
 
 #[cfg(test)]
 pub(crate) fn reset_window_lifecycle_test_state() {
+    let menus = APP_MENUS.take();
+    drop(menus);
     WINDOWS.with(|windows| {
         assert!(
             windows.borrow().is_empty(),
@@ -340,6 +372,7 @@ pub(crate) fn reset_window_lifecycle_test_state() {
     RELEASE_WINDOW_CALLS.with(|calls| calls.set(0));
     RELEASE_TRAY_CALLS.with(|calls| calls.set(0));
     EXITING.with(|flag| flag.set(false));
+    EXIT_DEFERRED.with(|flag| flag.set(false));
     TERMINATE_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
 
@@ -388,6 +421,170 @@ where
     unsafe {
         elwindui_winui3_native_abi_v5();
         elwindui_winui3_run(startup_trampoline);
+    }
+}
+
+/// Uses the real peer, which touches nothing native while there is no menu bar.
+#[cfg(test)]
+mod application_menu_tests {
+    use elwindui_core::ui::native::{
+        ApplicationMenuPeer, MenuBarPeer, NativePeerFactory, clear_native_peer_factory,
+        register_native_peer_factory,
+    };
+    use elwindui_core::ui::{ApplicationMenu, ApplicationMenuExt, Window};
+    use std::cell::Cell;
+    use std::rc::{Rc, Weak};
+
+    fn shown() -> Weak<ApplicationMenu> {
+        let menu = ApplicationMenu::new();
+        menu.show();
+        Rc::downgrade(&menu)
+    }
+
+    fn count_terminations() -> Rc<Cell<usize>> {
+        super::reset_window_lifecycle_test_state();
+        register_native_peer_factory(Rc::new(crate::native_ui::WinUi3PeerFactory));
+        let count = Rc::new(Cell::new(0));
+        let counted = count.clone();
+        super::TERMINATE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Rc::new(move || counted.set(counted.get() + 1)))
+        });
+        count
+    }
+
+    /// `exit()` from an application menu's own teardown waits for that teardown to end.
+    #[test]
+    fn exit_from_a_closing_application_menu_waits_for_its_teardown() {
+        let terminations = count_terminations();
+        let menu = shown().upgrade().expect("retained while shown");
+        let during = terminations.clone();
+        menu.__close_with_host_teardown(Box::new(move || {
+            super::exit();
+            assert_eq!(during.get(), 0, "the teardown is still running");
+        }));
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
+
+    /// An owner shown after `exit()` in the same teardown is closed as well.
+    #[test]
+    fn a_deferred_exit_closes_what_was_shown_after_it() {
+        let terminations = count_terminations();
+        let menu = shown().upgrade().expect("retained while shown");
+        let later = Rc::new(Cell::new(None));
+        let shown_later = later.clone();
+        menu.__close_with_host_teardown(Box::new(move || {
+            super::exit();
+            super::retain_window_for_unit_test(Window::new());
+            shown_later.set(Some(shown()));
+        }));
+        let later = later.take().expect("shown in the teardown");
+        assert!(later.upgrade().is_none(), "closed before the end");
+        super::WINDOWS.with_borrow(|windows| assert!(windows.is_empty()));
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
+
+    #[test]
+    fn exit_from_a_closing_window_waits_for_its_teardown() {
+        let terminations = count_terminations();
+        let window = Window::new();
+        let id = super::retain_window_for_unit_test(window.clone());
+        let other = super::retain_window_for_unit_test(Window::new());
+        let closing = window.__begin_close();
+        super::exit();
+        super::WINDOWS.with_borrow(|windows| {
+            assert!(windows.iter().any(|window| window.id == id));
+            assert!(windows.iter().all(|window| window.id != other));
+        });
+        assert_eq!(terminations.get(), 0, "the teardown is still running");
+        super::release_window(id);
+        drop(closing);
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
+
+    /// Shows another application menu while `exit()` closes this one, `remaining` times.
+    struct ShowsAnother {
+        owner: Weak<dyn ApplicationMenuExt>,
+        id: Cell<Option<u64>>,
+        remaining: Rc<Cell<usize>>,
+    }
+    impl ApplicationMenuPeer for ShowsAnother {
+        fn presents_menu_bar(&self) -> bool {
+            false
+        }
+        fn set_menu_bar(&self, _: Option<Rc<dyn MenuBarPeer>>) {}
+        fn show(&self) {
+            let owner = self.owner.upgrade().expect("shown by its owner");
+            self.id
+                .set(Some(crate::app::retain_application_menu(owner)));
+        }
+        fn hide(&self) {}
+        fn close(&self) {
+            if let Some(remaining) = self.remaining.get().checked_sub(1) {
+                self.remaining.set(remaining);
+                shown();
+            }
+            super::release_application_menu(self.id.take().expect("shown"));
+        }
+    }
+    struct ChainedFactory(Rc<Cell<usize>>);
+    impl NativePeerFactory for ChainedFactory {
+        fn backend_name(&self) -> &'static str {
+            "chained"
+        }
+        fn create_application_menu(
+            &self,
+            owner: Weak<dyn ApplicationMenuExt>,
+        ) -> Rc<dyn ApplicationMenuPeer> {
+            Rc::new(ShowsAnother {
+                owner,
+                id: Cell::new(None),
+                remaining: self.0.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn exit_also_closes_an_application_menu_shown_by_a_teardown() {
+        let terminations = count_terminations();
+        let remaining = Rc::new(Cell::new(2));
+        register_native_peer_factory(Rc::new(ChainedFactory(remaining.clone())));
+        shown();
+        super::exit();
+        assert_eq!(remaining.get(), 0);
+        super::APP_MENUS.with(|menus| assert!(menus.borrow().is_empty()));
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
+
+    #[test]
+    fn exit_closes_every_shown_application_menu() {
+        let terminations = count_terminations();
+        let (first, second) = (shown(), shown());
+        assert!(first.upgrade().is_some() && second.upgrade().is_some());
+        super::exit();
+        assert!(first.upgrade().is_none() && second.upgrade().is_none());
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
+
+    #[test]
+    fn an_application_menu_does_not_keep_the_application_running() {
+        let terminations = count_terminations();
+        let menu = shown();
+        let window = super::retain_window_for_unit_test(Window::new());
+        super::release_window(window);
+        assert_eq!(terminations.get(), 1);
+        assert!(menu.upgrade().is_some());
+        super::reset_window_lifecycle_test_state();
+        clear_native_peer_factory();
     }
 }
 

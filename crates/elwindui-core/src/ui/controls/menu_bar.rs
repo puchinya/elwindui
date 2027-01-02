@@ -4,9 +4,9 @@ use super::*;
 use crate::ui::native::{MenuBarItemPeer, MenuBarPeer, create_native_peer};
 use std::cell::OnceCell;
 
-/// `elwindui::ui::MenuBar`, the window's native menu bar. Declared once here as a Core-owned
-/// Component (Issue #313, `native_peer_design.md` §7c). Core owns the ordered
-/// [`MenuBarItem`] list; the [`MenuBarPeer`] is realized when a realized `Window` installs it.
+/// `elwindui::ui::MenuBar`, the native menu bar of a `Window` or of the `ApplicationMenu`. Declared
+/// once here as a Core-owned Component (Issue #313, `native_peer_design.md` §7c). Core owns the
+/// ordered [`MenuBarItem`] list; the [`MenuBarPeer`] is realized when a realized owner installs it.
 #[elwindui_macros::component(sealed)]
 #[content(items)]
 #[prop(items: crate::ui::ListExt<dyn crate::ui::MenuBarItemExt>)]
@@ -15,6 +15,8 @@ pub struct MenuBar {
     self_weak: Weak<dyn MenuBarExt>,
     peer: OnceCell<Rc<dyn MenuBarPeer>>,
     items: ChildList<dyn MenuBarItemExt>,
+    /// The `menu_bar` of the `Window` or `ApplicationMenu` showing this menu bar (Issue #326).
+    place_lease: crate::ui::collections::ParentLease<()>,
 }
 
 #[elwindui_macros::component]
@@ -43,6 +45,7 @@ impl MenuBar {
             self_weak: __self_weak.clone(),
             peer: OnceCell::new(),
             items: ChildList::new(),
+            place_lease: crate::ui::collections::ParentLease::new(),
         }
     }
 }
@@ -136,6 +139,35 @@ impl ListExt<dyn MenuBarItemExt> for MenuBar {
     }
     fn to_vec(&self) -> Vec<Rc<dyn MenuBarItemExt>> {
         self.items.to_vec()
+    }
+}
+
+/// The `menu_bar` property of a `Window` or `ApplicationMenu`.
+pub(crate) struct MenuBarSlot(crate::ui::collections::OwnedSlot<dyn MenuBarExt>);
+
+impl MenuBarSlot {
+    pub(crate) fn new() -> Self {
+        Self(crate::ui::collections::OwnedSlot::new())
+    }
+
+    /// The peer of the current menu bar, realized on first use.
+    pub(crate) fn peer(&self) -> Option<Rc<dyn MenuBarPeer>> {
+        self.0.get().map(|menu_bar| __menu_bar_peer_of(&*menu_bar))
+    }
+
+    /// Replaces the menu bar; `push` installs the peer of the current one natively.
+    pub(crate) fn replace(
+        &self,
+        menu_bar: Option<Rc<dyn MenuBarExt>>,
+        push: impl FnOnce(Option<&Rc<dyn MenuBarExt>>),
+    ) {
+        self.0.replace(
+            menu_bar,
+            |menu_bar| &menu_bar.as_ui_element().place_lease,
+            "MenuBar",
+            "the `menu_bar` of another `Window` or `ApplicationMenu`",
+            push,
+        );
     }
 }
 

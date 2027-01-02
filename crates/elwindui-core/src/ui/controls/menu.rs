@@ -19,6 +19,9 @@ pub struct Menu {
     self_weak: Weak<dyn MenuExt>,
     peer: OnceCell<Rc<dyn MenuPeer>>,
     items: ChildList<dyn MenuItemExt>,
+    /// The `MenuBarItem.submenu` this menu is, if any (Issue #326). Being a `context_menu` or a
+    /// tray menu is not ownership.
+    submenu_lease: crate::ui::collections::ParentLease<()>,
 }
 
 #[elwindui_macros::component]
@@ -48,11 +51,16 @@ impl Menu {
             self_weak: __self_weak.clone(),
             peer: OnceCell::new(),
             items: ChildList::new(),
+            submenu_lease: crate::ui::collections::ParentLease::new(),
         }
     }
 }
 
 impl Menu {
+    pub(crate) fn submenu_lease(&self) -> &crate::ui::collections::ParentLease<()> {
+        &self.submenu_lease
+    }
+
     /// Returns this menu's native peer, realizing it (and every item's peer) on first use.
     #[doc(hidden)]
     pub fn __menu_peer(&self) -> Rc<dyn MenuPeer> {

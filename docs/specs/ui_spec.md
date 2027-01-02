@@ -433,7 +433,7 @@ pub enum SurfaceBackdrop {
 | 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `title` | `String` | OneWay | ウィンドウタイトル |
-| `menu_bar` | `Option<MenuBar>` | OneWay | アプリケーションメニューバー |
+| `menu_bar` | `Option<MenuBar>` | OneWay | ウィンドウのメニューバー。既定値 `None`。`None` を設定すると外れる。DSLでの書き方は[DSLでの設定](#menu-bar-in-dsl)を参照。表示中に変更してもウィンドウの内容は変わらない。表示される場所は[表示されるメニューバー](#displayed-menu-bar)を参照 |
 | `content` | `UIElement` | OneWay | ウィンドウのメインコンテンツ |
 | `theme` | `Option<ThemeHandle>` | OneWay | ウィンドウ固有のテーマ設定 |
 | `backdrop` | `SurfaceBackdrop` | OneWay | ウィンドウの背景外観（マテリアル・透過種別）。既定値は `SurfaceBackdrop::System`。window decoration は変更しない |
@@ -467,7 +467,7 @@ Window {
 
 - `show()`: mountされていないinstanceへの最初の呼び出しでは、このWindowの有効なEnvironment（application Environment、`elwindui::core::environment::application_environment()` から派生）を確立し、最初の `view!` の構築をちょうど1回行い、その後native windowを表示する。`new()` と最初の `show()` の間に設定したプロパティ（例: `set_title`）は、この最初の構築に反映される。mount済みで非表示のウィンドウを再び表示しても、再mountや再構築は行わない。
 - `hide()`: 表示状態だけを変える。mount済みのcontentの木、Environmentの購読、componentの状態はすべて維持される。続く `show()` は、再mountや再構築なしにウィンドウを再び表示する。
-- `close()`: mountの寿命を終える。最初に、このWindow自身の表示中のcustom popup・context menuがあれば閉じる（その内容は `on_unmount` を含めてunmountされる）。次にWindowのcontentの部分木をunmountし、続いてWindow component自身の `on_unmount` を実行してプロパティとEnvironmentの購読を解除し、最後にnative Windowをちょうど1回閉じる。繰り返しの `close()` は何もしない。
+- `close()`: mountの寿命を終える。最初に、このWindow自身の表示中のcustom popup・context menuがあれば閉じる（その内容は `on_unmount` を含めてunmountされる）。次にWindowのcontentの部分木をunmountし、続いてWindow component自身の `on_unmount` を実行してプロパティとEnvironmentの購読を解除し、`menu_bar` を外し、最後にnative Windowをちょうど1回閉じる。繰り返しの `close()` は何もしない。閉じた `Window` に `menu_bar` を設定しても何も起きず、その `MenuBar` は他の場所で使える。
 - **nativeのクローズ**: nativeの操作（タイトルバーの閉じるボタン）でウィンドウを閉じると、同じ `close()` のlifecycleが動く。このため、nativeのクローズとプログラムからの `close()` は、観測できる挙動が同じである。所有するcomponentがすでに存在しない場合も、native windowは閉じる。内部の経路は [`component_lifecycle_design.md`](../design/runtime/component_lifecycle_design.md) §4i で述べる。
 
 ---
@@ -508,7 +508,45 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 - `close_popup()`: 現在開いているトレイポップアップ／カスタムメニューがあれば閉じる（開いていなければ no-op）。
 - 表示中（`show()` 済みかつ `close()` 前）の `TrayIcon` が 1 つ以上存在する間、すべての `Window` が閉じられてもアプリケーションは自動終了しない。すべての `Window` と `TrayIcon` が閉じられたとき、または `elwindui::application::exit()` が呼ばれたときにアプリケーションは終了する。
 
----
+<a id="application-menu"></a>
+
+### `elwindui::ui::ApplicationMenu`
+
+特定の `Window` に属さない、アプリケーションのメニューバーを表すトップレベルホストコンポーネント（`Window` と同格であり、`UIElement` ではない）。`#[elwindui::component(inherits ApplicationMenu)]` によるホスト合成をサポートする。macOSで、手前の `Window` に `menu_bar` がないとき、または `Window` が1つもないときに表示される（[表示されるメニューバー](#displayed-menu-bar)）。
+
+#### プロパティ
+
+| 名前 | 型 | Binding | 説明 |
+|---|---|---|---|
+| `menu_bar` | `Option<MenuBar>` | OneWay | 表示するメニューバー。既定値 `None`。属性名を書かずに `MenuBar { .. }` を1つ置ける（[DSLでの設定](#menu-bar-in-dsl)） |
+
+#### 例
+
+```rust
+#[elwindui::component(inherits ApplicationMenu)]
+struct AppMenu {
+    body: view! {
+        MenuBar {
+            MenuBarItem {
+                text: "ファイル"
+                Menu { MenuItem { text: "新規ウィンドウ", on_select: || open_window() } }
+            }
+        }
+    },
+}
+
+// main
+elwindui::new!(AppMenu()).show();
+```
+
+#### ライフサイクル
+
+- インスタンスは構築時点では未マウントであり、初回 `show()` 時に `application_environment()` から派生した `EnvironmentContext` でマウントする。
+- `show()`: 表示の対象にする。最初の `show()` から `close()` まで、アプリケーションがインスタンスを保持する。複数のインスタンスが表示の対象であるときは、最後に `show()` したものだけを使う。
+- `hide()`: 表示の対象から外す。マウント状態と購読は維持する。表示の対象が残っていれば、その中で最後に `show()` したものを使う。
+- `close()`: 冪等な終端操作。コンポーネントの `on_unmount` と購読解除、`menu_bar` の取り外し、保持の解除を順に行う。`close()` の後の `show()` と `menu_bar` の設定は何もしない。
+- アプリケーションの自動終了には影響しない。`elwindui::application::exit()` は、保持しているすべての `ApplicationMenu` を閉じる。
+- Windowsでは画面に何も表示しない。プロパティとライフサイクルの動作は同じである。
 
 ---
 
@@ -973,9 +1011,37 @@ ON / OFF を切り替えるスイッチコントロール。
 - 同じ `Menu` を `context_menu` として複数の要素に設定し表示すること（Native / Custom のどちらでも）は、`MenuItem` を別の `Menu` に入れることとは異なり、制限されない。
 - `DropdownItem` はネイティブの項目を持たないため、この所属の制限はなく、同じ `DropdownItem` を複数の `Dropdown` に入れられる。
 
+### メニューの所属
+
+- 1 つの `Menu`（同じ `Rc`）は、同時に 1 つの `MenuBarItem` の `submenu` にしかなれない。1 つの `MenuBar` は、同時に 1 つの `Window` または `ApplicationMenu` の `menu_bar` にしかなれない。別の、まだ生きている持ち主に付いているものを設定すると、種類と、先に外す必要があることを示すメッセージで panic する。この判定はネイティブ表示の有無に関係なく同じであり、拒否した場合は両方の持ち主とネイティブ表示のいずれも変更しない。
+- 所属は、別の値への差し替えが完了した時点、`menu_bar` を `None` にした時点、持ち主の `Window` または `ApplicationMenu` の `close()` が完了した時点、持ち主が破棄された時点で解除され、その後は別の持ち主に付けられる。タイトルバーの閉じるボタンで閉じた場合も `close()` と同じである。`hide()` では解除されない。
+- 同じ値をもう一度設定しても何も起きない。差し替えた後は、新しいものだけが表示される。
+- `UIElement` の `context_menu` と `TrayIcon` の `menu` は `Menu` を所有しない。同じ `Menu` を複数の要素に設定でき、`submenu` になっている `Menu` も設定できる。
+
 ### `elwindui::ui::MenuBar`
 
-アプリケーション最上部に配置されるメニューバー。
+メニューバー。`Window` または `ApplicationMenu` の `menu_bar` に設定する。
+
+<a id="displayed-menu-bar"></a>
+
+#### 表示されるメニューバー
+
+Windowsでは、`Window` の `menu_bar` を、その `Window` の上端に表示する。
+
+macOSでは、画面上部にアプリケーションで 1 つだけ表示する。表示するものは次の順で決める。「手前の `Window`」は、アプリケーションの中で最後にメインウィンドウになったか、最後に `show()` された `Window` である。`hide()` または `close()` すると手前ではなくなる。別のアプリケーションへの切り替え、ポップアップ、メニュー、ファイルダイアログでは変わらない。Dockingで切り離したペインのウィンドウは、手前の `Window` にならない。そのペインを操作しても、表示中のメニューバーとショートカットは変わらない。ペインを切り離した元の `Window` と別の `Window` が手前のときは、その別の `Window` のものが使われ続ける。
+
+1. 手前の `Window` の `menu_bar`。
+2. 表示の対象である `ApplicationMenu` の `menu_bar`。
+3. どちらもなければ、現在の表示を変えない。ただし、表示中の `MenuBar` が持ち主から外れていれば（持ち主の `close()` を含む）、アプリケーション名のメニューだけを表示する。
+
+手前でない `Window` の `menu_bar` を設定しても、表示は変わらない。アプリケーション名のメニュー（終了を含む）は、どの `MenuBar` を表示しても先頭に付く。
+
+<a id="menu-bar-in-dsl"></a>
+
+#### DSLでの設定
+
+- `menu_bar` には `MenuBar { .. }` か `Rc<MenuBar>` の値を書く。`Option` の値は書けない。`None` は、Rustから `set_menu_bar(None)` で設定する。
+- `ApplicationMenu` に属性名なしで置く `MenuBar` と、`MenuBarItem` に置く `Menu` は、`if`・`match`・`for` の中に書けない。切り替えるときは、中の `MenuItem` を `if` で分けるか、Rustから設定する。
 
 #### プロパティ
 

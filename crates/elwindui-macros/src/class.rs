@@ -2443,11 +2443,15 @@ fn build_props_macro(
                 },
             };
             let single_slot_arm = matches!(attach_kind(&p.ty), AttachKind::SingleSlot).then(|| {
+                let child = match option_inner(&p.ty) {
+                    Some(_) => quote! { ::core::option::Option::Some($child) },
+                    None => quote! { $child },
+                };
                 quote! {
                     (@children_erased_into $origin:ident, #name, $recv:expr, [$child:expr]) => {
                         {
                             #ext_import
-                            $recv.#setter($child);
+                            $recv.#setter(#child);
                         }
                     };
                 }
@@ -2514,6 +2518,34 @@ fn build_props_macro(
             (@children_erased $recv:expr, [$($child:expr),* $(,)?]) => {
                 $crate::#macro_ident!(@children_erased_into #bare_ident, #content, $recv, [$($child),*]);
             };
+        }
+    });
+    // `@assert_not_content name`: an element with nested children must not also name a
+    // content property that holds one element or a `Vec`, because the children would replace that value.
+    let assert_not_content_into_arms: Vec<TokenStream2> = shape
+        .props
+        .iter()
+        .map(|p| {
+            let name = &p.name;
+            let body = match attach_kind(&p.ty) {
+                AttachKind::Collection => quote! {},
+                AttachKind::VecProperty | AttachKind::SingleSlot => quote! {
+                    compile_error!(concat!(
+                        "`",
+                        stringify!(#name),
+                        "` is written both by name and as a nested element; write it once"
+                    ));
+                },
+            };
+            quote! { (@assert_not_content_into #name) => { #body }; }
+        })
+        .collect();
+    let assert_not_content_entry = shape.content_field().map(|content| {
+        quote! {
+            (@assert_not_content #content) => {
+                $crate::#macro_ident!(@assert_not_content_into #content);
+            };
+            (@assert_not_content $name:ident) => {};
         }
     });
     let content_shape_entry = shape.content_field().map(|content| {
@@ -2694,6 +2726,7 @@ fn build_props_macro(
         declared_fallback,
         children_fallback,
         children_erased_fallback,
+        assert_not_content_fallback,
         content_shape_fallback,
         content_slot_type_fallback,
     ) = match parent {
@@ -2755,6 +2788,14 @@ fn build_props_macro(
                     };
                     (@children_erased_into $origin:ident, $name:ident, $recv:expr, [$($child:expr),* $(,)?]) => {
                         #parent_macro!(@children_erased_into $origin, $name, $recv, [$($child),*]);
+                    };
+                },
+                quote! {
+                    (@assert_not_content $name:ident) => {
+                        #parent_macro!(@assert_not_content $name);
+                    };
+                    (@assert_not_content_into $name:ident) => {
+                        #parent_macro!(@assert_not_content_into $name);
                     };
                 },
                 quote! {
@@ -2890,6 +2931,10 @@ fn build_props_macro(
                         "` property"
                     ));
                 };
+            },
+            quote! {
+                (@assert_not_content $name:ident) => {};
+                (@assert_not_content_into $name:ident) => {};
             },
             quote! {
                 (@content_shape $scalar:block, $collection:block) => {
@@ -3181,6 +3226,9 @@ fn build_props_macro(
             #children_erased_entry
             #(#children_erased_into_arms)*
             #children_erased_fallback
+            #assert_not_content_entry
+            #(#assert_not_content_into_arms)*
+            #assert_not_content_fallback
             #content_shape_entry
             #(#content_shape_into_arms)*
             #content_shape_fallback
@@ -3814,7 +3862,13 @@ fn wrap_owned_prop_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
 /// nested element, never an already-erased handle, so the call is always safe here. Found via a
 /// real notepad screenshot regression (Refs #14): a `TabViewItem { DocumentView { .. } }` bare
 /// child compiled fine but the `DocumentView` never actually reached the visual tree.
+///
+/// An `Option` slot (`ApplicationMenu.menu_bar`) holds the child as `Some`.
 fn single_slot_child_value(ty: &Type, value: TokenStream2) -> TokenStream2 {
+    if let Some(inner) = option_inner(ty) {
+        let value = single_slot_child_value(inner, value);
+        return quote! { ::core::option::Option::Some(#value) };
+    }
     let Some(bound) = rc_dyn_trait_bound(ty) else {
         return value;
     };

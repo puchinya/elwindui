@@ -2084,7 +2084,13 @@ fn check_view_modifiers(
                     .unwrap_or(node.type_path.as_str());
                 if matches!(
                     bare_type,
-                    "Window" | "TrayIcon" | "Menu" | "MenuBar" | "MenuItem" | "MenuBarItem"
+                    "Window"
+                        | "TrayIcon"
+                        | "ApplicationMenu"
+                        | "Menu"
+                        | "MenuBar"
+                        | "MenuItem"
+                        | "MenuBarItem"
                 ) {
                     errors.item_local(format!(
                         "{component_name}: `#[transition]` is not supported on `{}`",
@@ -2674,6 +2680,24 @@ fn check_static_content_shapes(
                 ChildEntry::If { .. } | ChildEntry::Match { .. } | ChildEntry::For { .. }
             )
         });
+        if let Some(field) = info.content_field.as_deref().filter(|_| {
+            !content_is_external
+                && !node.children.is_empty()
+                && (codegen::content_field_is_vec(info)
+                    || codegen::effective_content_shape(info)
+                        != codegen::EffectiveContentShape::Collection)
+        }) {
+            if node
+                .attributes
+                .iter()
+                .any(|attribute| attribute.name == field)
+            {
+                errors.registry_dependent(format!(
+                    "{component_name}: `{field}` of `{}` is written both by name and as a nested element; write it once",
+                    node.type_path
+                ));
+            }
+        }
         if !has_dynamic_child && !node.children.is_empty() {
             if content_is_external {
                 // The external base's effective destination is checked by the generated shape

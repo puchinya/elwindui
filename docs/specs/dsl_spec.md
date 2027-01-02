@@ -158,7 +158,7 @@ required fieldの欠落、未知field、getter-only/computed/stateなど書き�
 (`it.sum::<i64>()`)。
 component自身が宣言した入力の値は、宣言した型の式で書く(`x.into()`や`Default::default()`の型は、宣言した型で決まる)。`String`の入力への`x.into()`は、標準の`Into`による変換とみなす。`into`という名前の自作のメソッドが`String`以外を返すときは、`.to_string()`を付ける。`String`と`Option<String>`の入力では、自身のものも継承したものも、`text.parse().unwrap()`の型は決まらないので、`parse::<String>()`と書く。
 `#[param]`の`Option<T>`には`T`型のリテラルなども書け、`Option<String>`には文字列リテラル、`format!(..)`、`.to_string()`も書ける。
-ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`)自身のpropertyは、構築した後にsetterで設定する。
+ウィンドウのように`UIElement`でないbuiltin(`Window`、`TrayIcon`、`ApplicationMenu`)自身のpropertyは、構築した後にsetterで設定する。
 
 外部生成componentが`#[content]`に具体的な`Vec<Rc<T>>`を公開する場合、`for`/`if`/`match`のdynamic contentを
 書ける。1回の更新による変更は、完了後に通常のproperty notificationを一度だけ発行する。ただし、このcontent
@@ -1051,7 +1051,7 @@ body: view! {
 
 ### 子要素の格納先フィールドによる制約
 
-子要素の格納先フィールド(付録A `#[content(field_name)]`参照)がリスト型(`Vec<..>`/`ListExt<..>`)の場合、`if`/`match`/`for`のいずれも使える(前節の入れ子ルールも同様)。フィールドが単一値型(例:`ContentControl`/`Window`の`content: Rc<dyn UIElementExt>`)の場合は`if`/`match`のみ使え、`for`は使えない(可変長のリストは単一の格納先に収まらないため)。単一値フィールド配下の`if`/`match`は、入れ子も含めたあらゆる分岐が最終的にちょうど1個の要素に還元できなければならない(1分岐に複数の裸の子要素を書くこともできない)。
+子要素の格納先フィールド(付録A `#[content(field_name)]`参照)がリスト型(`Vec<..>`/`ListExt<..>`)の場合、`if`/`match`/`for`のいずれも使える(前節の入れ子ルールも同様)。フィールドが単一値型(例:`ContentControl`/`Window`の`content: Rc<dyn UIElementExt>`)の場合は`if`/`match`のみ使え、`for`は使えない(可変長のリストは単一の格納先に収まらないため)。単一値のフィールドで`if`/`match`を使えるのは、型が`UIElement`を受け取る場合だけで、`MenuBarItem`の`submenu`と`ApplicationMenu`の`menu_bar`では使えない。単一値フィールド配下の`if`/`match`は、入れ子も含めたあらゆる分岐が最終的にちょうど1個の要素に還元できなければならない(1分岐に複数の裸の子要素を書くこともできない)。単一値または`Vec<..>`のフィールドを`content: Rectangle {}`のように名前で書き、同じ要素に裸の子要素も書くと、コンパイルエラーになる。
 
 ### `EnvironmentScope`:subtreeへのEnvironment override
 

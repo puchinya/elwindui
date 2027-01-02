@@ -41,7 +41,7 @@
   - `TrayIcon` を持たないアプリは従来どおり最後の `Window` クローズで自動終了する。
   - 1 つ以上の保持中 `TrayIcon` がある間は全 `Window` を閉じても常駐を継続する。
   - WinUI 3 では `startup_trampoline()`（`App::OnLaunched` から `startup()` 実行前）で `Application::Current()` に `DispatcherShutdownMode::OnExplicitShutdown` を設定し、`InnerTrayPopupSurface` や一時 `Window` の `XamlWindow::Close()` が既定の `OnLastWindowClose` でイベントループを早期終了させないようにした上で、終了判定を `app.rs` の `exit_if_idle()` および `application::exit()`（`Application::Current().Exit()`）へ一元化する（Issue #413）。
-- `elwindui::application::exit()` は保持中の全 `TrayIcon`（および `Window`）をクローズ・破棄してからネイティブイベントループを終了し、ゴーストアイコン残存を防ぐ。
+- `elwindui::application::exit()` は保持中の全 `TrayIcon`、`Window`、`ApplicationMenu` をクローズ・破棄してからネイティブイベントループを終了し、ゴーストアイコン残存を防ぐ。
 - `elwindui::application::set_activation_policy(ActivationPolicy)` / `activation_policy()` は `elwindui-core` が定義するプラットフォーム中立 enum `ActivationPolicy::{Regular, Accessory}` を受け取り、AppKit では `NSApplication::setActivationPolicy`（`Regular` / `Accessory`）へ反映して macOS Dock 表示を制御し、WinUI 3 では論理値を保持する（Windows では通常ウィンドウ 0 個＋`IsShownInSwitchers = false` ポップアップで既にタスクバー非表示となる）。
 
 ## 5. backendでの実体化

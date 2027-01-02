@@ -128,6 +128,7 @@ struct ByAlias {
     own: i32,
     body: view! {
         me::widgets::LeafPanel { level: 21 }
+        me::later::Later { level: 35 }
     },
 }
 
@@ -225,6 +226,12 @@ fn a_private_base_is_inherited_from_outside() {
 }
 
 #[test]
+fn a_component_with_written_storage_is_built_from_another_crate() {
+    let raw = elwindui::new!(elwindui_external_component_fixture::ExternalRawMiddle(title: "t", badge: "b"));
+    assert_eq!(raw.current_badge(), "b");
+}
+
+#[test]
 fn this_crate_is_reached_under_another_name() {
     let panel = elwindui::new!(me::widgets::NamedPanel(level: 25));
     assert_eq!(panel.level(), 25);
@@ -253,9 +260,96 @@ mod same_name {
     fn each_is_reached_by_its_path() {
         let other = elwindui::new!(external::ExternalOverPrivateBase(depth: 29));
         assert_eq!(other.depth(), 29);
+        let absolute = elwindui::new!(
+            ::elwindui_external_component_fixture::ExternalOverPrivateBase(depth: 33)
+        );
+        assert_eq!(absolute.depth(), 33);
+        {
+            use elwindui_external_component_fixture as local;
+            let by_local = elwindui::new!(local::ExternalOverPrivateBase(depth: 34));
+            assert_eq!(by_local.depth(), 34);
+        }
         let own = elwindui::new!(crate::same_name::ExternalOverPrivateBase(own: 30));
         assert_eq!(own.own(), 30);
     }
+}
+
+/// A module with the name of the crate that it wraps.
+mod wraps {
+    #[allow(dead_code)]
+    mod elwindui_external_component_fixture {
+        pub use ::elwindui_external_component_fixture::*;
+    }
+
+    #[elwindui::component(inherits elwindui_external_component_fixture::ExternalInheritMiddle)]
+    pub struct OverWrapped {
+        #[prop(default = 31)]
+        own: i32,
+    }
+
+    #[elwindui::component]
+    impl OverWrapped {}
+
+    #[test]
+    fn a_base_is_found_as_its_path_says() {
+        let panel = elwindui::new!(crate::wraps::OverWrapped(own: 32));
+        assert_eq!(panel.own(), 32);
+    }
+}
+
+/// A path from the crates' root, past a module of the same name.
+mod absolute {
+    #[allow(dead_code)]
+    mod elwindui_external_component_fixture {}
+
+    #[elwindui::component(inherits::elwindui_external_component_fixture::ExternalInheritMiddle)]
+    pub struct OverAbsolute {
+        #[prop(default = 36)]
+        own: i32,
+    }
+
+    #[elwindui::component]
+    impl OverAbsolute {}
+
+    #[test]
+    fn a_leading_separator_is_kept() {
+        use elwindui::core::ui::UIElementExt;
+
+        let panel = elwindui::new!(crate::absolute::OverAbsolute(width: 37.0));
+        assert_eq!((panel.own(), panel.width()), (36, Some(37.0)));
+    }
+}
+
+/// `#[class]` arguments that are written on the `impl` too.
+mod on_the_impl {
+    #[elwindui::class(inherits = crate::BoundedBase)]
+    pub struct Middle {}
+
+    #[elwindui::class(inherits = crate::BoundedBase)]
+    impl Middle {
+        pub fn construct() -> Self {
+            Self {
+                base: crate::BoundedBase::construct(),
+            }
+        }
+    }
+}
+
+#[elwindui::class(inherits = crate::on_the_impl::Middle)]
+pub struct OverMiddle {}
+
+#[elwindui::class]
+impl OverMiddle {
+    fn construct() -> Self {
+        Self {
+            base: crate::on_the_impl::Middle::construct(),
+        }
+    }
+}
+
+#[test]
+fn class_arguments_on_the_impl_keep_the_class_visible() {
+    OverMiddle::new().set_width(1.0);
 }
 
 #[test]
@@ -280,4 +374,19 @@ fn expressions_nest_in_closures_and_arguments() {
             TextBlock { text: framed.caption }
         }
     });
+}
+
+/// Used by `ByAlias` above, before its own expansion.
+mod later {
+    #[elwindui::component(inherits VerticalLayout)]
+    pub struct Later {
+        #[prop(default = 1)]
+        level: i32,
+        body: view! {
+            TextBlock { text: format!("{level}") }
+        },
+    }
+
+    #[elwindui::component]
+    impl Later {}
 }

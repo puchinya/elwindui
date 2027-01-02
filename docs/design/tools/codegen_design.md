@@ -706,11 +706,11 @@ crate rootをglobで取り込んだmoduleを通す名指しは対象にならな
 - **別crateのroot**: `new!`とviewの要素は、別crateのmacroを`some_crate::N!(@extern @name ..)`と呼ぶ。`some_crate`は、定義crateを
   再exportするだけのcrateのことがあるので、macroが`$crate`を入口として自分を呼び直す。別crateからの展開では`$crate`の名指しは
   禁止の対象にならない。`elwindui::core::N!`だけは、Coreが定義crateなので`[elwindui::core]`を直接渡し、呼び直しの1段を省く。
-- **自分のcrateの別名**: `extern crate self as me;`があると、`me::Foo`は自分のcrateの型である。proc-macroには、`me`が別crateか
-  どうか分からない。このcrateにも同じ名前のcomponentが登録されているときだけ、`me`のrootを取り込む入口を作り、
-  `<入口>::N!(@extern __elwindui_crate_<呼び出し側のcrate名> [<入口>] @name ..)`と呼ぶ。macroは、生成時のcrate名と同じなら
-  渡された入口を、違えば`$crate`を使う。`inherits`での別名は、`#[class]`がエラーにする。`me`が`use some_crate as me;`のように
-  module内の`use`で付けた名前でもよいよう、入口は内側に`__elwindui_scope`を置き、そこから展開先のmoduleの名前を解決する。
+- **自分のcrateの別名**: crate rootに`extern crate self as me;`があると、`me::Foo`は自分のcrateの型か、このcrateが再exportする
+  別crateの型である。rustcのcommand lineにあるcrate rootのsourceを1回読み、この形の宣言から別名を集める。別名のrootのmacroは、
+  入口を通して`<入口>::N!(@extern __elwindui_crate_<呼び出し側のcrate名> [<入口>] @name ..)`と呼ぶ。macroは、生成時のcrate名と
+  同じなら渡された入口を、違えば`$crate`を使う。`inherits`での別名は、基底が自分のcrateの型なら`#[class]`がエラーにする。
+  `use crate as me;`のような`use`で付けた別名は集めないので、rustcの禁止にかかる。
 - **2段階で生成するcomponentのspan**: 基底の必須入力を別crateのmacroに問い合わせるcomponentは、基底のmacroが
   `__component_with_base_params`を呼び返して生成する。書き換えは、生成したtokenを1段目の文脈に付け直す前に行う。後に行うと、
   追加したtokenの`$crate`が基底のcrateを指す。呼び返すmacroのpathには、入口と異なる位置のspanを付ける。同じspanだと、rustcが
@@ -721,8 +721,11 @@ crate rootをglobで取り込んだmoduleを通す名指しは対象にならな
 呼び出しは変えない。
 
 関数の中で定義した型のmacroも、入口から見つかる(`#[macro_export]`は常にcrate rootに置かれる)。ただし、型の隣の
-moduleは`super`で型を指し、関数の中ではそれが関数の外のmoduleになるので、`inherits`を書いたcomponentは関数の中に定義できない。rust-analyzerは、関数の中の型のmacroをcrate rootから
-見つけられない。
+moduleは`super`で型を指し、関数の中ではそれが関数の外のmoduleになるので、`inherits`を書いたcomponentは関数の中に定義できない。
+rust-analyzerは、関数の中の型のmacroをcrate rootから見つけられない。
+
+exportしたmacroの本体にある親のpathは、展開先のcrateで解決される。そのため、`libb`のcomponentが`liba`のcomponentを継承するとき、
+`libb`のcomponentを使うcrateは`liba`にも依存する必要がある。
 
 rust-analyzer用のshadowは、別crateの`new!`のために、値を使って結果の型だけを返す`__elwindui_ctor_<Name>!`を持つ。
 

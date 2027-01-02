@@ -328,8 +328,6 @@ struct StoredClassArgs {
     /// See `register_same_crate_class`'s own doc comment — `true` unless this class's bare name
     /// collided with an earlier same-crate declaration.
     owns_inherit_macros: bool,
-    /// The struct's visibility, as `concrete_alias` needs it.
-    visibility: String,
 }
 
 /// The identifier of the crate currently being compiled, read fresh from the environment variables
@@ -365,12 +363,7 @@ fn class_arg_store() -> &'static Mutex<HashMap<(String, String), StoredClassArgs
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn store_class_args(
-    class_name: &str,
-    visibility: &Visibility,
-    args: &ClassArgs,
-    owns_inherit_macros: bool,
-) {
+fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: bool) {
     let stored = StoredClassArgs {
         inherits: args.inherits.as_ref().map(|t| quote! { #t }.to_string()),
         abstract_class: args.abstract_class,
@@ -379,7 +372,6 @@ fn store_class_args(
         template_bridge: args.template_bridge.clone(),
         default_template: args.default_template,
         owns_inherit_macros,
-        visibility: quote! { #visibility }.to_string(),
     };
     class_arg_store()
         .lock()
@@ -392,9 +384,9 @@ fn store_class_args(
 /// the entry on success — a bare class name isn't unique crate-wide, so consuming on read means each
 /// struct/impl pair only ever collides with a same-named pair that's still "open" (pushed but not
 /// yet consumed), which the struct-immediately-followed-by-its-own-impl convention this whole macro
-/// depends on never produces. The other elements are `owns_inherit_macros` (see
-/// `register_same_crate_class`) and the struct's visibility.
-fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool, Visibility)> {
+/// depends on never produces. The other element is `owns_inherit_macros` (see
+/// `register_same_crate_class`).
+fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool)> {
     let mut store = class_arg_store().lock().unwrap();
     let stored = store.remove(&(compiling_crate_key(), class_name.to_string()))?;
     let parse_type = |s: &String| {
@@ -411,7 +403,6 @@ fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool, Visibility)> {
             default_template: stored.default_template,
         },
         stored.owns_inherit_macros,
-        syn::parse_str(&stored.visibility).unwrap_or(Visibility::Inherited),
     ))
 }
 
@@ -4281,12 +4272,7 @@ pub fn expand(attr: TokenStream2, item: TokenStream2) -> TokenStream2 {
                 }
             }
             let owns_inherit_macros = register_same_crate_class(&item_struct.ident.to_string());
-            store_class_args(
-                &item_struct.ident.to_string(),
-                &item_struct.vis,
-                &args,
-                owns_inherit_macros,
-            );
+            store_class_args(&item_struct.ident.to_string(), &args, owns_inherit_macros);
             expand_struct(&args, item_struct, owns_inherit_macros)
         }
         Item::Impl(item_impl) => expand_impl(args, item_impl, attr_is_empty),
@@ -4870,7 +4856,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
     // (bypassing the struct-args store entirely) have no such information available, so they
     // default to `true` (assume no collision), matching this rare, pre-existing form's existing
     // behavior before this check existed.
-    let (args, owns_inherit_macros, visibility) = if attr_is_empty {
+    let (args, owns_inherit_macros) = if attr_is_empty {
         match load_class_args(&bare_name) {
             Some(pair) => pair,
             None => {
@@ -4907,7 +4893,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             }
         }
     } else {
-        (attr_args, true, Visibility::Inherited)
+        (attr_args, true)
     };
     let args = &args;
 
@@ -5350,12 +5336,16 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
         TokenStream2::new()
     } else {
         let inherit_macro_names = inherit_macros.iter().flat_map(|macros| &macros.names);
-        let parent_module = args
+        let parent = args
             .inherits
             .as_ref()
-            .and_then(path_module_prefix)
-            .map(|path| elwindui_codegen::macro_route::parent_module(&path));
-        let concrete = concrete_alias(&class_name, &visibility);
+            .and_then(|inh| Some((path_module_prefix(inh)?, last_segment_name(inh)?)));
+        let parent_link = elwindui_codegen::macro_route::parent_link_ident(&bare_name);
+        let parent_module = parent.as_ref().map(|_| {
+            let name = parent_module_ident();
+            quote! { pub use super::#parent_link as #name; }
+        });
+        let concrete = concrete_alias(&class_name, &item.generics);
         let mod_ident = macro_reexport_mod_ident(&bare_name);
         let own_ext_alias_ident_val = own_ext_alias_ident();
         let policy_ident = own_ext_policy_ident(&bare_name);
@@ -5378,6 +5368,14 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             #[doc(hidden)]
             #[macro_export]
             macro_rules! #policy_ident {
+                // A derived class's own module, and its link to this one. Written from here, a wrong
+                // path to this class is reported as its missing macros, not as an import.
+                (@link [$($module:tt)*] $link:ident; $($derived_module:tt)*) => {
+                    #[doc(hidden)]
+                    #[allow(unused_imports)]
+                    pub use $($module)* as $link;
+                    $($derived_module)*
+                };
                 ($cont:path; [$($args:tt)*]) => {
                     $cont!( [ $($args)* ] );
                 };
@@ -5386,9 +5384,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
                 };
             }
         };
-        quote! {
-            #own_ext_bound_trait
-            #own_ext_policy_macro
+        let module = quote! {
             #[doc(hidden)]
             pub mod #mod_ident {
                 // By their textual names: the macros are defined just before this module.
@@ -5400,6 +5396,18 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
                 pub use #policy_ident;
                 pub use super::#bound_trait_ident;
             }
+        };
+        let module = match parent {
+            Some((path, parent)) => {
+                let link_macro = own_ext_policy_ident(&parent);
+                quote! { #path::#link_macro!(@link [#path] #parent_link; #module); }
+            }
+            None => module,
+        };
+        quote! {
+            #own_ext_bound_trait
+            #own_ext_policy_macro
+            #module
         }
     };
 

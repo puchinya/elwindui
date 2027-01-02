@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use elwindui_codegen::macro_route::{
-    concrete_alias, concrete_alias_ident, parent_module, parent_module_ident,
+    concrete_alias, concrete_alias_ident, parent_link_ident, parent_module_ident,
 };
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -310,7 +310,7 @@ pub(crate) fn expand_struct(args: &ComponentArgs, item: syn::ItemStruct) -> Toke
         let expanded = rustc_only(expanded);
         let shape_stub = rust_analyzer_shape_stub(
             &item.ident,
-            &item.vis,
+            &item.generics,
             &item.attrs,
             args.base.as_ref().expect("base_generated implies a base"),
         );
@@ -329,7 +329,7 @@ pub(crate) fn expand_struct(args: &ComponentArgs, item: syn::ItemStruct) -> Toke
 /// query is answered loosely, which is enough for analysis.
 fn rust_analyzer_shape_stub(
     ident: &syn::Ident,
-    visibility: &syn::Visibility,
+    generics: &syn::Generics,
     attrs: &[syn::Attribute],
     base: &syn::Path,
 ) -> TokenStream2 {
@@ -380,10 +380,11 @@ fn rust_analyzer_shape_stub(
             .expect("non-empty base path")
             .ident
             .clone();
+        let separator = &base.leading_colon;
         if base.segments.len() == 1 {
             quote! { #name }
         } else {
-            quote! { #first::#name }
+            quote! { #separator #first::#name }
         }
     };
     let base_capability = base_root_macro(quote::format_ident!(
@@ -400,8 +401,13 @@ fn rust_analyzer_shape_stub(
     let inherit_base = quote::format_ident!("__elwindui_inherit_{base_name}");
     let parent = parent_module_ident();
     let concrete = concrete_alias_ident();
-    let concrete_alias = concrete_alias(ident, visibility);
-    let parent_module = parent_module(&quote! { #base_macros_of });
+    let concrete_alias = concrete_alias(ident, generics);
+    let parent_link = parent_link_ident(&ident.to_string());
+    // The class is always handed out in an `Rc`.
+    let constructor_macro = elwindui_codegen::constructor_macro_shadow(
+        ident,
+        quote! { (|| -> ::std::rc::Rc<$target> { ::core::unimplemented!() })() },
+    );
     let base_capability_exported = exported(base_capability.clone());
     quote! {
         #[cfg(rust_analyzer)]
@@ -449,11 +455,21 @@ fn rust_analyzer_shape_stub(
 
         #[cfg(rust_analyzer)]
         #[allow(unexpected_cfgs)]
+        #constructor_macro
+
+        #[cfg(rust_analyzer)]
+        #[allow(unexpected_cfgs)]
+        #[doc(hidden)]
+        #[allow(unused_imports)]
+        pub use #base_macros_of as #parent_link;
+
+        #[cfg(rust_analyzer)]
+        #[allow(unexpected_cfgs)]
         #[doc(hidden)]
         pub mod #macros_of {
             pub use #inherit;
             pub use super::#ext as __ElwindUIOwnExt;
-            #parent_module
+            pub use super::#parent_link as #parent;
             #concrete_alias
         }
 

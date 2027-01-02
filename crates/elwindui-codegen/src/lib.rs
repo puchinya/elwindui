@@ -31,6 +31,7 @@ mod macro_scope;
 pub mod owner_path;
 pub mod parser;
 mod rust_analyzer_shadow;
+pub use rust_analyzer_shadow::constructor_macro_shadow;
 mod std_macros;
 #[cfg(test)]
 mod testdata;

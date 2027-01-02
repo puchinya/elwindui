@@ -262,6 +262,8 @@ fn is_layout_builtin_base(base: &str) -> bool {
 /// crate — anything not rooted at this crate (`crate`/`self`/`super`) or at the framework
 /// (`elwindui`, whose builtins are written with bare names).
 fn is_external_generated_component_path(path: &str) -> bool {
+    // `::some_crate::Panel` is the same path from the crates' root.
+    let path = path.strip_prefix("::").unwrap_or(path);
     let first = path.split("::").next().unwrap_or(path).trim();
     !matches!(first, "" | "crate" | "self" | "super" | "elwindui")
 }
@@ -764,15 +766,6 @@ fn same_crate_components() -> &'static Mutex<HashMap<(String, String), StoredCom
 fn class_backed_constructors() -> &'static Mutex<HashSet<(String, String)>> {
     static REGISTRY: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Whether this crate has a component called `name`, as far as its expansions have come.
-pub(crate) fn is_same_crate_type(name: &str) -> bool {
-    has_class_backed_constructor(name)
-        || same_crate_components()
-            .lock()
-            .expect("same-crate component registry is never poisoned")
-            .contains_key(&(compiling_crate_key(), name.to_string()))
 }
 
 /// Records that the same-crate class-backed Component `name` exports a constructor ABI.

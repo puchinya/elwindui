@@ -279,7 +279,7 @@ pub struct TypeInfo {
 enum DslTypeOrigin {
     Builtin,
     Local,
-    ExternalQualified { crate_prefix: syn::Ident },
+    ExternalQualified { crate_prefix: TokenStream },
     UnresolvedUnqualified,
 }
 
@@ -298,9 +298,12 @@ fn dsl_type_origin(type_path: &str, info: Option<&TypeInfo>) -> DslTypeOrigin {
         return match first.ident.to_string().as_str() {
             "elwindui" => DslTypeOrigin::Builtin,
             "crate" | "self" | "super" => DslTypeOrigin::Local,
-            _ => DslTypeOrigin::ExternalQualified {
-                crate_prefix: first.ident.clone(),
-            },
+            _ => {
+                let (separator, name) = (&path.leading_colon, &first.ident);
+                DslTypeOrigin::ExternalQualified {
+                    crate_prefix: quote! { #separator #name },
+                }
+            }
         };
     }
 

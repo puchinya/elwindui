@@ -285,6 +285,8 @@ impl Dashboard {}
 
 `Base`の書き方は、それが組み込み(builtin)かユーザー定義かで異なる:組み込みは裸の名前(`inherits Control`/`inherits ContentControl`のように)、ユーザー定義コンポーネントはクレートルート起点の完全修飾パス(`inherits crate::ui::LabeledPanel`)で書く。これは`#[elwindui_macros::class]`の`inherits = ..`引数が同一クレート内でも常に完全修飾パスを要求するのと同じ理由による(`docs/specs/macro_class_spec.md`§3、理由は[`class_macro_design.md`](../design/tools/class_macro_design.md)参照)。ユーザー定義の`Base`を裸名で書くと静的エラーになる。あわせて、`Base`を公開するモジュールは名前を列挙した再エクスポートではなく、必ずグロブ再エクスポート(`pub use some_module::*;`)にすること。名前を列挙した再エクスポートでは継承できない。
 
+別crateのコンポーネントを使うcrateは、そのコンポーネントが直接・間接に継承するユーザー定義コンポーネントのcrateにも、同じ名前で依存する必要がある(`libb::Card`が`liba::Panel`を継承するなら、`libb::Card`を使うcrateの`Cargo.toml`に`liba`も書く)。自分のcrateの型を別名で書くときは、crate rootの`extern crate self as me;`を使う(`use crate as me;`の別名は使えない)。
+
 ```rust
 #[elwindui::component(inherits Control)]
 struct ContentWrapper {

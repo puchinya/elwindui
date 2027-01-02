@@ -49,7 +49,7 @@
 use crate::ast::{self, ComponentDef};
 use crate::codegen::is_external_host_composition_base;
 use crate::macro_route::{
-    concrete_alias, concrete_alias_ident, parent_module, parent_module_ident,
+    concrete_alias, concrete_alias_ident, parent_link_ident, parent_module_ident,
 };
 // `ComponentPublicShape` is not named directly in this file (only `component_public_shape`'s return
 // value, used structurally) but is re-exported as part of this module's own documented surface
@@ -530,11 +530,23 @@ pub(crate) fn build_component_struct_shadow(
                 );
             }
         };
-        let concrete = concrete_alias(ident, &item_struct.vis);
+        let concrete = concrete_alias(ident, &item_struct.generics);
         let of_host = component.base_path.is_none() && is_external_host_composition_base(base_name);
-        let parent_module = (!of_host).then(|| {
-            parent_module(&base_macro_module_prefix(component, base_name))
-        });
+        let link = parent_link_ident(&ident.to_string());
+        let (parent_link, parent_module): (Option<_>, Option<_>) = (!of_host)
+            .then(|| {
+                let path = base_macro_module_prefix(component, base_name);
+                let name = parent_module_ident();
+                (
+                    quote! {
+                        #[doc(hidden)]
+                        #[allow(unused_imports)]
+                        pub use #path as #link;
+                    },
+                    quote! { pub use super::#link as #name; },
+                )
+            })
+            .unzip();
         quote! {
             #[doc(hidden)]
             #[macro_export]
@@ -545,6 +557,7 @@ pub(crate) fn build_component_struct_shadow(
                 };
             }
 
+            #parent_link
             #[doc(hidden)]
             pub mod #component_macro_mod_ident {
                 pub use #component_inherit_ident;
@@ -580,7 +593,8 @@ pub(crate) fn build_component_struct_shadow(
 
     let id_accessors = id_accessor_shadow(ident, view)?;
 
-    let constructor_macro = constructor_macro_shadow(ident);
+    let constructor_macro =
+        constructor_macro_shadow(ident, quote! { <$target>::__elwindui_constructed() });
 
     gate_shadow_items(quote! {
         #constructor_macro
@@ -736,7 +750,7 @@ fn snake_case_ident(name: &str) -> String {
 
 /// The constructor macro as `new!` in another crate calls it: it uses every value and gives the
 /// result its type.
-fn constructor_macro_shadow(ident: &syn::Ident) -> TokenStream {
+pub fn constructor_macro_shadow(ident: &syn::Ident, constructed: TokenStream) -> TokenStream {
     let name = format_ident!("__elwindui_ctor_{ident}");
     quote! {
         #[doc(hidden)]
@@ -744,7 +758,7 @@ fn constructor_macro_shadow(ident: &syn::Ident) -> TokenStream {
         macro_rules! #name {
             (@new $target:ty, props = [$(($name:ident => $value:expr)),* $(,)?]) => {{
                 $(let _ = &($value);)*
-                <$target>::__elwindui_constructed()
+                #constructed
             }};
             (@environment $target:ty) => { () };
             (@if_text_input $name:ident, { $($text:tt)* }, { $($other:tt)* }) => { $($other)* };

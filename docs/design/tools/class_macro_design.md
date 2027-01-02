@@ -33,9 +33,9 @@ pathの解決も、全体を通じて同じ規律に従う。各呼び出し側�
 
 **型の隣のmoduleの連鎖（#143）**: 継承の連鎖のmacroは、どれも先頭に `[そのclass自身のmoduleのpath]` を受け取る。classのpathがどこから見えるかは、呼び出し側だけが知っているためである。`__elwindui_macros_of_<Name>` は、連鎖のmacroに加えて次を再exportする。
 - `__elwindui_parent`: 親の `__elwindui_macros_of_<Parent>`。
-- `__ElwindUIConcrete`: class自身の型。可視性は、型の可視性と同じにする（例えば、非公開の型は、moduleの外側の範囲だけに見せる）。
+- `__ElwindUIConcrete`: class自身の型の別名（`pub type`）。再exportではないので、classの可視性がmoduleより狭くてもよい。
 
-各段は `<module>::__elwindui_inherit_Name_classify!` のように自分のmacroを呼び、親へは `<module>::__elwindui_parent` を渡して進む。親のpathが`crate::`で始まらないときは、内側の`__elwindui_scope`で展開先のmoduleの名前を取り込んでから解決する。pathの先頭が、そのmoduleの`use some_crate as external;`で付けた名前でもよいようにするためである。
+各段は `<module>::__elwindui_inherit_Name_classify!` のように自分のmacroを呼び、親へは `<module>::__elwindui_parent` を渡して進む。`__elwindui_parent`の元は、classの隣に置く`__elwindui_parent_of_<Name>`である。`inherits`のpathは、利用者が書いた場所でしか解決できないためである（`use some_crate as external;`の別名や、crateと同じ名前のmodule）。この`use`と、classの`__elwindui_macros_of_<Name>`は、親の方針macroの`@link`が書く。pathが誤っているとき、見つからないmacroの名前だけがエラーに出る。
 
 途中の型のpathを埋め込まないので、基底が非公開のmoduleにあっても、その派生が見える場所なら、同じcrateからも別のcrateからも継承できる。crate rootのpathも使わない。
 

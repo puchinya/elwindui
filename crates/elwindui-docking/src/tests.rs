@@ -3224,6 +3224,81 @@ fn placing_a_lone_item_beside_itself_keeps_its_group() {
     assert_ne!(root_of(&moved.unwrap()), root_of(&kept));
 }
 
+#[test]
+fn a_second_press_ends_a_header_drag_and_keeps_the_item() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let center = |element: &Rc<dyn UIElementExt>| {
+        let bounds = SurfaceRegistry::bounds_in_host_root(element).unwrap();
+        Point {
+            x: bounds.x + 40.0,
+            y: bounds.y + bounds.height / 2.0,
+        }
+    };
+    for in_pane in [false, true] {
+        let docking = if in_pane {
+            docking_with_open_pane(size).0
+        } else {
+            let docking = mounted_bottom_documents_docking();
+            activate_first_document(&docking);
+            docking
+        };
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        let start = if in_pane {
+            pane_header_point(&docking)
+        } else {
+            let key = SnapshotGroupKey::Authored(group("documents"));
+            let header = realization.borrow().group_content_header_for_test(&key);
+            center(&(header.unwrap() as Rc<dyn UIElementExt>))
+        };
+        let before = docking.layout();
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, point| {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        };
+        send(LEFT_DOWN, start);
+        let strip = Point { x: 60.0, y: 16.0 };
+        send(MOVED, strip);
+        assert!(realization.borrow().drag_item().is_some(), "{in_pane}");
+        send(LEFT_DOWN, strip);
+        assert!(realization.borrow().drag_item().is_none(), "{in_pane}");
+        send(LEFT_UP, strip);
+        let after = docking.layout();
+        assert_eq!(after.snapshot().main_root, before.snapshot().main_root);
+        let dragged = item(if in_pane { "third" } else { "first" });
+        assert_eq!(after.is_item_auto_hidden(&dragged), in_pane);
+        assert_eq!(after.is_item_active(&dragged), !in_pane);
+    }
+}
+
+#[test]
+fn a_click_on_a_strip_entry_survives_a_layout_update() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let (docking, root) = docking_with_open_pane(size);
+    docking.handle_auto_hide_dismissed(item("third"));
+    layout_root(&root, size);
+    let dispatcher = PointerDispatcher::new();
+    let entry = Point { x: 914.0, y: 20.0 };
+    dispatcher.handle(&root, &FocusTracker::new(), pointer_event(LEFT_DOWN, entry));
+    // Another entry joins the strip, below this one.
+    let side = DockSide::Right;
+    let update = docking
+        .layout()
+        .with_item_moved(&item("second"), DockPlacement::AutoHide { side });
+    docking.set_layout(update.unwrap());
+    layout_root(&root, size);
+    dispatcher.handle(&root, &FocusTracker::new(), pointer_event(LEFT_UP, entry));
+    assert_eq!(shown_pane(&docking), Some(item("third")));
+}
+
 /// The items whose tab shows the active marker, a visible rectangle of 4 by 16.
 fn marked_items(docking: &Rc<DockingControl>, names: &[&str]) -> Vec<DockItemId> {
     fn marked(element: &Rc<dyn UIElementExt>) -> bool {

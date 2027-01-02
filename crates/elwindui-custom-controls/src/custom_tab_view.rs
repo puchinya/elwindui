@@ -800,6 +800,10 @@ impl CustomTabView {
             // Another button neither starts nor ends a forwarded gesture.
             return;
         }
+        if matches!(event, TabItemPointerEvent::Pressed(_)) {
+            // A drag still running shows another item in place of the one it took; end it first.
+            self.cancel_tab_gesture();
+        }
         let item = match self.forwarded_gesture_item() {
             // The gesture belongs to the item it began on, also after that moved or left.
             Some(item) if !matches!(event, TabItemPointerEvent::Pressed(_)) => item.upgrade(),

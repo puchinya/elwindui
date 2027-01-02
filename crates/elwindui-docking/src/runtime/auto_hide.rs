@@ -161,6 +161,18 @@ impl StripEntryLabel {
             .max(AUTO_HIDE_ENTRY_HEIGHT)
     }
 }
+
+/// One item's entry on a strip. It lives as long as the item stays on that side, so a press on it
+/// survives an update of the layout.
+#[derive(Clone)]
+struct StripEntry {
+    side: DockSide,
+    element: Rc<Grid>,
+    marker: Rc<Rectangle>,
+    hovered: Rc<Cell<bool>>,
+    label: Rc<TextBlock>,
+}
+
 /// Only one auto-hide Document owns the open popup on a surface. Pane extent memory is deliberately
 /// runtime-only and keyed by Document plus resize axis; it never enters Snapshot V2.
 pub(crate) struct AutoHideOverlay {
@@ -176,7 +188,7 @@ pub(crate) struct AutoHideOverlay {
     resize_gesture: Rc<Cell<Option<ResizeGesture>>>,
     suspended_resize: Option<(DockItemId, DockSide, ResizeGesture)>,
     header_gesture: Rc<RefCell<Option<HeaderDragGesture>>>,
-    markers: Rc<RefCell<BTreeMap<DockItemId, (Rc<Rectangle>, Rc<Cell<bool>>, Rc<TextBlock>)>>>,
+    markers: Rc<RefCell<BTreeMap<DockItemId, StripEntry>>>,
     visual: Rc<Grid>,
     strips: [Rc<Grid>; 4],
     panels: [StripPanel; 4],
@@ -793,12 +805,12 @@ impl AutoHideOverlay {
         &self,
         item: &DockItemId,
     ) -> Option<crate::core::graphics::Brush> {
-        self.markers.borrow().get(item)?.0.fill()
+        self.markers.borrow().get(item)?.marker.fill()
     }
 
     #[cfg(test)]
     pub(crate) fn marker_size_for_test(&self, item: &DockItemId) -> Option<Size> {
-        let marker = self.markers.borrow().get(item)?.0.clone();
+        let marker = self.markers.borrow().get(item)?.marker.clone();
         Some(Size {
             width: marker.arranged_width()?,
             height: marker.arranged_height()?,
@@ -833,7 +845,7 @@ impl AutoHideOverlay {
             panel.clear();
             self.strips[index].set_visibility(Visibility::Collapsed);
         }
-        self.markers.borrow_mut().clear();
+        let mut previous = std::mem::take(&mut *self.markers.borrow_mut());
         for (side, item, title, _icon) in titles {
             let Some(strip) = self.strips.get(side) else {
                 continue;
@@ -843,11 +855,23 @@ impl AutoHideOverlay {
             };
             strip.set_visibility(Visibility::Visible);
             let side = DockSide::ALL[side];
+            if let Some(entry) = previous.remove(&item).filter(|entry| entry.side == side) {
+                entry.label.set_text(&title);
+                panel.add(entry.element.clone());
+                self.markers.borrow_mut().insert(item, entry);
+                continue;
+            }
             let (entry, marker, hovered, label) = self.make_strip_entry(&title, side);
             panel.add(entry.clone());
             self.markers.borrow_mut().insert(
                 item.clone(),
-                (marker.clone(), hovered.clone(), label.clone()),
+                StripEntry {
+                    side,
+                    element: entry.clone(),
+                    marker: marker.clone(),
+                    hovered: hovered.clone(),
+                    label: label.clone(),
+                },
             );
 
             let weak_owner = owner.clone();
@@ -1156,7 +1180,13 @@ impl AutoHideOverlay {
             ChromeIcon::Close,
             themed_brush(BrushStyle::Foreground),
         ));
-        for (marker, hovered, label) in self.markers.borrow().values() {
+        for StripEntry {
+            marker,
+            hovered,
+            label,
+            ..
+        } in self.markers.borrow().values()
+        {
             marker.set_fill(if hovered.get() {
                 Some(accent_brush())
             } else {
@@ -1396,10 +1426,21 @@ fn bind_document_header_drag(
 ) {
     let state_press = state.clone();
     let open_context = context.clone();
+    let press_owner = owner.clone();
     header.register_routed_handler::<PointerEventArgs>(
         "on_pointer_pressed",
         Box::new(move |event, args| {
             if args.handled.get() || event.button != Some(MouseButton::Left) {
+                return;
+            }
+            // The release of the last drag never came, or another finger went down.
+            let running = state_press.borrow_mut().take();
+            if let Some(gesture) = running.filter(|gesture| gesture.dragging) {
+                let owner: Option<Rc<DockingControl>> = press_owner.upgrade();
+                if let Some(owner) = owner {
+                    owner.handle_auto_hide_drag_completed(gesture.item, *event, true);
+                }
+                args.handled.set(true);
                 return;
             }
             if let Some((item, _)) = open_context.borrow().as_ref() {
@@ -1505,7 +1546,7 @@ fn dismiss_shared(
     pin_button: &Rc<Grid>,
     close_button: &Rc<Grid>,
     resize_grip: &Rc<Grid>,
-    markers: &Rc<RefCell<BTreeMap<DockItemId, (Rc<Rectangle>, Rc<Cell<bool>>, Rc<TextBlock>)>>>,
+    markers: &Rc<RefCell<BTreeMap<DockItemId, StripEntry>>>,
     resize_gesture: &Rc<Cell<Option<ResizeGesture>>>,
     header_gesture: &Rc<RefCell<Option<HeaderDragGesture>>>,
 ) -> Option<DockItemId> {
@@ -1519,7 +1560,13 @@ fn dismiss_shared(
     close_button.set_visibility(Visibility::Collapsed);
     resize_grip.set_visibility(Visibility::Collapsed);
     page_host.children().clear();
-    for (marker, hovered, label) in markers.borrow().values() {
+    for StripEntry {
+        marker,
+        hovered,
+        label,
+        ..
+    } in markers.borrow().values()
+    {
         hovered.set(false);
         marker.set_fill(themed_brush(BrushStyle::Separator));
         label.set_foreground(themed_brush(BrushStyle::Foreground));

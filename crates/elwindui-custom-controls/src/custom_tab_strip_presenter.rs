@@ -445,10 +445,9 @@ impl CustomTabStripPresenter {
     }
 
     /// The logical width of each header, from its DesiredSize: a compact header keeps its content
-    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width, one
-    /// with an explicit `width` that width. Headers are never reduced to fit; overflow is clipped
-    /// (connected, like WinUI.Dock). A collapsed header (Docking hides a dragged tab) takes no
-    /// width, so the others close up.
+    /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width.
+    /// Headers are never reduced to fit; overflow is clipped (connected, like WinUI.Dock). A
+    /// collapsed header (Docking hides a dragged tab) takes no width, so the others close up.
     fn header_widths(&self, items: &[Rc<CustomTabViewItem>], tabs_width: f32) -> Vec<f32> {
         let compact = self.sizes_to_content_mode();
         let ceiling = self.compact_ceiling();
@@ -458,7 +457,7 @@ impl CustomTabStripPresenter {
             .map(|item| {
                 if item.visibility() != Visibility::Visible {
                     0.0
-                } else if compact || item.width().is_some() {
+                } else if compact {
                     item.measured_intrinsic_header_width(ceiling).unwrap_or(0.0)
                 } else {
                     equal
@@ -486,10 +485,14 @@ impl CustomTabStripPresenter {
             return None;
         }
         let items = self.items();
-        if items.is_empty() {
+        if visible_count(&items) == 0 {
             return Some(0);
         }
         for (index, item) in items.iter().enumerate() {
+            // A collapsed header (the dragged tab's) has no place among the others.
+            if item.visibility() != Visibility::Visible {
+                continue;
+            }
             let offset = self.header_strip_offset(item)?;
             let item_width = item.arranged_width()?;
             if !offset.x.is_finite() || !item_width.is_finite() || item_width < 0.0 {
@@ -510,7 +513,8 @@ impl CustomTabStripPresenter {
         if index > items.len() || !height.is_finite() || height < 0.0 {
             return None;
         }
-        if items.is_empty() {
+        // A strip whose only tab is being dragged takes it back like an empty one.
+        if visible_count(&items) == 0 {
             return (index == 0).then_some(Rect {
                 x: 0.0,
                 y: 0.0,
@@ -518,23 +522,19 @@ impl CustomTabStripPresenter {
                 height,
             });
         }
-        let (x, y, item_height) = if index == items.len() {
-            let item = items.last()?;
-            let offset = self.header_strip_offset(item)?;
-            (
-                offset.x + item.arranged_width()? - item.header_overhang(),
-                offset.y,
-                item.arranged_height()?,
-            )
-        } else {
-            let item = items.get(index)?;
-            let offset = self.header_strip_offset(item)?;
-            (
-                offset.x + item.header_overhang(),
-                offset.y,
-                item.arranged_height()?,
-            )
+        // A collapsed header (the dragged tab's) has no edge, so the nearest visible one gives it.
+        let visible = |item: &&Rc<CustomTabViewItem>| item.visibility() == Visibility::Visible;
+        let (item, trailing) = match items[index..].iter().find(visible) {
+            Some(item) => (item, false),
+            None => (items[..index].iter().rev().find(visible)?, true),
         };
+        let offset = self.header_strip_offset(item)?;
+        let x = if trailing {
+            offset.x + item.arranged_width()? - item.header_overhang()
+        } else {
+            offset.x + item.header_overhang()
+        };
+        let (y, item_height) = (offset.y, item.arranged_height()?);
         (x.is_finite() && y.is_finite() && item_height.is_finite() && item_height >= 0.0).then_some(
             Rect {
                 x,
@@ -653,8 +653,18 @@ impl CustomTabStripPresenter {
     /// Fits a newly selected header's outline to the width it already has. A selection that changes
     /// no header's size keeps the viewport's Measure, which fits the outline otherwise.
     fn fit_outline_to_last_layout(&self, items: &[Rc<CustomTabViewItem>], selected: usize) {
+        let Some(item) = items.get(selected) else {
+            return;
+        };
+        if item.measured_size().is_none() {
+            // Its width is not known yet, and the coming Measure may return the old size.
+            if let Some(viewport) = self.viewport() {
+                viewport.invalidate_measure();
+            }
+            return;
+        }
         let widths = self.header_widths(items, self.scroll().last_tabs_width.get());
-        if let (Some(item), Some(width)) = (items.get(selected), widths.get(selected))
+        if let Some(width) = widths.get(selected)
             && *width > 0.0
         {
             item.fit_outline(width + 2.0 * item.header_overhang());
@@ -2532,13 +2542,7 @@ mod tests {
 
     #[test]
     fn a_width_change_settles_in_one_pass_of_the_layout_root() {
-        use crate::core::ui::{InvalidationKind, RelayoutHost, layout_root};
-        struct CountingHost(Cell<usize>);
-        impl RelayoutHost for CountingHost {
-            fn request_relayout(&self, _group: u64, _kind: InvalidationKind) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
+        use crate::core::ui::layout_root;
         let _probe = TextMeasureProbe::install();
         let size = Size {
             width: 308.0,
@@ -2580,24 +2584,133 @@ mod tests {
         }
     }
 
+    struct CountingHost(Cell<usize>);
+    impl crate::core::ui::RelayoutHost for CountingHost {
+        fn request_relayout(&self, _group: u64, _kind: crate::core::ui::InvalidationKind) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
     #[test]
-    fn an_explicit_item_width_is_the_headers_whole_width_in_every_mode() {
+    fn insertion_edges_skip_collapsed_headers() {
         let _probe = TextMeasureProbe::install();
-        for mode in [TabWidthMode::SizeToContent, TabWidthMode::Equal] {
-            for width in [60.0, 150.0, 300.0] {
-                let (presenter, items) = titled_strip(&TITLES[..3], mode);
-                items[1].set_width(width);
-                presenter.measure(strip(900.0));
-                arrange_strip(&presenter, 900.0);
-                select(&presenter, 1, 900.0);
-                let start = strip_x(&presenter, &items[1]);
-                assert_eq!(items[1].arranged_width(), Some(width));
-                assert_eq!(drawn_outline(&items[1])[0].0, width);
-                // The next header's own overhang reaches back under this one's.
-                let next = strip_x(&presenter, &items[2]) + 2.0 * items[1].header_overhang();
-                assert_eq!(next, start + width, "{mode:?} {width}");
-                let rules = baseline(&presenter);
-                assert_eq!((rules[0].1, rules[1].0), (start, start + width));
+        let (presenter, items) = titled_strip(&TITLES[..3], TabWidthMode::Equal);
+        let lay_out = || {
+            presenter.measure(strip(900.0));
+            arrange_strip(&presenter, 900.0);
+        };
+        for hidden in 0..3 {
+            items[hidden].set_visibility(Visibility::Collapsed);
+            lay_out();
+            let edges: Vec<_> = (0..=3)
+                .map(|index| presenter.tab_insertion_boundary(index).unwrap())
+                .collect();
+            let expected = match hidden {
+                0 => [0.0, 0.0, 240.0, 480.0],
+                1 => [0.0, 240.0, 240.0, 480.0],
+                _ => [0.0, 240.0, 480.0, 480.0],
+            };
+            assert_eq!(
+                edges.iter().map(|edge| edge.x).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(edges.iter().all(|edge| edge.height > 0.0), "{edges:?}");
+            // Left of the first visible header's middle inserts before that header.
+            let first = if hidden == 0 { 1 } else { 0 };
+            let y = edges[0].y + 1.0;
+            let index = |x| presenter.tab_insertion_index_at(Point { x, y });
+            assert_eq!((index(0.0), index(800.0)), (Some(first), Some(3)));
+            items[hidden].set_visibility(Visibility::Visible);
+        }
+        for item in &items {
+            item.set_visibility(Visibility::Collapsed);
+        }
+        lay_out();
+        let edge = presenter.tab_insertion_boundary(0).unwrap();
+        assert_eq!((edge.x, edge.height), (0.0, TAB_STRIP_HEIGHT));
+        assert_eq!(
+            presenter.tab_insertion_index_at(Point { x: 800.0, y: 16.0 }),
+            Some(0)
+        );
+
+        // Scrolled to its end, a strip has headers left of where a collapsed one is arranged.
+        let (presenter, items) = overflowing_titles(&TITLES, 4);
+        items[0].set_visibility(Visibility::Collapsed);
+        retitle(&presenter, &items, &[]);
+        presenter.scroll_by(1000.0);
+        arrange_strip(&presenter, 300.0);
+        assert!(presenter.is_overflowing());
+        let index = presenter.tab_insertion_index_at(Point { x: 20.0, y: 16.0 });
+        assert!(index > Some(1), "{index:?}");
+    }
+
+    const ALL_MODES: [TabWidthMode; 3] = [
+        TabWidthMode::Equal,
+        TabWidthMode::SizeToContent,
+        TabWidthMode::Compact,
+    ];
+
+    #[test]
+    fn a_tab_still_to_be_measured_when_selected_gets_an_outline() {
+        use crate::core::ui::layout_root;
+        let _probe = TextMeasureProbe::install();
+        let size = Size {
+            width: 620.0,
+            height: 200.0,
+        };
+        // At a fixed size, being selected changes none, which would measure the strip again.
+        for mode in ALL_MODES {
+            let (presenter, items) = titled_strip(&TITLES[..3], mode);
+            for item in &items {
+                item.set_min_width(150.0);
+                item.set_max_width(150.0);
+            }
+            let root: Rc<dyn UIElementExt> = presenter.clone();
+            layout_root(&root, size);
+            items[1].set_min_width(150.0);
+            presenter.set_selected_index(1);
+            presenter.sync_property_update();
+            layout_root(&root, size);
+            let width = items[1].arranged_width().unwrap();
+            assert!(width > 0.0);
+            assert_eq!(drawn_outline(&items[1])[0].0, width, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn an_item_width_set_by_the_application_changes_nothing() {
+        use crate::core::ui::layout_root;
+        let _probe = TextMeasureProbe::install();
+        let size = Size {
+            width: 620.0,
+            height: 200.0,
+        };
+        for mode in ALL_MODES {
+            for connected in [false, true] {
+                let build = || {
+                    let (presenter, items) = titled_strip(&TITLES[..3], mode);
+                    presenter.set_connected_chrome(connected);
+                    presenter.set_selected_index(1);
+                    presenter.reconcile_items();
+                    (presenter, items)
+                };
+                let lay_out = |presenter: &Rc<CustomTabStripPresenter>| {
+                    let root: Rc<dyn UIElementExt> = presenter.clone();
+                    layout_root(&root, size);
+                };
+                let (plain, plain_items) = build();
+                lay_out(&plain);
+                let expected = strip_geometry(&plain, &plain_items);
+                for width in [0.0, 60.0, 300.0, f32::NAN, f32::INFINITY] {
+                    let (presenter, items) = build();
+                    items[0].set_width(width);
+                    lay_out(&presenter);
+                    items[1].set_width(width);
+                    lay_out(&presenter);
+                    let name = format!("{mode:?} {connected} {width}");
+                    assert_eq!(strip_geometry(&presenter, &items), expected, "{name}");
+                    assert_eq!(baseline(&presenter), baseline(&plain), "{name}");
+                }
             }
         }
     }
@@ -2613,25 +2726,6 @@ mod tests {
         retitle(&presenter, &items, &[(0, "First tab, longer")]);
         assert!(presenter.is_overflowing());
         assert_eq!(presenter.scroll_offset(), 0.0);
-    }
-
-    #[test]
-    fn an_explicit_item_width_matches_a_fresh_strip() {
-        let _probe = TextMeasureProbe::install();
-        let (presenter, items) = overflowing_titles(&TITLES, 4);
-        // The item's DesiredSize stays the same, so the strip is not measured again.
-        let width = items[0].measured_size().unwrap().width;
-        items[0].set_width(width);
-        retitle(&presenter, &items, &[]);
-
-        let (fresh, fresh_items) = titled_strip(&TITLES, TabWidthMode::SizeToContent);
-        fresh_items[0].set_width(width);
-        select(&fresh, 4, 300.0);
-        assert_eq!(
-            strip_geometry(&presenter, &items),
-            strip_geometry(&fresh, &fresh_items)
-        );
-        assert_eq!(presenter.scroll_offset(), fresh.scroll_offset());
     }
 
     #[test]

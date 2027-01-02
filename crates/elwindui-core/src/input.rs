@@ -233,6 +233,11 @@ impl PointerDispatcher {
         event: RawPointerEvent,
     ) -> bool {
         let routed = RoutedEventArgs::default();
+        // An element with pending layout has no bounds to hit, so an event that arrives before the
+        // layout an earlier one caused would miss it. A cancellation is not hit-tested.
+        if !matches!(event.kind, RawPointerEventKind::Canceled) {
+            root.flush_interactive_relayout();
+        }
         match event.kind {
             RawPointerEventKind::Moved => {
                 let hit = crate::ui::hit_test(root, event.position);
@@ -876,6 +881,92 @@ impl KeyboardDispatcher {
             &payload,
             &RoutedEventArgs::default(),
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_layout_tests {
+    use super::*;
+    use crate::base::Size;
+    use crate::ui::{InvalidationKind, LayoutExt, RelayoutHost, VerticalLayout, layout_root};
+
+    const SIZE: Size = Size {
+        width: 100.0,
+        height: 100.0,
+    };
+
+    /// Runs the pending layout only when it is flushed.
+    struct FlushingHost(std::rc::Weak<dyn UIElementExt>);
+
+    impl RelayoutHost for FlushingHost {
+        fn request_relayout(&self, _: u64, _: InvalidationKind) {}
+
+        fn flush_interactive_relayout(&self) {
+            if let Some(root) = self.0.upgrade() {
+                layout_root(&root, SIZE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_event_reaches_an_element_that_was_still_to_be_arranged() {
+        let root = VerticalLayout::new();
+        let target = VerticalLayout::new();
+        target.set_background(Some(crate::graphics::Color::TRANSPARENT.into()));
+        target.set_width(SIZE.width);
+        target.set_height(SIZE.height);
+        root.children().add(target.clone());
+        let root: Rc<dyn UIElementExt> = root;
+        layout_root(&root, SIZE);
+        root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root)))));
+        let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+        for name in [
+            "on_pointer_moved",
+            "on_pointer_pressed",
+            "on_pointer_released",
+        ] {
+            let calls = calls.clone();
+            target.register_routed_handler::<PointerEventArgs>(
+                name,
+                Box::new(move |_, _| calls.borrow_mut().push(name)),
+            );
+        }
+        let wheel_calls = calls.clone();
+        target.register_routed_handler::<PointerWheelEventArgs>(
+            "on_pointer_wheel_changed",
+            Box::new(move |_, _| wheel_calls.borrow_mut().push("wheel")),
+        );
+
+        for kind in [
+            RawPointerEventKind::Moved,
+            RawPointerEventKind::Pressed(MouseButton::Left),
+            RawPointerEventKind::Released(MouseButton::Left),
+            RawPointerEventKind::WheelChanged {
+                delta_x: 0.0,
+                delta_y: 1.0,
+            },
+        ] {
+            target.invalidate_arrange();
+            // A dispatcher of its own, so that no earlier press captures the event.
+            PointerDispatcher::new().handle(
+                &root,
+                &crate::focus::FocusTracker::new(),
+                RawPointerEvent {
+                    kind,
+                    position: Point { x: 50.0, y: 50.0 },
+                    screen_position: None,
+                    modifiers: KeyModifiers::default(),
+                    timestamp_ms: 0.0,
+                },
+            );
+        }
+        let expected = [
+            "on_pointer_moved",
+            "on_pointer_pressed",
+            "on_pointer_released",
+            "wheel",
+        ];
+        assert_eq!(*calls.borrow(), expected);
     }
 }
 

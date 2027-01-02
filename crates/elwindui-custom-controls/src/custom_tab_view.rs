@@ -371,7 +371,7 @@ pub struct CustomTabView {
     // The item that received a forwarded press keeps the rest of that gesture, even if the
     // presented selection changes while it is active (Docking shows a neighbour during a drag).
     #[state(default = None)]
-    forwarded_gesture_index: Option<usize>,
+    forwarded_gesture_item: Option<std::rc::Weak<CustomTabViewItem>>,
     #[state(default = None)]
     last_presented_tab_strip_position: Option<TabStripPosition>,
     #[state(default = None)]
@@ -794,25 +794,33 @@ impl CustomTabView {
     /// Forwards a pointer event from a selected-document surface through its tab header gesture.
     #[doc(hidden)]
     pub fn forward_selected_item_pointer_event(&self, event: TabItemPointerEvent) {
-        let index = match &event {
-            TabItemPointerEvent::Pressed(_) => {
-                let index = self.selected_index();
-                self.set_forwarded_gesture_index(Some(index));
-                index
-            }
-            TabItemPointerEvent::Moved(_) => self
-                .forwarded_gesture_index()
-                .unwrap_or_else(|| self.selected_index()),
-            TabItemPointerEvent::Released(_) | TabItemPointerEvent::Canceled(_) => {
-                let index = self
-                    .forwarded_gesture_index()
-                    .unwrap_or_else(|| self.selected_index());
-                self.set_forwarded_gesture_index(None);
-                index
-            }
-            TabItemPointerEvent::Entered | TabItemPointerEvent::Exited => self.selected_index(),
+        if let TabItemPointerEvent::Pressed(args) | TabItemPointerEvent::Released(args) = &event
+            && args.button != Some(MouseButton::Left)
+        {
+            // Another button neither starts nor ends a forwarded gesture.
+            return;
+        }
+        if matches!(event, TabItemPointerEvent::Pressed(_)) {
+            // A drag still running shows another item in place of the one it took; end it first.
+            self.cancel_tab_gesture();
+        }
+        let item = match self.forwarded_gesture_item() {
+            // The gesture belongs to the item it began on, also after that moved or left.
+            Some(item) if !matches!(event, TabItemPointerEvent::Pressed(_)) => item.upgrade(),
+            _ => self.children_values().get(self.selected_index()).cloned(),
         };
-        self.forward_item_pointer_event(index, event);
+        match &event {
+            TabItemPointerEvent::Pressed(_) => {
+                self.set_forwarded_gesture_item(item.as_ref().map(Rc::downgrade));
+            }
+            TabItemPointerEvent::Released(_) | TabItemPointerEvent::Canceled(_) => {
+                self.set_forwarded_gesture_item(None);
+            }
+            _ => {}
+        }
+        if let Some(item) = item.filter(|item| self.index_of(item).is_some()) {
+            self.handle_item_pointer(&item, event);
+        }
     }
 
     /// Appearance-only refresh after the effective platform appearance changed (Issue #370).
@@ -1338,6 +1346,8 @@ impl CustomTabView {
         if event.button != Some(MouseButton::Left) {
             return;
         }
+        // The release of the last gesture never came, or another finger went down.
+        self.cancel_tab_gesture();
         self.set_tab_gesture(Some(TabGesture {
             item: Rc::downgrade(item),
             press_position: event.position,
@@ -1427,6 +1437,9 @@ impl CustomTabView {
     }
 
     fn handle_pointer_released(&self, item: &Rc<CustomTabViewItem>, event: &PointerEventArgs) {
+        if event.button != Some(MouseButton::Left) {
+            return;
+        }
         let Some(gesture) = self.tab_gesture() else {
             return;
         };
@@ -1462,6 +1475,14 @@ impl CustomTabView {
         {
             return;
         }
+        self.cancel_tab_gesture();
+        let _ = event;
+    }
+
+    fn cancel_tab_gesture(&self) {
+        let Some(gesture) = self.tab_gesture() else {
+            return;
+        };
         self.set_tab_gesture(None);
         if matches!(gesture.kind, TabGestureKind::Dragging) {
             if let Some(callback) = self.tab_drag_completed_callback() {
@@ -1473,7 +1494,6 @@ impl CustomTabView {
                 });
             }
         }
-        let _ = event;
     }
 
     fn index_of(&self, item: &CustomTabViewItem) -> Option<usize> {

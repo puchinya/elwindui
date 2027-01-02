@@ -1173,6 +1173,24 @@ fn native_islands_follow_culling_and_paint_reorder() {
     );
 }
 
+/// Runs the event loop until everything queued on the main queue so far has run.
+fn drain_main_queue() {
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let reached = std::sync::Arc::new(AtomicBool::new(false));
+    let marker = std::sync::Arc::clone(&reached);
+    dispatch2::DispatchQueue::main().exec_async(move || marker.store(true, Ordering::Release));
+    let started = std::time::Instant::now();
+    loop {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+        if reached.load(Ordering::Acquire) {
+            return;
+        }
+        assert!(started.elapsed().as_secs() < 10, "the main queue is stuck");
+    }
+}
+
 /// Issue #337: focus that passes through the window itself and straight back to the same native
 /// field (AppKit's end-and-re-begin editing on Return) fires neither `on_lost_focus` nor
 /// `on_got_focus`; focus that stays on the window fires `on_lost_focus` once; moving to another
@@ -1180,11 +1198,7 @@ fn native_islands_follow_culling_and_paint_reorder() {
 fn focus_bounce_through_the_window_is_not_a_focus_change() {
     use crate::host::TreeHost;
     use objc2_app_kit::{NSTextField, NSView};
-    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 
-    fn drain_main_queue() {
-        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
-    }
     let counted = |text_box: &Rc<TextBox>| {
         let (got, lost) = (Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)));
         let got_cb = Rc::clone(&got);
@@ -1616,7 +1630,6 @@ fn removing_a_focused_native_field_does_not_panic() {
     use crate::host::TreeHost;
     use elwindui_core::input::FocusState;
     use objc2_app_kit::{NSResponder, NSTextField, NSView};
-    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 
     fn host_of(view: &NSView) -> Retained<TreeHost> {
         let mut current: Option<Retained<NSView>> = unsafe { view.superview() };
@@ -1633,9 +1646,6 @@ fn removing_a_focused_native_field_does_not_panic() {
             host.setNeedsLayout(true);
             host.layoutSubtreeIfNeeded();
         }
-    }
-    fn drain_main_queue() {
-        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
     }
     fn counted(text_box: &Rc<TextBox>) -> Rc<Cell<u32>> {
         let lost = Rc::new(Cell::new(0_u32));
@@ -3599,6 +3609,20 @@ fn one_update_checks_its_corrected_native_sizes() {
         host.native_measurements_unsettled(),
         "reported as unsettled"
     );
+    // A flush before a read of geometry is not an update; one with another request is.
+    SCRIPTED_READS.set(0);
+    for _ in 0..3 {
+        button.flush_interactive_relayout();
+    }
+    assert_eq!(SCRIPTED_READS.get(), 0, "nothing new to flush");
+    button.invalidate_render();
+    button.flush_interactive_relayout();
+    host.request_appearance_repaint();
+    button.flush_interactive_relayout();
+    assert_eq!(SCRIPTED_READS.get(), 0, "painting moves nothing");
+    button.invalidate_arrange();
+    button.flush_interactive_relayout();
+    assert_eq!(SCRIPTED_READS.get(), 8, "a new request is flushed");
     SCRIPTED_WIDTH.with(|width| *width.borrow_mut() = Box::new(|_| 77.0));
     update();
     assert_eq!(width(), 77.0, "the next update measures the control again");
@@ -3754,7 +3778,7 @@ fn hidden_native_controls_follow_a_backing_scale_change() {
 /// (`layout_design.md` "Layout result reuse"); no sibling is measured in either case.
 fn idle_relayout_measures_only_the_invalidated_path() {
     use crate::host::TreeHost;
-    use objc2::MainThreadOnly;
+    use objc2::{DefinedClass, MainThreadOnly};
     use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -3808,6 +3832,22 @@ fn idle_relayout_measures_only_the_invalidated_path() {
         assert_eq!(new_size.0, 4, "root, outer, inner and the leaf");
         assert_eq!(idle_again, (0, 0), "every result is valid again");
     }
+    // A flush runs a pass only while one is pending. Every pass clears `follow_up_due`.
+    host.layoutSubtreeIfNeeded();
+    host.ivars().follow_up_due.set(true);
+    deep.flush_interactive_relayout();
+    assert!(host.ivars().follow_up_due.get(), "nothing to flush");
+    deep.invalidate_arrange();
+    deep.flush_interactive_relayout();
+    assert!(!host.ivars().follow_up_due.get(), "the pending pass ran");
+    assert!(deep.arranged_width().is_some());
+    host.ivars().follow_up_due.set(true);
+    deep.flush_interactive_relayout();
+    assert!(host.ivars().follow_up_due.get(), "already flushed");
+    // A new host size is pending work too, though nothing was invalidated.
+    host.setFrameSize(NSSize::new(500.0, 320.0));
+    deep.flush_interactive_relayout();
+    assert!(!host.ivars().follow_up_due.get(), "the resized pass ran");
     window.close();
     eprintln!(
         "native_peer_runtime: PASS idle_relayout_measures_only_the_invalidated_path (measure, arrange: idle {idle:?}, leaf with the same size {same_size:?}, leaf with a new size {new_size:?}, idle {idle_again:?})"

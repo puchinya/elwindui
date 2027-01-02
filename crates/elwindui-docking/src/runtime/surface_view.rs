@@ -2,10 +2,13 @@
 
 use crate::DockItemId;
 use crate::DockingControl;
+use crate::core::base::{Rect, Size};
 use crate::core::graphics::IconSource;
 use crate::core::layout::GridLength;
 use crate::core::theme::BrushStyle;
-use crate::core::ui::{ContentControlExt, Grid, GridExt, LayoutExt, UIElementExt};
+use crate::core::ui::{
+    ContentControlExt, Grid, GridExt, LayoutExt, UIElementExt, update_during_layout,
+};
 use crate::model::RootKind;
 use crate::runtime::auto_hide::{AutoHideExtentCache, AutoHideOverlay};
 use crate::runtime::overlay::{DockTargetOverlay, DropPreview, InsertionMarker};
@@ -18,11 +21,30 @@ use std::rc::Rc;
 pub(crate) struct DockSurfaceView {
     #[state(default = crate::core::ui::Grid::new())]
     surface_content_root: Rc<Grid>,
+    // Sizes the open auto-hide pane from the arranged size; set once by `SurfaceRuntime`.
+    #[state(default = None)]
+    fit_pane: Option<Rc<dyn Fn(Size)>>,
     template: template_view!(|_this: Self| { ContentPresenter {} }),
 }
 
 #[elwindui::component]
-impl DockSurfaceView {}
+impl DockSurfaceView {
+    #[overrides]
+    fn arrange_override(&self, final_size: Size) -> Size {
+        if let Some(fit_pane) = self.fit_pane() {
+            update_during_layout(|| fit_pane(final_size));
+        }
+        for child in self.visual_children().iter() {
+            child.arrange(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: final_size.width,
+                height: final_size.height,
+            });
+        }
+        final_size
+    }
+}
 
 impl DockSurfaceView {
     pub(crate) fn empty_surface() -> Rc<Self> {
@@ -61,6 +83,8 @@ impl SurfaceRuntime {
     ) -> Self {
         let auto_hide = AutoHideOverlay::with_extent_cache(extents);
         auto_hide.bind_handlers(owner, root.clone());
+        let pane_layout = auto_hide.pane_layout();
+        surface.set_fit_pane(Some(Rc::new(move |size| pane_layout.fit(size))));
         let preview = DropPreview::new();
         let targets = DockTargetOverlay::new();
         let insertion_marker = InsertionMarker::new();
@@ -100,6 +124,10 @@ impl SurfaceRuntime {
         root.children().add(self.preview.visual());
         root.children().add(self.targets.visual());
         root.children().add(self.insertion_marker.visual());
+    }
+
+    pub(crate) fn detach_main_child(&self) {
+        self.main_host.children().clear();
     }
 
     pub(crate) fn add_main_child(&self, child: Rc<dyn UIElementExt>) {
@@ -148,8 +176,7 @@ impl SurfaceRuntime {
         titles: impl Iterator<Item = (usize, DockItemId, String, Option<IconSource>)>,
         owner: &std::rc::Weak<DockingControl>,
     ) {
-        self.auto_hide
-            .render_strips(titles, owner, self.root.clone());
+        self.auto_hide.render_strips(titles, owner);
         self.update_strip_reservation();
     }
 }

@@ -86,6 +86,13 @@ fn resolve_pair(
     }
 }
 
+/// A smaller change of a track is no resize.
+const MIN_DELTA: f32 = 0.001;
+
+/// The weight a star track keeps when it is resized to nothing. Docking stores the same one.
+#[doc(hidden)]
+pub const MIN_STAR_WEIGHT: f32 = 0.0001;
+
 fn resize_definitions(
     original_tracks: &[GridLength],
     baseline_sizes: &[f32],
@@ -121,6 +128,11 @@ fn resize_definitions(
     if !effective_delta.is_finite() {
         return None;
     }
+    // Back at the start, or held there by a limit whose arithmetic leaves a rounding remainder:
+    // the definitions stay as they were, because a star track may be at a limited size.
+    if effective_delta.abs() < MIN_DELTA {
+        return Some((original_tracks.to_vec(), 0.0));
+    }
 
     let target_definition = *original_tracks.get(target_index)?;
     let sibling_definition = *original_tracks.get(sibling_index)?;
@@ -128,32 +140,27 @@ fn resize_definitions(
     let sibling_star = matches!(sibling_definition, GridLength::Star(_));
     let mut tracks = original_tracks.to_vec();
 
-    match (target_star, sibling_star) {
-        (false, false) => {
-            tracks[target_index] = GridLength::Fixed(target_baseline + effective_delta);
-            tracks[sibling_index] = GridLength::Fixed(sibling_baseline - effective_delta);
-        }
-        (false, true) => {
-            tracks[target_index] = GridLength::Fixed(target_baseline + effective_delta);
-        }
-        (true, false) => {
-            tracks[sibling_index] = GridLength::Fixed(sibling_baseline - effective_delta);
-        }
-        (true, true) => {
-            const EPSILON: f32 = 0.0001;
-            for (index, definition) in original_tracks.iter().enumerate() {
-                if let GridLength::Star(_) = definition {
-                    let mut basis = baseline_sizes.get(index).copied()?;
-                    if index == target_index {
-                        basis += effective_delta;
-                    } else if index == sibling_index {
-                        basis -= effective_delta;
-                    }
-                    if !basis.is_finite() {
-                        return None;
-                    }
-                    tracks[index] = GridLength::Star(basis.max(EPSILON));
+    if !target_star {
+        tracks[target_index] = GridLength::Fixed(target_baseline + effective_delta);
+    }
+    if !sibling_star {
+        tracks[sibling_index] = GridLength::Fixed(sibling_baseline - effective_delta);
+    }
+    // Like the toolkit's GridSplitter: two star tracks are resized by weighting every star track by
+    // its size. In a mixed pair only the other track changes, and the star tracks share the rest.
+    if target_star && sibling_star {
+        for (index, definition) in original_tracks.iter().enumerate() {
+            if let GridLength::Star(_) = definition {
+                let mut basis = baseline_sizes.get(index).copied()?;
+                if index == target_index {
+                    basis += effective_delta;
+                } else if index == sibling_index {
+                    basis -= effective_delta;
                 }
+                if !basis.is_finite() {
+                    return None;
+                }
+                tracks[index] = GridLength::Star(basis.max(MIN_STAR_WEIGHT));
             }
         }
     }
@@ -506,12 +513,19 @@ impl CustomGridSplitter {
         let Some(grid) = grid else {
             return false;
         };
-        match session.direction {
-            GridResizeDirection::Columns => GridExt::set_columns(grid, tracks.clone()),
-            GridResizeDirection::Rows => GridExt::set_rows(grid, tracks),
+        let current = match session.direction {
+            GridResizeDirection::Columns => grid.columns.borrow().len(),
+            GridResizeDirection::Rows => grid.rows.borrow().len(),
             GridResizeDirection::Auto => return false,
+        };
+        if current != tracks.len() {
+            // The application gave the Grid other tracks during the resize.
+            return false;
         }
-        grid.flush_interactive_relayout();
+        match session.direction {
+            GridResizeDirection::Columns => GridExt::set_columns(grid, tracks),
+            _ => GridExt::set_rows(grid, tracks),
+        }
         true
     }
 
@@ -527,8 +541,13 @@ impl CustomGridSplitter {
             session.sibling_min,
             session.sibling_max,
         )?;
-        self.apply_tracks(session, tracks)
-            .then_some(effective_delta)
+        if !self.apply_tracks(session, tracks) {
+            return None;
+        }
+        if let Some(grid) = session.grid.upgrade() {
+            grid.flush_interactive_relayout();
+        }
+        Some(effective_delta)
     }
 
     fn started_args(session: &ResizeSession) -> GridSplitterResizeStartedEventArgs {
@@ -582,6 +601,8 @@ impl CustomGridSplitter {
         if event.button != Some(MouseButton::Left) || self.resize_session().is_some() {
             return;
         }
+        // The session keeps the track sizes of this moment, so a pending layout runs first.
+        self.flush_interactive_relayout();
         let Some(session) = self.begin_session(
             GridSplitterInputKind::Pointer,
             Some(event.position),
@@ -633,7 +654,23 @@ impl CustomGridSplitter {
         }
     }
 
+    /// Ends a resize that the caller refuses, or whose Grid it is about to rebuild: the Grid gets
+    /// its original tracks back, and nothing is notified.
+    #[doc(hidden)]
+    pub fn abandon_resize(&self) {
+        let Some(session) = self.resize_session() else {
+            return;
+        };
+        self.set_pressed(false);
+        self.sync_visual(false);
+        self.set_resize_session(None);
+        self.apply_tracks(&session, session.original_tracks.clone());
+    }
+
     fn pointer_released(&self, event: PointerEventArgs) {
+        if event.button != Some(MouseButton::Left) {
+            return;
+        }
         let Some(mut session) = self.resize_session() else {
             return;
         };
@@ -661,6 +698,10 @@ impl CustomGridSplitter {
         self.set_resize_session(Some(session.clone()));
         if final_delta != 0.0 {
             self.emit_delta(&session, final_delta);
+            if self.resize_session().is_none() {
+                // The host abandoned it.
+                return;
+            }
         }
         self.set_pressed(false);
         self.sync_visual(false);
@@ -679,6 +720,9 @@ impl CustomGridSplitter {
         self.sync_visual(false);
         self.set_resize_session(None);
         self.apply_tracks(&session, session.original_tracks.clone());
+        if let Some(grid) = session.grid.upgrade() {
+            grid.flush_interactive_relayout();
+        }
         self.emit_completed(&session, true);
     }
 
@@ -697,6 +741,8 @@ impl CustomGridSplitter {
         if self.resize_session().is_some() {
             return false;
         }
+        // The direction and the track sizes come from arranged geometry.
+        self.flush_interactive_relayout();
         let Some(target) = self.target_control() else {
             return false;
         };
@@ -713,11 +759,19 @@ impl CustomGridSplitter {
         };
         self.set_resize_session(Some(session.clone()));
         self.emit_started(&session);
+        if self.resize_session().is_none() {
+            // The host refused it.
+            return true;
+        }
         if let Some(effective_delta) = self.apply_delta(&session, requested_delta) {
             session.last_effective_delta = effective_delta;
             self.set_resize_session(Some(session.clone()));
             if effective_delta != 0.0 {
                 self.emit_delta(&session, effective_delta);
+                if self.resize_session().is_none() {
+                    // The host abandoned it.
+                    return true;
+                }
             }
         }
         self.set_resize_session(None);

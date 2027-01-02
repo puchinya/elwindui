@@ -10,7 +10,7 @@ use crate::core::ui::{
 };
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
 use crate::core::ui::{MenuExt, MenuItemExt};
-use crate::model::{RootKind, SplitAddress};
+use crate::model::{Node, NodeSize, RootKind, SizeSource, SplitAddress};
 use crate::snapshot::{SnapshotAutoHideEntry, SnapshotGroupKey, SnapshotNode, SnapshotOrientation};
 use crate::{
     DockGroup, DockGroupId, DockItem, DockItemId, DockLayoutError, DockLayoutModel, DockSide,
@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::rc::Weak;
 
+use super::auto_hide::on_click;
 use super::drag::{DragSession, DragSourceGeometry, ResolvedDockTarget};
 #[cfg(test)]
 use super::floating_window::FloatingHostFactory;
@@ -123,7 +124,8 @@ impl StableItemRegistry {
         self.group_positions = groups;
         self.group_compact_tabs = compact_tabs;
         self.group_show_when_empty = show_when_empty;
-        self.group_extents = extents;
+        // A region that took a group's size over keeps it after the declaration is gone.
+        self.group_extents.extend(extents);
         Ok(())
     }
 
@@ -223,12 +225,54 @@ fn collect_authored(
 pub(crate) enum RuntimeNode {
     Group {
         host: Rc<Grid>,
+        size: NodeSize,
     },
     Split {
         children: Vec<RuntimeNode>,
         grid: Rc<Grid>,
         orientation: SnapshotOrientation,
+        size: NodeSize,
     },
+}
+
+impl RuntimeNode {
+    fn size(&self) -> &NodeSize {
+        match self {
+            Self::Group { size, .. } | Self::Split { size, .. } => size,
+        }
+    }
+
+    /// Takes over where the model's nodes have their sizes from; the trees have the same shape.
+    fn set_sizes(&mut self, node: &Node) {
+        match (self, node) {
+            (Self::Group { size, .. }, node) => *size = node.size().clone(),
+            (
+                Self::Split { size, children, .. },
+                Node::Split {
+                    children: nodes, ..
+                },
+            ) => {
+                *size = node.size().clone();
+                for (child, node) in children.iter_mut().zip(nodes) {
+                    child.set_sizes(&node.node);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The children of a split that stacks them across the axis (`width` = true), each of which
+/// therefore has the split's whole extent.
+fn column_children(node: &RuntimeNode, width: bool) -> Option<&[RuntimeNode]> {
+    match node {
+        RuntimeNode::Split {
+            children,
+            orientation,
+            ..
+        } if (*orientation == SnapshotOrientation::Vertical) == width => Some(children),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,8 +313,6 @@ struct GroupRuntimeHost {
     /// (`BorderThickness="0,0,0,1"` in `DockStrokeDefaultBrush`).
     content_header_host: Rc<Grid>,
     content_header_rule: Rc<crate::core::ui::Rectangle>,
-    /// The tab carrying the active-document marker, cleared when activity moves.
-    active_tab: Rc<std::cell::RefCell<Option<Rc<CustomTabViewItem>>>>,
     title: Rc<TextBlock>,
     pin_button: Rc<Grid>,
     close_button: Rc<Grid>,
@@ -278,32 +320,6 @@ struct GroupRuntimeHost {
 }
 
 impl GroupRuntimeHost {
-    /// Presents the group's activity like WinUI.Dock's `IsActive` state: the tab view's strip and
-    /// frame lines take the accent, and the active tab shows its marker.
-    fn present_active(
-        &self,
-        view: &CustomTabView,
-        is_active: bool,
-        active_tab: Option<Rc<CustomTabViewItem>>,
-    ) {
-        let mut current = self.active_tab.borrow_mut();
-        let same_tab = match (current.as_ref(), active_tab.as_ref()) {
-            (Some(current), Some(next)) => Rc::ptr_eq(current, next),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_tab {
-            if let Some(previous) = current.take() {
-                previous.set_active_document_marker_visible(false);
-            }
-            *current = active_tab.clone();
-        }
-        if let Some(tab) = active_tab.as_ref() {
-            tab.set_active_document_marker_visible(is_active);
-        }
-        view.set_active_chrome(is_active);
-    }
-
     /// Appearance-only refresh (Issue #370): the caller has checked that the chrome follows the
     /// platform appearance. Repaints in place; children keep their identity.
     fn refresh_appearance(&self) {
@@ -320,15 +336,9 @@ impl GroupRuntimeHost {
             .set_fill(themed_brush(BrushStyle::Separator));
         self.title
             .set_foreground(themed_brush(BrushStyle::Foreground));
-
-        self.pin_button.children().clear();
-        self.pin_button
-            .children()
-            .add(RuntimeRealization::private_icon(true));
-        self.close_button.children().clear();
-        self.close_button
-            .children()
-            .add(RuntimeRealization::private_icon(false));
+        // In place, so that a press on a button survives.
+        super::support::repaint_hosted_icon(&self.pin_button, ChromeIcon::Pin);
+        super::support::repaint_hosted_icon(&self.close_button, ChromeIcon::Close);
     }
 }
 
@@ -345,8 +355,6 @@ struct PlannedGroup {
     title_visibility: Visibility,
     pin_visibility: Visibility,
     close_visibility: Visibility,
-    is_active: bool,
-    active_tab: Option<Rc<CustomTabViewItem>>,
 }
 
 struct PlannedSplit {
@@ -401,23 +409,22 @@ pub struct RuntimeRealization {
     surfaces: SurfaceRegistry,
     main_surface: SurfaceRuntime,
     surface_root: Rc<Grid>,
-    main_surface_child: Option<Rc<dyn UIElementExt>>,
     /// Runtime-only preferred auto-hide side per item: the side of its last root-edge drop or of
     /// the strip it was last unpinned from (`docking_spec.md`). Not persisted in snapshots.
     preferred_sides: BTreeMap<DockItemId, DockSide>,
     /// Runtime-only fixed extents after a splitter drag resized a fixed-size track, keyed by
-    /// authored group and axis (`true` = width). Never persisted in snapshots.
-    fixed_overrides: BTreeMap<(DockGroupId, bool), f32>,
+    /// authored group, number of the [`SizeSource`] and axis (`true` = width). Never persisted in
+    /// snapshots.
+    fixed_overrides: BTreeMap<(DockGroupId, u64, bool), f32>,
     /// Runtime-only presentation of generated groups, chosen once by the owner's
     /// `set_on_group_created` hook from the group's first Document. Never persisted in snapshots.
     generated_group_options: std::cell::RefCell<BTreeMap<u64, crate::DockGroupOptions>>,
     /// The dragged Document's tab header, hidden while its drag is active (the reference detaches
     /// the tab at drag start) and restored before the drag commits or cancels.
     drag_hidden_tab: Option<Rc<CustomTabViewItem>>,
-    /// Presentation-only selection moved to a neighbour while the selected tab is dragged, with
-    /// the index to restore. The model's selection is never changed by this.
     /// The source group's view, the dragged item's index in it and the dragged item, while the
-    /// drag shows the neighbour instead (see `restore_drag_hidden_tab`).
+    /// drag shows a neighbour instead (see `restore_drag_hidden_tab`). The model's selection is
+    /// never changed by this.
     drag_shown_selection: Option<(Rc<CustomTabView>, usize, DockItemId)>,
     owner: Weak<crate::DockingControl>,
     reconciling: Rc<Cell<bool>>,
@@ -511,7 +518,6 @@ impl RuntimeRealization {
             surfaces,
             main_surface,
             surface_root,
-            main_surface_child: None,
             preferred_sides: BTreeMap::new(),
             fixed_overrides: BTreeMap::new(),
             generated_group_options: std::cell::RefCell::new(BTreeMap::new()),
@@ -541,19 +547,28 @@ impl RuntimeRealization {
         // this is safer than allowing a stale wrapper to commit into the new registry.
         self.drag = None;
         self.restore_drag_hidden_tab();
-        if let Some(mut splitter) = self.splitter.take() {
-            splitter.cancel();
-        }
+        self.abandon_splitter();
         self.clear_previews();
         Ok(())
+    }
+
+    /// Ends a splitter drag before its split is rebuilt, on both sides: the splitter would
+    /// otherwise go on writing the old tracks.
+    fn abandon_splitter(&mut self) {
+        if self.splitter.take().is_none() {
+            return;
+        }
+        for (_, splitters) in self.splits_by_address.values() {
+            for host in splitters {
+                host.with_splitter(|splitter| splitter.abandon_resize());
+            }
+        }
     }
 
     pub(crate) fn cancel_transient(&mut self) {
         self.drag = None;
         self.restore_drag_hidden_tab();
-        if let Some(mut splitter) = self.splitter.take() {
-            splitter.cancel();
-        }
+        self.abandon_splitter();
         self.clear_previews();
     }
 
@@ -625,11 +640,8 @@ impl RuntimeRealization {
         for floating in &self.floating {
             floating.surface.refresh_theme();
         }
-        for (group, view) in &self.groups {
-            // Theme/template refreshes can recreate the visible tab presentation. Restore the
-            // retained model selection before refreshing its chrome so a theme switch cannot
-            // briefly or permanently show index zero for a different active item.
-            view.set_selected_index(self.selected_group_index(group).unwrap_or(0));
+        for view in self.groups.values() {
+            // The view keeps its own selection, which differs from the model's during a tab drag.
             view.refresh_theme();
         }
         for host in self.group_hosts.values() {
@@ -643,7 +655,6 @@ impl RuntimeRealization {
     ) -> Result<ReconcilePlan, DockLayoutError> {
         let snapshot = model.snapshot();
         crate::snapshot::validate_snapshot(&snapshot)?;
-        let active_item = model.active_item();
         let desired_owners = desired_owners(&snapshot);
         let floating_count = snapshot.floating_roots.len();
         let mut auto_hide_roots = BTreeMap::new();
@@ -669,7 +680,7 @@ impl RuntimeRealization {
         let mut used_groups = BTreeSet::new();
         let mut used_splits = BTreeSet::new();
 
-        let root = snapshot
+        let mut root = snapshot
             .main_root
             .as_ref()
             .map(|node| {
@@ -722,14 +733,12 @@ impl RuntimeRealization {
             });
         }
 
-        for planned in planned_groups.values_mut() {
-            if let Some(index) = active_item
-                .as_ref()
-                .and_then(|active| planned.items.iter().position(|item| item == active))
-            {
-                planned.is_active = true;
-                planned.active_tab = planned.tabs.get(index).cloned();
-            }
+        let (main_node, floating_nodes) = model.roots();
+        if let (Some(root), Some(node)) = (root.as_mut(), main_node) {
+            root.set_sizes(node);
+        }
+        for (planned, node) in floating.iter_mut().zip(floating_nodes) {
+            planned.node.set_sizes(node);
         }
 
         groups.retain(|key, _| used_groups.contains(key));
@@ -826,6 +835,7 @@ impl RuntimeRealization {
         for planned in planned_groups.values() {
             planned.host.title.set_text(&planned.title);
         }
+        self.abandon_splitter();
         self.detach_existing_tree();
         self.detach_before_attach(&desired_owners);
         let mut previous_floating = std::mem::take(&mut self.floating);
@@ -843,12 +853,12 @@ impl RuntimeRealization {
         if let Some(root_node) = root.as_ref() {
             let _ = self.apply_planned_node(root_node, RootKind::Main, &[], &planned_splits);
         }
-        self.main_surface.auto_hide.close();
+        self.main_surface.auto_hide.suspend();
         self.main_surface.preview.clear();
         self.main_surface.targets.clear();
         self.main_surface.insertion_marker.clear();
         self.main_surface.reset_visual_children();
-        if let Some(element) = main_surface_child.clone() {
+        if let Some(element) = main_surface_child {
             self.main_surface.add_main_child(element);
         }
 
@@ -868,7 +878,7 @@ impl RuntimeRealization {
                     )
                 });
             surface.set_root(root.clone());
-            surface.auto_hide.close();
+            surface.auto_hide.suspend();
             surface.preview.clear();
             surface.targets.clear();
             surface.insertion_marker.clear();
@@ -929,13 +939,17 @@ impl RuntimeRealization {
                 }
             } {
                 let size = surface_extent(&surface.surface);
-                surface.auto_hide.open_from_model(item.clone(), side, size);
+                surface.auto_hide.open(item.clone(), side, size);
                 if surface.auto_hide.current().as_ref() == Some(&item) {
                     surface
                         .auto_hide
                         .present_open_item(wrapper, &title, can_pin, can_close);
                 }
             }
+        }
+        self.main_surface.auto_hide.end_suspended_resize();
+        for runtime in &mut floating {
+            runtime.surface.auto_hide.end_suspended_resize();
         }
 
         self.groups = planned_groups
@@ -953,17 +967,26 @@ impl RuntimeRealization {
         self.owners = desired_owners;
         self.root = root;
         self.floating = floating;
-        self.main_surface_child = main_surface_child;
         self.surfaces = surfaces;
         self.splits_by_address = planned_splits
             .into_iter()
             .map(|(address, planned)| (address, (planned.grid, planned.splitters)))
             .collect();
+        self.sync_active_group_chrome(snapshot.active_item.as_ref());
         #[cfg(test)]
         {
             self.full_reconcile_count = self.full_reconcile_count.saturating_add(1);
         }
         host_sync
+    }
+
+    /// Every live surface, main and floating.
+    pub(crate) fn live_surfaces(&self) -> Vec<Rc<dyn UIElementExt>> {
+        self.surfaces
+            .entries()
+            .into_iter()
+            .map(|(_, surface)| surface)
+            .collect()
     }
 
     pub(crate) fn begin_drag(
@@ -1039,13 +1062,13 @@ impl RuntimeRealization {
             let index = items.iter().position(|candidate| candidate == &item)?;
             Some((self.groups.get(group)?.clone(), index, items.len()))
         });
+        self.end_drag();
         self.drag = Some(DragSession::begin(
             model,
             item,
             source_root,
             source_geometry,
         )?);
-        self.clear_previews();
         // Like the reference, the dragged tab leaves its strip while the drag is active. This is
         // presentation only: the model and the page wrapper's ownership are unchanged.
         if from_group
@@ -1131,12 +1154,13 @@ impl RuntimeRealization {
 
     pub(crate) fn preview_drag(
         &mut self,
+        model: &DockLayoutModel,
         target: &ResolvedDockTarget,
         weight: f32,
     ) -> Result<(), DockLayoutError> {
         let insertion_marker = self.insertion_marker_rect(target);
         if let Some(drag) = self.drag.as_mut() {
-            drag.preview(target, weight)?;
+            drag.preview(model, target, weight)?;
         } else {
             return Err(DockLayoutError::InvalidSnapshot {
                 reason: "dock preview requested without an active drag".to_owned(),
@@ -1190,6 +1214,7 @@ impl RuntimeRealization {
 
     pub(crate) fn floating_candidate(
         &mut self,
+        model: &DockLayoutModel,
         bounds: crate::Rect,
     ) -> Result<DockLayoutModel, DockLayoutError> {
         let Some(drag) = self.drag.as_mut() else {
@@ -1197,7 +1222,7 @@ impl RuntimeRealization {
                 reason: "floating candidate requested without an active drag".to_owned(),
             });
         };
-        drag.set_floating_candidate(bounds)
+        drag.set_floating_candidate(model, bounds)
     }
 
     #[cfg(test)]
@@ -1476,13 +1501,18 @@ impl RuntimeRealization {
                         y: surface_local_point.y - bounds.y,
                     };
                     let header = group_view.tab_insertion_boundary(0)?;
+                    let strip_start = header.x;
                     (local.y >= header.y
                         && local.y <= header.y + header.height
                         && local.x >= 0.0
                         && local.x <= bounds.width)
                         .then(|| {
                             group_view
-                                .tab_insertion_index_at(local)
+                                .tab_insertion_index_at(Point {
+                                    // The group's margin beside the strip belongs to its start.
+                                    x: local.x.max(strip_start),
+                                    y: local.y,
+                                })
                                 .map(|index| (group.clone(), *bounds, index))
                         })?
                 })
@@ -1510,10 +1540,53 @@ impl RuntimeRealization {
             surface_local_point,
             frames.iter().cloned(),
         );
+        let target = target.map(|target| self.stay_target(&target, &frames).unwrap_or(target));
         Some(DropResolution {
             root,
             hovered_group: hovered.map(|(_, bounds)| bounds),
             target,
+        })
+    }
+
+    /// The dragged item's own group, when `target` is beside a group or root that holds only that
+    /// item: the drop then leaves it where it is (`DockLayoutModel::group_left_empty_by`).
+    fn stay_target(
+        &self,
+        target: &ResolvedDockTarget,
+        frames: &[(SnapshotGroupKey, Rect)],
+    ) -> Option<ResolvedDockTarget> {
+        if target.target == crate::DockTarget::Center {
+            return None;
+        }
+        let item = self.drag.as_ref()?.item();
+        let mut left = Vec::new();
+        for (key, items) in &self.group_items {
+            let beside = match &target.group {
+                Some(group) => group == key,
+                None => self.group_roots.get(key) == Some(&target.root),
+            };
+            if !beside {
+                continue;
+            }
+            if let SnapshotGroupKey::Authored(id) = key
+                && self.registry.group_show_when_empty(id)
+            {
+                return None;
+            }
+            left.extend(items.iter().map(|item| (key, item)));
+        }
+        let [(own, only)] = left.as_slice() else {
+            return None;
+        };
+        let frame = frames.iter().find(|(key, _)| key == *own)?.1;
+        (*only == item).then_some(())?;
+        Some(ResolvedDockTarget {
+            root: target.root.clone(),
+            target: crate::DockTarget::Center,
+            group: Some((*own).clone()),
+            group_bounds: Some(frame),
+            preview_rect: group_preview(frame, crate::DockTarget::Center)?,
+            tab_insert_index: None,
         })
     }
 
@@ -1529,27 +1602,27 @@ impl RuntimeRealization {
         let group_node: Rc<dyn UIElementExt> = group_view.clone();
         let group_bounds = SurfaceRegistry::bounds_in_surface_local(&group_node, &surface)?;
         let boundary = group_view.tab_insertion_boundary(index)?;
+        // An overflowing strip is clipped at its group, and so is the edge of a header beyond it.
+        let last = (group_bounds.width - TAB_INSERTION_MARKER_WIDTH).max(0.0);
         Some(Rect {
-            x: group_bounds.x + boundary.x,
+            x: group_bounds.x + boundary.x.clamp(0.0, last),
             y: group_bounds.y + boundary.y,
             width: TAB_INSERTION_MARKER_WIDTH,
             height: boundary.height,
         })
     }
 
-    pub(crate) fn finish_drag(&mut self, commit: bool) -> Option<DockLayoutModel> {
-        self.restore_drag_hidden_tab();
-        let result = if let Some(mut drag) = self.drag.take() {
-            if commit {
-                drag.commit()
-            } else {
-                Some(drag.cancel())
-            }
-        } else {
-            None
-        };
-        self.clear_previews();
+    /// Ends the drag and returns `model` with the drop applied.
+    pub(crate) fn commit_drag(&mut self, model: &DockLayoutModel) -> Option<DockLayoutModel> {
+        let result = self.drag.take().and_then(|mut drag| drag.commit(model));
+        self.end_drag();
         result
+    }
+
+    pub(crate) fn end_drag(&mut self) {
+        self.drag = None;
+        self.restore_drag_hidden_tab();
+        self.clear_previews();
     }
 
     #[cfg(test)]
@@ -1562,117 +1635,125 @@ impl RuntimeRealization {
 
     pub(crate) fn begin_splitter(
         &mut self,
-        model: &DockLayoutModel,
         address: SplitAddress,
         boundary: usize,
         grid: Rc<Grid>,
         orientation: crate::Orientation,
     ) -> bool {
-        self.splitter = SplitterSession::begin(model, address, boundary, grid, orientation.into());
+        if self.splitter.is_some() {
+            return false;
+        }
+        self.splitter = SplitterSession::begin(address, boundary, grid, orientation.into());
         self.splitter.is_some()
     }
 
     pub(crate) fn finish_splitter(
         &mut self,
+        model: &DockLayoutModel,
         canceled: bool,
         cumulative_delta: f32,
     ) -> Option<DockLayoutModel> {
-        let mut splitter = self.splitter.take()?;
-        if canceled {
-            splitter.cancel();
+        let splitter = self.splitter.take()?;
+        // A click chooses no size.
+        if canceled || cumulative_delta == 0.0 {
             return None;
         }
-        self.remember_fixed_tracks(&splitter.address().clone());
-        splitter.commit(cumulative_delta)
+        self.remember_fixed_tracks(splitter.address(), splitter.boundary());
+        splitter.commit(model, cumulative_delta)
     }
 
-    /// Authored groups contained by a runtime node.
-    fn node_group_ids(&self, node: &RuntimeNode) -> Vec<DockGroupId> {
-        match node {
-            RuntimeNode::Group { host } => self
-                .group_hosts
-                .iter()
-                .find(|(_, candidate)| Rc::ptr_eq(&candidate.container, host))
-                .and_then(|(key, _)| match key {
-                    SnapshotGroupKey::Authored(id) => Some(vec![id.clone()]),
-                    SnapshotGroupKey::Generated(_) => None,
-                })
-                .unwrap_or_default(),
-            RuntimeNode::Split { children, .. } => children
-                .iter()
-                .flat_map(|child| self.node_group_ids(child))
+    /// The declared group of a group node.
+    fn declared_group(&self, node: &RuntimeNode) -> Option<DockGroupId> {
+        let RuntimeNode::Group { host, .. } = node else {
+            return None;
+        };
+        let mut hosts = self.group_hosts.iter();
+        match hosts.find(|(_, candidate)| Rc::ptr_eq(&candidate.container, host))? {
+            (SnapshotGroupKey::Authored(id), _) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// The declared group whose size the node has along an axis (`width` = true), with the number
+    /// of the [`SizeSource`].
+    fn size_owner(&self, node: &RuntimeNode, width: bool) -> Option<(DockGroupId, u64)> {
+        match node.size().along(width) {
+            SizeSource::Own => self.declared_group(node).map(|group| (group, 0)),
+            SizeSource::Given => None,
+            SizeSource::From { group, copy } => Some((group.clone(), *copy)),
+        }
+    }
+
+    fn owner_extent(&self, (group, copy): &(DockGroupId, u64), width: bool) -> Option<f32> {
+        let resized = |copy| self.fixed_overrides.get(&(group.clone(), copy, width));
+        resized(*copy).or_else(|| resized(0)).copied().or({
+            let extent = self.registry.group_extent(group);
+            if width { extent.width } else { extent.height }
+        })
+    }
+
+    /// Fixed extent of `node` along an axis (`width` = true), following the reference: the size
+    /// the node has ([`SizeSource`]), or for a declared split across the axis the largest child
+    /// extent when every child is fixed. Anything else is star-sized.
+    fn node_fixed_extent(&self, node: &RuntimeNode, width: bool) -> Option<f32> {
+        if let Some(owner) = self.size_owner(node, width) {
+            return self.owner_extent(&owner, width);
+        }
+        let extents: Option<Vec<f32>> = column_children(node, width)?
+            .iter()
+            .map(|child| self.node_fixed_extent(child, width))
+            .collect();
+        extents?.into_iter().reduce(f32::max)
+    }
+
+    /// Minimum/maximum of `node` along an axis, from the same declaration as its size; a declared
+    /// split across the axis uses the largest child minimum and the smallest child maximum.
+    fn node_extent_limits(&self, node: &RuntimeNode, width: bool) -> (Option<f32>, Option<f32>) {
+        if let Some((group, _)) = self.size_owner(node, width) {
+            let extent = self.registry.group_extent(&group);
+            return if width {
+                (extent.min_width, extent.max_width)
+            } else {
+                (extent.min_height, extent.max_height)
+            };
+        }
+        let limits: Vec<_> = column_children(node, width)
+            .into_iter()
+            .flatten()
+            .map(|child| self.node_extent_limits(child, width))
+            .collect();
+        let min = limits.iter().filter_map(|(min, _)| *min).reduce(f32::max);
+        let max = limits.iter().filter_map(|(_, max)| *max).reduce(f32::min);
+        (min, max)
+    }
+
+    /// The owners that make up the node's size along an axis.
+    fn size_owners(&self, node: &RuntimeNode, width: bool) -> Vec<(DockGroupId, u64)> {
+        match self.size_owner(node, width) {
+            Some(owner) => vec![owner],
+            None => column_children(node, width)
+                .into_iter()
+                .flatten()
+                .flat_map(|child| self.size_owners(child, width))
                 .collect(),
         }
     }
 
-    /// Fixed extent of `node` along an axis (`width` = true), following the reference: a group
-    /// with an authored (or runtime-resized) size is fixed; a split perpendicular to the axis is
-    /// fixed when every child is, at the largest child extent. Anything else is star-sized.
-    fn node_fixed_extent(&self, node: &RuntimeNode, width: bool) -> Option<f32> {
-        match node {
-            RuntimeNode::Group { .. } => {
-                let id = self.node_group_ids(node).into_iter().next()?;
-                self.fixed_overrides.get(&(id.clone(), width)).copied().or({
-                    let extent = self.registry.group_extent(&id);
-                    if width { extent.width } else { extent.height }
-                })
+    /// Every size owner in the realized trees, by axis.
+    fn all_size_owners(&self) -> BTreeSet<(DockGroupId, u64, bool)> {
+        let floating = self.floating.iter().map(|floating| &floating.node);
+        let mut nodes: Vec<_> = self.root.iter().chain(floating).collect();
+        let mut owners = BTreeSet::new();
+        while let Some(node) = nodes.pop() {
+            for width in [true, false] {
+                let owner = self.size_owner(node, width);
+                owners.extend(owner.map(|(group, copy)| (group, copy, width)));
             }
-            RuntimeNode::Split {
-                children,
-                orientation,
-                ..
-            } => {
-                let perpendicular = match orientation {
-                    SnapshotOrientation::Horizontal => !width,
-                    SnapshotOrientation::Vertical => width,
-                };
-                if !perpendicular || children.is_empty() {
-                    return None;
-                }
-                children
-                    .iter()
-                    .map(|child| self.node_fixed_extent(child, width))
-                    .try_fold(0.0_f32, |acc, extent| extent.map(|extent| acc.max(extent)))
+            if let RuntimeNode::Split { children, .. } = node {
+                nodes.extend(children);
             }
         }
-    }
-
-    /// Authored minimum/maximum of `node` along an axis; a split perpendicular to the axis uses
-    /// the largest child minimum and the smallest child maximum.
-    fn node_extent_limits(&self, node: &RuntimeNode, width: bool) -> (Option<f32>, Option<f32>) {
-        match node {
-            RuntimeNode::Group { .. } => {
-                let Some(id) = self.node_group_ids(node).into_iter().next() else {
-                    return (None, None);
-                };
-                let extent = self.registry.group_extent(&id);
-                if width {
-                    (extent.min_width, extent.max_width)
-                } else {
-                    (extent.min_height, extent.max_height)
-                }
-            }
-            RuntimeNode::Split {
-                children,
-                orientation,
-                ..
-            } => {
-                let perpendicular = match orientation {
-                    SnapshotOrientation::Horizontal => !width,
-                    SnapshotOrientation::Vertical => width,
-                };
-                if !perpendicular {
-                    return (None, None);
-                }
-                let limits: Vec<_> = children
-                    .iter()
-                    .map(|child| self.node_extent_limits(child, width))
-                    .collect();
-                let min = limits.iter().filter_map(|(min, _)| *min).reduce(f32::max);
-                let max = limits.iter().filter_map(|(_, max)| *max).reduce(f32::min);
-                (min, max)
-            }
-        }
+        owners
     }
 
     fn runtime_node_at(&self, address: &SplitAddress) -> Option<&RuntimeNode> {
@@ -1689,8 +1770,9 @@ impl RuntimeRealization {
         Some(node)
     }
 
-    /// After a splitter drag, keeps each fixed-size child at its new pixel extent for this runtime.
-    fn remember_fixed_tracks(&mut self, address: &SplitAddress) {
+    /// After a splitter drag, keeps a fixed-size child beside it at its new pixel extent for this
+    /// runtime.
+    fn remember_fixed_tracks(&mut self, address: &SplitAddress, boundary: usize) {
         let Some(RuntimeNode::Split {
             children,
             grid,
@@ -1706,32 +1788,34 @@ impl RuntimeRealization {
         } else {
             grid.rows.borrow().clone()
         };
-        let mut remembered = Vec::new();
-        for (child, track) in children.iter().zip(tracks) {
+        let mut remembered = BTreeMap::new();
+        for (child, track) in children.iter().zip(tracks).skip(boundary).take(2) {
             if let GridLength::Fixed(extent) = track
                 && self.node_fixed_extent(child, width).is_some()
             {
-                for id in self.node_group_ids(child) {
-                    remembered.push(((id, width), extent));
+                for (group, copy) in self.size_owners(child, width) {
+                    remembered.insert((group, copy, width), extent);
                 }
+            }
+        }
+        // What took the group's size over before the group came back keeps the size it had so far.
+        for (group, copy, width) in self.all_size_owners() {
+            let owner = (group, copy);
+            if remembered.contains_key(&(owner.0.clone(), 0, width))
+                && let Some(extent) = self.owner_extent(&owner, width)
+            {
+                let (group, copy) = owner;
+                remembered.entry((group, copy, width)).or_insert(extent);
             }
         }
         self.fixed_overrides.extend(remembered);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn open_auto_hide(&mut self, item: DockItemId) -> Option<DockItemId> {
-        let root = self.auto_hide_roots.get(&item)?.0.clone();
-        self.open_auto_hide_on(root, item)
-    }
-
-    pub(crate) fn present_auto_hide(&self, item: &DockItemId) {
-        let Some((root, _side)) = self.auto_hide_roots.get(item) else {
-            return;
-        };
-        if let Some(surface) = self.surface_runtime(root) {
-            self.present_auto_hide_item(surface, item);
-        }
+    /// Whether a surface shows the item's auto-hide pane.
+    pub(crate) fn shows_auto_hide(&self, item: &DockItemId) -> bool {
+        std::iter::once(&self.main_surface)
+            .chain(self.floating.iter().map(|runtime| &runtime.surface))
+            .any(|surface| surface.auto_hide.current().as_ref() == Some(item))
     }
 
     pub(crate) fn dismiss_auto_hide_for_drag(&self, item: &DockItemId) {
@@ -1755,28 +1839,17 @@ impl RuntimeRealization {
         );
     }
 
-    pub(crate) fn open_auto_hide_on(
-        &mut self,
-        root: RootKind,
-        item: DockItemId,
-    ) -> Option<DockItemId> {
+    /// Shows the item's pane on the surface that holds the item now, and no other pane.
+    pub(crate) fn open_auto_hide(&mut self, item: DockItemId) -> Option<DockItemId> {
         self.clear_auto_hide_presentations();
-        let wrapper = self.registry.wrapper(&item);
-        let side = self.auto_hide_roots.get(&item)?.1;
+        let (root, side) = self.auto_hide_roots.get(&item)?.clone();
         let size = surface_extent(&self.surface_runtime(&root)?.surface);
-        let authored = self.registry.items.get(&item)?;
-        let title = authored.title_value();
-        let can_pin = authored.can_pin_value();
-        let can_close = authored.can_close_value();
+        self.registry.items.get(&item)?;
         let previous = self
             .surface_runtime_mut(&root)?
             .auto_hide
-            .open(item, side, size);
-        if let Some(surface) = self.surface_runtime(&root) {
-            surface
-                .auto_hide
-                .present_open_item(wrapper, &title, can_pin, can_close);
-        }
+            .open(item.clone(), side, size);
+        self.present_auto_hide_item(self.surface_runtime(&root)?, &item);
         previous
     }
 
@@ -1792,9 +1865,6 @@ impl RuntimeRealization {
             .position(|item| item == &selected)
     }
 
-    /// Applies the non-structural part of a live tab selection. The caller has already changed
-    /// the retained `CustomTabView` selected index, so this method only accepts a selection when
-    /// the model transformation preserves every item/group/root relationship.
     /// The selected index of a realized group view, if the group is realized and non-empty.
     pub(crate) fn group_selected_index(&self, group: &SnapshotGroupKey) -> Option<usize> {
         self.groups
@@ -1803,6 +1873,9 @@ impl RuntimeRealization {
             .map(|view| view.selected_index())
     }
 
+    /// Applies the non-structural part of a live tab selection. The caller has already changed
+    /// the retained `CustomTabView` selected index, so this method only accepts a selection when
+    /// the model transformation preserves every item/group/root relationship.
     pub(crate) fn apply_selection_fast_path(
         &mut self,
         model: &DockLayoutModel,
@@ -1854,7 +1927,7 @@ impl RuntimeRealization {
                     Visibility::Collapsed
                 });
         }
-        self.sync_active_group_chrome(model);
+        self.sync_active_group_chrome(model.active_item().as_ref());
         for owner in self.owners.values_mut() {
             if matches!(owner, RuntimePresentationOwner::AutoHide { .. }) {
                 *owner = RuntimePresentationOwner::None;
@@ -1864,21 +1937,17 @@ impl RuntimeRealization {
         true
     }
 
-    fn sync_active_group_chrome(&self, model: &DockLayoutModel) {
-        let active_item = model.active_item();
-        for (group, host) in &self.group_hosts {
-            let view = self.groups.get(group);
+    /// Presents activity like WinUI.Dock's `IsActive` state: the strip and frame lines of the group
+    /// that holds the active item take the accent, and that item's tab alone shows its marker.
+    /// Every wrapper is visited, so an item that changed or lost its group keeps no old marker.
+    fn sync_active_group_chrome(&self, active: Option<&DockItemId>) {
+        for (group, view) in &self.groups {
             let items = self.group_items.get(group);
-            let active_index = active_item.as_ref().and_then(|active| {
-                items.and_then(|items| items.iter().position(|item| item == active))
-            });
-            let active_tab = active_item
-                .as_ref()
-                .filter(|_| active_index.is_some())
-                .and_then(|active| self.registry.wrapper(active));
-            if let Some(view) = view {
-                host.present_active(view, active_tab.is_some(), active_tab);
-            }
+            let holds = |active| items.is_some_and(|items| items.contains(active));
+            view.set_active_chrome(active.is_some_and(holds));
+        }
+        for (item, wrapper) in &self.registry.wrappers {
+            wrapper.set_active_document_marker_visible(active == Some(item));
         }
     }
 
@@ -1906,7 +1975,7 @@ impl RuntimeRealization {
         self.surface_root.children().clear();
         self.drag = None;
         self.restore_drag_hidden_tab();
-        self.splitter = None;
+        self.abandon_splitter();
         self.clear_previews();
         self.main_surface.auto_hide.close();
         self.floating_hosts.close_empty();
@@ -2056,11 +2125,10 @@ impl RuntimeRealization {
                         title_visibility,
                         pin_visibility,
                         close_visibility,
-                        is_active: false,
-                        active_tab: None,
                     },
                 );
                 Ok(RuntimeNode::Group {
+                    size: NodeSize::default(),
                     host: host.container.clone(),
                 })
             }
@@ -2121,6 +2189,7 @@ impl RuntimeRealization {
                     },
                 );
                 Ok(RuntimeNode::Split {
+                    size: NodeSize::default(),
                     children,
                     grid,
                     orientation: *orientation,
@@ -2179,27 +2248,13 @@ impl RuntimeRealization {
         pin_button.children().add(Self::private_icon(true));
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let pin_group = group.clone();
-        pin_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_released",
-            Box::new(move |event, args| {
-                if event.button != Some(crate::core::input::MouseButton::Left) {
-                    return;
-                }
-                args.handled.set(true);
-                let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
-                if let Some(owner) = owner {
-                    owner.handle_selected_item_pin(pin_group.clone());
-                }
-            }),
-        );
-        pin_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_pressed",
-            Box::new(|event, args| {
-                if event.button == Some(crate::core::input::MouseButton::Left) {
-                    args.handled.set(true);
-                }
-            }),
-        );
+        let target = self.selected_item_of(pin_group.clone());
+        on_click(&pin_button, target, move |_| {
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_selected_item_pin(pin_group.clone());
+            }
+        });
         content_header.children().add(pin_button.clone());
 
         let close_button = Grid::new();
@@ -2215,27 +2270,13 @@ impl RuntimeRealization {
         close_button.children().add(Self::private_icon(false));
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let close_group = group.clone();
-        close_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_released",
-            Box::new(move |event, args| {
-                if event.button != Some(crate::core::input::MouseButton::Left) {
-                    return;
-                }
-                args.handled.set(true);
-                let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
-                if let Some(owner) = owner {
-                    owner.handle_selected_item_close(close_group.clone());
-                }
-            }),
-        );
-        close_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_pressed",
-            Box::new(|event, args| {
-                if event.button == Some(crate::core::input::MouseButton::Left) {
-                    args.handled.set(true);
-                }
-            }),
-        );
+        let target = self.selected_item_of(close_group.clone());
+        on_click(&close_button, target, move |_| {
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_selected_item_close(close_group.clone());
+            }
+        });
         content_header.children().add(close_button.clone());
         content_header.set_attached("Grid", "row", 0i32);
         content_header.set_attached("Grid", "column", 0i32);
@@ -2278,7 +2319,6 @@ impl RuntimeRealization {
             content_header,
             content_header_host,
             content_header_rule,
-            active_tab: Rc::new(std::cell::RefCell::new(None)),
             title,
             pin_button,
             close_button,
@@ -2333,9 +2373,6 @@ impl RuntimeRealization {
                 planned.view.select_index(index);
             }
         }
-        planned
-            .host
-            .present_active(&planned.view, planned.is_active, planned.active_tab.clone());
         planned.host.container.children().clear();
         planned.host.container.set_visibility(planned.visibility);
         planned
@@ -2499,7 +2536,7 @@ impl RuntimeRealization {
         splits: &BTreeMap<SplitAddress, PlannedSplit>,
     ) -> Rc<dyn UIElementExt> {
         match node {
-            RuntimeNode::Group { host } => host.clone(),
+            RuntimeNode::Group { host, .. } => host.clone(),
             RuntimeNode::Split { children, grid, .. } => {
                 let address = SplitAddress {
                     root: root_kind.clone(),
@@ -2598,6 +2635,18 @@ impl RuntimeRealization {
         }
     }
 
+    /// Reads the group's selected item, for a handler on the group's own elements.
+    fn selected_item_of(
+        &self,
+        group: SnapshotGroupKey,
+    ) -> impl Fn() -> Option<DockItemId> + 'static {
+        let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
+        move || {
+            let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
+            owner?.selected_item_of(&group)
+        }
+    }
+
     fn wire_group_callbacks(&self, view: &Rc<CustomTabView>, group: SnapshotGroupKey) {
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let reconciling = self.reconciling.clone();
@@ -2681,11 +2730,12 @@ impl RuntimeRealization {
 
     fn wire_splitter(
         &self,
-        host: &SplitterHost,
+        host: &Rc<SplitterHost>,
         grid: Rc<Grid>,
         address: SplitAddress,
         boundary: usize,
     ) {
+        let start_host: Weak<SplitterHost> = Rc::downgrade(host);
         let weak_owner: Weak<crate::DockingControl> = self.owner.clone();
         let reconciling = self.reconciling.clone();
         let start_grid: Weak<Grid> = Rc::downgrade(&grid);
@@ -2697,12 +2747,16 @@ impl RuntimeRealization {
             let owner: Option<Rc<crate::DockingControl>> = weak_owner.upgrade();
             let start_grid: Option<Rc<Grid>> = start_grid.upgrade();
             if let (Some(owner), Some(start_grid)) = (owner, start_grid) {
-                owner.handle_splitter_started(
+                let started = owner.handle_splitter_started(
                     start_address.clone(),
                     boundary,
                     start_grid.clone(),
                     args,
                 );
+                if !started && let Some(host) = start_host.upgrade() {
+                    // Another splitter is being dragged, and only one resize is stored.
+                    host.with_splitter(|splitter| splitter.abandon_resize());
+                }
             }
         });
 
@@ -2887,21 +2941,22 @@ impl RuntimeRealization {
 
 impl RuntimeRealization {
     fn detach_existing_tree(&mut self) {
-        if let Some(old_main) = self.main_surface_child.take() {
-            self.surface_root.children().remove(&old_main);
-        }
+        // Every surface lets go of its old content before any new parent takes it: removing an
+        // element from its old parent afterwards would cut it off from the new one.
+        self.main_surface.detach_main_child();
         if let Some(root) = self.root.as_ref() {
             detach_runtime_node(root);
         }
-        self.main_surface.auto_hide.close();
+        self.main_surface.auto_hide.suspend();
         self.main_surface.preview.clear();
         self.main_surface.targets.clear();
         self.main_surface.insertion_marker.clear();
         for runtime in &mut self.floating {
-            runtime.surface.auto_hide.close();
+            runtime.surface.auto_hide.suspend();
             runtime.surface.preview.clear();
             runtime.surface.targets.clear();
             runtime.surface.insertion_marker.clear();
+            runtime.surface.detach_main_child();
             runtime.surface.surface.content_root().children().clear();
             detach_runtime_node(&runtime.node);
         }
@@ -3033,7 +3088,7 @@ fn new_docking_menu_item() -> Rc<dyn MenuItemExt> {
 
 fn detach_runtime_node(node: &RuntimeNode) {
     match node {
-        RuntimeNode::Group { host } => {
+        RuntimeNode::Group { host, .. } => {
             host.children().clear();
         }
         RuntimeNode::Split { children, grid, .. } => {
@@ -3061,19 +3116,12 @@ pub(crate) struct DropResolution {
     pub(crate) target: Option<ResolvedDockTarget>,
 }
 
-/// Last arranged size of a surface for sizing its auto-hide pane. The retained surface view keeps
-/// its arrangement while reconciliation rebuilds (and re-invalidates) its content root.
+/// Arranged size of a surface for sizing its auto-hide pane, or zero while its layout is pending:
+/// the surface then sizes the pane itself when it is arranged.
 fn surface_extent(surface: &Rc<DockSurfaceView>) -> Size {
-    let content = surface.content_root();
     Size {
-        width: surface
-            .arranged_width()
-            .or_else(|| content.arranged_width())
-            .unwrap_or(1.0),
-        height: surface
-            .arranged_height()
-            .or_else(|| content.arranged_height())
-            .unwrap_or(1.0),
+        width: surface.arranged_width().unwrap_or(0.0),
+        height: surface.arranged_height().unwrap_or(0.0),
     }
 }
 

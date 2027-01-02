@@ -1204,6 +1204,29 @@ fn removing_a_tab_during_drag_cancels_the_gesture() {
 }
 
 #[test]
+fn a_forwarded_gesture_stays_with_its_item_when_an_earlier_one_leaves() {
+    use elwindui_custom_controls::TabItemPointerEvent;
+    let items: Vec<_> = (0..3).map(|_| CustomTabViewItem::new_item()).collect();
+    let view = CustomTabView::new_view();
+    view.set_children(items.clone());
+    view.set_selected_index(1);
+    let completed = Rc::new(RefCell::new(Vec::<TabDragCompleted>::new()));
+    let completed_for_callback = completed.clone();
+    view.set_on_tab_drag_completed(Box::new(move |payload| {
+        completed_for_callback.borrow_mut().push(payload);
+    }));
+    let left = Some(MouseButton::Left);
+    let at = |x, button| pointer(Point { x, y: 1.0 }, button);
+    view.forward_selected_item_pointer_event(TabItemPointerEvent::Pressed(at(1.0, left)));
+    view.forward_selected_item_pointer_event(TabItemPointerEvent::Moved(at(9.0, None)));
+    view.set_children(items[1..].to_vec());
+    view.forward_selected_item_pointer_event(TabItemPointerEvent::Released(at(9.0, left)));
+    let completed = completed.borrow();
+    assert_eq!(completed.len(), 1);
+    assert_eq!((completed[0].index, completed[0].canceled), (0, false));
+}
+
+#[test]
 fn tab_icon_realization_uses_core_icon_source_element() {
     let item = CustomTabViewItem::new_item();
     item.set_icon(Some(IconSource::System(SystemIcon::Add)));
@@ -1238,19 +1261,18 @@ fn tab_header_render_tree_is_composed_from_standard_visuals() {
 
 #[test]
 fn tab_insertion_uses_retained_unequal_header_midpoints_and_boundaries() {
-    let first = CustomTabViewItem::new_item();
-    first.set_header("A".to_string());
-    first.set_width(80.0);
-    let second = CustomTabViewItem::new_item();
-    second.set_header("B".to_string());
-    second.set_width(140.0);
-    let third = CustomTabViewItem::new_item();
-    third.set_header("C".to_string());
-    third.set_width(80.0);
+    let items: Vec<_> = ["A", "A rather longer title", "C"]
+        .iter()
+        .map(|title| {
+            let item = CustomTabViewItem::new_item();
+            item.set_header((*title).to_string());
+            item
+        })
+        .collect();
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
     view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
-    view.set_children(vec![first, second, third]);
+    view.set_children(items.clone());
     let root: Rc<dyn UIElementExt> = view.clone();
     layout_root(
         &root,
@@ -1260,58 +1282,43 @@ fn tab_insertion_uses_retained_unequal_header_midpoints_and_boundaries() {
         },
     );
 
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 47.0, y: 16.0 }),
-        Some(0)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 49.0, y: 16.0 }),
-        Some(0)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 50.0, y: 16.0 }),
-        Some(1)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 157.0, y: 16.0 }),
-        Some(1)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 160.0, y: 16.0 }),
-        Some(2)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 267.0, y: 16.0 }),
-        Some(2)
-    );
-    assert_eq!(
-        view.tab_insertion_index_at(Point { x: 270.0, y: 16.0 }),
-        Some(3)
-    );
+    let widths: Vec<_> = items
+        .iter()
+        .map(|item| item.arranged_width().unwrap())
+        .collect();
+    assert!(widths[1] > widths[0] + 20.0, "{widths:?}");
+    let index = |x| view.tab_insertion_index_at(Point { x, y: 16.0 });
+    for (at, item) in items.iter().enumerate() {
+        let item: Rc<dyn UIElementExt> = item.clone();
+        let start = root_x(&item);
+        let middle = start + widths[at] * 0.5;
+        assert_eq!(index(middle - 1.0), Some(at));
+        assert_eq!(index(middle + 1.0), Some(at + 1));
+        let edge = |at| view.tab_insertion_boundary(at).unwrap().x;
+        assert!((edge(at) - start).abs() <= 4.0, "{at}");
+        assert!((edge(at + 1) - start - widths[at]).abs() <= 4.0, "{at}");
+    }
     assert_eq!(
         view.tab_insertion_index_at(Point { x: 150.0, y: 60.0 }),
         None
     );
-    assert_eq!(view.tab_insertion_boundary(0).map(|rect| rect.x), Some(9.0));
-    assert_eq!(
-        view.tab_insertion_boundary(1).map(|rect| rect.x),
-        Some(89.0)
-    );
-    assert_eq!(
-        view.tab_insertion_boundary(2).map(|rect| rect.x),
-        Some(229.0)
-    );
-    assert_eq!(
-        view.tab_insertion_boundary(3).map(|rect| rect.x),
-        Some(309.0)
-    );
+}
+
+/// Left edge of an arranged element in its root.
+fn root_x(element: &Rc<dyn UIElementExt>) -> f32 {
+    let mut x = 0.0;
+    let mut current = Some(element.clone());
+    while let Some(element) = current {
+        x += element.arranged_offset().unwrap().x;
+        current = element.visual_parent();
+    }
+    x
 }
 
 #[test]
 fn compact_and_empty_tab_strips_share_the_retained_geometry_path() {
     let first = CustomTabViewItem::new_item();
     first.set_header("compact".to_string());
-    first.set_width(120.0);
     let view = CustomTabView::new_view();
     view.set_connected_chrome(true);
     view.set_tab_width_mode(elwindui_custom_controls::TabWidthMode::SizeToContent);
@@ -1325,7 +1332,7 @@ fn compact_and_empty_tab_strips_share_the_retained_geometry_path() {
         },
     );
     assert_eq!(
-        view.tab_insertion_index_at(Point { x: 60.0, y: 14.0 }),
+        view.tab_insertion_index_at(Point { x: 12.0, y: 14.0 }),
         Some(0)
     );
     assert_eq!(
@@ -1930,6 +1937,51 @@ fn custom_grid_splitter_rejects_out_of_range_pair_without_transaction() {
     assert_eq!(*delta.borrow(), 0);
     assert_eq!(*completed.borrow(), 0);
     assert_eq!(*grid.columns.borrow(), original);
+}
+
+#[test]
+fn a_resize_abandoned_while_its_delta_is_notified_does_not_complete() {
+    for keyboard in [false, true] {
+        let grid = Grid::new();
+        let columns = [100.0, 6.0, 100.0].map(GridLength::Fixed);
+        grid.set_rows(vec![GridLength::Star(1.0)]);
+        grid.set_columns(columns.to_vec());
+        let splitter = CustomGridSplitter::new_splitter();
+        splitter.set_resize_direction(GridResizeDirection::Columns);
+        splitter.set_resize_behavior(GridResizeBehavior::PreviousAndNext);
+        splitter.set_attached("Grid", "column", 1i32);
+        grid.children().add(splitter.clone());
+        let root: Rc<dyn UIElementExt> = grid.clone();
+        let target: Rc<dyn UIElementExt> = splitter.clone();
+        let size = Size {
+            width: 206.0,
+            height: 100.0,
+        };
+        layout_root(&root, size);
+        let weak = Rc::downgrade(&splitter);
+        splitter.set_on_resize_delta(Box::new(move |_| weak.upgrade().unwrap().abandon_resize()));
+        let completed = Rc::new(RefCell::new(0));
+        let count = completed.clone();
+        splitter.set_on_resize_completed(Box::new(move |_| *count.borrow_mut() += 1));
+        if keyboard {
+            let key = elwindui_core::input::KeyEventArgs {
+                key: elwindui_core::input::Key::Right,
+                modifiers: Default::default(),
+                is_repeat: false,
+            };
+            dispatch_routed(&target, "on_key_down", &key, &RoutedEventArgs::default());
+        } else {
+            for (name, x) in [
+                ("on_pointer_pressed", 103.0),
+                ("on_pointer_released", 123.0),
+            ] {
+                let event = pointer(Point { x, y: 50.0 }, Some(MouseButton::Left));
+                dispatch_routed(&target, name, &event, &RoutedEventArgs::default());
+            }
+        }
+        assert_eq!(*completed.borrow(), 0, "keyboard {keyboard}");
+        assert_eq!(grid.columns.borrow().as_slice(), &columns);
+    }
 }
 
 #[test]
@@ -3835,4 +3887,152 @@ fn overflow_scroll_buttons_are_accessible_buttons() {
         find_state(&snapshot.roots, "Scroll tab list forward"),
         Some(false)
     );
+}
+
+/// Runs the pending layout only when it is flushed.
+struct FlushingHost(std::rc::Weak<dyn UIElementExt>, Size);
+
+impl elwindui_core::ui::RelayoutHost for FlushingHost {
+    fn request_relayout(&self, _: u64, _: elwindui_core::ui::InvalidationKind) {}
+    fn flush_interactive_relayout(&self) {
+        if let Some(root) = self.0.upgrade() {
+            layout_root(&root, self.1);
+        }
+    }
+}
+
+/// The release that closes a tab may come before the layout an application change asked for.
+#[test]
+fn a_tab_is_closed_while_layout_is_pending() {
+    let size = Size {
+        width: 400.0,
+        height: 120.0,
+    };
+    for from_right in [9.0, 1.0] {
+        let (view, _, _) = add_view(2);
+        view.set_close_button_presentation(CloseButtonPresentation::Always);
+        let closed = Rc::new(RefCell::new(0));
+        let count = closed.clone();
+        view.set_on_close_request(Box::new(move |_| *count.borrow_mut() += 1));
+        let root: Rc<dyn UIElementExt> = view.clone();
+        layout_root(&root, size);
+        root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root), size))));
+        let close: Rc<dyn UIElementExt> = view.tab_items()[1].close_button();
+        let origin = absolute_offset(&close);
+        let position = Point {
+            x: origin.x + close.arranged_width().unwrap() - from_right,
+            y: origin.y + close.arranged_height().unwrap() / 2.0,
+        };
+        let event = PointerEventArgs {
+            position,
+            screen_position: None,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+        };
+        for name in ["on_pointer_pressed", "on_pointer_released"] {
+            // Every offset up to the root is gone until the next layout.
+            let mut node = Some(close.clone());
+            while let Some(element) = node {
+                element.invalidate_measure();
+                node = element.visual_parent();
+            }
+            dispatch_routed(&close, name, &event, &RoutedEventArgs::default());
+        }
+        assert_eq!(*closed.borrow(), 1, "{from_right}");
+    }
+}
+
+/// An application that turns columns into rows before the next layout: the key acts on the coming
+/// axis, as it does once that layout has run.
+#[test]
+fn a_key_on_an_auto_splitter_follows_the_pending_layout() {
+    const SIZE: Size = Size {
+        width: 300.0,
+        height: 300.0,
+    };
+    let star = || GridLength::Star(1.0);
+    for (key, resizes) in [(Key::Down, true), (Key::Right, false)] {
+        for settled in [true, false] {
+            let grid = Grid::new();
+            grid.set_rows(vec![star()]);
+            grid.set_columns(vec![star(), GridLength::Fixed(8.0), star()]);
+            let splitter = CustomGridSplitter::new_splitter();
+            splitter.set_resize_direction(GridResizeDirection::Auto);
+            splitter.set_resize_behavior(GridResizeBehavior::PreviousAndNext);
+            splitter.set_keyboard_increment(10.0);
+            splitter.set_attached("Grid", "column", 1i32);
+            grid.children().add(splitter.clone());
+            let root: Rc<dyn UIElementExt> = grid.clone();
+            layout_root(&root, SIZE);
+            root.set_invalidate_host(Some(Rc::new(FlushingHost(Rc::downgrade(&root), SIZE))));
+
+            let rows = vec![star(), GridLength::Fixed(8.0), star()];
+            grid.set_columns(vec![star()]);
+            grid.set_rows(rows.clone());
+            splitter.set_attached("Grid", "column", 0i32);
+            splitter.set_attached("Grid", "row", 1i32);
+            splitter.invalidate_measure();
+            if settled {
+                layout_root(&root, SIZE);
+            }
+            let target: Rc<dyn UIElementExt> = splitter;
+            let event = KeyEventArgs {
+                key,
+                modifiers: KeyModifiers::default(),
+                is_repeat: false,
+            };
+            dispatch_routed(&target, "on_key_down", &event, &RoutedEventArgs::default());
+            assert_eq!(*grid.rows.borrow() != rows, resizes, "{key:?} {settled}");
+        }
+    }
+}
+
+/// The right button pressed and released while the left one is held ends neither a tab drag nor a
+/// press on a close button.
+#[test]
+fn another_button_does_not_end_a_left_button_gesture() {
+    let size = Size {
+        width: 400.0,
+        height: 120.0,
+    };
+    let (view, _, _) = add_view(2);
+    view.set_close_button_presentation(CloseButtonPresentation::Always);
+    let (closed, completed) = (Rc::new(RefCell::new(0)), Rc::new(RefCell::new(0)));
+    let count = closed.clone();
+    view.set_on_close_request(Box::new(move |_| *count.borrow_mut() += 1));
+    let count = completed.clone();
+    view.set_on_tab_drag_completed(Box::new(move |_| *count.borrow_mut() += 1));
+    let root: Rc<dyn UIElementExt> = view.clone();
+    layout_root(&root, size);
+    let tab: Rc<dyn UIElementExt> = view.tab_items()[1].clone();
+    let close: Rc<dyn UIElementExt> = view.tab_items()[1].close_button();
+    let dispatcher = elwindui_custom_controls::core::input::PointerDispatcher::new();
+    let focus = elwindui_custom_controls::core::focus::FocusTracker::new();
+    let down = RawPointerEventKind::Pressed;
+    let up = RawPointerEventKind::Released;
+    for (target, inset, distance, done) in
+        [(&tab, 12.0, 30.0, &completed), (&close, 8.0, 0.0, &closed)]
+    {
+        layout_root(&root, size);
+        let origin = absolute_offset(target);
+        let start = Point {
+            x: origin.x + inset,
+            y: origin.y + 12.0,
+        };
+        let end = Point {
+            x: start.x + distance,
+            ..start
+        };
+        for (kind, point) in [
+            (down(MouseButton::Left), start),
+            (RawPointerEventKind::Moved, end),
+            (down(MouseButton::Right), end),
+            (up(MouseButton::Right), end),
+        ] {
+            dispatcher.handle(&root, &focus, raw_pointer(kind, point, 0.0));
+        }
+        assert_eq!(*done.borrow(), 0);
+        dispatcher.handle(&root, &focus, raw_pointer(up(MouseButton::Left), end, 0.0));
+        assert_eq!(*done.borrow(), 1);
+    }
 }

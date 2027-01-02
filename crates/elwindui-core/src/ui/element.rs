@@ -52,7 +52,8 @@ pub trait RelayoutHost {
     fn request_relayout(&self, dirty_group_id: u64, kind: InvalidationKind);
 
     /// Realizes a pending interactive arrange before returning when the backend can do so safely.
-    /// Hosts that coalesce layout requests may keep the default no-op implementation.
+    /// Hosts that coalesce layout requests may keep the default no-op implementation. With nothing
+    /// pending it does nothing, so a caller may flush before every read of arranged geometry.
     fn flush_interactive_relayout(&self) {}
 }
 
@@ -722,7 +723,10 @@ impl UIElement {
     fn max_height(&self) -> Option<f32> {
         self.as_ui_element().max_height.get()
     }
+    /// The explicit width layout applies. An element whose parent alone decides its width overrides
+    /// this to ignore one.
     #[doc(hidden)]
+    #[overridable]
     fn presentation_width(&self) -> Option<f32> {
         self.as_ui_element().presentation_width.get()
     }
@@ -1874,7 +1878,8 @@ thread_local! {
 /// The caller must measure every element `update` changes before its own Measure returns, and each
 /// one whose drawing changes must also change its arranged size, which re-records it. An ancestor
 /// that the same pass arranges afterwards may also have its Arrange alone invalidated, and so may
-/// a child that its parent's Arrange arranges right after `update`.
+/// a child that its parent's Arrange arranges right after `update`. That Arrange may also change what
+/// the child's Measure depends on: arranging an element runs its pending Measure first.
 #[doc(hidden)]
 pub fn update_during_layout(update: impl FnOnce()) {
     struct Restore(bool);

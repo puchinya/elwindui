@@ -45,12 +45,14 @@ Give the reviewer:
 
 - the PR and Issue numbers, the checkout path, and at most a neutral summary of the change; do not pass your own conclusions or suspected weak points;
 - the authority to read: this file, the Issue, and the affected specs and designs; PR-body and self-review claims are unproven until checked;
-- the boundary: read-only, no edits, commits, branch switches, GitHub writes, GUI runs, or further delegation;
-- the output: findings by severity with `file:line`, a concrete failure scenario, and confirmed or suspected; then what was and was not verified, and a verdict.
+- the boundary: read-only, no edits, commits, branch switches, GUI runs, or further delegation; the only GitHub write is the review comment below;
+- the tests: the implementing agent runs the repository's existing tests once on the reviewed commit and gives the reviewer the result, as the implementer's report. The reviewer reads the existing tests to judge what they cover but does not run them; it runs only small tests of its own for what it suspects;
+- the output: findings by severity with `file:line`, a concrete failure scenario, and confirmed or suspected; then what was and was not verified, and a verdict;
+- the publication: the reviewer itself posts the result of every round as its own PR comment (`gh pr comment --body-file`): the reviewed HEAD, the reviewer model and effort, that it is an agent review, the verdict, every finding, and what was not verified. It reads the comment back and reports its URL.
 
 Do not switch branches or edit the reviewed checkout while the review runs.
 
-Check every finding against the code yourself, then treat it as an actionable comment under [Review handling](#review-handling). Fix every confirmed finding in the same PR, whatever its severity, including defects that predate the change and gaps in tests or evidence. Do not defer one to a follow-up Issue unless the user agrees. Rejecting a finding as wrong needs a stated reason. Post the result as a PR comment (`gh pr comment --body-file`): the reviewed HEAD, the reviewer model and effort, the verdict, every finding, how each was resolved, and what was not verified. State that it is an agent review. After remediation, have the same reviewer check the new commits, and repeat until no confirmed finding is left.
+Check every finding against the code yourself, then treat it as an actionable comment under [Review handling](#review-handling). Fix every confirmed finding in the same PR, whatever its severity, including defects that predate the change and gaps in tests or evidence. Do not defer one to a follow-up Issue unless the user agrees. Rejecting a finding as wrong needs a stated reason. Confirm that the reviewer's comment is on the PR and complete; do not post the result in its place. State how each finding was resolved in the PR body or the commit message. After remediation, the same reviewer checks the new commits and what they affect, and this repeats until it has no finding left at the last commit. No second fresh review is needed.
 
 The independent review does not replace the implementer self-review, required checks, or user approval. If no suitable sub-agent is available, say in a PR comment that the review was not run; do not substitute another self-review.
 

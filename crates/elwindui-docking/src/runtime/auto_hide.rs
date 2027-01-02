@@ -161,18 +161,34 @@ impl StripEntryLabel {
             .max(AUTO_HIDE_ENTRY_HEIGHT)
     }
 }
+
+/// One item's entry on a strip. It lives as long as the item stays on that side, so a press on it
+/// survives an update of the layout.
+#[derive(Clone)]
+struct StripEntry {
+    side: DockSide,
+    element: Rc<Grid>,
+    marker: Rc<Rectangle>,
+    hovered: Rc<Cell<bool>>,
+    label: Rc<TextBlock>,
+}
+
 /// Only one auto-hide Document owns the open popup on a surface. Pane extent memory is deliberately
 /// runtime-only and keyed by Document plus resize axis; it never enters Snapshot V2.
 pub(crate) struct AutoHideOverlay {
     open: Rc<RefCell<Option<DockItemId>>>,
     open_context: Rc<RefCell<Option<(DockItemId, DockSide)>>>,
-    dismissed: Rc<RefCell<Option<DockItemId>>>,
     remembered_extents: AutoHideExtentCache,
+    /// The extent the open pane should have; `current_extent` is that limited to the surface.
+    wanted_extent: Rc<Cell<f32>>,
     current_extent: Rc<Cell<f32>>,
     extent_limit: Rc<Cell<f32>>,
-    resize_gesture: Rc<Cell<Option<(Point, f32, DockSide)>>>,
+    /// The surface size the open pane is sized for, or `None` while that size is unknown.
+    sized_for: Rc<Cell<Option<Size>>>,
+    resize_gesture: Rc<Cell<Option<ResizeGesture>>>,
+    suspended_resize: Option<(DockItemId, DockSide, ResizeGesture)>,
     header_gesture: Rc<RefCell<Option<HeaderDragGesture>>>,
-    markers: Rc<RefCell<BTreeMap<DockItemId, (Rc<Rectangle>, Rc<Cell<bool>>, Rc<TextBlock>)>>>,
+    markers: Rc<RefCell<BTreeMap<DockItemId, StripEntry>>>,
     visual: Rc<Grid>,
     strips: [Rc<Grid>; 4],
     panels: [StripPanel; 4],
@@ -192,6 +208,226 @@ pub(crate) struct AutoHideOverlay {
     pin_available: Rc<Cell<bool>>,
     close_available: Rc<Cell<bool>>,
     root_context: Rc<RefCell<RootKind>>,
+}
+
+/// A drag of the open pane's resize grip.
+#[derive(Clone, Copy)]
+struct ResizeGesture {
+    start: Point,
+    /// The shown extent when the grip was pressed.
+    initial: f32,
+    side: DockSide,
+    /// The extent the pointer last asked for, not limited to the surface, or `None` while the
+    /// grip was only pressed.
+    dragged: Option<f32>,
+}
+
+impl ResizeGesture {
+    fn drag_to(&mut self, position: Point) {
+        let delta = match self.side {
+            DockSide::Left => position.x - self.start.x,
+            DockSide::Right => self.start.x - position.x,
+            DockSide::Top => position.y - self.start.y,
+            DockSide::Bottom => self.start.y - position.y,
+        };
+        if self.dragged.is_some() || delta != 0.0 {
+            self.dragged = Some(self.initial + delta);
+        }
+    }
+
+    /// The extent a release chooses over `wanted`. Returning to the start chooses none, and so
+    /// does asking for more than `limit` while the pane is held there below its wanted extent.
+    fn chosen(&self, wanted: f32, limit: f32) -> Option<f32> {
+        let dragged = self.dragged?;
+        (dragged != self.initial && (dragged < limit || wanted < limit))
+            .then(|| dragged.clamp(1.0, limit))
+    }
+}
+
+/// The parts of an [`AutoHideOverlay`] that size its open pane from the surface's size.
+#[derive(Clone)]
+pub(crate) struct PaneLayout {
+    open_context: Rc<RefCell<Option<(DockItemId, DockSide)>>>,
+    remembered_extents: AutoHideExtentCache,
+    /// The extent the open pane should have; `current_extent` is that limited to the surface.
+    wanted_extent: Rc<Cell<f32>>,
+    current_extent: Rc<Cell<f32>>,
+    extent_limit: Rc<Cell<f32>>,
+    sized_for: Rc<Cell<Option<Size>>>,
+    resize_gesture: Rc<Cell<Option<ResizeGesture>>>,
+    strips: [Rc<Grid>; 4],
+    pane: Rc<Grid>,
+    backplate: Rc<Rectangle>,
+    frame: Rc<Rectangle>,
+    resize_grip: Rc<Grid>,
+}
+
+impl PaneLayout {
+    /// Sizes the open pane again after the surface was arranged at another size.
+    pub(crate) fn fit(&self, surface_size: Size) {
+        if self.sized_for.get() == Some(surface_size) {
+            return;
+        }
+        let open = self.open_context.borrow().clone();
+        if let Some((item, side)) = open {
+            self.configure(&item, side, surface_size);
+        }
+    }
+
+    fn configure(&self, item: &DockItemId, side: DockSide, surface_size: Size) {
+        let Size { width, height } = surface_size;
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            // The surface has no size yet. `fit` sizes the pane once it has one.
+            self.sized_for.set(None);
+            return;
+        }
+        self.sized_for.set(Some(surface_size));
+        let left_visible = self.strips[DockSide::Left.index()].visibility() == Visibility::Visible;
+        let right_visible =
+            self.strips[DockSide::Right.index()].visibility() == Visibility::Visible;
+        let top_visible = self.strips[DockSide::Top.index()].visibility() == Visibility::Visible;
+        let bottom_visible =
+            self.strips[DockSide::Bottom.index()].visibility() == Visibility::Visible;
+        let center_width = (width
+            - if left_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            }
+            - if right_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            })
+        .max(1.0);
+        let center_height = (height
+            - if top_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            }
+            - if bottom_visible {
+                AUTO_HIDE_STRIP_SIZE
+            } else {
+                0.0
+            })
+        .max(1.0);
+        let axis = axis_for_side(side);
+        let available_extent = match axis {
+            ExtentAxis::Horizontal => center_width,
+            ExtentAxis::Vertical => center_height,
+        };
+        let limit = (available_extent - 160.0).max(1.0);
+        // The cache keeps the extent the user has, from the first opening on. Limiting it to this
+        // surface changes only what is shown, and a surface too small for a third of it has no
+        // initial extent to keep.
+        let key = (item.clone(), axis);
+        let initial_extent = available_extent / 3.0;
+        let mut remembered = self.remembered_extents.borrow_mut();
+        if initial_extent <= limit {
+            remembered.entry(key.clone()).or_insert(initial_extent);
+        }
+        let wanted = remembered.get(&key).copied().unwrap_or(initial_extent);
+        drop(remembered);
+        self.wanted_extent.set(wanted);
+        let dragged = self
+            .resize_gesture
+            .get()
+            .and_then(|gesture| gesture.dragged);
+        let extent = dragged.unwrap_or(wanted).clamp(1.0, limit);
+        self.current_extent.set(extent);
+        self.extent_limit.set(limit);
+        let pane_width = match axis {
+            ExtentAxis::Horizontal => extent,
+            ExtentAxis::Vertical => center_width,
+        };
+        let pane_height = match axis {
+            ExtentAxis::Horizontal => center_height,
+            ExtentAxis::Vertical => extent,
+        };
+        self.pane.set_min_width(pane_width);
+        self.pane.set_max_width(pane_width);
+        self.pane.set_min_height(pane_height);
+        self.pane.set_max_height(pane_height);
+        self.pane.set_horizontal_alignment(match side {
+            DockSide::Left => HorizontalAlignment::Left,
+            DockSide::Right => HorizontalAlignment::Right,
+            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
+        });
+        self.pane.set_vertical_alignment(match side {
+            DockSide::Top => VerticalAlignment::Top,
+            DockSide::Bottom => VerticalAlignment::Bottom,
+            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
+        });
+        self.frame.set_min_width(pane_width);
+        self.frame.set_max_width(pane_width);
+        self.backplate.set_min_width(pane_width);
+        self.backplate.set_max_width(pane_width);
+        self.frame.set_min_height(pane_height);
+        self.frame.set_max_height(pane_height);
+        self.backplate.set_min_height(pane_height);
+        self.backplate.set_max_height(pane_height);
+        self.frame.set_horizontal_alignment(match side {
+            DockSide::Left => HorizontalAlignment::Left,
+            DockSide::Right => HorizontalAlignment::Right,
+            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
+        });
+        self.frame.set_vertical_alignment(match side {
+            DockSide::Top => VerticalAlignment::Top,
+            DockSide::Bottom => VerticalAlignment::Bottom,
+            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
+        });
+        self.backplate.set_horizontal_alignment(match side {
+            DockSide::Left => HorizontalAlignment::Left,
+            DockSide::Right => HorizontalAlignment::Right,
+            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
+        });
+        self.backplate.set_vertical_alignment(match side {
+            DockSide::Top => VerticalAlignment::Top,
+            DockSide::Bottom => VerticalAlignment::Bottom,
+            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
+        });
+        self.configure_resize_grip(side, center_width, center_height);
+    }
+
+    fn configure_resize_grip(&self, side: DockSide, width: f32, height: f32) {
+        self.resize_grip.set_attached("Grid", "row", 0i32);
+        self.resize_grip.set_attached("Grid", "column", 0i32);
+        match side {
+            DockSide::Left => {
+                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip.set_height(height);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Right);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Stretch);
+            }
+            DockSide::Right => {
+                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip.set_height(height);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Left);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Stretch);
+            }
+            DockSide::Top => {
+                self.resize_grip.set_width(width);
+                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Bottom);
+            }
+            DockSide::Bottom => {
+                self.resize_grip.set_width(width);
+                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
+                self.resize_grip
+                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
+                self.resize_grip
+                    .set_vertical_alignment(VerticalAlignment::Top);
+            }
+        }
+    }
 }
 
 impl AutoHideOverlay {
@@ -349,9 +585,10 @@ impl AutoHideOverlay {
 
         let open = Rc::new(RefCell::new(None));
         let open_context = Rc::new(RefCell::new(None));
-        let dismissed = Rc::new(RefCell::new(None));
+        let wanted_extent = Rc::new(Cell::new(0.0));
         let current_extent = Rc::new(Cell::new(0.0));
         let extent_limit = Rc::new(Cell::new(0.0));
+        let sized_for = Rc::new(Cell::new(None));
         let resize_gesture = Rc::new(Cell::new(None));
         let header_gesture = Rc::new(RefCell::new(None));
         let markers = Rc::new(RefCell::new(BTreeMap::new()));
@@ -366,6 +603,7 @@ impl AutoHideOverlay {
             frame.clone(),
             open_context.clone(),
             remembered_extents.clone(),
+            wanted_extent.clone(),
             current_extent.clone(),
             extent_limit.clone(),
             resize_gesture.clone(),
@@ -373,11 +611,13 @@ impl AutoHideOverlay {
         Self {
             open,
             open_context,
-            dismissed,
             remembered_extents,
+            wanted_extent,
             current_extent,
             extent_limit,
+            sized_for,
             resize_gesture,
+            suspended_resize: None,
             header_gesture,
             markers,
             visual,
@@ -399,53 +639,23 @@ impl AutoHideOverlay {
         }
     }
 
-    /// Opens a popup in response to a new user activation, clearing any prior light-dismiss state.
+    /// Opens the pane of an item that the model has open.
     pub(crate) fn open(
         &mut self,
         item: DockItemId,
         side: DockSide,
         surface_size: Size,
     ) -> Option<DockItemId> {
-        self.open_with_policy(item, side, surface_size, true)
-    }
-
-    /// Replays the model's open flag unless the same Document was light-dismissed during this
-    /// runtime lifetime. This prevents unrelated model updates from immediately reopening it.
-    pub(crate) fn open_from_model(
-        &mut self,
-        item: DockItemId,
-        side: DockSide,
-        surface_size: Size,
-    ) -> Option<DockItemId> {
-        self.open_with_policy(item, side, surface_size, false)
-    }
-
-    fn open_with_policy(
-        &mut self,
-        item: DockItemId,
-        side: DockSide,
-        surface_size: Size,
-        explicit: bool,
-    ) -> Option<DockItemId> {
-        if !explicit && self.dismissed.borrow().as_ref() == Some(&item) {
-            return None;
+        if self.open_context.borrow().as_ref() != Some(&(item.clone(), side)) {
+            // A resize belongs to the item it started on.
+            self.resize_gesture.set(None);
         }
-        if explicit {
-            *self.dismissed.borrow_mut() = None;
-        }
-        if self
-            .open_context
-            .borrow()
-            .as_ref()
-            .is_some_and(|(open, open_side)| open != &item || *open_side != side)
+        if let Some((resized, resized_side, gesture)) = self.suspended_resize.take()
+            && (&resized, resized_side) == (&item, side)
         {
-            remember_pane_extent(
-                &self.open_context,
-                &self.remembered_extents,
-                &self.current_extent,
-            );
+            self.resize_gesture.set(Some(gesture));
         }
-        self.configure_pane(&item, side, surface_size);
+        self.pane_layout().configure(&item, side, surface_size);
         let previous = self.open.replace(Some(item.clone()));
         *self.open_context.borrow_mut() = Some((item.clone(), side));
         self.pane.set_visibility(Visibility::Visible);
@@ -468,153 +678,45 @@ impl AutoHideOverlay {
         })
     }
 
-    fn configure_pane(&self, item: &DockItemId, side: DockSide, surface_size: Size) {
-        let width = finite_extent(surface_size.width);
-        let height = finite_extent(surface_size.height);
-        let left_visible = self.strips[DockSide::Left.index()].visibility() == Visibility::Visible;
-        let right_visible =
-            self.strips[DockSide::Right.index()].visibility() == Visibility::Visible;
-        let top_visible = self.strips[DockSide::Top.index()].visibility() == Visibility::Visible;
-        let bottom_visible =
-            self.strips[DockSide::Bottom.index()].visibility() == Visibility::Visible;
-        let center_width = (width
-            - if left_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            }
-            - if right_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            })
-        .max(1.0);
-        let center_height = (height
-            - if top_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            }
-            - if bottom_visible {
-                AUTO_HIDE_STRIP_SIZE
-            } else {
-                0.0
-            })
-        .max(1.0);
-        let axis = axis_for_side(side);
-        let available_extent = match axis {
-            ExtentAxis::Horizontal => center_width,
-            ExtentAxis::Vertical => center_height,
-        };
-        let limit = (available_extent - 160.0).max(1.0);
-        let default_extent = (available_extent / 3.0).clamp(1.0, limit);
-        let extent = self
-            .remembered_extents
-            .borrow()
-            .get(&(item.clone(), axis))
-            .copied()
-            .unwrap_or(default_extent)
-            .clamp(1.0, limit);
-        self.current_extent.set(extent);
-        self.extent_limit.set(limit);
-        let pane_width = match axis {
-            ExtentAxis::Horizontal => extent,
-            ExtentAxis::Vertical => center_width,
-        };
-        let pane_height = match axis {
-            ExtentAxis::Horizontal => center_height,
-            ExtentAxis::Vertical => extent,
-        };
-        self.pane.set_min_width(pane_width);
-        self.pane.set_max_width(pane_width);
-        self.pane.set_min_height(pane_height);
-        self.pane.set_max_height(pane_height);
-        self.pane.set_horizontal_alignment(match side {
-            DockSide::Left => HorizontalAlignment::Left,
-            DockSide::Right => HorizontalAlignment::Right,
-            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
-        });
-        self.pane.set_vertical_alignment(match side {
-            DockSide::Top => VerticalAlignment::Top,
-            DockSide::Bottom => VerticalAlignment::Bottom,
-            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
-        });
-        self.frame.set_min_width(pane_width);
-        self.frame.set_max_width(pane_width);
-        self.backplate.set_min_width(pane_width);
-        self.backplate.set_max_width(pane_width);
-        self.frame.set_min_height(pane_height);
-        self.frame.set_max_height(pane_height);
-        self.backplate.set_min_height(pane_height);
-        self.backplate.set_max_height(pane_height);
-        self.frame.set_horizontal_alignment(match side {
-            DockSide::Left => HorizontalAlignment::Left,
-            DockSide::Right => HorizontalAlignment::Right,
-            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
-        });
-        self.frame.set_vertical_alignment(match side {
-            DockSide::Top => VerticalAlignment::Top,
-            DockSide::Bottom => VerticalAlignment::Bottom,
-            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
-        });
-        self.backplate.set_horizontal_alignment(match side {
-            DockSide::Left => HorizontalAlignment::Left,
-            DockSide::Right => HorizontalAlignment::Right,
-            DockSide::Top | DockSide::Bottom => HorizontalAlignment::Stretch,
-        });
-        self.backplate.set_vertical_alignment(match side {
-            DockSide::Top => VerticalAlignment::Top,
-            DockSide::Bottom => VerticalAlignment::Bottom,
-            DockSide::Left | DockSide::Right => VerticalAlignment::Stretch,
-        });
-        self.configure_resize_grip(side, center_width, center_height);
-    }
-
-    fn configure_resize_grip(&self, side: DockSide, width: f32, height: f32) {
-        self.resize_grip.set_attached("Grid", "row", 0i32);
-        self.resize_grip.set_attached("Grid", "column", 0i32);
-        match side {
-            DockSide::Left => {
-                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip.set_height(height);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Right);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Stretch);
-            }
-            DockSide::Right => {
-                self.resize_grip.set_width(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip.set_height(height);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Left);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Stretch);
-            }
-            DockSide::Top => {
-                self.resize_grip.set_width(width);
-                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Bottom);
-            }
-            DockSide::Bottom => {
-                self.resize_grip.set_width(width);
-                self.resize_grip.set_height(AUTO_HIDE_RESIZE_GRIP_SIZE);
-                self.resize_grip
-                    .set_horizontal_alignment(HorizontalAlignment::Stretch);
-                self.resize_grip
-                    .set_vertical_alignment(VerticalAlignment::Top);
-            }
+    /// Shares the pane's size rules with the surface, which applies them when it is arranged.
+    pub(crate) fn pane_layout(&self) -> PaneLayout {
+        PaneLayout {
+            open_context: self.open_context.clone(),
+            remembered_extents: self.remembered_extents.clone(),
+            wanted_extent: self.wanted_extent.clone(),
+            current_extent: self.current_extent.clone(),
+            extent_limit: self.extent_limit.clone(),
+            sized_for: self.sized_for.clone(),
+            resize_gesture: self.resize_gesture.clone(),
+            strips: self.strips.clone(),
+            pane: self.pane.clone(),
+            backplate: self.backplate.clone(),
+            frame: self.frame.clone(),
+            resize_grip: self.resize_grip.clone(),
         }
     }
 
+    /// Closes the pane for a model update that may open the same item again. A resize in progress
+    /// then goes on; [`Self::end_suspended_resize`] ends it otherwise.
+    pub(crate) fn suspend(&mut self) {
+        if let Some(gesture) = self.resize_gesture.take()
+            && let Some((item, side)) = self.open_context.borrow().clone()
+        {
+            self.suspended_resize = Some((item, side, gesture));
+        }
+        self.close_presentation();
+    }
+
+    pub(crate) fn end_suspended_resize(&mut self) {
+        self.suspended_resize = None;
+    }
+
     pub(crate) fn close(&mut self) -> Option<DockItemId> {
-        remember_pane_extent(
-            &self.open_context,
-            &self.remembered_extents,
-            &self.current_extent,
-        );
+        self.end_suspended_resize();
+        self.close_presentation()
+    }
+
+    fn close_presentation(&mut self) -> Option<DockItemId> {
         let previous = self.open.replace(None);
         *self.open_context.borrow_mut() = None;
         self.pane.set_visibility(Visibility::Collapsed);
@@ -637,12 +739,6 @@ impl AutoHideOverlay {
         if self.open.borrow().as_ref() != Some(item) {
             return;
         }
-        remember_pane_extent(
-            &self.open_context,
-            &self.remembered_extents,
-            &self.current_extent,
-        );
-        *self.dismissed.borrow_mut() = Some(item.clone());
         self.open.borrow_mut().take();
         *self.open_context.borrow_mut() = None;
         self.pane.set_visibility(Visibility::Collapsed);
@@ -709,12 +805,12 @@ impl AutoHideOverlay {
         &self,
         item: &DockItemId,
     ) -> Option<crate::core::graphics::Brush> {
-        self.markers.borrow().get(item)?.0.fill()
+        self.markers.borrow().get(item)?.marker.fill()
     }
 
     #[cfg(test)]
     pub(crate) fn marker_size_for_test(&self, item: &DockItemId) -> Option<Size> {
-        let marker = self.markers.borrow().get(item)?.0.clone();
+        let marker = self.markers.borrow().get(item)?.marker.clone();
         Some(Size {
             width: marker.arranged_width()?,
             height: marker.arranged_height()?,
@@ -744,13 +840,12 @@ impl AutoHideOverlay {
             ),
         >,
         owner: &Weak<DockingControl>,
-        root: RootKind,
     ) {
         for (index, panel) in self.panels.iter().enumerate() {
             panel.clear();
             self.strips[index].set_visibility(Visibility::Collapsed);
         }
-        self.markers.borrow_mut().clear();
+        let mut previous = std::mem::take(&mut *self.markers.borrow_mut());
         for (side, item, title, _icon) in titles {
             let Some(strip) = self.strips.get(side) else {
                 continue;
@@ -760,24 +855,27 @@ impl AutoHideOverlay {
             };
             strip.set_visibility(Visibility::Visible);
             let side = DockSide::ALL[side];
+            if let Some(entry) = previous.remove(&item).filter(|entry| entry.side == side) {
+                entry.label.set_text(&title);
+                panel.add(entry.element.clone());
+                self.markers.borrow_mut().insert(item, entry);
+                continue;
+            }
             let (entry, marker, hovered, label) = self.make_strip_entry(&title, side);
             panel.add(entry.clone());
             self.markers.borrow_mut().insert(
                 item.clone(),
-                (marker.clone(), hovered.clone(), label.clone()),
+                StripEntry {
+                    side,
+                    element: entry.clone(),
+                    marker: marker.clone(),
+                    hovered: hovered.clone(),
+                    label: label.clone(),
+                },
             );
 
             let weak_owner = owner.clone();
-            let entry_root = root.clone();
             let entry_item = item.clone();
-            entry.register_routed_handler::<PointerEventArgs>(
-                "on_pointer_pressed",
-                Box::new(move |event, args| {
-                    if event.button == Some(MouseButton::Left) {
-                        args.handled.set(true);
-                    }
-                }),
-            );
             // WinUI.Dock's strip button: the mark and title turn to the accent color only while
             // the pointer is over (or pressing) the entry; otherwise the mark stays gray.
             let marker_enter = marker.clone();
@@ -807,16 +905,14 @@ impl AutoHideOverlay {
                     label_exit.set_foreground(themed_brush(BrushStyle::Foreground));
                 }),
             );
-            entry.register_routed_handler::<PointerEventArgs>(
-                "on_pointer_released",
-                Box::new(move |_, args| {
-                    args.handled.set(true);
-                    let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
-                    if let Some(owner) = owner {
-                        owner.handle_auto_hide_open(entry_root.clone(), entry_item.clone());
-                    }
-                }),
-            );
+            let clicked = entry_item.clone();
+            let target = move || Some(clicked.clone());
+            on_click(&entry, target, move |entry_item| {
+                let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
+                if let Some(owner) = owner {
+                    owner.handle_auto_hide_open(entry_item);
+                }
+            });
         }
     }
 
@@ -918,45 +1014,30 @@ impl AutoHideOverlay {
         );
         let weak_owner = owner.clone();
         let root_context = self.root_context.clone();
-        self.pin_button.register_routed_handler::<PointerEventArgs>(
-            "on_pointer_released",
-            Box::new(move |event, args| {
-                if event.button != Some(MouseButton::Left) {
-                    return;
-                }
-                args.handled.set(true);
-                let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
-                if let Some(owner) = owner {
-                    owner.handle_pin_gesture(root_context.borrow().clone());
-                }
-            }),
-        );
+        on_click(&self.pin_button, self.shown_item(), move |_| {
+            let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_pin_gesture(root_context.borrow().clone());
+            }
+        });
         let weak_owner = owner.clone();
+        on_click(&self.close_button, self.shown_item(), move |item| {
+            let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
+            if let Some(owner) = owner {
+                owner.handle_auto_hide_close(item);
+            }
+        });
+    }
+
+    /// Reads the item that the pane shows, for a handler that must not own the overlay.
+    fn shown_item(&self) -> impl Fn() -> Option<DockItemId> + 'static {
         let open_context = self.open_context.clone();
-        self.close_button
-            .register_routed_handler::<PointerEventArgs>(
-                "on_pointer_released",
-                Box::new(move |event, args| {
-                    if event.button != Some(MouseButton::Left) {
-                        return;
-                    }
-                    args.handled.set(true);
-                    let Some(item) = open_context.borrow().as_ref().map(|(item, _)| item.clone())
-                    else {
-                        return;
-                    };
-                    let owner: Option<Rc<DockingControl>> = weak_owner.upgrade();
-                    if let Some(owner) = owner {
-                        owner.handle_auto_hide_close(item);
-                    }
-                }),
-            );
+        move || open_context.borrow().as_ref().map(|(item, _)| item.clone())
     }
 
     pub(crate) fn bind_light_dismiss(&self, surface_root: &Rc<Grid>, owner: &Weak<DockingControl>) {
         let weak_owner = owner.clone();
         let open = self.open.clone();
-        let dismissed = self.dismissed.clone();
         let open_context = self.open_context.clone();
         let pane = self.pane.clone();
         let backplate = self.backplate.clone();
@@ -969,21 +1050,28 @@ impl AutoHideOverlay {
         let markers = self.markers.clone();
         let resize_gesture = self.resize_gesture.clone();
         let header_gesture = self.header_gesture.clone();
-        let remembered = self.remembered_extents.clone();
-        let current = self.current_extent.clone();
-        surface_root.register_routed_handler::<PointerEventArgs>(
+        // A press that reaches the surface through the pane is no press outside it, wherever the
+        // pointer is: while a button is held, the pressed element gets the next one.
+        let pressed_inside = Rc::new(Cell::new(false));
+        let pressed = pressed_inside.clone();
+        self.pane
+            .register_routed_handler_handled_too::<PointerEventArgs>(
+                "on_pointer_pressed",
+                Box::new(move |_, _| pressed.set(true)),
+            );
+        surface_root.register_routed_handler_handled_too::<PointerEventArgs>(
             "on_pointer_pressed",
             Box::new(move |event, args| {
-                if args.handled.get()
-                    || open.borrow().is_none()
-                    || element_contains(pane.as_ref(), event.position)
-                {
+                if pressed_inside.take() || args.handled.get() || open.borrow().is_none() {
                     return;
                 }
-                remember_pane_extent(&open_context, &remembered, &current);
+                // A pane with pending layout has no bounds and would count as pressed outside.
+                pane.flush_interactive_relayout();
+                if element_contains(pane.as_ref(), event.position) {
+                    return;
+                }
                 let dismissed_item = dismiss_shared(
                     &open,
-                    &dismissed,
                     &open_context,
                     &pane,
                     &backplate,
@@ -1003,7 +1091,6 @@ impl AutoHideOverlay {
 
         let weak_owner = owner.clone();
         let open = self.open.clone();
-        let dismissed = self.dismissed.clone();
         let open_context = self.open_context.clone();
         let pane = self.pane.clone();
         let backplate = self.backplate.clone();
@@ -1016,18 +1103,14 @@ impl AutoHideOverlay {
         let markers = self.markers.clone();
         let resize_gesture = self.resize_gesture.clone();
         let header_gesture = self.header_gesture.clone();
-        let remembered = self.remembered_extents.clone();
-        let current = self.current_extent.clone();
         surface_root.register_routed_handler::<KeyEventArgs>(
             "on_key_down",
             Box::new(move |event, args| {
                 if args.handled.get() || event.key != Key::Escape || open.borrow().is_none() {
                     return;
                 }
-                remember_pane_extent(&open_context, &remembered, &current);
                 let dismissed_item = dismiss_shared(
                     &open,
-                    &dismissed,
                     &open_context,
                     &pane,
                     &backplate,
@@ -1087,17 +1170,16 @@ impl AutoHideOverlay {
         self.header.set_background(Some(dock_fill_brush()));
         self.title
             .set_foreground(themed_brush(BrushStyle::Foreground));
-        self.pin_button.children().clear();
-        self.pin_button.children().add(chrome_icon(
-            ChromeIcon::Pinned,
-            themed_brush(BrushStyle::Foreground),
-        ));
-        self.close_button.children().clear();
-        self.close_button.children().add(chrome_icon(
-            ChromeIcon::Close,
-            themed_brush(BrushStyle::Foreground),
-        ));
-        for (marker, hovered, label) in self.markers.borrow().values() {
+        // In place, so that a press on a button survives.
+        super::support::repaint_hosted_icon(&self.pin_button, ChromeIcon::Pinned);
+        super::support::repaint_hosted_icon(&self.close_button, ChromeIcon::Close);
+        for StripEntry {
+            marker,
+            hovered,
+            label,
+            ..
+        } in self.markers.borrow().values()
+        {
             marker.set_fill(if hovered.get() {
                 Some(accent_brush())
             } else {
@@ -1109,17 +1191,6 @@ impl AutoHideOverlay {
                 themed_brush(BrushStyle::Foreground)
             });
         }
-    }
-}
-
-impl Drop for AutoHideOverlay {
-    fn drop(&mut self) {
-        // A floating surface may disappear while its Document moves to another surface.
-        remember_pane_extent(
-            &self.open_context,
-            &self.remembered_extents,
-            &self.current_extent,
-        );
     }
 }
 
@@ -1141,14 +1212,6 @@ fn action_button(icon: ChromeIcon, column: i32) -> Rc<Grid> {
     button
         .children()
         .add(chrome_icon(icon, themed_brush(BrushStyle::Foreground)));
-    button.register_routed_handler::<PointerEventArgs>(
-        "on_pointer_pressed",
-        Box::new(|event, args| {
-            if event.button == Some(MouseButton::Left) {
-                args.handled.set(true);
-            }
-        }),
-    );
     button
 }
 
@@ -1159,9 +1222,10 @@ fn bind_resize_handlers(
     frame: Rc<Rectangle>,
     context: Rc<RefCell<Option<(DockItemId, DockSide)>>>,
     remembered: Rc<RefCell<BTreeMap<(DockItemId, ExtentAxis), f32>>>,
+    wanted: Rc<Cell<f32>>,
     current: Rc<Cell<f32>>,
     limit: Rc<Cell<f32>>,
-    gesture: Rc<Cell<Option<(Point, f32, DockSide)>>>,
+    gesture: Rc<Cell<Option<ResizeGesture>>>,
 ) {
     let context_press = context.clone();
     let gesture_press = gesture.clone();
@@ -1169,80 +1233,93 @@ fn bind_resize_handlers(
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_pressed",
         Box::new(move |event, args| {
-            if args.handled.get() || event.button != Some(MouseButton::Left) {
+            if args.handled.get() {
+                return;
+            }
+            if gesture_press.get().is_some() {
+                // No button starts another resize, and none is a press outside the pane, wherever
+                // the pointer is.
+                args.handled.set(true);
+                return;
+            }
+            if event.button != Some(MouseButton::Left) {
                 return;
             }
             let Some(side) = context_press.borrow().as_ref().map(|(_, side)| *side) else {
                 return;
             };
-            gesture_press.set(Some((event.position, current_press.get(), side)));
+            gesture_press.set(Some(ResizeGesture {
+                start: event.position,
+                initial: current_press.get(),
+                side,
+                dragged: None,
+            }));
             args.handled.set(true);
         }),
     );
 
-    let gesture_move = gesture.clone();
-    let current_move = current.clone();
-    let limit_move = limit.clone();
     // The grip belongs to the pane. Holding its parent strongly from a grip callback
     // would keep the entire popup and its remembered extents alive after teardown.
-    let pane_move = Rc::downgrade(&pane);
-    let backplate_move = backplate.clone();
-    let frame_move = frame.clone();
+    let pane = Rc::downgrade(&pane);
+    let limit_show = limit.clone();
+    let show = Rc::new(move |side: DockSide, extent: f32| {
+        let extent = extent.clamp(1.0, limit_show.get().max(1.0));
+        current.set(extent);
+        if let Some(pane) = pane.upgrade() {
+            set_pane_extent(&pane, &backplate, &frame, side, extent);
+        }
+    });
+
+    let gesture_move = gesture.clone();
+    let show_move = show.clone();
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_moved",
         Box::new(move |event, args| {
             if args.handled.get() {
                 return;
             }
-            let Some((start, initial, side)) = gesture_move.get() else {
+            let Some(mut gesture) = gesture_move.get() else {
                 return;
             };
-            let delta = match side {
-                DockSide::Left => event.position.x - start.x,
-                DockSide::Right => start.x - event.position.x,
-                DockSide::Top => event.position.y - start.y,
-                DockSide::Bottom => start.y - event.position.y,
-            };
-            let extent = (initial + delta).clamp(1.0, limit_move.get().max(1.0));
-            current_move.set(extent);
-            if let Some(pane) = pane_move.upgrade() {
-                set_pane_extent(&pane, &backplate_move, &frame_move, side, extent);
-            }
             args.handled.set(true);
+            gesture.drag_to(event.position);
+            gesture_move.set(Some(gesture));
+            if let Some(extent) = gesture.dragged {
+                show_move(gesture.side, extent);
+            }
         }),
     );
 
     let gesture_release = gesture.clone();
-    let context_release = context.clone();
-    let remembered_release = remembered.clone();
-    let current_release = current.clone();
+    let wanted_release = wanted.clone();
+    let show_release = show.clone();
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_released",
-        Box::new(move |_, args| {
-            if let Some((_, _, side)) = gesture_release.take() {
-                if let Some((item, _)) = context_release.borrow().as_ref() {
-                    remembered_release
+        Box::new(move |event, args| {
+            if event.button != Some(MouseButton::Left) {
+                return;
+            }
+            if let Some(mut gesture) = gesture_release.take() {
+                gesture.drag_to(event.position);
+                if let Some(extent) = gesture.chosen(wanted_release.get(), limit.get().max(1.0))
+                    && let Some((item, _)) = context.borrow().as_ref()
+                {
+                    wanted_release.set(extent);
+                    remembered
                         .borrow_mut()
-                        .insert((item.clone(), axis_for_side(side)), current_release.get());
+                        .insert((item.clone(), axis_for_side(gesture.side)), extent);
                 }
+                show_release(gesture.side, wanted_release.get());
                 args.handled.set(true);
             }
         }),
     );
 
-    let gesture_cancel = gesture.clone();
-    let current_cancel = current;
-    let pane_cancel = Rc::downgrade(&pane);
-    let backplate_cancel = backplate;
-    let frame_cancel = frame;
     grip.register_routed_handler::<PointerEventArgs>(
         "on_pointer_canceled",
         Box::new(move |_, args| {
-            if let Some((_, initial, side)) = gesture_cancel.take() {
-                current_cancel.set(initial);
-                if let Some(pane) = pane_cancel.upgrade() {
-                    set_pane_extent(&pane, &backplate_cancel, &frame_cancel, side, initial);
-                }
+            if let Some(gesture) = gesture.take() {
+                show(gesture.side, wanted.get());
                 args.handled.set(true);
             }
         }),
@@ -1276,6 +1353,64 @@ fn set_pane_extent(
     }
 }
 
+/// Calls `click` with the item `target` names when the left button is pressed and released on
+/// `element`. Releasing elsewhere takes the press back, as on a WinUI Button. So does another item
+/// taking the button over in between: one button serves every item its pane or header shows.
+pub(super) fn on_click(
+    element: &Rc<Grid>,
+    target: impl Fn() -> Option<DockItemId> + 'static,
+    click: impl Fn(DockItemId) + 'static,
+) {
+    let pressed = Rc::new(RefCell::new(None::<DockItemId>));
+    let target = Rc::new(target);
+    let press = pressed.clone();
+    let press_target = target.clone();
+    element.register_routed_handler::<PointerEventArgs>(
+        "on_pointer_pressed",
+        Box::new(move |event, args| {
+            if event.button == Some(MouseButton::Left) {
+                *press.borrow_mut() = press_target();
+                args.handled.set(true);
+            }
+        }),
+    );
+    let cancel = pressed.clone();
+    element.register_routed_handler::<PointerEventArgs>(
+        "on_pointer_canceled",
+        Box::new(move |_, _| *cancel.borrow_mut() = None),
+    );
+    let weak = Rc::downgrade(element);
+    element.register_routed_handler::<PointerEventArgs>(
+        "on_pointer_released",
+        Box::new(move |event, args| {
+            if event.button != Some(MouseButton::Left) {
+                return;
+            }
+            args.handled.set(true);
+            let element: Option<Rc<Grid>> = weak.upgrade();
+            let Some((element, item)) = element.zip(pressed.take()) else {
+                return;
+            };
+            let element: Rc<dyn UIElementExt> = element;
+            element.flush_interactive_relayout();
+            let point = event.position;
+            if target().as_ref() != Some(&item) {
+                return;
+            }
+            if super::surface_registry::SurfaceRegistry::bounds_in_host_root(&element).is_some_and(
+                |bounds| {
+                    point.x >= bounds.x
+                        && point.y >= bounds.y
+                        && point.x < bounds.x + bounds.width
+                        && point.y < bounds.y + bounds.height
+                },
+            ) {
+                click(item);
+            }
+        }),
+    );
+}
+
 fn bind_document_header_drag(
     header: &Rc<Grid>,
     state: &Rc<RefCell<Option<HeaderDragGesture>>>,
@@ -1284,10 +1419,21 @@ fn bind_document_header_drag(
 ) {
     let state_press = state.clone();
     let open_context = context.clone();
+    let press_owner = owner.clone();
     header.register_routed_handler::<PointerEventArgs>(
         "on_pointer_pressed",
         Box::new(move |event, args| {
             if args.handled.get() || event.button != Some(MouseButton::Left) {
+                return;
+            }
+            // The release of the last drag never came, or another finger went down.
+            let running = state_press.borrow_mut().take();
+            if let Some(gesture) = running.filter(|gesture| gesture.dragging) {
+                let owner: Option<Rc<DockingControl>> = press_owner.upgrade();
+                if let Some(owner) = owner {
+                    owner.handle_auto_hide_drag_completed(gesture.item, *event, true);
+                }
+                args.handled.set(true);
                 return;
             }
             if let Some((item, _)) = open_context.borrow().as_ref() {
@@ -1348,6 +1494,9 @@ fn bind_document_header_drag(
     header.register_routed_handler::<PointerEventArgs>(
         "on_pointer_released",
         Box::new(move |event, args| {
+            if event.button != Some(MouseButton::Left) {
+                return;
+            }
             let Some(gesture) = state_release.borrow_mut().take() else {
                 return;
             };
@@ -1379,21 +1528,8 @@ fn bind_document_header_drag(
     );
 }
 
-fn remember_pane_extent(
-    context: &RefCell<Option<(DockItemId, DockSide)>>,
-    remembered: &RefCell<BTreeMap<(DockItemId, ExtentAxis), f32>>,
-    current: &Cell<f32>,
-) {
-    if let Some((item, side)) = context.borrow().as_ref() {
-        remembered
-            .borrow_mut()
-            .insert((item.clone(), axis_for_side(*side)), current.get());
-    }
-}
-
 fn dismiss_shared(
     open: &Rc<RefCell<Option<DockItemId>>>,
-    dismissed: &Rc<RefCell<Option<DockItemId>>>,
     open_context: &Rc<RefCell<Option<(DockItemId, DockSide)>>>,
     pane: &Rc<Grid>,
     backplate: &Rc<Rectangle>,
@@ -1403,14 +1539,11 @@ fn dismiss_shared(
     pin_button: &Rc<Grid>,
     close_button: &Rc<Grid>,
     resize_grip: &Rc<Grid>,
-    markers: &Rc<RefCell<BTreeMap<DockItemId, (Rc<Rectangle>, Rc<Cell<bool>>, Rc<TextBlock>)>>>,
-    resize_gesture: &Rc<Cell<Option<(Point, f32, DockSide)>>>,
+    markers: &Rc<RefCell<BTreeMap<DockItemId, StripEntry>>>,
+    resize_gesture: &Rc<Cell<Option<ResizeGesture>>>,
     header_gesture: &Rc<RefCell<Option<HeaderDragGesture>>>,
 ) -> Option<DockItemId> {
     let previous = open.borrow_mut().take();
-    if let Some(item) = &previous {
-        *dismissed.borrow_mut() = Some(item.clone());
-    }
     *open_context.borrow_mut() = None;
     pane.set_visibility(Visibility::Collapsed);
     backplate.set_visibility(Visibility::Collapsed);
@@ -1420,7 +1553,13 @@ fn dismiss_shared(
     close_button.set_visibility(Visibility::Collapsed);
     resize_grip.set_visibility(Visibility::Collapsed);
     page_host.children().clear();
-    for (marker, hovered, label) in markers.borrow().values() {
+    for StripEntry {
+        marker,
+        hovered,
+        label,
+        ..
+    } in markers.borrow().values()
+    {
         hovered.set(false);
         marker.set_fill(themed_brush(BrushStyle::Separator));
         label.set_foreground(themed_brush(BrushStyle::Foreground));
@@ -1444,14 +1583,6 @@ fn axis_for_side(side: DockSide) -> ExtentAxis {
     match side {
         DockSide::Left | DockSide::Right => ExtentAxis::Horizontal,
         DockSide::Top | DockSide::Bottom => ExtentAxis::Vertical,
-    }
-}
-
-fn finite_extent(value: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        1.0
     }
 }
 

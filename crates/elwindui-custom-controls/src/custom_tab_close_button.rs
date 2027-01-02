@@ -276,7 +276,7 @@ impl CustomTabCloseButton {
                 let Some(button) = button else {
                     return;
                 };
-                if !button.pressed() {
+                if !button.pressed() || event.button != Some(MouseButton::Left) {
                     return;
                 }
                 button.set_pressed(false);
@@ -318,6 +318,8 @@ impl CustomTabCloseButton {
     }
 
     fn contains_root_point(&self, point: Point) -> bool {
+        // Layout still pending has no offsets to compare with.
+        self.flush_interactive_relayout();
         let mut offset = self.arranged_offset().unwrap_or(Point { x: 0.0, y: 0.0 });
         let mut parent = self.visual_parent();
         while let Some(element) = parent {

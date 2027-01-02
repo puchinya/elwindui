@@ -721,11 +721,22 @@ fn the_scrollbar_appears_on_overflow_pages_and_drags() {
     host.send(RawPointerEventKind::Moved, x, 98.0);
     let halfway = host.visible()[0].0.clone();
     assert!(halfway == "p46" || halfway == "p47", "{halfway}");
+    // Another button does not end the drag.
+    host.send(RawPointerEventKind::Pressed(MouseButton::Right), x, 98.0);
+    host.send(RawPointerEventKind::Released(MouseButton::Right), x, 98.0);
     host.send(RawPointerEventKind::Moved, x, 5_000.0);
     assert!(host.shows("footer"));
     host.send(RawPointerEventKind::Moved, x, 10.0);
     assert!(host.shows("header"));
     host.send(up, x, 10.0);
+    // A press on the track ends a thumb drag whose release never came.
+    host.send(left, x, 10.0);
+    host.send(left, x, 190.0);
+    host.send(RawPointerEventKind::Moved, x, 100.0);
+    assert_eq!(host.visible()[0].0, "p4");
+    host.send(up, x, 100.0);
+    host.send(left, x, 2.0);
+    host.send(up, x, 2.0);
     // A press on the track pages, and selects nothing.
     host.send(left, x, 190.0);
     host.send(up, x, 190.0);

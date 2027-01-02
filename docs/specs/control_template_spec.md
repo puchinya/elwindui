@@ -40,7 +40,7 @@ templateの親プロパティの型付きパスは、能力で制限される。
 - `<alias>.<property>` には `TemplateProperty<KEY>` が必要である。
 - `<alias>.set_<property>(...)` と双方向bindingには `WritableTemplateProperty<KEY>` が必要である。
 
-Controlから派生した生成 `#[component]` の型は、有効なプロパティからこれらの能力を公開する。対象自身のフィールドと、生成componentの祖先が宣言したすべてのプロパティを含む。対象が自身のviewや型付きtemplateを宣言する場合も、通常のviewを継承する場合も同じである。WinUIと同じく、派生controlは、再宣言や参照をしなくても、継承したプロパティをtemplateに公開する。自身のpresentationを宣言せず、生成Controlから派生した生成componentは、baseが通常のviewを宣言していても型付きtemplateを宣言していても、それ自体がControl（baseの上の合成）であり、同じ自身のプロパティと継承したプロパティを公開する。継承したプロパティの読み取り、書き込み、購読は、宣言した祖先の値に作用する。購読は、自身のプロパティについてだけ発火する。フレームワークまたはclassが管理する生のclassが宣言したプロパティ（例: `Control` や `UIElement` のプロパティ）には、プロパティごとの変更通知がない。このため、対象自身のviewが参照する場合にだけ橋渡しする。「Controlから派生した」とは、対象のclassの連鎖が、明示的な `#[class(capabilities(template_properties))]` の宣言（[`macro_class_spec.md`](macro_class_spec.md) §3）を持つことを意味する。フレームワークの `Control` がこれを宣言しているため、`Control` を継承するすべてのclassが持つ。この連鎖の外のclassは、名前が何であっても自動の橋渡しを受けない。宣言を継承するclassは、橋渡しを1回だけ受ける。明示的な `template_view!` の対象は、これに関わらず橋渡しを保つ。フレームワークまたはclassが管理する生の `ControlExt` の型が、templateプロパティの橋渡しを公開することは、このcontractでは要求しない。その能力がないプロパティを使うと、コンパイルエラーになる。
+Controlから派生した生成 `#[component]` の型は、有効なプロパティからこれらの能力を公開する。対象自身のフィールドと、生成componentの祖先が宣言したすべてのプロパティを含む。対象が自身のviewや型付きtemplateを宣言する場合も、通常のviewを継承する場合も同じである。派生controlは、再宣言や参照をしなくても、継承したプロパティをtemplateに公開する。自身のpresentationを宣言せず、生成Controlから派生した生成componentは、baseが通常のviewを宣言していても型付きtemplateを宣言していても、それ自体がControl（baseの上の合成）であり、同じ自身のプロパティと継承したプロパティを公開する。継承したプロパティの読み取り、書き込み、購読は、宣言した祖先の値に作用する。購読は、自身のプロパティについてだけ発火する。フレームワークまたはclassが管理する生のclassが宣言したプロパティ（例: `Control` や `UIElement` のプロパティ）には、プロパティごとの変更通知がない。このため、対象自身のviewが参照する場合にだけ橋渡しする。「Controlから派生した」とは、対象のclassの連鎖が、明示的な `#[class(capabilities(template_properties))]` の宣言（[`macro_class_spec.md`](macro_class_spec.md) §3）を持つことを意味する。フレームワークの `Control` がこれを宣言しているため、`Control` を継承するすべてのclassが持つ。この連鎖の外のclassは、名前が何であっても自動の橋渡しを受けない。宣言を継承するclassは、橋渡しを1回だけ受ける。明示的な `template_view!` の対象は、これに関わらず橋渡しを保つ。フレームワークまたはclassが管理する生の `ControlExt` の型が、templateプロパティの橋渡しを公開することは、このcontractでは要求しない。その能力がないプロパティを使うと、コンパイルエラーになる。
 
 `#[component]` の宣言の中では、予約された擬似フィールド `template: template_view!(|alias: Self| { ... })` が、component型の既定の `ControlTemplate<Self>` を宣言する。componentの既定templateは、対象に `Self` を使わなければならない。別名は作者が明示的に選ぶ。これは `#[prop]`、instanceのフィールド、監視可能なプロパティ、実行時のsetterのいずれでもない。
 
@@ -58,7 +58,7 @@ struct CustomButton {
 }
 ```
 
-`template_view!` の本体（componentの既定でも単独でも）は、visual treeだけを持つ。root要素より前のトップレベルの設定（`key: value`、`<=>` binding、`on_*` handler、attached property、`#[shortcut]`）は、コンパイルエラーになる。root要素のための設定は、その要素の中に書く。Control自身のための設定は、componentの `body: view! { .. }` のトップレベルに、`template:` と並べて書く。そこでは、トップレベルの設定はもともとcomponent自身を意味する（WinUIでも、Control自身の挙動はControl側に宣言し、templateの中には書かない）。
+`template_view!` の本体（componentの既定でも単独でも）は、visual treeだけを持つ。root要素より前のトップレベルの設定（`key: value`、`<=>` binding、`on_*` handler、attached property、`#[shortcut]`）は、コンパイルエラーになる。root要素のための設定は、その要素の中に書く。Control自身のための設定は、componentの `body: view! { .. }` のトップレベルに、`template:` と並べて書く。そこでは、トップレベルの設定はもともとcomponent自身を意味する。
 
 ```rust
 #[elwindui::component(inherits ContentControl)]
@@ -122,9 +122,9 @@ impl EnvironmentContext {
 }
 ```
 
-`Some` は、そのcontextでcomponentの既定templateを上書きする。`None` は、祖先の値を隠してcomponentの既定templateを選ぶ明示的な項目であり、ローカルの項目を取り除くものではない。検索は対象型の完全一致で行う。`ControlTemplate<Base>` が `ControlTemplate<Derived>` を満たすことはない。これは、正確な型をキーとするWinUIの暗黙的styleと同じである。
+`Some` は、そのcontextでcomponentの既定templateを上書きする。`None` は、祖先の値を隠してcomponentの既定templateを選ぶ明示的な項目であり、ローカルの項目を取り除くものではない。検索は対象型の完全一致で行う。`ControlTemplate<Base>` が `ControlTemplate<Derived>` を満たすことはない。
 
-自身の既定templateを宣言しない生成Controlは、WinUIの派生controlが基底の既定styleを継承するのと同じく、最も近い生成祖先のcomponentが宣言した既定templateを継承する。継承したtemplateは、祖先のtemplate本体を派生した対象型で具体化したものなので、読み取り、書き込み、binding、再同期は派生instanceに作用する。継承できるのは、親の別名を `<alias>.<property>` の読み取りと `<alias>.set_<property>(...)` の書き込みだけで使う既定templateに限る。最も近い祖先のtemplateが別名をそれ以外の方法（methodの呼び出し、値としての使用）で使う場合、templateを持たないcontrolをそこから派生させるとコンパイルエラーになり、派生component自身のtemplateを宣言するよう求める。この分類は意図的に保守的である。派生型でもコンパイルできるはずの `Ext` traitのmethod呼び出しも、templateを継承不可にする（拡大は [#377](https://github.com/puchinya/elwindui/issues/377) で扱う）。WinUIではtemplateの論理がcontrolのclassにあり、一緒に継承される。ここでは、具体的な親の型を必要とする論理は、templateを継承可能に保つためにclass（例えば `on_apply_template`）へ置く（[#377](https://github.com/puchinya/elwindui/issues/377)）。自身のtemplateを宣言する派生componentは、基底の分類の影響を受けない。フレームワークまたはclassが管理する生のclassには、継承するcomponentの既定templateがない。
+自身の既定templateを宣言しない生成Controlは、最も近い生成祖先のcomponentが宣言した既定templateを継承する。継承したtemplateは、祖先のtemplate本体を派生した対象型で具体化したものなので、読み取り、書き込み、binding、再同期は派生instanceに作用する。継承できるのは、親の別名を `<alias>.<property>` の読み取りと `<alias>.set_<property>(...)` の書き込みだけで使う既定templateに限る。最も近い祖先のtemplateが別名をそれ以外の方法（methodの呼び出し、値としての使用）で使う場合、templateを持たないcontrolをそこから派生させるとコンパイルエラーになり、派生component自身のtemplateを宣言するよう求める。この分類は意図的に保守的である。派生型でもコンパイルできるはずの `Ext` traitのmethod呼び出しも、templateを継承不可にする（拡大は [#377](https://github.com/puchinya/elwindui/issues/377) で扱う）。具体的な親の型を必要とする論理は、templateを継承可能に保つためにclass（例えば `on_apply_template`）へ置く（[#377](https://github.com/puchinya/elwindui/issues/377)）。自身のtemplateを宣言する派生componentは、基底の分類の影響を受けない。フレームワークまたはclassが管理する生のclassには、継承するcomponentの既定templateがない。
 
 選択は、controlが最初にtemplateの適用に成功するときに評価する。適用は、明示的な `UIElement::apply_template()`、またはlayoutに参加する `measure()` の呼び出しで起きる。mountされていない、providerがない、適用をすでに開始または完了したcontrolは、templateを適用しない。
 

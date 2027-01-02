@@ -22,10 +22,10 @@ pub(crate) struct DragSourceGeometry {
     pub(crate) pointer_offset: Point,
 }
 
-/// A drag keeps the last committed model separate from its preview model.
+/// A drag keeps only where the item would go. The model may change while it lasts (a page is
+/// selected, a split resized), so the drop applies to the model of that moment.
 pub(crate) struct DragSession {
     item: DockItemId,
-    original: DockLayoutModel,
     source_root: RootKind,
     source_geometry: DragSourceGeometry,
     candidate: Option<InternalDockPlacement>,
@@ -48,7 +48,6 @@ impl DragSession {
         }
         Ok(Self {
             item,
-            original: model.clone(),
             source_root,
             source_geometry,
             candidate: None,
@@ -67,6 +66,7 @@ impl DragSession {
     /// Calculates a candidate placement only; no runtime owner or model is mutated.
     pub(crate) fn preview(
         &mut self,
+        model: &DockLayoutModel,
         target: &ResolvedDockTarget,
         weight: f32,
     ) -> Result<(), DockLayoutError> {
@@ -74,37 +74,31 @@ impl DragSession {
         // Validate the private placement without cloning or normalizing the model. Pointer
         // movement owns only this candidate and the visual adornment; the model transforms once
         // on release.
-        self.original
-            .validate_item_placement(&self.item, &placement)?;
+        model.validate_item_placement(&self.item, &placement)?;
         self.candidate = Some(placement);
         Ok(())
     }
 
     pub(crate) fn set_floating_candidate(
         &mut self,
+        model: &DockLayoutModel,
         bounds: Rect,
     ) -> Result<DockLayoutModel, DockLayoutError> {
         let placement = InternalDockPlacement::Floating { bounds };
         // A committed drop makes the moved Document the active item (`docking_spec.md`).
-        let candidate = self
-            .original
+        let candidate = model
             .with_item_moved_internal(&self.item, placement.clone())?
             .with_item_activated(&self.item)?;
         self.candidate = Some(placement);
         Ok(candidate)
     }
 
-    pub(crate) fn cancel(&mut self) -> DockLayoutModel {
+    #[cfg(test)]
+    pub(crate) fn capture_lost(&mut self) {
         self.captured = false;
-        self.original.clone()
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn capture_lost(&mut self) -> DockLayoutModel {
-        self.cancel()
-    }
-
-    pub(crate) fn commit(&mut self) -> Option<DockLayoutModel> {
+    pub(crate) fn commit(&mut self, model: &DockLayoutModel) -> Option<DockLayoutModel> {
         if !self.captured {
             return None;
         }
@@ -113,12 +107,12 @@ impl DragSession {
             .take()
             .and_then(|placement| {
                 // A committed drop makes the moved Document the active item.
-                self.original
+                model
                     .with_item_moved_internal(&self.item, placement)
                     .and_then(|moved| moved.with_item_activated(&self.item))
                     .ok()
             })
-            .or_else(|| Some(self.original.clone()))
+            .or_else(|| Some(model.clone()))
     }
 }
 

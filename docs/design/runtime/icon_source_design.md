@@ -25,7 +25,7 @@ pub enum SystemIcon {
 
 `IconSource::Image` は既存の `ImageSource`(`Raster(BitmapImage)` / `Vector(VectorImage)`)をラップするのみで、新しい bitmap/vector resource abstraction は導入しない。
 
-Issue #176では、WinUI 3と同じvalue/element分離をCoreのclass modelへ追加する。
+Issue #176では、アイコンを表す値（value）と、それを描く要素（element）の分離をCoreのclass modelへ追加する。
 
 ```text
 IconElement                abstract self-drawn icon base

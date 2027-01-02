@@ -32,6 +32,8 @@ mod support;
 mod types;
 
 pub use chrome_icon::{ChromeIcon, chrome_icon, repaint_chrome_icon};
+#[doc(hidden)]
+pub use custom_grid_splitter::MIN_STAR_WEIGHT;
 pub use custom_grid_splitter::{CustomGridSplitter, CustomGridSplitterExt};
 pub use custom_list_view::{CustomListView, CustomListViewExt};
 pub(crate) use custom_tab_close_button::{CustomTabCloseButton, CustomTabCloseButtonExt};

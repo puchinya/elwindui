@@ -409,7 +409,7 @@ impl DockingControl {
             self.runtime_realization()
                 .is_some_and(|current| Rc::ptr_eq(runtime, &current))
         });
-        if runtime_is_current && self.last_applied_model() == *expected_model {
+        if runtime_is_current && self.last_applied_model().is_same_with_sizes(expected_model) {
             runtime_before
                 .expect("runtime was present when the staged model was prepared")
                 .borrow_mut()
@@ -421,7 +421,16 @@ impl DockingControl {
         }
     }
 
+    /// Ends the drag in progress. Every change of the layout's structure, selection or open pane
+    /// calls this first, whoever made it: what the drag hid is rebuilt from the changed model.
+    fn end_document_drag(&self) {
+        if let Some(realization) = self.runtime_realization() {
+            realization.borrow_mut().end_drag();
+        }
+    }
+
     fn commit_user_model(&self, model: DockLayoutModel) -> Result<(), DockLayoutError> {
+        self.end_document_drag();
         let (runtime_before, host_sync) = self.apply_model(model.clone())?;
         if let Some(callback) = self.layout_change_callback() {
             callback(model.clone());
@@ -491,18 +500,20 @@ impl DockingControl {
             })
         };
         self.bind_registration_callbacks(content.as_ref());
-        if model != current {
+        if !model.is_same_with_sizes(&current) {
             self.set_last_applied_model(model.clone());
             self.set_layout(model.clone());
-            if let Some(callback) = self.layout_change_callback() {
-                callback(model.clone());
-            }
+        }
+        if model != current
+            && let Some(callback) = self.layout_change_callback()
+        {
+            callback(model.clone());
         }
         self.finalize_staged_host_sync(Some(runtime_before), &model, Some(host_sync));
     }
 
     fn handle_layout_update(&self, incoming: DockLayoutModel) {
-        if incoming == self.last_applied_model() {
+        if incoming.is_same_with_sizes(&self.last_applied_model()) {
             return;
         }
         if self.applying_source() {
@@ -616,6 +627,7 @@ impl DockingControl {
             return;
         };
         if next != current {
+            self.end_document_drag();
             let fast_path = self.runtime_realization().is_some_and(|realization| {
                 realization
                     .borrow_mut()
@@ -709,6 +721,7 @@ impl DockingControl {
                 if !realization.borrow().can_float(&item) {
                     return;
                 }
+                self.flush_pending_layout();
                 let Some(bounds) = realization.borrow().context_floating_bounds(&item) else {
                     return;
                 };
@@ -748,20 +761,21 @@ impl DockingControl {
         }
     }
 
-    pub(crate) fn handle_auto_hide_open(&self, root: RootKind, item: DockItemId) {
+    pub(crate) fn handle_auto_hide_open(&self, item: DockItemId) {
         let current = self.layout();
         let Ok(next) = current.with_item_activated(&item) else {
             return;
         };
+        self.end_document_drag();
         if next != current {
             let _ = self.commit_user_model(next);
         }
-        // A strip click is an explicit open: it must also lift a previous light dismissal, which
-        // otherwise suppresses replaying the committed model's open flag.
-        if let Some(realization) = self.runtime_realization() {
-            let mut realization = realization.borrow_mut();
-            realization.open_auto_hide_on(root, item.clone());
-            realization.present_auto_hide(&item);
+        // Also shows the pane when the model already had the item open and nothing was committed.
+        // The application may have put another layout in place during the commit.
+        if self.layout().is_auto_hide_open(&item)
+            && let Some(realization) = self.runtime_realization()
+        {
+            realization.borrow_mut().open_auto_hide(item);
         }
     }
 
@@ -774,13 +788,14 @@ impl DockingControl {
     }
 
     pub(crate) fn handle_selected_item_pin(&self, group: SnapshotGroupKey) {
-        let Some(item) = self
-            .runtime_realization()
-            .and_then(|realization| realization.borrow().selected_group_item(&group))
-        else {
-            return;
-        };
-        self.commit_pin_gesture(item);
+        if let Some(item) = self.selected_item_of(&group) {
+            self.commit_pin_gesture(item);
+        }
+    }
+
+    pub(crate) fn selected_item_of(&self, group: &SnapshotGroupKey) -> Option<DockItemId> {
+        let realization = self.runtime_realization()?;
+        realization.borrow().selected_group_item(group)
     }
 
     pub(crate) fn handle_tab_drag_started(
@@ -815,6 +830,7 @@ impl DockingControl {
     }
 
     pub(crate) fn handle_auto_hide_drag_started(&self, item: DockItemId, event: PointerEventArgs) {
+        self.flush_pending_layout();
         let Some(realization) = self.runtime_realization() else {
             return;
         };
@@ -833,14 +849,37 @@ impl DockingControl {
 
     pub(crate) fn handle_auto_hide_drag_completed(
         &self,
-        _item: DockItemId,
+        item: DockItemId,
         event: PointerEventArgs,
         canceled: bool,
     ) {
         self.complete_document_drag(event.position, event.screen_position, canceled);
+        // The pane closed when the drag began. If the drag moved nothing, it stays closed, and the
+        // model follows. The pane is still shown when no drag began, because the item may not be
+        // docked, or when the application took the drop back.
+        let shown = self
+            .runtime_realization()
+            .is_some_and(|realization| realization.borrow().shows_auto_hide(&item));
+        if !shown && self.layout().is_auto_hide_open(&item) {
+            self.handle_auto_hide_dismissed(item);
+        }
+    }
+
+    /// Runs the layout that is still pending on any surface. An input event may arrive before the
+    /// layout that the last change asked for, so every gesture that reads arranged geometry calls
+    /// this first.
+    fn flush_pending_layout(&self) {
+        let surfaces: Vec<Rc<dyn UIElementExt>> = self
+            .runtime_realization()
+            .map(|realization| realization.borrow().live_surfaces())
+            .unwrap_or_default();
+        for surface in surfaces {
+            surface.flush_interactive_relayout();
+        }
     }
 
     fn handle_document_drag_started(&self, item: DockItemId, position: Point) {
+        self.flush_pending_layout();
         if let Some(realization) = self.runtime_realization() {
             let result = realization
                 .borrow_mut()
@@ -852,6 +891,7 @@ impl DockingControl {
     }
 
     fn update_document_drag_target(&self, screen_position: Option<Point>, position: Point) {
+        self.flush_pending_layout();
         if let Some(realization) = self.runtime_realization() {
             let mut realization = realization.borrow_mut();
             let resolution = realization.resolve_drop(screen_position, position);
@@ -870,7 +910,7 @@ impl DockingControl {
                 return;
             };
             if let Some(target) = &resolution.target {
-                let _ = realization.preview_drag(target, 1.0);
+                let _ = realization.preview_drag(&self.layout(), target, 1.0);
             }
             realization.show_drag_targets(
                 &resolution.root,
@@ -890,16 +930,17 @@ impl DockingControl {
             return;
         };
         if canceled {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         }
+        self.flush_pending_layout();
         let target = realization
             .borrow()
             .target_for_drop(screen_position, position);
         if let Some(target) = target {
             let next = {
                 let mut current = realization.borrow_mut();
-                let _ = current.preview_drag(&target, 1.0);
+                let _ = current.preview_drag(&self.layout(), &target, 1.0);
                 let root_side = match target.target {
                     crate::DockTarget::DockLeft => Some(crate::DockSide::Left),
                     crate::DockTarget::DockTop => Some(crate::DockSide::Top),
@@ -910,7 +951,7 @@ impl DockingControl {
                 if let (Some(side), Some(item)) = (root_side, current.drag_item()) {
                     current.set_preferred_side(item, side);
                 }
-                current.finish_drag(true)
+                current.commit_drag(&self.layout())
             };
             if let Some(next) = next
                 && next != self.layout()
@@ -920,27 +961,27 @@ impl DockingControl {
             return;
         }
         let Some(screen) = screen_position else {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         };
         let item = realization.borrow().drag_item();
         let geometry = realization.borrow().drag_source_geometry();
         let (Some(item), Some(geometry)) = (item, geometry) else {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         };
         let Some(bounds) = floating_bounds(&geometry, screen) else {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         };
         if !realization.borrow().can_float(&item) {
-            realization.borrow_mut().finish_drag(false);
+            realization.borrow_mut().end_drag();
             return;
         }
         let next = {
             let mut current = realization.borrow_mut();
-            let Ok(next) = current.floating_candidate(bounds) else {
-                current.finish_drag(false);
+            let Ok(next) = current.floating_candidate(&self.layout(), bounds) else {
+                current.end_drag();
                 return;
             };
             next
@@ -949,7 +990,7 @@ impl DockingControl {
         if std::env::var_os("ELWINDUI_PERF_TRACE").is_some() {
             eprintln!("[docking] floating_commit={result:?}");
         }
-        realization.borrow_mut().finish_drag(result.is_ok());
+        realization.borrow_mut().end_drag();
     }
 
     pub(crate) fn handle_auto_hide_close(&self, item: DockItemId) {
@@ -973,30 +1014,28 @@ impl DockingControl {
         boundary: usize,
         grid: Rc<Grid>,
         args: GridSplitterResizeStartedEventArgs,
-    ) {
+    ) -> bool {
         let orientation = match args.direction {
             GridResizeDirection::Columns => crate::Orientation::Horizontal,
             GridResizeDirection::Rows => crate::Orientation::Vertical,
-            GridResizeDirection::Auto => return,
+            GridResizeDirection::Auto => return false,
         };
-        if let Some(realization) = self.runtime_realization() {
-            let _ = realization.borrow_mut().begin_splitter(
-                &self.layout(),
-                address,
-                boundary,
-                grid,
-                orientation,
-            );
-        }
+        self.runtime_realization().is_some_and(|realization| {
+            realization
+                .borrow_mut()
+                .begin_splitter(address, boundary, grid, orientation)
+        })
     }
 
     pub(crate) fn handle_splitter_completed(&self, args: GridSplitterResizeCompletedEventArgs) {
         let Some(realization) = self.runtime_realization() else {
             return;
         };
-        let next = realization
-            .borrow_mut()
-            .finish_splitter(args.canceled, args.cumulative_delta);
+        let next = realization.borrow_mut().finish_splitter(
+            &self.layout(),
+            args.canceled,
+            args.cumulative_delta,
+        );
         if args.canceled {
             return;
         }
@@ -1149,6 +1188,7 @@ impl DockingControl {
     }
 
     fn commit_pin_gesture(&self, item: DockItemId) {
+        self.flush_pending_layout();
         let model = self.layout();
         let Some(realization) = self.runtime_realization() else {
             return;
@@ -1258,6 +1298,7 @@ fn authored_node(
             group: crate::model::InternalDockGroupKey::Authored(id),
             items,
             selected,
+            size: Default::default(),
         });
     }
     if let Some(split) = element.as_any().downcast_ref::<crate::DockSplitPanel>() {
@@ -1285,6 +1326,7 @@ fn authored_node(
         return Some(Node::Split {
             orientation: split.orientation_value(),
             children,
+            size: Default::default(),
         });
     }
     None

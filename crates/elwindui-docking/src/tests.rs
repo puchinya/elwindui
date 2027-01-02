@@ -25,7 +25,7 @@ use super::placement::{DockLayoutError, DockPlacement, DockSide};
 use super::runtime::{
     AutoHideOverlay, DockSurfaceView, DockTargetOverlay, DragSession, DragSourceGeometry,
     DropPreview, FloatingHostFactory, FloatingHostRegistry, FloatingWindowHost, LatestOnlyQueue,
-    ResolvedDockTarget, SurfaceRegistry, resolve_local_target_for_test,
+    ResolvedDockTarget, SurfaceRegistry, SurfaceRuntime, resolve_local_target_for_test,
 };
 use super::snapshot::{
     DockLayoutSnapshot, SnapshotAutoHideEntry, SnapshotFloatingRoot, SnapshotGroupKey,
@@ -317,11 +317,13 @@ fn default_model() -> DockLayoutModel {
     let second = item("second");
     let third = item("third");
     let root = Node::Split {
+        size: Default::default(),
         orientation: Orientation::Horizontal,
         children: vec![
             WeightedNode {
                 weight: 2.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("documents")),
                     items: vec![first, second],
                     selected: Some(item("first")),
@@ -330,6 +332,7 @@ fn default_model() -> DockLayoutModel {
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("tools")),
                     items: vec![third],
                     selected: Some(item("third")),
@@ -380,9 +383,13 @@ fn authored_item(
 }
 
 fn mounted_default_docking() -> Rc<DockingControl> {
+    let (third, _) = authored_item("third", "Third", true);
+    mounted_default_docking_with(third)
+}
+
+fn mounted_default_docking_with(third: Rc<DockItem>) -> Rc<DockingControl> {
     let (first, _) = authored_item("first", "First", true);
     let (second, _) = authored_item("second", "Second", true);
-    let (third, _) = authored_item("third", "Third", true);
     let documents = DockGroup::new_group();
     documents.set_id(group("documents"));
     documents.set_children(vec![first, second]);
@@ -997,11 +1004,13 @@ fn group_move_and_generated_empty_groups_normalize_without_losing_items() {
     assert!(moved.is_item_active(&item("first")));
 
     let root = Node::Split {
+        size: Default::default(),
         orientation: Orientation::Vertical,
         children: vec![
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("only")),
                     items: vec![item("only-item")],
                     selected: None,
@@ -1010,6 +1019,7 @@ fn group_move_and_generated_empty_groups_normalize_without_losing_items() {
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Generated(42),
                     items: Vec::new(),
                     selected: None,
@@ -1027,11 +1037,13 @@ fn group_move_and_generated_empty_groups_normalize_without_losing_items() {
 fn duplicate_live_references_are_deterministically_deduplicated() {
     let duplicate = item("duplicate");
     let root = Node::Split {
+        size: Default::default(),
         orientation: Orientation::Horizontal,
         children: vec![
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("first-group")),
                     items: vec![duplicate.clone()],
                     selected: Some(duplicate.clone()),
@@ -1040,6 +1052,7 @@ fn duplicate_live_references_are_deterministically_deduplicated() {
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("second-group")),
                     items: vec![duplicate.clone()],
                     selected: Some(duplicate),
@@ -1925,7 +1938,7 @@ fn floating_prepare_failure_keeps_docking_model_and_wrapper_parent_unchanged() {
             .is_some_and(|parent| Rc::ptr_eq(&parent, &original_parent))
     );
     assert_eq!(realization.borrow().floating_host_count_for_test(), 0);
-    realization.borrow_mut().finish_drag(false);
+    realization.borrow_mut().end_drag();
 }
 
 #[test]
@@ -2300,9 +2313,7 @@ fn floating_surface_renders_and_presents_its_own_auto_hide_entries() {
     let left_strip = auto_hide.children().to_vec()[0].clone();
     assert_eq!(left_strip.visual_children().len(), 1);
 
-    realization
-        .borrow_mut()
-        .open_auto_hide_on(RootKind::Floating(0), item("hidden"));
+    realization.borrow_mut().open_auto_hide(item("hidden"));
     assert_eq!(
         realization
             .borrow()
@@ -2458,7 +2469,6 @@ fn auto_hide_strip_markers_follow_the_four_side_orientations() {
         ]
         .into_iter(),
         &owner,
-        RootKind::Main,
     );
     let visual = overlay.visual();
     layout_root(
@@ -2531,7 +2541,6 @@ fn auto_hide_entries_measure_titles_only_in_normal_layout() {
         ]
         .into_iter(),
         &owner,
-        RootKind::Main,
     );
     // Building the entries measures nothing; the rail extent comes from the layout pass.
     assert_eq!(calls.get(), 0);
@@ -2811,41 +2820,1113 @@ fn auto_hide_resizing_remembers_document_axis_extent_and_inverts_trailing_edges(
     );
 }
 
+/// A mounted docking whose "third" is auto-hidden on the right, with its pane open.
+fn docking_with_open_pane(size: Size) -> (Rc<DockingControl>, Rc<dyn UIElementExt>) {
+    with_open_pane(mounted_default_docking(), size)
+}
+
+fn with_open_pane(
+    docking: Rc<DockingControl>,
+    size: Size,
+) -> (Rc<DockingControl>, Rc<dyn UIElementExt>) {
+    let (docking, root) = flushed(docking);
+    let side = DockSide::Right;
+    let hidden = docking
+        .layout()
+        .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
+    docking.set_layout(hidden.unwrap());
+    layout_root(&root, size);
+    docking.handle_auto_hide_open(item("third"));
+    layout_root(&root, size);
+    (docking, root)
+}
+
+/// A point on the open pane's header, beside its buttons.
+fn pane_header_point(docking: &Rc<DockingControl>) -> Point {
+    let realization = docking.realization_for_test().unwrap();
+    let (pane, _) = realization
+        .borrow()
+        .auto_hide_parts_for_test(&RootKind::Main)
+        .unwrap();
+    let pane: Rc<dyn UIElementExt> = pane;
+    let bounds = SurfaceRegistry::bounds_in_host_root(&pane).unwrap();
+    Point {
+        x: bounds.x + 40.0,
+        y: bounds.y + 20.0,
+    }
+}
+
+fn shown_pane(docking: &Rc<DockingControl>) -> Option<DockItemId> {
+    let realization = docking.realization_for_test().unwrap();
+    let shown = realization.borrow().open_auto_hide_item_on(&RootKind::Main);
+    shown
+}
+
 #[test]
-fn auto_hide_light_dismiss_suppresses_model_reopen_until_explicit_activation() {
-    let mut overlay = AutoHideOverlay::new();
-    let surface_root = Grid::new();
-    surface_root.set_background(Some(super::core::graphics::Color::TRANSPARENT.into()));
-    surface_root.children().add(overlay.visual());
-    overlay.bind_light_dismiss(&surface_root, &std::rc::Weak::new());
-    let root: Rc<dyn UIElementExt> = surface_root.clone();
+fn the_pane_shown_follows_the_model_after_it_was_closed() {
     let size = Size {
-        width: 900.0,
-        height: 600.0,
+        width: 928.0,
+        height: 549.0,
     };
-    layout_root(&root, size);
-    overlay.open(item("right"), DockSide::Right, size);
-    layout_root(&root, size);
-    let event = PointerEventArgs {
-        position: Point { x: 450.0, y: 16.0 },
-        screen_position: None,
-        button: Some(MouseButton::Left),
-        modifiers: KeyModifiers::default(),
+    for drag in [false, true] {
+        let (docking, root) = docking_with_open_pane(size);
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, point| {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        };
+        if drag {
+            let Point { x, y } = pane_header_point(&docking);
+            send(LEFT_DOWN, Point { x, y });
+            send(MOVED, Point { x: x - 60.0, y });
+            assert_eq!(shown_pane(&docking), None);
+            assert_eq!(docking.layout().active_item(), Some(item("third")));
+            send(RawPointerEventKind::Canceled, Point { x: x - 60.0, y });
+        } else {
+            send(LEFT_DOWN, Point { x: 100.0, y: 250.0 });
+            send(LEFT_UP, Point { x: 100.0, y: 250.0 });
+        }
+        assert_eq!(shown_pane(&docking), None, "drag {drag}");
+        assert!(!docking.layout().is_auto_hide_open(&item("third")));
+        assert_eq!(docking.layout().active_item(), None, "drag {drag}");
+
+        let activated = docking.layout().with_item_activated(&item("third"));
+        docking.set_layout(activated.unwrap());
+        layout_root(&root, size);
+        assert_eq!(shown_pane(&docking), Some(item("third")), "drag {drag}");
+    }
+}
+
+#[test]
+fn a_header_drag_that_does_not_start_leaves_the_pane_open() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
     };
-    super::core::ui::dispatch_routed(
-        &root,
-        "on_pointer_pressed",
-        &event,
-        &RoutedEventArgs::default(),
+    let (third, _) = authored_item("third", "Third", true);
+    third.set_can_dock(false);
+    let (docking, root) = with_open_pane(mounted_default_docking_with(third), size);
+    let layout = docking.layout();
+    let Point { x, y } = pane_header_point(&docking);
+    let dispatcher = PointerDispatcher::new();
+    for (kind, x) in [(LEFT_DOWN, x), (MOVED, x + 30.0), (LEFT_UP, x + 30.0)] {
+        let event = pointer_event(kind, Point { x, y });
+        dispatcher.handle(&root, &FocusTracker::new(), event);
+        layout_root(&root, size);
+        assert_eq!(shown_pane(&docking), Some(item("third")));
+    }
+    assert_eq!(docking.layout(), layout);
+}
+
+#[test]
+fn a_layout_set_during_a_header_drag_decides_whether_the_pane_shows() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    for open in [false, true] {
+        let (docking, root) = docking_with_open_pane(size);
+        let Point { x, y } = pane_header_point(&docking);
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, x| {
+            let event = pointer_event(kind, Point { x, y });
+            dispatcher.handle(&root, &FocusTracker::new(), event);
+            layout_root(&root, size);
+        };
+        send(LEFT_DOWN, x);
+        send(MOVED, x - 60.0);
+        assert_eq!(shown_pane(&docking), None);
+        let mut next = docking.layout().with_item_closed(&item("second")).unwrap();
+        if !open {
+            next = next.with_auto_hide_dismissed(&item("third"));
+        }
+        docking.set_layout(next.clone());
+        layout_root(&root, size);
+        send(MOVED, x - 90.0);
+        send(LEFT_UP, x - 90.0);
+        assert_eq!(shown_pane(&docking), open.then(|| item("third")));
+        assert_eq!(docking.layout(), next);
+    }
+}
+
+#[test]
+fn a_change_by_the_user_ends_a_drag() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let documents = || SnapshotGroupKey::Authored(group("documents"));
+    for change in ["close", "select", "open"] {
+        for source in ["pane header", "tab"] {
+            let (docking, root) = docking_with_open_pane(size);
+            let dispatcher = PointerDispatcher::new();
+            let send = |kind, point| {
+                dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+                layout_root(&root, size);
+            };
+            let start = match source {
+                "tab" => {
+                    // An open pane would take the press.
+                    docking.handle_auto_hide_dismissed(item("third"));
+                    layout_root(&root, size);
+                    Point { x: 25.0, y: 16.0 }
+                }
+                _ => pane_header_point(&docking),
+            };
+            send(LEFT_DOWN, start);
+            let x = start.x + 20.0;
+            send(MOVED, Point { x, ..start });
+            let realization = docking.realization_for_test().unwrap();
+            let case = format!("{change} during a {source} drag");
+            assert!(realization.borrow().drag_item().is_some(), "{case}");
+            match change {
+                "close" => docking.handle_group_close(documents(), 1),
+                "select" => docking.handle_group_selected(documents(), 1),
+                _ => docking.handle_auto_hide_open(item("third")),
+            }
+            layout_root(&root, size);
+            let changed = docking.layout();
+            // The rest of the gesture does nothing, whatever it passes.
+            for point in [Point { x: 300.0, y: 200.0 }, Point { x: 60.0, y: 16.0 }] {
+                send(MOVED, point);
+            }
+            send(LEFT_UP, Point { x: 60.0, y: 16.0 });
+            assert_eq!(docking.layout(), changed, "{case}");
+            let realization = realization.borrow();
+            assert!(realization.drag_item().is_none(), "{case}");
+            assert!(
+                realization.preview_for_test(&RootKind::Main).is_none(),
+                "{case}"
+            );
+            let view = realization.group_for_test(&documents()).unwrap();
+            for tab in CustomTabViewExt::children(&*view) {
+                assert_eq!(tab.visibility(), Visibility::Visible, "{case}");
+            }
+            assert_eq!(view.selected_index(), usize::from(change == "select"));
+            let open = changed.is_auto_hide_open(&item("third"));
+            drop(realization);
+            assert_eq!(shown_pane(&docking).is_some(), open, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_pane_drop_the_application_takes_back_shows_the_pane_again() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let (docking, root) = docking_with_open_pane(size);
+    let before = docking.layout();
+    let changes = Rc::new(Cell::new(0));
+    let (weak, back, count) = (Rc::downgrade(&docking), before.clone(), changes.clone());
+    docking.set_on_layout_change(Box::new(move |_| {
+        count.set(count.get() + 1);
+        weak.upgrade().unwrap().set_layout(back.clone());
+    }));
+    let Point { x, y } = pane_header_point(&docking);
+    let strip = Point { x: 60.0, y: 16.0 };
+    let dispatcher = PointerDispatcher::new();
+    for (kind, point) in [
+        (LEFT_DOWN, Point { x, y }),
+        (MOVED, strip),
+        (LEFT_UP, strip),
+    ] {
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+        layout_root(&root, size);
+    }
+    assert_eq!(changes.get(), 1);
+    assert_eq!(docking.layout(), before);
+    assert_eq!(shown_pane(&docking), Some(item("third")));
+}
+
+#[test]
+fn a_strip_click_the_application_takes_back_shows_no_pane() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let (docking, root) = docking_with_open_pane(size);
+    docking.handle_auto_hide_dismissed(item("third"));
+    let before = docking.layout();
+    let weak = Rc::downgrade(&docking);
+    let back = before.clone();
+    docking.set_on_layout_change(Box::new(move |_| {
+        weak.upgrade().unwrap().set_layout(back.clone());
+    }));
+    docking.handle_auto_hide_open(item("third"));
+    layout_root(&root, size);
+    assert_eq!(docking.layout(), before);
+    assert_eq!(shown_pane(&docking), None);
+}
+
+#[test]
+fn a_strip_click_shows_the_pane_on_the_surface_that_holds_the_item_afterwards() {
+    let names = ["main", "first", "stay", "hidden"];
+    let items = names.map(|name| authored_item(name, name, true).0);
+    let docking = mounted_docking_with_items(items.to_vec());
+    let hosts = Rc::new(RefCell::new(Vec::new()));
+    docking.install_floating_host_factory_for_test(fake_factory(hosts, FakeHostLog::new()));
+    // Two floating surfaces; the entry is on the second.
+    let mut snapshot = floating_auto_hide_snapshot_model().snapshot();
+    let mut first = snapshot.floating_roots[0].clone();
+    first.root = SnapshotNode::Group {
+        group: SnapshotGroupKey::Generated(99),
+        items: vec![item("first")],
+        selected: Some(item("first")),
+    };
+    snapshot.floating_roots.insert(0, first);
+    for entry in snapshot.auto_hide.iter_mut().flatten() {
+        entry.return_state.floating_root = Some(1);
+    }
+    docking.set_layout(DockLayoutModel::from_snapshot(snapshot).unwrap());
+
+    // The application closes the first surface's only item while the click is being applied.
+    let weak = Rc::downgrade(&docking);
+    docking.set_on_layout_change(Box::new(move |_| {
+        let docking = weak.upgrade().unwrap();
+        let closed = docking.layout().with_item_closed(&item("first"));
+        docking.set_layout(closed.unwrap());
+    }));
+    docking.handle_auto_hide_open(item("hidden"));
+
+    assert!(docking.layout().is_auto_hide_open(&item("hidden")));
+    let realization = docking.realization_for_test().unwrap();
+    let surface = RootKind::Floating(0);
+    let shown = realization.borrow().open_auto_hide_item_on(&surface);
+    assert_eq!(shown, Some(item("hidden")));
+    docking.handle_auto_hide_dismissed(item("hidden"));
+    let parts = realization.borrow().auto_hide_parts_for_test(&surface);
+    assert_eq!(parts.unwrap().0.visibility(), Visibility::Collapsed);
+}
+
+fn reaches(from: Rc<dyn UIElementExt>, root: &Rc<dyn UIElementExt>) -> bool {
+    std::iter::successors(Some(from), |element| element.visual_parent())
+        .any(|element| Rc::ptr_eq(&element, root))
+}
+
+#[test]
+fn splitting_the_only_group_keeps_its_tabs_working() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let names = ["first", "second", "third", "hidden"];
+    let items = names.map(|name| authored_item(name, name, true).0);
+    let docking = mounted_docking_with_items(items.to_vec());
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let side = DockSide::Top;
+    let strip = docking
+        .layout()
+        .with_item_moved(&item("hidden"), DockPlacement::AutoHide { side });
+    docking.set_layout(strip.unwrap());
+    layout_root(&root, size);
+    let split = DockPlacement::SplitGroup {
+        group: group("main"),
+        side: DockSide::Right,
+        weight: 1.0,
+    };
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("third"), split)
+            .unwrap(),
     );
-    assert_eq!(overlay.current(), None);
+    layout_root(&root, size);
+
+    let realization = docking.realization_for_test().unwrap();
+    let key = SnapshotGroupKey::Authored(group("main"));
+    let view = realization.borrow().group_for_test(&key).unwrap();
+    assert!(reaches(view.clone(), &root));
+    let element: Rc<dyn UIElementExt> = view.clone();
+    let top = SurfaceRegistry::bounds_in_host_root(&element).unwrap().y;
+    assert_eq!(top, 28.0, "below the strip");
+    let dispatcher = PointerDispatcher::new();
+    for (x, selected) in [(130.0, 1), (20.0, 0), (130.0, 1)] {
+        for kind in [LEFT_DOWN, LEFT_UP] {
+            let point = Point { x, y: top + 16.0 };
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        }
+        assert_eq!(view.selected_index(), selected, "{x}");
+    }
+}
+
+#[test]
+fn a_lone_tab_dropped_beside_its_own_group_stays() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    // Beside its own group, and at the edge of a surface that holds nothing else.
+    for (panes, edge) in [(2, false), (1, false), (1, true)] {
+        let mut sizes = vec![DockSize::default(); panes];
+        sizes[panes - 1] = DockSize::width(200.0);
+        let docking = docking_of(&sizes);
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let before = docking.layout();
+        let dragged = item(&format!("pane-{}-item", panes - 1));
+        let realization = docking.realization_for_test().unwrap();
+        let (group, _) = realization.borrow().group_for_item(&dragged).unwrap();
+        let view = realization.borrow().group_for_test(&group).unwrap();
+        let bounds = SurfaceRegistry::bounds_in_host_root(&(view as Rc<dyn UIElementExt>)).unwrap();
+        let start = Point {
+            x: bounds.x + 25.0,
+            y: 16.0,
+        };
+        let drop = Point {
+            x: if edge {
+                18.0
+            } else {
+                bounds.x + bounds.width / 2.0 - 42.0
+            },
+            y: size.height / 2.0,
+        };
+        let dispatcher = PointerDispatcher::new();
+        for (kind, point) in [(LEFT_DOWN, start), (MOVED, drop)] {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        }
+        let case = format!("{panes} panes, edge {edge}");
+        let (target, preview) = realization
+            .borrow()
+            .preview_for_test(&RootKind::Main)
+            .unwrap();
+        assert_eq!(target, DockTarget::Center, "{case}");
+        assert!(
+            (preview.width - bounds.width).abs() < 1.0,
+            "{case}: {preview:?}"
+        );
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(LEFT_UP, drop));
+        layout_root(&root, size);
+        let after = docking.layout();
+        assert_eq!(
+            after.snapshot().main_root,
+            before.snapshot().main_root,
+            "{case}"
+        );
+        assert!(after.is_item_active(&dragged), "{case}");
+    }
+}
+
+#[test]
+fn placing_a_lone_item_beside_itself_keeps_its_group() {
+    let split = |name: &str| DockPlacement::SplitGroup {
+        group: group(name),
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let root_of = |model: &DockLayoutModel| model.snapshot().main_root;
+    let edge = DockPlacement::RootEdge {
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let lone = docking_of(&[DockSize::default()]).layout();
+    for placement in [split("pane-0"), edge] {
+        let moved = lone.with_item_moved(&item("pane-0-item"), placement);
+        assert_eq!(root_of(&moved.unwrap()), root_of(&lone));
+    }
+    // A group that stays visible when empty is still there to be split.
+    let kept = mounted_default_docking_with_keep_empty_tools().layout();
+    let moved = kept.with_item_moved(&item("third"), split("tools"));
+    assert_ne!(root_of(&moved.unwrap()), root_of(&kept));
+}
+
+#[test]
+fn a_second_press_ends_a_header_drag_and_keeps_the_item() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let center = |element: &Rc<dyn UIElementExt>| {
+        let bounds = SurfaceRegistry::bounds_in_host_root(element).unwrap();
+        Point {
+            x: bounds.x + 40.0,
+            y: bounds.y + bounds.height / 2.0,
+        }
+    };
+    for in_pane in [false, true] {
+        let docking = if in_pane {
+            docking_with_open_pane(size).0
+        } else {
+            let docking = mounted_bottom_documents_docking();
+            activate_first_document(&docking);
+            docking
+        };
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        let start = if in_pane {
+            pane_header_point(&docking)
+        } else {
+            let key = SnapshotGroupKey::Authored(group("documents"));
+            let header = realization.borrow().group_content_header_for_test(&key);
+            center(&(header.unwrap() as Rc<dyn UIElementExt>))
+        };
+        let before = docking.layout();
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, point| {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        };
+        send(LEFT_DOWN, start);
+        let strip = Point { x: 60.0, y: 16.0 };
+        send(MOVED, strip);
+        assert!(realization.borrow().drag_item().is_some(), "{in_pane}");
+        send(LEFT_DOWN, strip);
+        assert!(realization.borrow().drag_item().is_none(), "{in_pane}");
+        send(LEFT_UP, strip);
+        let after = docking.layout();
+        assert_eq!(after.snapshot().main_root, before.snapshot().main_root);
+        let dragged = item(if in_pane { "third" } else { "first" });
+        assert_eq!(after.is_item_auto_hidden(&dragged), in_pane);
+        assert_eq!(after.is_item_active(&dragged), !in_pane);
+    }
+}
+
+#[test]
+fn a_click_on_a_strip_entry_survives_a_layout_update() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let (docking, root) = docking_with_open_pane(size);
+    docking.handle_auto_hide_dismissed(item("third"));
+    layout_root(&root, size);
+    let dispatcher = PointerDispatcher::new();
+    let entry = Point { x: 914.0, y: 20.0 };
+    dispatcher.handle(&root, &FocusTracker::new(), pointer_event(LEFT_DOWN, entry));
+    // Another entry joins the strip, below this one.
+    let side = DockSide::Right;
+    let update = docking
+        .layout()
+        .with_item_moved(&item("second"), DockPlacement::AutoHide { side });
+    docking.set_layout(update.unwrap());
+    layout_root(&root, size);
+    dispatcher.handle(&root, &FocusTracker::new(), pointer_event(LEFT_UP, entry));
+    assert_eq!(shown_pane(&docking), Some(item("third")));
+}
+
+#[test]
+fn a_theme_change_during_a_tab_drag_keeps_the_neighbour_shown() {
+    let (docking, root) = flushed(mounted_default_docking());
+    activate_first_document(&docking);
+    root.flush_interactive_relayout();
+    let realization = docking.realization_for_test().unwrap();
+    let key = SnapshotGroupKey::Authored(group("documents"));
+    let view = realization.borrow().group_for_test(&key).unwrap();
+    let dispatcher = PointerDispatcher::new();
+    let send = |kind, x, y| {
+        let event = pointer_event(kind, Point { x, y });
+        dispatcher.handle(&root, &FocusTracker::new(), event);
+        root.flush_interactive_relayout();
+    };
+    assert_eq!(view.selected_index(), 0);
+    send(LEFT_DOWN, 25.0, 16.0);
+    send(MOVED, 200.0, 300.0);
+    assert_eq!(realization.borrow().drag_item(), Some(item("first")));
+    assert_eq!(view.selected_index(), 1);
+    docking.refresh_runtime_theme_for_test(true);
+    root.flush_interactive_relayout();
+    assert_eq!(view.selected_index(), 1);
+    send(RawPointerEventKind::Canceled, 200.0, 300.0);
+    assert_eq!(view.selected_index(), 0);
+}
+
+#[test]
+fn a_fixed_group_keeps_its_size_when_a_drop_splits_it_across() {
+    let docking = docking_of(&[
+        DockSize::default(),
+        DockSize::default(),
+        DockSize::width(200.0),
+    ]);
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let widths = || {
+        let size = Size {
+            width: 1024.0,
+            height: 420.0,
+        };
+        layout_root(&root, size);
+        first_split_grid(&docking).resolved_column_sizes()
+    };
+    let drop_beside = |name: &str, target: &str, side| {
+        let to = DockPlacement::SplitGroup {
+            group: group(target),
+            side,
+            weight: 1.0,
+        };
+        let moved = docking.layout().with_item_moved(&item(name), to);
+        docking.set_layout(moved.unwrap());
+    };
+    assert_eq!(widths(), [400.0, 400.0, 200.0]);
+    drop_beside("pane-1-item", "pane-2", DockSide::Bottom);
+    assert_eq!(widths(), [812.0, 200.0]);
+    let close = |name: &str| {
+        let closed = docking.layout().with_item_closed(&item(name));
+        docking.set_layout(closed.unwrap());
+    };
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    assert_eq!(widths(), [400.0, 400.0, 200.0]);
+    // The declared group leaves, and the part made by the drop keeps the column's width.
+    drop_beside("pane-1-item", "pane-2", DockSide::Bottom);
+    close("pane-2-item");
+    assert_eq!(widths(), [812.0, 200.0]);
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    assert_eq!(widths(), [400.0, 400.0, 200.0]);
+    // A star group split the same way still shares the rest.
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    drop_beside("pane-2-item", "pane-0", DockSide::Bottom);
+    assert_eq!(widths(), [506.0, 506.0]);
+}
+
+#[test]
+fn a_fixed_column_keeps_its_width_while_drops_divide_it() {
+    let sized = DockSize {
+        min_width: Some(150.0),
+        ..DockSize::width(200.0)
+    };
+    let docking = docking_of(&[
+        DockSize::default(),
+        DockSize::default(),
+        DockSize::default(),
+        sized,
+    ]);
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let widths = || {
+        layout_root(&root, size);
+        first_split_grid(&docking).resolved_column_sizes()
+    };
+    let page_width = |name: &str| {
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        let wrapper = realization.borrow().wrapper_for_test(&item(name)).unwrap();
+        let content = wrapper.__content_opt().unwrap();
+        SurfaceRegistry::bounds_in_host_root(&content)
+            .unwrap()
+            .width
+    };
+    let drop_beside = |name: &str, target: &str, side| {
+        let to = DockPlacement::SplitGroup {
+            group: group(target),
+            side,
+            weight: 1.0,
+        };
+        let moved = docking.layout().with_item_moved(&item(name), to);
+        docking.set_layout(moved.unwrap());
+    };
+    drop_beside("pane-1-item", "pane-3", DockSide::Bottom);
+    drop_beside("pane-2-item", "pane-3", DockSide::Right);
+    assert_eq!(widths(), [812.0, 200.0]);
+    let (left, right) = (page_width("pane-3-item"), page_width("pane-2-item"));
+    assert!((left - right).abs() < 1.0, "{left} {right}");
+    assert!(left + right < 190.0, "{left} {right}");
+
+    // A splitter drag changes the column, not below the declared minimum, and its parts follow.
+    let dragged = drag_split(&docking, size, 0, -100.0);
+    assert_eq!(dragged, [712.0, 300.0]);
+    assert_eq!(widths(), [712.0, 300.0]);
+    assert!(page_width("pane-2-item") > right);
+    let limits = first_split_grid(&docking).column_constraints.borrow()[1];
+    assert_eq!(limits.min, Some(150.0));
+    assert_eq!(drag_split(&docking, size, 0, 100.0), [812.0, 200.0]);
+    assert_eq!(widths(), [812.0, 200.0]);
+
+    // Whichever parts leave, the column keeps its width.
+    let close = |name: &str| {
+        let closed = docking.layout().with_item_closed(&item(name));
+        docking.set_layout(closed.unwrap());
+    };
+    close("pane-1-item");
+    assert_eq!(widths(), [812.0, 200.0]);
+    let (left, right) = (page_width("pane-3-item"), page_width("pane-2-item"));
+    assert!((left - right).abs() < 1.0, "{left} {right}");
+    close("pane-3-item");
+    assert_eq!(widths(), [812.0, 200.0]);
+    // The declaration is laid out as declared, apart from the width the splitter gave.
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    let sizes = widths();
+    assert_eq!((sizes.len(), sizes[3]), (4, 200.0));
+}
+
+/// Groups that drops made beside a fixed group are not parts of its column.
+#[test]
+fn a_fixed_group_beside_dropped_groups_keeps_its_own_width() {
+    let star = DockSize::default();
+    let docking = docking_of(&[star, star, star, DockSize::width(200.0)]);
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let apply = |layout: DockLayoutModel| {
+        docking.set_layout(layout);
+        layout_root(&root, size);
+    };
+    let page_width = |name: &str| {
+        let realization = docking.realization_for_test().unwrap();
+        let wrapper = realization.borrow().wrapper_for_test(&item(name)).unwrap();
+        let content = wrapper.__content_opt().unwrap();
+        SurfaceRegistry::bounds_in_host_root(&content)
+            .unwrap()
+            .width
+    };
+    layout_root(&root, size);
+    let fixed = page_width("pane-3-item");
+    let beside = DockPlacement::SplitGroup {
+        group: group("pane-0"),
+        side: DockSide::Right,
+        weight: 1.0,
+    };
+    let below = DockPlacement::RootEdge {
+        side: DockSide::Bottom,
+        weight: 1.0,
+    };
+    let layout = docking.layout();
+    apply(
+        layout
+            .with_item_moved(&item("pane-1-item"), beside)
+            .unwrap(),
+    );
+    let layout = docking.layout();
+    apply(layout.with_item_moved(&item("pane-2-item"), below).unwrap());
+    let closed = docking.layout().with_item_closed(&item("pane-0-item"));
+    apply(closed.unwrap());
+    assert_eq!(page_width("pane-3-item"), fixed);
+    assert!(page_width("pane-1-item") > 700.0);
+}
+
+#[test]
+fn a_column_record_follows_only_its_own_groups() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let star = DockSize::default();
+    let fixed = DockSize::width(200.0);
+    let move_to = |layout: &DockLayoutModel, name: &str, to| {
+        let moved = layout.with_item_moved(&item(name), to);
+        moved.unwrap()
+    };
+    let beside = |target: &str, side| DockPlacement::SplitGroup {
+        group: group(target),
+        side,
+        weight: 1.0,
+    };
+    let left_edge = || DockPlacement::RootEdge {
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let widths = |docking: &Rc<DockingControl>, layouts: &[DockLayoutModel]| {
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        for layout in layouts {
+            docking.set_layout(layout.clone());
+            layout_root(&root, size);
+        }
+        let realization = docking.realization_for_test().unwrap();
+        let realization = realization.borrow();
+        let width = |index: usize| {
+            let wrapper = realization.wrapper_for_test(&item(&format!("pane-{index}-item")));
+            let content = wrapper.unwrap().__content_opt()?;
+            let bounds = SurfaceRegistry::bounds_in_host_root(&content)?;
+            Some(bounds.width.round())
+        };
+        (0..4).map(width).collect::<Vec<_>>()
+    };
+    let panes = [star, star, star, fixed];
+
+    // The application redirects a drop: the new group has the number of the one it replaces.
+    let docking = docking_of(&panes);
+    let first = docking.layout();
+    let dropped = move_to(&first, "pane-2-item", beside("pane-3", DockSide::Bottom));
+    let redirected = move_to(&first, "pane-2-item", beside("pane-0", DockSide::Right));
+    let expected = widths(&docking_of(&panes), &[redirected.clone()]);
+    assert_eq!(widths(&docking, &[dropped, redirected]), expected);
+
+    // Two groups at the edge of a surface that holds only the column, in one update or in two.
+    let only_column = |docking: &Rc<DockingControl>| {
+        let layout = docking.layout();
+        let layout = move_to(&layout, "pane-2-item", beside("pane-3", DockSide::Bottom));
+        let layout = layout.with_item_closed(&item("pane-0-item")).unwrap();
+        layout.with_item_closed(&item("pane-1-item")).unwrap()
+    };
+    let docking = docking_of(&panes);
+    let column = only_column(&docking);
+    let reopened = column.with_item_reopened(&item("pane-0-item")).unwrap();
+    let one = move_to(&reopened, "pane-0-item", left_edge());
+    let reopened = one.with_item_reopened(&item("pane-1-item")).unwrap();
+    let two = move_to(&reopened, "pane-1-item", left_edge());
+    let stepwise = widths(&docking, &[column.clone(), one, two.clone()]);
+    let at_once = widths(&docking_of(&panes), &[column, two]);
+    assert_eq!(at_once[3], expected[3]);
+    assert_eq!(stepwise[3], expected[3]);
+}
+
+#[test]
+fn a_fixed_column_keeps_its_width_through_every_change_of_its_groups() {
+    let size = Size {
+        width: 1400.0,
+        height: 700.0,
+    };
+    let docking_with_column = || {
+        let sized = |name: &str| {
+            let group = sized_group(name);
+            group.set_dock_size(DockSize::width(200.0));
+            group as Rc<dyn UIElementExt>
+        };
+        let column = DockSplitPanel::new_panel();
+        column.set_orientation(Orientation::Vertical);
+        column.set_children(vec![sized("a"), sized("b")]);
+        let split = DockSplitPanel::new_panel();
+        let mut children: Vec<_> = ["d0", "d1", "d2", "d3"]
+            .map(|name| sized_group(name) as Rc<dyn UIElementExt>)
+            .to_vec();
+        children.push(column as Rc<dyn UIElementExt>);
+        split.set_children(children);
+        let docking = DockingControl::__new_unmounted();
+        docking.set_content(split);
+        docking.mount(application_environment());
+        assert!(docking.apply_template());
+        docking
+    };
+    let move_to = |docking: &Rc<DockingControl>, name: &str, target: &str, side| {
+        let to = DockPlacement::SplitGroup {
+            group: group(target),
+            side,
+            weight: 1.0,
+        };
+        let layout = docking.layout();
+        layout.with_item_moved(&item(name), to).unwrap()
+    };
+    let last = |docking: &Rc<DockingControl>, layout: DockLayoutModel| {
+        docking.set_layout(layout);
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let sizes = first_split_grid(docking).resolved_column_sizes();
+        *sizes.last().unwrap()
+    };
+
+    // Divided along the width again and again, then across it.
+    let docking = docking_with_column();
+    for (name, side) in [
+        ("d1-item", DockSide::Right),
+        ("d2-item", DockSide::Right),
+        ("d3-item", DockSide::Bottom),
+    ] {
+        let layout = move_to(&docking, name, "a", side);
+        assert_eq!(last(&docking, layout), 200.0, "{name}");
+    }
+    // Its groups leave in any order.
+    for name in ["a-item", "d2-item", "b-item", "d1-item"] {
+        let layout = docking.layout().with_item_closed(&item(name)).unwrap();
+        assert_eq!(last(&docking, layout), 200.0, "{name}");
+    }
+
+    // One of the two stacked groups is put beside the other.
+    let docking = docking_with_column();
+    let layout = move_to(&docking, "b-item", "a", DockSide::Right);
+    assert_eq!(last(&docking, layout), 200.0);
+
+    // The groups closed and declared again in one update do not change what is left.
+    let docking = docking_with_column();
+    let layout = move_to(&docking, "d1-item", "a", DockSide::Bottom);
+    last(&docking, layout);
+    let layout = docking.layout().with_item_closed(&item("b-item")).unwrap();
+    let layout = layout.with_item_closed(&item("a-item")).unwrap();
+    assert_eq!(last(&docking, layout.clone()), 200.0);
+    // The declared group comes back with its own size; a splitter changes only that one.
+    let layout = layout.with_item_reopened(&item("a-item")).unwrap();
+    assert_eq!(last(&docking, layout), 200.0);
+    let tree = first_split_grid(&docking).resolved_column_sizes();
+    assert_eq!(tree.len(), 2);
+    drag_split(&docking, size, 0, -50.0);
+    let width = |name: &str| {
+        let realization = docking.realization_for_test().unwrap();
+        let wrapper = realization.borrow().wrapper_for_test(&item(name)).unwrap();
+        let content = wrapper.__content_opt().unwrap();
+        SurfaceRegistry::bounds_in_host_root(&content)
+            .unwrap()
+            .width
+    };
+    let kept = width("d1-item");
+    let layout = docking.layout().with_item_closed(&item("d2-item")).unwrap();
+    assert_eq!(last(&docking, layout), 250.0);
+    assert_eq!(width("d1-item"), kept);
+}
+
+#[test]
+fn a_divided_region_and_its_group_keep_their_sizes_apart() {
+    let size = Size {
+        width: 1400.0,
+        height: 700.0,
+    };
+    let star = DockSize::default();
+    let divided = || {
+        let docking = docking_of(&[star, star, star, DockSize::width(200.0)]);
+        let to = DockPlacement::SplitGroup {
+            group: group("pane-3"),
+            side: DockSide::Bottom,
+            weight: 1.0,
+        };
+        let layout = docking.layout().with_item_moved(&item("pane-2-item"), to);
+        docking.set_layout(layout.unwrap());
+        docking
+    };
+    let last = |docking: &Rc<DockingControl>| {
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let sizes = first_split_grid(docking).resolved_column_sizes();
+        *sizes.last().unwrap()
+    };
+    let tools = item("pane-3-item");
+
+    // A layout restored from a snapshot has only the declared sizes, at once and later on.
+    let docking = divided();
+    assert_eq!(last(&docking), 200.0);
+    let restored = DockLayoutModel::from_snapshot(docking.layout().snapshot()).unwrap();
+    assert_eq!(restored, docking.layout());
+    docking.set_layout(restored);
+    let width = last(&docking);
+    assert!(width > 400.0);
+    let active = docking.layout().with_item_activated(&item("pane-1-item"));
+    docking.set_layout(active.unwrap());
+    assert_eq!(last(&docking), width);
+
+    // The group comes back beside what is left of its region, and keeps what a splitter gave it.
+    let docking = divided();
+    last(&docking);
+    let reopen = || {
+        docking.set_layout(docking.layout().with_item_closed(&tools).unwrap());
+        last(&docking);
+        docking.set_layout(docking.layout().with_item_reopened(&tools).unwrap());
+        last(&docking)
+    };
+    assert_eq!(reopen(), 200.0);
+    drag_split(&docking, size, 0, -50.0);
+    assert_eq!(last(&docking), 250.0);
+    assert_eq!(reopen(), 250.0);
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    assert_eq!(last(&docking), 250.0);
+
+    // The region keeps its size when the group is no longer declared.
+    let docking = divided();
+    last(&docking);
+    let content = docking.authored_content().unwrap();
+    let split = content.as_any().downcast_ref::<DockSplitPanel>().unwrap();
+    let mut children = split.authored_children();
+    children.pop();
+    split.set_children(children);
+    assert_eq!(last(&docking), 200.0);
+}
+
+#[test]
+fn a_declared_fixed_column_keeps_its_width_when_a_drop_divides_one_group_along_it() {
+    let tools = ["upper", "lower"].map(|name| {
+        let group = sized_group(name);
+        group.set_dock_size(DockSize::width(200.0));
+        group as Rc<dyn UIElementExt>
+    });
+    let column = DockSplitPanel::new_panel();
+    column.set_orientation(Orientation::Vertical);
+    column.set_children(tools.to_vec());
+    let split = DockSplitPanel::new_panel();
+    let documents = ["left", "right"].map(|name| sized_group(name) as Rc<dyn UIElementExt>);
+    let mut children = documents.to_vec();
+    children.push(column as Rc<dyn UIElementExt>);
+    split.set_children(children);
+    let docking = DockingControl::__new_unmounted();
+    docking.set_content(split);
+    docking.mount(application_environment());
+    assert!(docking.apply_template());
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let to = DockPlacement::SplitGroup {
+        group: group("upper"),
+        side: DockSide::Right,
+        weight: 1.0,
+    };
+    let moved = docking.layout().with_item_moved(&item("left-item"), to);
+    docking.set_layout(moved.unwrap());
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    layout_root(&root, size);
+    let sizes = first_split_grid(&docking).resolved_column_sizes();
+    assert_eq!(sizes, [812.0, 200.0]);
+}
+
+/// The items whose tab shows the active marker, a visible rectangle of 4 by 16.
+fn marked_items(docking: &Rc<DockingControl>, names: &[&str]) -> Vec<DockItemId> {
+    fn marked(element: &Rc<dyn UIElementExt>) -> bool {
+        element.visibility() == Visibility::Visible
+            && ((element.type_name().contains("Rectangle")
+                && element.as_ui_element().width() == Some(4.0)
+                && element.as_ui_element().height() == Some(16.0))
+                || element.visual_children().iter().any(marked))
+    }
+    let realization = docking.realization_for_test().unwrap();
+    let realization = realization.borrow();
+    let wrapper = |name: &&str| realization.wrapper_for_test(&item(name)).unwrap();
+    names
+        .iter()
+        .filter(|name| {
+            let header: Rc<dyn UIElementExt> = wrapper(name);
+            marked(&header)
+        })
+        .map(|name| item(name))
+        .collect()
+}
+
+#[test]
+fn only_the_active_item_shows_the_marker_after_any_change() {
+    let names = ["pane-0-item", "pane-1-item", "pane-2-item"];
+    let docking = docking_of(&[DockSize::default(); 3]);
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let apply = |layout: DockLayoutModel| {
+        docking.set_layout(layout);
+        let size = Size {
+            width: 1024.0,
+            height: 420.0,
+        };
+        layout_root(&root, size);
+        let active = docking.layout().active_item();
+        assert_eq!(marked_items(&docking, &names), Vec::from_iter(active));
+    };
+    // Between groups in both directions.
+    for (name, target) in [
+        (names[0], "pane-2"),
+        (names[2], "pane-1"),
+        (names[0], "pane-1"),
+    ] {
+        let active = docking.layout().with_item_activated(&item(name)).unwrap();
+        apply(active.clone());
+        let to = DockPlacement::Group {
+            group: group(target),
+            index: None,
+        };
+        apply(active.with_item_moved(&item(name), to).unwrap());
+    }
+    // Out of a group that disappears, without an active item afterwards.
+    let edge = DockPlacement::RootEdge {
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let alone = docking.layout().with_item_moved(&item(names[1]), edge);
+    apply(alone.unwrap().with_item_activated(&item(names[1])).unwrap());
+    apply(docking.layout().with_reset().unwrap());
+    apply(
+        docking
+            .layout()
+            .with_item_activated(&item(names[0]))
+            .unwrap(),
+    );
+}
+
+#[test]
+fn a_second_press_ends_the_tab_drag() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let docking = mounted_default_docking();
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    let before = docking.layout();
+    let dispatcher = PointerDispatcher::new();
+    for (kind, x) in [
+        (LEFT_DOWN, 25.0),
+        (MOVED, 45.0),
+        (LEFT_DOWN, 45.0),
+        (LEFT_UP, 45.0),
+    ] {
+        let event = pointer_event(kind, Point { x, y: 16.0 });
+        dispatcher.handle(&root, &FocusTracker::new(), event);
+        layout_root(&root, size);
+    }
+    let realization = docking.realization_for_test().unwrap();
+    let realization = realization.borrow();
+    assert!(realization.drag_item().is_none());
+    assert_eq!(realization.preview_for_test(&RootKind::Main), None);
+    let tab = realization.wrapper_for_test(&item("first")).unwrap();
+    assert_eq!(tab.visibility(), Visibility::Visible);
     assert_eq!(
-        overlay.open_from_model(item("right"), DockSide::Right, size),
-        None
+        docking.layout().snapshot().main_root,
+        before.snapshot().main_root
     );
-    assert_eq!(overlay.current(), None);
-    overlay.open(item("right"), DockSide::Right, size);
-    assert_eq!(overlay.current(), Some(item("right")));
+}
+
+#[test]
+fn another_button_does_not_close_the_pane_a_press_began_in() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let outside = Point { x: 100.0, y: 250.0 };
+    let right_down = RawPointerEventKind::Pressed(MouseButton::Right);
+    let pane_point = |docking: &Rc<DockingControl>, part: &str| {
+        let pane = docking
+            .realization_for_test()
+            .unwrap()
+            .borrow()
+            .auto_hide_parts_for_test(&RootKind::Main)
+            .unwrap()
+            .0;
+        let pane: Rc<dyn UIElementExt> = pane;
+        let header = pane.visual_children()[0].visual_children()[0].clone();
+        let element = match part {
+            "pin" => header.visual_children()[1].clone(),
+            "header" => header,
+            _ => pane,
+        };
+        let bounds = SurfaceRegistry::bounds_in_host_root(&element).unwrap();
+        match part {
+            "header" => Point {
+                x: bounds.x + 40.0,
+                y: bounds.y + 20.0,
+            },
+            _ => Point {
+                x: bounds.x + bounds.width / 2.0,
+                y: bounds.y + bounds.height / 2.0,
+            },
+        }
+    };
+    for part in ["page", "header", "pin"] {
+        let (docking, root) = docking_with_open_pane(size);
+        let inside = pane_point(&docking, part);
+        let dispatcher = PointerDispatcher::new();
+        let send = |kind, point| {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        };
+        send(LEFT_DOWN, inside);
+        send(right_down, outside);
+        assert_eq!(shown_pane(&docking), Some(item("third")), "{part}");
+        send(RawPointerEventKind::Released(MouseButton::Right), outside);
+        send(LEFT_UP, inside);
+        if part == "pin" {
+            assert!(!docking.layout().is_item_auto_hidden(&item("third")));
+            continue;
+        }
+        // A press of its own outside still closes it.
+        send(right_down, outside);
+        assert_eq!(shown_pane(&docking), None, "{part}");
+    }
+    // The strip is outside, apart from a click on its entry.
+    for (kind, y, closes) in [
+        (right_down, 20.0, true),
+        (LEFT_DOWN, 400.0, true),
+        (LEFT_DOWN, 20.0, false),
+    ] {
+        let (docking, root) = docking_with_open_pane(size);
+        let dispatcher = PointerDispatcher::new();
+        let strip = Point { x: 914.0, y };
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, strip));
+        assert_eq!(shown_pane(&docking).is_none(), closes, "strip {y}");
+    }
 }
 
 #[test]
@@ -3415,7 +4496,7 @@ fn drag_preview_commit_and_capture_loss_are_transactional() {
         DockTarget::Center,
         Some(SnapshotGroupKey::Authored(group("tools"))),
     );
-    drag.preview(&target, 1.0).unwrap();
+    drag.preview(&model, &target, 1.0).unwrap();
     let preview = model
         .with_item_moved(
             &item("first"),
@@ -3426,15 +4507,15 @@ fn drag_preview_commit_and_capture_loss_are_transactional() {
         )
         .unwrap();
     assert_ne!(preview, model);
-    assert_eq!(drag.capture_lost(), model);
-    assert!(drag.commit().is_none());
+    drag.capture_lost();
+    assert!(drag.commit(&model).is_none());
 
     let mut committed = test_drag(&model, item("first"));
     committed
-        .preview(&resolved_target(DockTarget::DockRight, None), 1.0)
+        .preview(&model, &resolved_target(DockTarget::DockRight, None), 1.0)
         .unwrap();
-    assert!(committed.commit().is_some());
-    assert!(committed.commit().is_none());
+    assert!(committed.commit(&model).is_some());
+    assert!(committed.commit(&model).is_none());
 }
 
 #[test]
@@ -3446,8 +4527,8 @@ fn drag_commit_uses_the_resolved_center_insertion_index() {
         Some(SnapshotGroupKey::Authored(group("tools"))),
     );
     target.tab_insert_index = Some(0);
-    drag.preview(&target, 1.0).unwrap();
-    let committed = drag.commit().expect("preview should commit once");
+    drag.preview(&model, &target, 1.0).unwrap();
+    let committed = drag.commit(&model).expect("preview should commit once");
     assert_eq!(
         snapshot_group_items(
             &committed.snapshot(),
@@ -3470,7 +4551,7 @@ fn drag_target_conversion_covers_center_split_and_outer_edges() {
     ] {
         let mut drag = test_drag(&model, item("first"));
         assert!(
-            drag.preview(&resolved_target(target, group.clone()), 1.0)
+            drag.preview(&model, &resolved_target(target, group.clone()), 1.0)
                 .is_ok()
         );
     }
@@ -3481,7 +4562,10 @@ fn drag_target_conversion_covers_center_split_and_outer_edges() {
         DockTarget::DockBottom,
     ] {
         let mut drag = test_drag(&model, item("first"));
-        assert!(drag.preview(&resolved_target(target, None), 1.0).is_ok());
+        assert!(
+            drag.preview(&model, &resolved_target(target, None), 1.0)
+                .is_ok()
+        );
     }
 }
 
@@ -3509,6 +4593,7 @@ fn drag_preview_can_target_a_generated_runtime_group() {
 
     let mut drag = test_drag(&model, item("second"));
     drag.preview(
+        &model,
         &resolved_target(
             DockTarget::Center,
             Some(SnapshotGroupKey::Generated(*generated)),
@@ -3626,6 +4711,7 @@ fn restored_generated_group_allocator_advances_past_restored_ids() {
 #[test]
 fn removed_authored_groups_relocate_live_and_return_state_to_current_defaults() {
     let replacement_root = Node::Group {
+        size: Default::default(),
         group: InternalDockGroupKey::Authored(group("replacement")),
         items: vec![item("first"), item("second"), item("third")],
         selected: Some(item("first")),
@@ -3646,54 +4732,6 @@ fn removed_authored_groups_relocate_live_and_return_state_to_current_defaults() 
     let reopened_json = serde_json::to_string(&reopened.snapshot()).unwrap();
     assert!(reopened_json.contains("replacement"));
     assert!(!reopened_json.contains("documents"));
-}
-
-#[test]
-fn adjacent_split_resize_changes_only_the_two_boundary_weights() {
-    let root = Node::Split {
-        orientation: Orientation::Horizontal,
-        children: vec![
-            WeightedNode {
-                weight: 1.0,
-                node: Node::Group {
-                    group: InternalDockGroupKey::Authored(group("one")),
-                    items: vec![item("one")],
-                    selected: Some(item("one")),
-                },
-            },
-            WeightedNode {
-                weight: 2.0,
-                node: Node::Group {
-                    group: InternalDockGroupKey::Authored(group("two")),
-                    items: vec![item("two")],
-                    selected: Some(item("two")),
-                },
-            },
-            WeightedNode {
-                weight: 3.0,
-                node: Node::Group {
-                    group: InternalDockGroupKey::Authored(group("three")),
-                    items: vec![item("three")],
-                    selected: Some(item("three")),
-                },
-            },
-        ],
-    };
-    let model = DockLayoutModel::from_default(DefaultDockDefinition::new(Some(root)));
-    let address = SplitAddress {
-        root: RootKind::Main,
-        path: Vec::new(),
-    };
-    let resized = model
-        .with_adjacent_split_weights(&address, 1, 30.0, 300.0)
-        .expect("split boundary");
-    let snapshot = resized.snapshot();
-    let SnapshotNode::Split { children, .. } = snapshot.main_root.unwrap() else {
-        panic!("expected split");
-    };
-    assert!((children[0].weight - (1.0 / 6.0)).abs() < 0.001);
-    assert!((children[1].weight - (5.0 / 12.0)).abs() < 0.001);
-    assert!((children[2].weight - (5.0 / 12.0)).abs() < 0.001);
 }
 
 #[test]
@@ -4541,7 +5579,6 @@ fn splitter_resized_fixed_track_keeps_its_new_extent_for_the_runtime() {
         path: Vec::new(),
     };
     assert!(realization.borrow_mut().begin_splitter(
-        &docking.layout(),
         address,
         0,
         grid.clone(),
@@ -4551,7 +5588,7 @@ fn splitter_resized_fixed_track_keeps_its_new_extent_for_the_runtime() {
     grid.set_columns(vec![GridLength::Star(1.0), GridLength::Fixed(260.0)]);
     let next = realization
         .borrow_mut()
-        .finish_splitter(false, -60.0)
+        .finish_splitter(&docking.layout(), false, -60.0)
         .expect("a completed drag publishes a model");
     docking.set_layout(next);
     layout_root(&root, viewport);
@@ -5517,8 +6554,10 @@ fn bottom_header_selection_updates_title_and_capabilities_without_reconciliation
             .target_for_drop(None, Point { x: 18.0, y: 150.0 })
             .unwrap();
         assert_eq!(target.target, DockTarget::DockLeft);
-        current.preview_drag(&target, 1.0).unwrap();
-        current.finish_drag(true).unwrap()
+        current
+            .preview_drag(&docking.layout(), &target, 1.0)
+            .unwrap();
+        current.commit_drag(&docking.layout()).unwrap()
     };
     docking.set_layout(next);
     layout_root(
@@ -5842,12 +6881,7 @@ fn dragged_tab_leaves_its_strip_until_the_drag_ends() {
         .unwrap();
     assert_eq!(wrapper.arranged_width().unwrap_or(0.0), 0.0);
     assert!(first_wrapper.arranged_offset().unwrap().x <= 8.0);
-    let original = docking.layout();
-    assert_eq!(
-        realization.borrow_mut().finish_drag(false),
-        Some(original),
-        "a canceled drag leaves the model unchanged"
-    );
+    realization.borrow_mut().end_drag();
     assert_eq!(wrapper.visibility(), Visibility::Visible);
     assert_eq!(view.selected_index(), 1);
 }
@@ -5875,8 +6909,12 @@ fn committed_drop_activates_the_moved_document() {
         .target_for_drop(None, Point { x: 34.0, y: 200.0 })
         .expect("root DockLeft target resolves where it is drawn");
     assert_eq!(target.target, DockTarget::DockLeft);
-    current.preview_drag(&target, 1.0).unwrap();
-    let next = current.finish_drag(true).expect("drop commits");
+    current
+        .preview_drag(&docking.layout(), &target, 1.0)
+        .unwrap();
+    let next = current
+        .commit_drag(&docking.layout())
+        .expect("drop commits");
     assert_eq!(next.active_item(), Some(item("second")));
 }
 
@@ -5910,13 +6948,13 @@ fn auto_hide_dismissal_clears_activity_and_unpin_docks_to_the_same_root_edge() {
     docking.set_layout(auto_hidden);
     layout_root(&root, viewport);
 
-    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    docking.handle_auto_hide_open(item("hidden"));
     assert_eq!(docking.layout().active_item(), Some(item("hidden")));
     docking.handle_auto_hide_dismissed(item("hidden"));
     assert_eq!(docking.layout().active_item(), None);
     assert!(docking.layout().is_item_auto_hidden(&item("hidden")));
 
-    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    docking.handle_auto_hide_open(item("hidden"));
     layout_root(&root, viewport);
     // Reopening after a light dismissal presents the pane again.
     assert_eq!(
@@ -5969,7 +7007,7 @@ fn auto_hide_pane_opened_through_the_control_uses_one_third_of_the_center() {
         .unwrap();
     docking.set_layout(auto_hidden);
     layout_root(&root, viewport);
-    docking.handle_auto_hide_open(RootKind::Main, item("hidden"));
+    docking.handle_auto_hide_open(item("hidden"));
     layout_root(&root, viewport);
     let (pane, _) = docking
         .realization_for_test()
@@ -6002,13 +7040,15 @@ fn auto_hide_pane_opened_through_the_control_uses_one_third_of_the_center() {
         );
     }
     assert_eq!(docking.layout(), before_right_release);
+    let button = SurfaceRegistry::bounds_in_host_root(&actions[2]).unwrap();
     release.button = Some(MouseButton::Left);
-    super::core::ui::dispatch_routed(
-        &actions[2],
-        "on_pointer_released",
-        &release,
-        &RoutedEventArgs::default(),
-    );
+    release.position = Point {
+        x: button.x + 1.0,
+        y: button.y + 1.0,
+    };
+    for name in ["on_pointer_pressed", "on_pointer_released"] {
+        super::core::ui::dispatch_routed(&actions[2], name, &release, &RoutedEventArgs::default());
+    }
     assert!(docking.layout().is_item_closed(&item("hidden")));
     assert!(!docking.layout().is_item_closed(&item("main")));
 }
@@ -6963,7 +8003,9 @@ fn actual_splitter_pointer_path_lets_grid_own_preview_and_commits_once_or_restor
     assert!(realization.borrow().active_splitter_for_test());
     assert_eq!(docking.layout(), original);
     assert_ne!(*grid.columns.borrow(), original_tracks);
-    assert_eq!(relayout.flushes.get(), 30);
+    // One before each event is hit-tested, one before the session reads the track sizes, and one
+    // after each move changed the tracks.
+    assert_eq!(relayout.flushes.get(), 31 + 1 + 30);
     let measure_requests = relayout
         .requests
         .borrow()
@@ -7451,4 +8493,1258 @@ fn floating_the_selected_tab_by_drag_keeps_a_valid_group_selection() {
         0,
         "the group selects First, the tab that is left"
     );
+}
+
+#[test]
+fn any_dragged_tab_can_be_dropped_on_its_own_strip() {
+    for dragged in ["first", "second", "third"] {
+        let docking = mounted_docking_with_items(
+            ["first", "second", "third"]
+                .map(|name| authored_item(name, name, true).0)
+                .to_vec(),
+        );
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        let size = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        realization
+            .borrow_mut()
+            .begin_drag(&docking.layout(), item(dragged), Point { x: 0.0, y: 0.0 })
+            .expect("the drag begins");
+        // The dragged tab has left the strip.
+        layout_root(&root, size);
+        for (x, index) in [(10.0, if dragged == "first" { 1 } else { 0 }), (500.0, 3)] {
+            let target = realization
+                .borrow()
+                .target_for_drop(None, Point { x, y: 16.0 })
+                .unwrap_or_else(|| panic!("{dragged} at {x} has a target"));
+            assert_eq!(target.target, DockTarget::Center, "{dragged} at {x}");
+            assert_eq!(target.tab_insert_index, Some(index), "{dragged} at {x}");
+        }
+        let views = find_all::<CustomTabView>(docking.as_ref());
+        let view = views[0].as_any().downcast_ref::<CustomTabView>().unwrap();
+        let end = view.tab_insertion_boundary(3).unwrap();
+        assert!(end.x > 50.0 && end.height > 0.0, "{dragged}: {end:?}");
+    }
+}
+
+/// Drags the tab `dragged` with the pointer to `x` on its own 600 px wide strip, and releases it.
+/// Returns the marker shown before the release and the item order after it.
+fn drag_along_own_strip(
+    names: &[&'static str],
+    dragged: &'static str,
+    compact: bool,
+    x: f32,
+) -> (Option<Rect>, Vec<DockItemId>, usize) {
+    let dock_group = DockGroup::new_group();
+    dock_group.set_id(group("main"));
+    dock_group.set_compact_tabs(compact);
+    dock_group.set_children(
+        names
+            .iter()
+            .map(|name| authored_item(name, name, true).0)
+            .collect(),
+    );
+    let docking = DockingControl::__new_unmounted();
+    docking.set_content(dock_group);
+    docking.mount(application_environment());
+    assert!(docking.apply_template());
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let size = Size {
+        width: 600.0,
+        height: 400.0,
+    };
+    layout_root(&root, size);
+    let index = names.iter().position(|name| *name == dragged).unwrap();
+    let tab: Rc<dyn UIElementExt> = find_all::<CustomTabViewItem>(docking.as_ref())[index].clone();
+    let bounds = SurfaceRegistry::bounds_in_host_root(&tab).unwrap();
+    let start = Point {
+        x: bounds.x + 24.0,
+        y: bounds.y + bounds.height * 0.5,
+    };
+    let target = Point { x, y: start.y };
+    let dispatcher = PointerDispatcher::new();
+    let focus = FocusTracker::new();
+    let send = |kind, point| dispatcher.handle(&root, &focus, pointer_event(kind, point));
+    send(RawPointerEventKind::Pressed(MouseButton::Left), start);
+    send(
+        RawPointerEventKind::Moved,
+        Point {
+            x: start.x + 20.0,
+            y: start.y,
+        },
+    );
+    // The dragged tab has left the strip.
+    layout_root(&root, size);
+    send(RawPointerEventKind::Moved, target);
+    let marker = docking
+        .realization_for_test()
+        .unwrap()
+        .borrow()
+        .insertion_marker_for_test(&RootKind::Main);
+    send(RawPointerEventKind::Released(MouseButton::Left), target);
+    layout_root(&root, size);
+    let snapshot = docking.layout().snapshot();
+    let mut items = Vec::new();
+    fn collect(node: &SnapshotNode, items: &mut Vec<DockItemId>) {
+        match node {
+            SnapshotNode::Split { children, .. } => {
+                children
+                    .iter()
+                    .for_each(|child| collect(&child.node, items));
+            }
+            SnapshotNode::Group { items: own, .. } => items.extend(own.iter().cloned()),
+        }
+    }
+    collect(snapshot.main_root.as_ref().unwrap(), &mut items);
+    (marker, items, snapshot.floating_roots.len())
+}
+
+#[test]
+fn a_lone_tab_released_on_its_own_strip_stays() {
+    for x in [40.0, 300.0, 500.0] {
+        let (marker, items, floating) = drag_along_own_strip(&["only"], "only", false, x);
+        assert!(marker.is_some_and(|marker| marker.height > 0.0), "{x}");
+        assert_eq!((items, floating), (vec![item("only")], 0), "{x}");
+    }
+}
+
+#[test]
+fn a_tab_released_beside_the_strips_ends_is_inserted_there() {
+    let names = ["first", "second", "third"];
+    for x in [1.0, 8.0] {
+        let (_, items, floating) = drag_along_own_strip(&names, "second", false, x);
+        let order = vec![item("second"), item("first"), item("third")];
+        assert_eq!((items, floating), (order, 0), "{x}");
+    }
+    for x in [592.0, 599.0] {
+        let (_, items, floating) = drag_along_own_strip(&names, "second", false, x);
+        let order = vec![item("first"), item("third"), item("second")];
+        assert_eq!((items, floating), (order, 0), "{x}");
+    }
+}
+
+#[test]
+fn the_insertion_marker_stays_inside_an_overflowing_group() {
+    let names = [
+        "the first document with a long title",
+        "the second document with a long title",
+        "the third document with a long title",
+        "the fourth document with a long title",
+    ];
+    // The last header is cut by the group's end, and the pointer is right of its middle.
+    let (marker, ..) = drag_along_own_strip(&names, names[0], true, 590.0);
+    assert_eq!(marker.map(|marker| marker.x), Some(598.0));
+}
+
+/// Lays `root` out only when asked to flush, as a native host does between two event-loop turns.
+struct FlushingHost {
+    root: std::rc::Weak<dyn UIElementExt>,
+    size: Size,
+}
+
+impl RelayoutHost for FlushingHost {
+    fn request_relayout(&self, _dirty_group_id: u64, _kind: InvalidationKind) {}
+
+    fn flush_interactive_relayout(&self) {
+        if let Some(root) = self.root.upgrade() {
+            layout_root(&root, self.size);
+        }
+    }
+}
+
+#[test]
+fn a_tab_dragged_faster_than_the_layout_stays_in_its_strip() {
+    let names = ["first", "second", "third"];
+    for dragged in 0..3 {
+        let docking =
+            mounted_docking_with_items(names.map(|name| authored_item(name, name, true).0).into());
+        docking.install_floating_host_factory_for_test(individual_fake_factory(Rc::new(
+            RefCell::new(Vec::new()),
+        )));
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        root.set_coordinate_host(Some(Rc::new(OffsetCoordinateHost {
+            screen_origin: Point { x: 0.0, y: 0.0 },
+        })));
+        let size = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        layout_root(&root, size);
+        root.set_invalidate_host(Some(Rc::new(FlushingHost {
+            root: Rc::downgrade(&root),
+            size,
+        })));
+        let tab: Rc<dyn UIElementExt> =
+            find_all::<CustomTabViewItem>(docking.as_ref())[dragged].clone();
+        let bounds = SurfaceRegistry::bounds_in_host_root(&tab).unwrap();
+        let start = Point {
+            x: bounds.x + 6.0,
+            y: bounds.y + 15.0,
+        };
+        let end = Point {
+            x: start.x + 8.0,
+            y: start.y,
+        };
+        let dispatcher = PointerDispatcher::new();
+        let focus = FocusTracker::new();
+        for (kind, point) in [
+            (RawPointerEventKind::Pressed(MouseButton::Left), start),
+            (RawPointerEventKind::Moved, end),
+            (RawPointerEventKind::Moved, end),
+            (RawPointerEventKind::Released(MouseButton::Left), end),
+        ] {
+            dispatcher.handle(&root, &focus, pointer_event_with_screen(kind, point, point));
+            if matches!(kind, RawPointerEventKind::Moved) {
+                let realization = docking.realization_for_test().unwrap();
+                let realization = realization.borrow();
+                assert!(realization.active_drag_for_test(), "{dragged}");
+                let marker = realization.insertion_marker_for_test(&RootKind::Main);
+                assert!(marker.is_some(), "{dragged}");
+            }
+            // Something else may change the layout between any two events.
+            docking.invalidate_measure();
+        }
+        let snapshot = docking.layout().snapshot();
+        assert!(snapshot.floating_roots.is_empty(), "{dragged}");
+        assert_eq!(
+            snapshot_group_items(&snapshot, &SnapshotGroupKey::Authored(group("main"))),
+            Some(names.map(item).to_vec()),
+            "{dragged}"
+        );
+    }
+}
+
+#[test]
+fn an_auto_hide_pane_dragged_before_the_next_layout_is_dropped() {
+    let docking = mounted_docking_with_items(
+        ["main", "hidden"]
+            .map(|name| authored_item(name, name, true).0)
+            .into(),
+    );
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    layout_root(&root, size);
+    let side = DockSide::Right;
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("hidden"), DockPlacement::AutoHide { side })
+            .unwrap(),
+    );
+    layout_root(&root, size);
+    docking.handle_auto_hide_open(item("hidden"));
+    layout_root(&root, size);
+    root.set_invalidate_host(Some(Rc::new(FlushingHost {
+        root: Rc::downgrade(&root),
+        size,
+    })));
+    let at = |x, y| PointerEventArgs {
+        position: Point { x, y },
+        screen_position: None,
+        button: Some(MouseButton::Left),
+        modifiers: KeyModifiers::default(),
+    };
+    docking.invalidate_measure();
+    docking.handle_auto_hide_drag_started(item("hidden"), at(700.0, 16.0));
+    docking.invalidate_measure();
+    docking.handle_auto_hide_drag_moved(item("hidden"), at(20.0, 16.0));
+    docking.invalidate_measure();
+    docking.handle_auto_hide_drag_completed(item("hidden"), at(20.0, 16.0), false);
+    assert_eq!(
+        snapshot_group_items(
+            &docking.layout().snapshot(),
+            &SnapshotGroupKey::Authored(group("main"))
+        ),
+        Some(vec![item("hidden"), item("main")])
+    );
+}
+
+/// The default docking or the bottom documents one, laid out and hosted by a [`FlushingHost`].
+fn flushed(docking: Rc<DockingControl>) -> (Rc<DockingControl>, Rc<dyn UIElementExt>) {
+    docking.install_floating_host_factory_for_test(individual_fake_factory(Rc::new(RefCell::new(
+        Vec::new(),
+    ))));
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    layout_root(&root, size);
+    root.set_invalidate_host(Some(Rc::new(FlushingHost {
+        root: Rc::downgrade(&root),
+        size,
+    })));
+    (docking, root)
+}
+
+#[test]
+fn a_tab_is_floated_and_pinned_while_layout_is_pending() {
+    let (docking, _root) = flushed(mounted_default_docking());
+    docking.invalidate_measure();
+    docking.handle_tab_context_action(item("first"), DockTabContextAction::Float);
+    assert_eq!(docking.layout().snapshot().floating_roots.len(), 1);
+
+    let (docking, _root) = flushed(mounted_default_docking());
+    docking.invalidate_measure();
+    docking.handle_tab_context_action(item("third"), DockTabContextAction::Pin);
+    assert!(docking.layout().is_item_auto_hidden(&item("third")));
+}
+
+#[test]
+fn an_auto_hide_pane_opens_and_stays_open_while_layout_is_pending() {
+    let (docking, root) = flushed(mounted_default_docking());
+    let side = DockSide::Right;
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("third"), DockPlacement::AutoHide { side })
+            .unwrap(),
+    );
+    root.flush_interactive_relayout();
+    let surface = docking
+        .realization_for_test()
+        .unwrap()
+        .borrow()
+        .live_surfaces()[0]
+        .clone();
+    surface.invalidate_measure();
+    docking.handle_auto_hide_open(item("third"));
+    root.flush_interactive_relayout();
+    let realization = docking.realization_for_test().unwrap();
+    let (pane, _) = realization
+        .borrow()
+        .auto_hide_parts_for_test(&RootKind::Main)
+        .unwrap();
+    let pane: Rc<dyn UIElementExt> = pane;
+    let bounds = SurfaceRegistry::bounds_in_host_root(&pane).unwrap();
+    assert!(
+        (bounds.width - (928.0 - 28.0) / 3.0).abs() < 1.0,
+        "{bounds:?}"
+    );
+
+    // A press inside the pane does not dismiss it.
+    let dispatcher = PointerDispatcher::new();
+    let focus = FocusTracker::new();
+    let inside = Point {
+        x: bounds.x + bounds.width * 0.5,
+        y: bounds.y + bounds.height * 0.5,
+    };
+    pane.invalidate_arrange();
+    dispatcher.handle(
+        &root,
+        &focus,
+        pointer_event(RawPointerEventKind::Pressed(MouseButton::Left), inside),
+    );
+    assert_eq!(pane.visibility(), Visibility::Visible);
+}
+
+#[test]
+fn a_splitter_dragged_while_layout_is_pending_uses_the_coming_sizes() {
+    let drag = |settled: bool| {
+        let (docking, root) = flushed(mounted_three_pane_docking());
+        let original = docking.layout();
+        let splitter: Rc<dyn UIElementExt> =
+            find_all::<CustomGridSplitter>(docking.as_ref())[0].clone();
+        let bounds = SurfaceRegistry::bounds_in_host_root(&splitter).unwrap();
+        let start = Point {
+            x: bounds.x
+                + splitter.presentation_visual_transform().translation.x
+                + bounds.width * 0.5,
+            y: bounds.y + bounds.height * 0.5,
+        };
+        let end = Point {
+            x: start.x + 40.0,
+            y: start.y,
+        };
+        let dispatcher = PointerDispatcher::new();
+        let focus = FocusTracker::new();
+        let send = |kind, point| dispatcher.handle(&root, &focus, pointer_event(kind, point));
+        // The application just narrowed the split, by less than the splitter's own hit area.
+        first_split_grid(&docking).set_width(922.0);
+        if settled {
+            root.flush_interactive_relayout();
+        }
+        send(RawPointerEventKind::Pressed(MouseButton::Left), start);
+        let split = docking.realization_for_test().unwrap();
+        assert!(split.borrow().active_splitter_for_test(), "{settled}");
+        send(RawPointerEventKind::Moved, end);
+        let preview = first_split_grid(&docking).columns.borrow().clone();
+        send(RawPointerEventKind::Released(MouseButton::Left), end);
+        assert_ne!(docking.layout(), original, "{settled}");
+        (preview, docking.layout())
+    };
+    assert_eq!(drag(false), drag(true));
+}
+
+#[test]
+fn an_auto_hide_pane_restored_before_the_first_layout_gets_its_size() {
+    let docking = mounted_default_docking();
+    let side = DockSide::Right;
+    docking.set_layout(
+        docking
+            .layout()
+            .with_item_moved(&item("third"), DockPlacement::AutoHide { side })
+            .and_then(|model| model.with_item_activated(&item("third")))
+            .unwrap(),
+    );
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let height = 549.0;
+    let pane_bounds = |width: f32| {
+        layout_root(&root, Size { width, height });
+        let realization = docking.realization_for_test().unwrap();
+        let (pane, _) = realization
+            .borrow()
+            .auto_hide_parts_for_test(&RootKind::Main)
+            .unwrap();
+        let pane: Rc<dyn UIElementExt> = pane;
+        SurfaceRegistry::bounds_in_host_root(&pane).unwrap()
+    };
+    let expected = |surface: f32, width: f32| Rect {
+        x: surface - 28.0 - width,
+        y: 0.0,
+        width,
+        height,
+    };
+    let assert_near = |actual: Rect, expected: Rect| {
+        assert!(
+            (actual.x - expected.x).abs() < 1.0 && (actual.width - expected.width).abs() < 1.0,
+            "{actual:?} {expected:?}"
+        );
+        assert_eq!(actual.height, expected.height);
+    };
+    let update_model = || {
+        for name in ["first", "third"] {
+            let model = docking.layout().with_item_activated(&item(name));
+            docking.set_layout(model.unwrap());
+        }
+    };
+    // A third of the center, limited while the surface is too small for it.
+    assert_near(pane_bounds(928.0), expected(928.0, 300.0));
+    assert_near(pane_bounds(628.0), expected(628.0, 300.0));
+    assert_near(pane_bounds(428.0), expected(428.0, 240.0));
+    update_model();
+    assert_near(pane_bounds(928.0), expected(928.0, 300.0));
+    // A model update while the surface's layout is pending does not lose the size either.
+    docking
+        .realization_for_test()
+        .unwrap()
+        .borrow()
+        .live_surfaces()[0]
+        .invalidate_measure();
+    update_model();
+    assert_near(pane_bounds(928.0), expected(928.0, 300.0));
+}
+
+#[test]
+fn an_auto_hide_pane_closed_before_the_first_layout_remembers_no_size() {
+    let mut overlay = AutoHideOverlay::new();
+    overlay.open(item("right"), DockSide::Right, Size::default());
+    overlay.close();
+    let size = Size {
+        width: 900.0,
+        height: 600.0,
+    };
+    overlay.open(item("right"), DockSide::Right, size);
+    layout_root(&overlay.visual(), size);
+    assert_eq!(overlay.pane_for_test().arranged_width(), Some(300.0));
+}
+
+/// An open Right pane on a bare surface, and a function that lays the surface out at a width and
+/// returns the pane's.
+fn opened_right_pane() -> (SurfaceRuntime, impl Fn(f32) -> f32) {
+    let mut runtime = SurfaceRuntime::new(
+        RootKind::Main,
+        DockSurfaceView::empty_surface(),
+        &std::rc::Weak::new(),
+        Default::default(),
+    );
+    runtime
+        .auto_hide
+        .open(item("right"), DockSide::Right, Size::default());
+    let surface: Rc<dyn UIElementExt> = runtime.surface.clone();
+    let pane = runtime.auto_hide.pane_for_test();
+    let layout = move |width| {
+        let height = 600.0;
+        layout_root(&surface, Size { width, height });
+        pane.arranged_width().unwrap()
+    };
+    (runtime, layout)
+}
+
+fn send_to_grip(runtime: &SurfaceRuntime, name: &'static str, x: f32) {
+    let grip: Rc<dyn UIElementExt> = runtime.auto_hide.resize_grip_for_test();
+    let event = PointerEventArgs {
+        position: Point { x, y: 300.0 },
+        screen_position: None,
+        button: Some(MouseButton::Left),
+        modifiers: KeyModifiers::default(),
+    };
+    super::core::ui::dispatch_routed(&grip, name, &event, &Default::default());
+}
+
+#[test]
+fn a_resized_auto_hide_pane_returns_to_its_size_after_the_surface_was_small() {
+    let (mut runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    send_to_grip(&runtime, "on_pointer_moved", 400.0);
+    send_to_grip(&runtime, "on_pointer_released", 400.0);
+    assert_eq!(layout(900.0), 500.0);
+    assert_eq!(layout(400.0), 240.0);
+    // Neither a click on the grip nor closing keeps the limited size.
+    send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+    send_to_grip(&runtime, "on_pointer_released", 160.0);
+    runtime.auto_hide.close();
+    runtime
+        .auto_hide
+        .open(item("right"), DockSide::Right, Size::default());
+    assert_eq!(layout(400.0), 240.0);
+    assert_eq!(layout(900.0), 500.0);
+}
+
+#[test]
+fn a_canceled_auto_hide_resize_stays_inside_a_smaller_surface() {
+    let (runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    send_to_grip(&runtime, "on_pointer_moved", 400.0);
+    assert_eq!(layout(900.0), 500.0);
+    assert_eq!(layout(400.0), 240.0);
+    send_to_grip(&runtime, "on_pointer_canceled", 400.0);
+    assert_eq!(layout(400.0), 240.0);
+    assert_eq!(layout(900.0), 300.0);
+}
+
+#[test]
+fn an_auto_hide_pane_first_shown_on_a_small_surface_gets_its_third_later() {
+    for first in [40.0, 190.0, 239.0] {
+        let (_runtime, layout) = opened_right_pane();
+        assert_eq!(layout(first), (first - 160.0).max(1.0));
+        assert_eq!(layout(900.0), 300.0, "first {first}");
+    }
+}
+
+#[test]
+fn an_auto_hide_grip_held_while_the_surface_changes_chooses_no_size() {
+    let (runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    assert_eq!(layout(400.0), 240.0);
+    send_to_grip(&runtime, "on_pointer_moved", 600.0);
+    send_to_grip(&runtime, "on_pointer_released", 600.0);
+    assert_eq!(layout(900.0), 300.0);
+
+    // A drag that began on a limited pane, canceled after the surface grew.
+    assert_eq!(layout(400.0), 240.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+    send_to_grip(&runtime, "on_pointer_moved", 200.0);
+    assert_eq!(layout(900.0), 200.0);
+    send_to_grip(&runtime, "on_pointer_canceled", 200.0);
+    assert_eq!(layout(900.0), 300.0);
+}
+
+#[test]
+fn an_auto_hide_resize_ends_when_another_item_opens() {
+    let (mut runtime, layout) = opened_right_pane();
+    assert_eq!(layout(900.0), 300.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+    send_to_grip(&runtime, "on_pointer_moved", 400.0);
+    let size = Size {
+        width: 900.0,
+        height: 600.0,
+    };
+    runtime.auto_hide.open(item("other"), DockSide::Right, size);
+    send_to_grip(&runtime, "on_pointer_moved", 300.0);
+    send_to_grip(&runtime, "on_pointer_released", 300.0);
+    assert_eq!(layout(900.0), 300.0);
+}
+
+fn docking_of(groups: &[DockSize]) -> Rc<DockingControl> {
+    let split = DockSplitPanel::new_panel();
+    let groups = groups.iter().enumerate().map(|(index, size)| {
+        let group = sized_group(&format!("pane-{index}"));
+        group.set_dock_size(*size);
+        group as Rc<dyn UIElementExt>
+    });
+    split.set_children(groups.collect());
+    let docking = DockingControl::__new_unmounted();
+    docking.set_content(split);
+    docking.mount(application_environment());
+    assert!(docking.apply_template());
+    docking
+}
+
+/// Lays the docking out, drags the splitter after pane `boundary`, and returns the pane widths.
+fn drag_split(docking: &Rc<DockingControl>, size: Size, boundary: usize, delta: f32) -> Vec<f32> {
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    let before = first_split_grid(docking).resolved_column_sizes();
+    let start = Point {
+        x: before[..=boundary].iter().sum::<f32>() + 12.0 * boundary as f32 + 6.0,
+        y: size.height / 2.0,
+    };
+    let end = Point {
+        x: start.x + delta,
+        ..start
+    };
+    let dispatcher = PointerDispatcher::new();
+    for (kind, point) in [
+        (RawPointerEventKind::Pressed(MouseButton::Left), start),
+        (RawPointerEventKind::Moved, end),
+        (RawPointerEventKind::Released(MouseButton::Left), end),
+    ] {
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+        layout_root(&root, size);
+    }
+    let after = first_split_grid(docking).resolved_column_sizes();
+    for (index, (before, after)) in before.iter().zip(&after).enumerate() {
+        let expected = match index {
+            _ if index == boundary => before + delta,
+            _ if index == boundary + 1 => before - delta,
+            _ => *before,
+        };
+        assert!((after - expected).abs() < 0.1, "{boundary}: {after:?}");
+    }
+    after
+}
+
+#[test]
+fn a_dragged_split_has_the_same_sizes_after_it_is_rebuilt() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let star = DockSize::default();
+    let fixed = DockSize::width(200.0);
+    for (panes, boundary) in [
+        ([star, star, star], 0),
+        ([fixed, star, star], 0),
+        ([star, star, fixed], 1),
+        ([star, fixed, star], 0),
+        ([star, fixed, star], 1),
+    ] {
+        let docking = docking_of(&panes);
+        let before = split_widths(&docking, size);
+        let start = Point {
+            x: before[..=boundary].iter().sum::<f32>() + 12.0 * boundary as f32 + 6.0,
+            y: 210.0,
+        };
+        let send = drag_steps(&docking, size, start);
+        send(LEFT_DOWN, 0.0);
+        send(MOVED, 60.0);
+        send(LEFT_UP, 60.0);
+        let dragged = split_widths(&docking, size);
+        assert_ne!(dragged, before);
+        let realization = docking.realization_for_test().unwrap();
+        let reconciles = realization.borrow().full_reconcile_count_for_test();
+        for name in ["pane-1-item", "pane-2-item"] {
+            docking.set_layout(docking.layout().with_item_activated(&item(name)).unwrap());
+        }
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        assert!(realization.borrow().full_reconcile_count_for_test() > reconciles);
+        let rebuilt = first_split_grid(&docking).resolved_column_sizes();
+        for (rebuilt, dragged) in rebuilt.iter().zip(&dragged) {
+            assert!((rebuilt - dragged).abs() < 0.1, "{boundary}");
+        }
+    }
+}
+
+#[test]
+fn a_click_on_a_splitter_changes_no_weight() {
+    for (width, min_width) in [(701.0, None), (300.0, Some(150.0))] {
+        let limited = DockSize {
+            min_width,
+            ..DockSize::default()
+        };
+        let docking = docking_of(&[DockSize::default(), DockSize::default(), limited]);
+        let changes = Rc::new(Cell::new(0));
+        let count = changes.clone();
+        docking.set_on_layout_change(Box::new(move |_| count.set(count.get() + 1)));
+        let before = docking.layout();
+        let size = Size {
+            width,
+            height: 420.0,
+        };
+        drag_split(&docking, size, 0, 0.0);
+        assert_eq!(docking.layout(), before);
+        assert_eq!(changes.get(), 0);
+    }
+}
+
+#[test]
+fn an_auto_hide_resize_goes_on_through_a_model_update() {
+    let (docking, root) = flushed(mounted_default_docking());
+    let side = DockSide::Right;
+    let moved = docking
+        .layout()
+        .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
+    docking.set_layout(moved.unwrap());
+    root.flush_interactive_relayout();
+    docking.handle_auto_hide_open(item("third"));
+    root.flush_interactive_relayout();
+    let pane = || {
+        root.flush_interactive_relayout();
+        let realization = docking.realization_for_test().unwrap();
+        let (pane, _) = realization
+            .borrow()
+            .auto_hide_parts_for_test(&RootKind::Main)
+            .unwrap();
+        let pane: Rc<dyn UIElementExt> = pane;
+        SurfaceRegistry::bounds_in_host_root(&pane).unwrap()
+    };
+    assert_eq!(pane().width, 300.0);
+    let start = Point {
+        x: pane().x + 2.0,
+        y: 300.0,
+    };
+    let dispatcher = PointerDispatcher::new();
+    let focus = FocusTracker::new();
+    let send = |kind, delta: f32| {
+        let point = Point {
+            x: start.x - delta,
+            ..start
+        };
+        dispatcher.handle(&root, &focus, pointer_event(kind, point));
+    };
+    send(RawPointerEventKind::Pressed(MouseButton::Left), 0.0);
+    send(RawPointerEventKind::Moved, 100.0);
+    assert_eq!(pane().width, 400.0);
+    docking.set_layout(docking.layout().with_item_closed(&item("second")).unwrap());
+    assert_eq!(pane().width, 400.0);
+    send(RawPointerEventKind::Moved, 150.0);
+    // A press whose release never came is followed by another.
+    send(RawPointerEventKind::Pressed(MouseButton::Left), 150.0);
+    send(RawPointerEventKind::Released(MouseButton::Left), 150.0);
+    assert_eq!(pane().width, 450.0);
+
+    // An update that closes the item ends the resize.
+    send(RawPointerEventKind::Pressed(MouseButton::Left), 150.0);
+    send(RawPointerEventKind::Moved, 200.0);
+    let open = docking.layout();
+    docking.set_layout(open.with_item_activated(&item("first")).unwrap());
+    docking.set_layout(open);
+    send(RawPointerEventKind::Moved, 250.0);
+    send(RawPointerEventKind::Released(MouseButton::Left), 250.0);
+    assert_eq!(pane().width, 450.0);
+}
+
+/// Sends events at distances from a start point, each after the layout the last one caused.
+fn drag_steps(
+    docking: &Rc<DockingControl>,
+    size: Size,
+    start: Point,
+) -> impl Fn(RawPointerEventKind, f32) {
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    let dispatcher = PointerDispatcher::new();
+    move |kind, delta| {
+        let point = Point {
+            x: start.x + delta,
+            ..start
+        };
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+        layout_root(&root, size);
+    }
+}
+
+const LEFT_DOWN: RawPointerEventKind = RawPointerEventKind::Pressed(MouseButton::Left);
+const LEFT_UP: RawPointerEventKind = RawPointerEventKind::Released(MouseButton::Left);
+const MOVED: RawPointerEventKind = RawPointerEventKind::Moved;
+
+/// The pane widths once the docking is laid out at `size`.
+fn split_widths(docking: &Rc<DockingControl>, size: Size) -> Vec<f32> {
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    first_split_grid(docking).resolved_column_sizes()
+}
+
+#[test]
+fn a_model_update_ends_a_splitter_drag() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    for close in [true, false] {
+        let docking = docking_of(&[DockSize::default(); 3]);
+        let start = Point {
+            x: split_widths(&docking, size)[0] + 6.0,
+            y: 210.0,
+        };
+        let send = drag_steps(&docking, size, start);
+        send(LEFT_DOWN, 0.0);
+        send(MOVED, 50.0);
+        let last = item("pane-2-item");
+        let layout = docking.layout();
+        let updated = if close {
+            layout.with_item_closed(&last)
+        } else {
+            layout.with_item_activated(&last)
+        };
+        docking.set_layout(updated.unwrap());
+        let (layout, widths) = (docking.layout(), split_widths(&docking, size));
+        assert_eq!(widths.len(), if close { 2 } else { 3 });
+        assert!(widths.iter().all(|width| (width - widths[0]).abs() < 0.1));
+        send(MOVED, 100.0);
+        send(LEFT_UP, 100.0);
+        assert_eq!(split_widths(&docking, size), widths);
+        assert_eq!(docking.layout(), layout);
+        // The next drag works.
+        drag_split(&docking, size, 0, 40.0);
+        assert_ne!(docking.layout(), layout);
+    }
+}
+
+#[test]
+fn a_splitter_back_at_its_start_leaves_the_split_as_it_was() {
+    let size = |width| Size {
+        width,
+        height: 420.0,
+    };
+    let star = DockSize::default();
+    let limited = DockSize {
+        min_width: Some(150.0),
+        ..star
+    };
+    for (panes, width) in [
+        (vec![star, star, limited], 300.0),
+        (vec![star, limited], 250.0),
+        (vec![DockSize::width(100.0), star, limited], 350.0),
+    ] {
+        let docking = docking_of(&panes);
+        let fresh = split_widths(&docking_of(&panes), size(1024.0));
+        let start = Point {
+            x: split_widths(&docking, size(width))[0] + 6.0,
+            y: 210.0,
+        };
+        let send = drag_steps(&docking, size(width), start);
+        send(LEFT_DOWN, 0.0);
+        send(MOVED, -10.0);
+        send(MOVED, 0.0);
+        send(LEFT_UP, 0.0);
+        assert_eq!(split_widths(&docking, size(1024.0)), fresh);
+    }
+
+    // A key at the limit.
+    let docking = docking_of(&[star, limited]);
+    let fresh = split_widths(&docking, size(1024.0));
+    split_widths(&docking, size(250.0));
+    let splitter: Rc<dyn UIElementExt> = find_all::<CustomGridSplitter>(docking.as_ref())
+        .into_iter()
+        .next()
+        .unwrap();
+    let event = super::core::input::KeyEventArgs {
+        key: super::core::input::Key::Right,
+        modifiers: KeyModifiers::default(),
+        is_repeat: false,
+    };
+    super::core::ui::dispatch_routed(&splitter, "on_key_down", &event, &Default::default());
+    assert_eq!(split_widths(&docking, size(1024.0)), fresh);
+}
+
+#[test]
+fn a_splitter_keeps_only_the_fixed_sizes_it_changed() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let fixed = DockSize::width(200.0);
+    for (delta, expected) in [(0.0, 300.0), (30.0, 230.0)] {
+        let first = sized_group("first");
+        let last = sized_group("last");
+        first.set_dock_size(fixed);
+        last.set_dock_size(fixed);
+        let split = DockSplitPanel::new_panel();
+        split.set_children(vec![
+            first.clone() as Rc<dyn UIElementExt>,
+            sized_group("middle") as Rc<dyn UIElementExt>,
+            last.clone() as Rc<dyn UIElementExt>,
+        ]);
+        let docking = DockingControl::__new_unmounted();
+        docking.set_content(split);
+        docking.mount(application_environment());
+        assert!(docking.apply_template());
+        drag_split(&docking, size, 0, delta);
+        first.set_dock_size(DockSize::width(300.0));
+        last.set_dock_size(DockSize::width(300.0));
+        let widths = split_widths(&docking, size);
+        assert!((widths[0] - expected).abs() < 0.1, "{widths:?}");
+        assert!((widths[2] - 300.0).abs() < 0.1, "{widths:?}");
+    }
+}
+
+#[test]
+fn another_button_does_not_end_a_left_button_drag() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let right_click = |send: &dyn Fn(RawPointerEventKind, f32), delta| {
+        send(RawPointerEventKind::Pressed(MouseButton::Right), delta);
+        send(RawPointerEventKind::Released(MouseButton::Right), delta);
+    };
+    let docking = docking_of(&[DockSize::default(); 2]);
+    let before = split_widths(&docking, size);
+    let start = Point {
+        x: before[0] + 6.0,
+        y: 210.0,
+    };
+    let send = drag_steps(&docking, size, start);
+    send(LEFT_DOWN, 0.0);
+    send(MOVED, 50.0);
+    right_click(&send, 50.0);
+    send(MOVED, 100.0);
+    send(LEFT_UP, 100.0);
+    let widths = split_widths(&docking, size);
+    assert!((widths[0] - before[0] - 100.0).abs() < 0.1, "{widths:?}");
+
+    // The auto-hide pane's strip entry, resize grip and header.
+    let (docking, root) = flushed(mounted_default_docking());
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let side = DockSide::Right;
+    let hidden = docking
+        .layout()
+        .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
+    docking.set_layout(hidden.unwrap());
+    layout_root(&root, size);
+    docking.handle_auto_hide_open(item("third"));
+    layout_root(&root, size);
+    let grip = Point {
+        x: 928.0 - 28.0 - 300.0 + 2.0,
+        y: 300.0,
+    };
+    let send = drag_steps(&docking, size, grip);
+    send(LEFT_DOWN, 0.0);
+    // The second point is outside the pane, where a press would otherwise dismiss it.
+    for delta in [-50.0, -590.0] {
+        send(MOVED, delta);
+        right_click(&send, delta);
+    }
+    send(MOVED, -100.0);
+    send(LEFT_UP, -100.0);
+    let realization = docking.realization_for_test().unwrap();
+    let (pane, _) = realization
+        .borrow()
+        .auto_hide_parts_for_test(&RootKind::Main)
+        .unwrap();
+    assert_eq!(pane.arranged_width(), Some(400.0));
+
+    let header = Point { x: 560.0, y: 20.0 };
+    let send = drag_steps(&docking, size, header);
+    let layout = docking.layout();
+    send(LEFT_DOWN, 0.0);
+    send(MOVED, -40.0);
+    right_click(&send, -40.0);
+    let realization = docking.realization_for_test().unwrap();
+    assert!(realization.borrow().active_drag_for_test());
+    assert_eq!(docking.layout(), layout);
+}
+
+#[test]
+fn an_auto_hide_drag_without_effect_keeps_the_remembered_size() {
+    // Asking a limited pane for more, and coming back to the start.
+    for (moved, released) in [(100.0, 100.0), (161.0, 160.0)] {
+        let (runtime, layout) = opened_right_pane();
+        layout(900.0);
+        send_to_grip(&runtime, "on_pointer_pressed", 600.0);
+        // The release position counts, also without a move to it.
+        send_to_grip(&runtime, "on_pointer_released", 400.0);
+        assert_eq!(layout(900.0), 500.0);
+        assert_eq!(layout(400.0), 240.0);
+        send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+        send_to_grip(&runtime, "on_pointer_moved", moved);
+        send_to_grip(&runtime, "on_pointer_released", released);
+        assert_eq!(layout(400.0), 240.0);
+        assert_eq!(layout(900.0), 500.0);
+
+        // The surface grows while the grip is held.
+        assert_eq!(layout(400.0), 240.0);
+        send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+        send_to_grip(&runtime, "on_pointer_moved", 170.0);
+        layout(900.0);
+        send_to_grip(&runtime, "on_pointer_released", 160.0);
+        assert_eq!(layout(900.0), 500.0);
+    }
+
+    // A limited pane made smaller, and one dragged up to the limit, do choose a size.
+    let (runtime, layout) = opened_right_pane();
+    layout(900.0);
+    layout(400.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 160.0);
+    send_to_grip(&runtime, "on_pointer_released", 200.0);
+    assert_eq!(layout(900.0), 200.0);
+    send_to_grip(&runtime, "on_pointer_pressed", 700.0);
+    send_to_grip(&runtime, "on_pointer_released", 0.0);
+    assert_eq!(layout(900.0), 740.0);
+}
+
+#[test]
+fn a_second_splitter_does_not_start_during_a_drag() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    let docking = docking_of(&[DockSize::default(); 3]);
+    let before = split_widths(&docking, size);
+    let start = Point {
+        x: before[0] + 6.0,
+        y: 210.0,
+    };
+    let send = drag_steps(&docking, size, start);
+    send(LEFT_DOWN, 0.0);
+    send(MOVED, 50.0);
+    let dragged = split_widths(&docking, size);
+    let second: Rc<dyn UIElementExt> = find_all::<CustomGridSplitter>(docking.as_ref())[1].clone();
+    let event = super::core::input::KeyEventArgs {
+        key: super::core::input::Key::Right,
+        modifiers: KeyModifiers::default(),
+        is_repeat: false,
+    };
+    let key = || {
+        let args = Default::default();
+        super::core::ui::dispatch_routed(&second, "on_key_down", &event, &args);
+    };
+    key();
+    assert_eq!(split_widths(&docking, size), dragged);
+    let layout = docking.layout();
+    send(LEFT_UP, 50.0);
+    assert_ne!(docking.layout(), layout, "the drag is stored");
+    key();
+    assert_ne!(split_widths(&docking, size), dragged, "the key works again");
+}
+
+#[test]
+fn a_splitter_beside_a_fixed_pane_leaves_the_star_weights() {
+    let size = |width| Size {
+        width,
+        height: 420.0,
+    };
+    let star = DockSize::default();
+    let fixed = DockSize::width(100.0);
+    let limited = DockSize {
+        max_width: Some(100.0),
+        ..star
+    };
+    for (panes, boundary, resized) in [
+        // Two fixed panes, and a fixed one beside one of two star panes.
+        (vec![star, fixed, fixed, limited], 1, vec![120.0, 80.0]),
+        (vec![fixed, star, star], 0, vec![120.0]),
+    ] {
+        let docking = docking_of(&panes);
+        let before = split_widths(&docking, size(1236.0));
+        let start = Point {
+            x: before[..=boundary].iter().sum::<f32>() + 12.0 * boundary as f32 + 6.0,
+            y: 210.0,
+        };
+        let send = drag_steps(&docking, size(1236.0), start);
+        send(LEFT_DOWN, 0.0);
+        send(MOVED, 20.0);
+        send(LEFT_UP, 20.0);
+        let layout = docking.layout();
+        for width in [1236.0, 500.0] {
+            let live = split_widths(&docking, size(width));
+            assert_eq!(live[boundary..][..resized.len()], resized);
+            // Another model and back rebuilds the split from what was stored.
+            let other = layout.with_item_closed(&item("pane-0-item")).unwrap();
+            docking.set_layout(other);
+            split_widths(&docking, size(width));
+            docking.set_layout(layout.clone());
+            let rebuilt = split_widths(&docking, size(width));
+            for (live, rebuilt) in live.iter().zip(&rebuilt) {
+                assert!((live - rebuilt).abs() < 0.1, "{width}: {live} {rebuilt}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drop_keeps_a_change_made_during_the_drag() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    for canceled in [false, true] {
+        let docking = docking_of(&[DockSize::default(); 3]);
+        let before = split_widths(&docking, size);
+        let realization = docking.realization_for_test().unwrap();
+        let start = Point { x: 30.0, y: 16.0 };
+        let dragged = item("pane-0-item");
+        realization
+            .borrow_mut()
+            .begin_drag(&docking.layout(), dragged.clone(), start)
+            .unwrap();
+        let splitter: Rc<dyn UIElementExt> =
+            find_all::<CustomGridSplitter>(docking.as_ref())[1].clone();
+        let event = super::core::input::KeyEventArgs {
+            key: super::core::input::Key::Right,
+            modifiers: KeyModifiers::default(),
+            is_repeat: false,
+        };
+        super::core::ui::dispatch_routed(&splitter, "on_key_down", &event, &Default::default());
+        let keyed = docking.layout();
+        split_widths(&docking, size);
+        // Dropped on the last group's strip.
+        let x = before[0] + before[1] + 24.0 + 30.0;
+        let drop = PointerEventArgs {
+            position: Point { x, y: 16.0 },
+            screen_position: None,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+        };
+        docking.handle_auto_hide_drag_completed(dragged, drop, canceled);
+        let widths = split_widths(&docking, size);
+        if canceled {
+            assert_eq!(docking.layout(), keyed);
+            assert!((widths[1] - before[1] - 8.0).abs() < 0.1, "{widths:?}");
+        } else {
+            assert_eq!(widths.len(), 2);
+            let ratio = (before[1] + 8.0) / (before[2] - 8.0);
+            assert!((widths[0] / widths[1] - ratio).abs() < 0.001, "{widths:?}");
+        }
+    }
+}
+
+#[test]
+fn a_button_acts_only_on_the_item_it_was_pressed_for() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let documents = SnapshotGroupKey::Authored(group("documents"));
+    for in_pane in [true, false] {
+        // The pin button, then the close button.
+        for index in [1, 2] {
+            let (docking, pressed) = if in_pane {
+                let (docking, _) = docking_with_open_pane(size);
+                let side = DockPlacement::AutoHide {
+                    side: DockSide::Right,
+                };
+                let both = docking.layout().with_item_moved(&item("second"), side);
+                let both = both.unwrap().with_item_activated(&item("third"));
+                docking.set_layout(both.unwrap());
+                (docking, item("third"))
+            } else {
+                let docking = mounted_bottom_documents_docking();
+                activate_first_document(&docking);
+                (docking, item("first"))
+            };
+            let root: Rc<dyn UIElementExt> = docking.clone();
+            layout_root(&root, size);
+            let realization = docking.realization_for_test().unwrap();
+            let header = if in_pane {
+                let parts = realization
+                    .borrow()
+                    .auto_hide_parts_for_test(&RootKind::Main);
+                parts.unwrap().0.visual_children()[0].visual_children()[0].clone()
+            } else {
+                let header = realization
+                    .borrow()
+                    .group_content_header_for_test(&documents);
+                header.unwrap() as Rc<dyn UIElementExt>
+            };
+            let bounds =
+                SurfaceRegistry::bounds_in_host_root(&header.visual_children()[index]).unwrap();
+            let point = Point {
+                x: bounds.x + bounds.width / 2.0,
+                y: bounds.y + bounds.height / 2.0,
+            };
+            let dispatcher = PointerDispatcher::new();
+            let send = |kind| {
+                dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+                layout_root(&root, size);
+            };
+            send(LEFT_DOWN);
+            let other = docking.layout().with_item_activated(&item("second"));
+            docking.set_layout(other.unwrap());
+            layout_root(&root, size);
+            let changed = docking.layout();
+            send(LEFT_UP);
+            assert_eq!(docking.layout(), changed, "pane {in_pane}, button {index}");
+
+            // A whole click still acts on the item shown now, also through a theme change.
+            send(LEFT_DOWN);
+            docking.refresh_runtime_theme_for_test(true);
+            layout_root(&root, size);
+            send(LEFT_UP);
+            let layout = docking.layout();
+            assert_ne!(layout, changed, "pane {in_pane}, button {index}");
+            assert_eq!(layout.is_item_closed(&item("second")), index == 2);
+            assert!(!layout.is_item_closed(&pressed));
+        }
+    }
+}
+
+#[test]
+fn a_button_released_elsewhere_does_nothing() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let click = |docking: &Rc<DockingControl>, element: Rc<dyn UIElementExt>, name: &str| {
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        let bounds = SurfaceRegistry::bounds_in_host_root(&element).unwrap();
+        let inside = Point {
+            x: bounds.x + bounds.width / 2.0,
+            y: bounds.y + bounds.height / 2.0,
+        };
+        let outside = Point { x: 100.0, y: 250.0 };
+        let layout = docking.layout();
+        for (released, acts) in [(outside, false), (inside, true)] {
+            let dispatcher = PointerDispatcher::new();
+            for (kind, point) in [(LEFT_DOWN, inside), (MOVED, released), (LEFT_UP, released)] {
+                dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+                layout_root(&root, size);
+            }
+            assert_eq!(docking.layout() != layout, acts, "{name} {released:?}");
+        }
+    };
+    // The open auto-hide pane's pin and close buttons, then its strip entry.
+    for (index, name) in [(1, "pane pin"), (2, "pane close"), (0, "entry")] {
+        let (docking, root) = flushed(mounted_default_docking());
+        let side = DockSide::Right;
+        let hidden = docking
+            .layout()
+            .with_item_moved(&item("third"), DockPlacement::AutoHide { side });
+        docking.set_layout(hidden.unwrap());
+        layout_root(&root, size);
+        if name == "entry" {
+            let point = Point { x: 914.0, y: 20.0 };
+            let entry = super::core::ui::hit_test(&root, point).unwrap();
+            click(&docking, entry, name);
+            continue;
+        }
+        docking.handle_auto_hide_open(item("third"));
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        let (pane, _) = realization
+            .borrow()
+            .auto_hide_parts_for_test(&RootKind::Main)
+            .unwrap();
+        let header = pane.visual_children()[0].visual_children()[0].clone();
+        click(&docking, header.visual_children()[index].clone(), name);
+    }
+    // The pin and close buttons of a group's content header.
+    for (index, name) in [(1, "header pin"), (2, "header close")] {
+        let docking = mounted_bottom_documents_docking();
+        activate_first_document(&docking);
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let realization = docking.realization_for_test().unwrap();
+        let key = SnapshotGroupKey::Authored(group("documents"));
+        let header = realization
+            .borrow()
+            .group_content_header_for_test(&key)
+            .unwrap();
+        click(&docking, header.visual_children()[index].clone(), name);
+    }
 }

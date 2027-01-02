@@ -696,6 +696,10 @@ pub fn run_tray_runtime_regression() {
                 !win.canBecomeKeyWindow(),
                 "Window-owned popup must preserve canBecomeKeyWindow == false focus contract"
             );
+            assert!(
+                !win.canBecomeMainWindow(),
+                "a popup must not change the displayed menu bar (Issue #326)"
+            );
             let default_view = win.contentView().expect("window popup contentView");
             if glass_expected {
                 let glass_cls = inner::backdrop::runtime_glass_effect_class().unwrap();
@@ -933,10 +937,28 @@ fn run_displayed_menu_bar_regression() {
         MenuBarExt, MenuBarItem, MenuBarItemExt, MenuItem, MenuItemExt, Window, WindowExt,
     };
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSMenu};
+    use objc2_app_kit::{
+        NSApplication, NSMenu, NSWindow, NSWindowDidBecomeMainNotification,
+        NSWindowDidResignMainNotification,
+    };
+    use objc2_foundation::{NSNotificationCenter, NSNotificationName};
     use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
 
+    fn native_window(title: &str) -> Retained<NSWindow> {
+        NSApplication::sharedApplication(crate::ffi::mtm())
+            .windows()
+            .iter()
+            .find(|window| window.isVisible() && window.title().to_string() == title)
+            .expect("a visible native window with this title")
+    }
+    /// What AppKit reports when the user clicks a window or switches applications.
+    fn notify(name: &NSNotificationName, title: &str) {
+        let window = native_window(title);
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(name, Some(&window))
+        };
+    }
     fn native(bar: &MenuBar) -> Retained<NSMenu> {
         __menu_bar_peer_of(bar)
             .as_any()
@@ -964,8 +986,8 @@ fn run_displayed_menu_bar_regression() {
         bar.add(entry);
         bar
     }
-    fn select(bar: &MenuBar) {
-        let submenu = native(bar)
+    fn select(bar: &NSMenu) {
+        let submenu = bar
             .itemAtIndex(1)
             .and_then(|entry| entry.submenu())
             .expect("the entry after the application menu");
@@ -1005,7 +1027,9 @@ fn run_displayed_menu_bar_regression() {
     // The front window's menu bar, the application's, then the one already displayed.
     let (bar_a, bar_b, bar_app) = (bar(|| {}), bar(|| {}), bar(|| {}));
     let (a, b, plain) = (Window::new(), Window::new(), Window::new());
+    a.set_title("a");
     b.set_title("b");
+    plain.set_title("plain");
     let app_menu = ApplicationMenu::new();
     a.set_menu_bar(as_ext(&bar_a));
     b.set_menu_bar(as_ext(&bar_b));
@@ -1023,10 +1047,32 @@ fn run_displayed_menu_bar_regression() {
     );
     app_menu.show();
     assert!(displays(&bar_app));
-    b.show();
+    // Another window comes to the front without `show()`, as by a click.
+    let (became, resigned) = unsafe {
+        (
+            NSWindowDidBecomeMainNotification,
+            NSWindowDidResignMainNotification,
+        )
+    };
+    notify(became, "a");
+    assert!(displays(&bar_a));
+    notify(became, "b");
+    assert!(displays(&bar_b));
+    // Switching to another application only takes the main status away.
+    notify(resigned, "b");
+    assert!(displays(&bar_b));
+    // A floating Docking pane leaves the menu bar of the window behind it.
+    let pane = Window::new();
+    pane.set_title("pane");
+    pane.__configure_floating_host().expect("floating pane");
+    pane.show();
+    notify(became, "pane");
+    assert!(displays(&bar_b));
+    pane.close();
     assert!(displays(&bar_b));
     b.hide();
-    assert!(displays(&bar_app) || displays(&bar_a), "b is not displayed");
+    notify(became, "a");
+    assert!(displays(&bar_a), "the next window after b");
     plain.show();
     assert!(displays(&bar_app));
     app_menu.hide();
@@ -1050,33 +1096,36 @@ fn run_displayed_menu_bar_regression() {
             window.close();
         })
     };
+    // Only the window owns the bar whose command is running, so the command destroys it.
+    let replacing_weak: Rc<RefCell<Weak<MenuBar>>> = Rc::default();
     let replacing = {
         let (target, replacement) = (target.clone(), replacement.clone());
+        let itself = replacing_weak.clone();
         bar(move || {
             let window = target.borrow().clone().expect("open");
             window.set_menu_bar(Some(replacement.clone() as Rc<dyn MenuBarExt>));
+            assert!(itself.borrow().upgrade().is_none(), "destroyed by itself");
         })
     };
+    *replacing_weak.borrow_mut() = Rc::downgrade(&replacing);
     a.set_menu_bar(as_ext(&replacing));
     a.show();
     assert!(displays(&replacing));
-    select(&replacing);
+    let replacing_ns = native(&replacing);
+    drop(replacing);
+    select(&replacing_ns);
+    assert!(replacing_weak.borrow().upgrade().is_none());
     assert!(displays(&replacement));
     let a_weak = Rc::downgrade(&a);
     drop(a);
-    select(&replacement);
+    select(&native(&replacement));
     assert!(a_weak.upgrade().is_none(), "the closed window is released");
     assert!(!displays(&replacement));
 
     // A native close, as from the title bar, frees the menu bar as well.
     b.set_menu_bar(as_ext(&bar_b));
     b.show();
-    let ns_window = NSApplication::sharedApplication(crate::ffi::mtm())
-        .windows()
-        .iter()
-        .find(|window| window.isVisible() && window.title().to_string() == "b")
-        .expect("b's native window");
-    ns_window.close();
+    native_window("b").close();
     plain.set_menu_bar(as_ext(&bar_b));
     plain.show();
     assert!(displays(&bar_b));

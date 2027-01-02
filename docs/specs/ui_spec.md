@@ -433,7 +433,7 @@ pub enum SurfaceBackdrop {
 | 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
 | `title` | `String` | OneWay | ウィンドウタイトル |
-| `menu_bar` | `Option<MenuBar>` | OneWay | ウィンドウのメニューバー。既定値 `None`。`None` を設定すると外れる。表示中に変更してもウィンドウの内容は変わらない。表示される場所は[表示されるメニューバー](#displayed-menu-bar)を参照 |
+| `menu_bar` | `Option<MenuBar>` | OneWay | ウィンドウのメニューバー。既定値 `None`。`None` を設定すると外れる。DSLでの書き方は[DSLでの設定](#menu-bar-in-dsl)を参照。表示中に変更してもウィンドウの内容は変わらない。表示される場所は[表示されるメニューバー](#displayed-menu-bar)を参照 |
 | `content` | `UIElement` | OneWay | ウィンドウのメインコンテンツ |
 | `theme` | `Option<ThemeHandle>` | OneWay | ウィンドウ固有のテーマ設定 |
 | `backdrop` | `SurfaceBackdrop` | OneWay | ウィンドウの背景外観（マテリアル・透過種別）。既定値は `SurfaceBackdrop::System`。window decoration は変更しない |
@@ -467,7 +467,7 @@ Window {
 
 - `show()`: mountされていないinstanceへの最初の呼び出しでは、このWindowの有効なEnvironment（application Environment、`elwindui::core::environment::application_environment()` から派生）を確立し、最初の `view!` の構築をちょうど1回行い、その後native windowを表示する。`new()` と最初の `show()` の間に設定したプロパティ（例: `set_title`）は、この最初の構築に反映される。mount済みで非表示のウィンドウを再び表示しても、再mountや再構築は行わない。
 - `hide()`: 表示状態だけを変える。mount済みのcontentの木、Environmentの購読、componentの状態はすべて維持される。続く `show()` は、再mountや再構築なしにウィンドウを再び表示する。
-- `close()`: mountの寿命を終える。最初に、このWindow自身の表示中のcustom popup・context menuがあれば閉じる（その内容は `on_unmount` を含めてunmountされる）。次にWindowのcontentの部分木をunmountし、続いてWindow component自身の `on_unmount` を実行してプロパティとEnvironmentの購読を解除し、`menu_bar` を外し、最後にnative Windowをちょうど1回閉じる。繰り返しの `close()` は何もしない。
+- `close()`: mountの寿命を終える。最初に、このWindow自身の表示中のcustom popup・context menuがあれば閉じる（その内容は `on_unmount` を含めてunmountされる）。次にWindowのcontentの部分木をunmountし、続いてWindow component自身の `on_unmount` を実行してプロパティとEnvironmentの購読を解除し、`menu_bar` を外し、最後にnative Windowをちょうど1回閉じる。繰り返しの `close()` は何もしない。閉じた `Window` に `menu_bar` を設定しても何も起きず、その `MenuBar` は他の場所で使える。
 - **nativeのクローズ**: nativeの操作（タイトルバーの閉じるボタン）でウィンドウを閉じると、同じ `close()` のlifecycleが動く。このため、nativeのクローズとプログラムからの `close()` は、観測できる挙動が同じである。所有するcomponentがすでに存在しない場合も、native windowは閉じる。内部の経路は [`component_lifecycle_design.md`](../design/runtime/component_lifecycle_design.md) §4i で述べる。
 
 ---
@@ -518,7 +518,7 @@ OS のタスクトレイ / メニューバー領域に常駐アイコンを配�
 
 | 名前 | 型 | Binding | 説明 |
 |---|---|---|---|
-| `menu_bar` | `Option<MenuBar>` | OneWay | 表示するメニューバー。既定値 `None`。属性名を書かずに `MenuBar { .. }` を1つ置ける |
+| `menu_bar` | `Option<MenuBar>` | OneWay | 表示するメニューバー。既定値 `None`。属性名を書かずに `MenuBar { .. }` を1つ置ける（[DSLでの設定](#menu-bar-in-dsl)） |
 
 #### 例
 
@@ -1028,13 +1028,20 @@ ON / OFF を切り替えるスイッチコントロール。
 
 Windowsでは、`Window` の `menu_bar` を、その `Window` の上端に表示する。
 
-macOSでは、画面上部にアプリケーションで 1 つだけ表示する。表示するものは次の順で決める。「手前の `Window`」は、アプリケーションの中で最後にメインウィンドウになったか、最後に `show()` された `Window` である。`hide()` または `close()` すると手前ではなくなる。別のアプリケーションへの切り替え、ポップアップ、メニュー、ファイルダイアログでは変わらない。
+macOSでは、画面上部にアプリケーションで 1 つだけ表示する。表示するものは次の順で決める。「手前の `Window`」は、アプリケーションの中で最後にメインウィンドウになったか、最後に `show()` された `Window` である。`hide()` または `close()` すると手前ではなくなる。別のアプリケーションへの切り替え、ポップアップ、メニュー、ファイルダイアログでは変わらない。Dockingで切り離したペインのウィンドウは、手前の `Window` にならない。そのペインを操作しても、表示中のメニューバーとショートカットは変わらない。
 
 1. 手前の `Window` の `menu_bar`。
 2. 表示の対象である `ApplicationMenu` の `menu_bar`。
 3. どちらもなければ、現在の表示を変えない。ただし、表示中の `MenuBar` が持ち主から外れていれば（持ち主の `close()` を含む）、アプリケーション名のメニューだけを表示する。
 
 手前でない `Window` の `menu_bar` を設定しても、表示は変わらない。アプリケーション名のメニュー（終了を含む）は、どの `MenuBar` を表示しても先頭に付く。
+
+<a id="menu-bar-in-dsl"></a>
+
+#### DSLでの設定
+
+- `menu_bar` には `MenuBar { .. }` か `Rc<MenuBar>` の値を書く。`Option` の値は書けない。`None` は、Rustから `set_menu_bar(None)` で設定する。
+- `ApplicationMenu` に属性名なしで置く `MenuBar` と、`MenuBarItem` に置く `Menu` は、`if`・`match`・`for` の中に書けない。切り替えるときは、中の `MenuItem` を `if` で分けるか、Rustから設定する。
 
 #### プロパティ
 

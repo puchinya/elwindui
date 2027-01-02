@@ -495,7 +495,7 @@ pub(crate) fn assert_distinct_items<T: ?Sized>(items: &[Rc<T>], owner: &str) {
 
 fn duplicate_item_panic(owner: &str) -> ! {
     panic!(
-        "elwindui: this item is already in the `{owner}`'s list. An item can appear only once in          one list, because its native entry cannot be shown in two places; remove it before          inserting it again."
+        "elwindui: this item is already in the `{owner}`'s list. An item can appear only once in one list, because its native entry cannot be shown in two places; remove it before inserting it again."
     )
 }
 
@@ -645,7 +645,7 @@ impl<T: ?Sized> OwnedSlot<T> {
 
 fn foreign_owner_panic(item: &str, parent: &str) -> ! {
     panic!(
-        "elwindui: this `{item}` already belongs to another `{parent}`. An item can belong to only          one `{parent}` at a time, because its native entry cannot be shown in two places; remove it          from that `{parent}` (`remove`, `remove_at` or `clear`) before adding it here. To share a          command, create a separate `{item}` with the same handler."
+        "elwindui: this `{item}` already belongs to another `{parent}`. An item can belong to only one `{parent}` at a time, because its native entry cannot be shown in two places; remove it from that `{parent}` (`remove`, `remove_at` or `clear`) before adding it here. To share a command, create a separate `{item}` with the same handler."
     )
 }
 

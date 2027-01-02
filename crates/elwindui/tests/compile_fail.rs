@@ -153,3 +153,10 @@ fn misused_enum_labels_are_rejected() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/dsl_enum_labels.rs");
 }
+
+#[test]
+fn content_written_by_name_and_nested_is_rejected() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/content_written_twice.rs");
+    cases.compile_fail("tests/ui/content_written_twice_local.rs");
+}

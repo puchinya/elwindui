@@ -53,6 +53,7 @@ pub struct Window {
     /// `Some("")` is an explicit empty title and is pushed like any other (PR #318 review).
     title: RefCell<Option<String>>,
     menu_bar: MenuBarSlot,
+    closed: Cell<bool>,
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
     backdrop: Cell<SurfaceBackdrop>,
     transparent: Cell<bool>,
@@ -75,7 +76,7 @@ impl Window {
     }
 
     /// Sets or clears the window's menu bar. A `MenuBar` belongs to one `Window` or
-    /// `ApplicationMenu` at a time.
+    /// `ApplicationMenu` at a time. Does nothing once the window has closed.
     ///
     /// # Panics
     ///
@@ -83,6 +84,9 @@ impl Window {
     /// `ApplicationMenu`.
     fn set_menu_bar(&self, menu_bar: Option<Rc<dyn MenuBarExt>>) {
         let this = self.as_ui_element();
+        if this.closed.get() {
+            return;
+        }
         this.menu_bar.replace(menu_bar, |_| {
             if let Some(peer) = this.peer.get() {
                 peer.set_menu_bar(this.menu_bar.peer());
@@ -174,7 +178,7 @@ impl Window {
     /// has no native window to close. The menu bar is detached first, so it can be used elsewhere.
     #[overridable]
     fn close(&self) {
-        self.set_menu_bar(None);
+        self.as_ui_element().release_menu_bar();
         if let Some(peer) = self.as_ui_element().peer.get() {
             peer.close();
         }
@@ -279,6 +283,7 @@ impl Window {
             peer: OnceCell::new(),
             title: RefCell::new(None),
             menu_bar: MenuBarSlot::new(),
+            closed: Cell::new(false),
             content: RefCell::new(None),
             backdrop: Cell::new(SurfaceBackdrop::System),
             transparent: Cell::new(false),
@@ -376,7 +381,13 @@ impl Window {
     /// `Window` closed from its title bar) frees the menu bar too.
     #[doc(hidden)]
     pub fn __native_closed(&self) {
+        self.release_menu_bar();
+    }
+
+    /// Detaches the menu bar for good: a closed window must not keep one from being used elsewhere.
+    fn release_menu_bar(&self) {
         self.set_menu_bar(None);
+        self.closed.set(true);
     }
 
     /// Applies a complete native rectangle in one operation where the backend supports it. A
@@ -393,10 +404,10 @@ impl Window {
         }
     }
 
-    /// Framework-only floating host appearance (Docking). Realizes the native window.
+    /// Makes this the window of a floating pane (Docking). Realizes the native window.
     #[doc(hidden)]
-    pub fn __configure_floating_title(&self) -> Result<(), String> {
-        self.__window_peer().configure_floating_title()
+    pub fn __configure_floating_host(&self) -> Result<(), String> {
+        self.__window_peer().configure_floating_host()
     }
 }
 

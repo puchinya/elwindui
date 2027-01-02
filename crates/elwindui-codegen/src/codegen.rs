@@ -20719,6 +20719,7 @@ fn emit_external_construction(
         out.extend(external_generated);
         return;
     }
+    let content_asserts = emit_external_content_asserts(node, &props_macro);
     let sets = emit_external_attribute_sets_from_values(node, ctx, &props_macro, &attribute_values);
     out.extend(quote! {
         // Brings every builtin's `{Name}Ext` trait into scope at once — `#sets`'s method calls may
@@ -20731,6 +20732,7 @@ fn emit_external_construction(
         use #ext_path as _;
         let #binding = #type_path::new();
         #attached
+        #content_asserts
         #sets
     });
 }
@@ -20909,6 +20911,7 @@ fn emit_external_attribute_sets(
 /// Gives `node`'s static nested elements to its content property.
 fn emit_external_initial_children(node: &PlannedNode, props_macro: &TokenStream) -> TokenStream {
     let binding = &node.binding;
+    let asserts = emit_external_content_asserts(node, props_macro);
     let children: Vec<_> = node
         .child_bindings
         .iter()
@@ -20916,9 +20919,26 @@ fn emit_external_initial_children(node: &PlannedNode, props_macro: &TokenStream)
         .map(|(child, _)| quote! { #child.clone() })
         .collect();
     if children.is_empty() {
+        return asserts;
+    }
+    quote! {
+        #asserts
+        #props_macro!(@children #binding, [#(#children),*]);
+    }
+}
+
+/// Rejects a one-slot content property written by name on an element that also has nested elements,
+/// which would replace that value.
+fn emit_external_content_asserts(node: &PlannedNode, props_macro: &TokenStream) -> TokenStream {
+    if node.child_bindings.is_empty() {
         return TokenStream::new();
     }
-    quote! { #props_macro!(@children #binding, [#(#children),*]); }
+    let named = node
+        .attributes
+        .iter()
+        .filter(|attribute| attached_property(&attribute.name).is_none())
+        .map(|attribute| format_ident!("{}", attribute.name));
+    quote! { #(#props_macro!(@assert_not_content #named);)* }
 }
 
 /// Emits an `EnvironmentScope { key: value, .. }` node's own statement (CI-7 of #80, closes #100):
@@ -35245,7 +35265,7 @@ struct NotepadWindow {
         }
         assert!(
             derived_src.contains("@ inherited_get self . base , heading"),
-            "inherited Prop read goes through the declaring ancestor's getter on `base`, via the              base shape macro (which imports the declaring `Ext` trait)"
+            "inherited Prop read goes through the declaring ancestor's getter on `base`, via the base shape macro (which imports the declaring `Ext` trait)"
         );
         assert!(
             !derived_src.contains(". base . heading ()")

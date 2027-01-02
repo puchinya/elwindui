@@ -388,8 +388,9 @@ pub trait WindowPeer {
     fn set_close_request_handler(&self, handler: Option<Rc<dyn Fn() -> bool>>);
     /// Installs or clears the native move/resize bridge.
     fn set_bounds_changed_handler(&self, handler: Option<Rc<dyn Fn(Rect)>>);
-    /// Framework-only floating-host title-bar setup (Docking). The default does nothing.
-    fn configure_floating_title(&self) -> Result<(), String> {
+    /// Makes this the window of a floating pane (Docking): its title bar where the backend draws
+    /// one, and no influence on an application-wide menu bar. The default does nothing.
+    fn configure_floating_host(&self) -> Result<(), String> {
         Ok(())
     }
     /// Releases every callback registration this peer owns. Called exactly once by Core when the

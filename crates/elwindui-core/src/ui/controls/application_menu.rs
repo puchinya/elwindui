@@ -111,6 +111,12 @@ impl ApplicationMenu {
         });
     }
 
+    /// Whether `close()` was called. The backend stops retaining this owner when the teardown ends.
+    #[doc(hidden)]
+    pub fn __is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
     /// Codegen hook for a generated `close()`: runs `host_teardown` (the component's unmount) before
     /// the menu bar is detached and the owner is released.
     #[doc(hidden)]

@@ -110,6 +110,8 @@ pub(crate) struct ElwinduiWindowIvars {
     retention_id: Cell<Option<u64>>,
     /// This window's identity for the displayed menu bar (`inner::main_menu`).
     menu_owner: main_menu::MenuOwner,
+    /// A floating Docking pane: coming to the front does not change the displayed menu bar.
+    floating_pane: Cell<bool>,
 }
 
 /// Suspends a UI-affine future without blocking AppKit's main thread. The wake-up is delivered
@@ -293,7 +295,7 @@ define_class!(
         /// fires when the user switches to another application.
         #[unsafe(method(windowDidBecomeMain:))]
         fn window_did_become_main(&self, _notification: &NSNotification) {
-            main_menu::enter_front(self.ivars().menu_owner);
+            self.enter_front();
         }
 
         #[unsafe(method(elwinduiWindowBoundsChanged:))]
@@ -377,6 +379,15 @@ pub(crate) struct InnerWindow {
     backdrop: Rc<SurfaceBackdropController>,
 }
 
+impl ElwinduiWindow {
+    fn enter_front(&self) {
+        let ivars = self.ivars();
+        if !ivars.floating_pane.get() {
+            main_menu::enter_front(ivars.menu_owner);
+        }
+    }
+}
+
 impl InnerWindow {
     pub(crate) fn new(owner: Weak<dyn elwindui_core::ui::WindowExt>) -> Self {
         let mtm = mtm();
@@ -396,6 +407,7 @@ impl InnerWindow {
                 bounds_changed_handler: RefCell::new(None),
                 retention_id: Cell::new(None),
                 menu_owner: main_menu::MenuOwner::new(),
+                floating_pane: Cell::new(false),
             });
             let window: Retained<ElwinduiWindow> = msg_send![
                 super(alloc),
@@ -497,12 +509,17 @@ impl InnerWindow {
         self.ns.setTitle(&NSString::from_str(title));
     }
 
-    fn menu_owner(&self) -> main_menu::MenuOwner {
+    fn elwindui_window(&self) -> &ElwinduiWindow {
         let window = self.ns.downcast_ref::<ElwinduiWindow>();
-        window
-            .expect("InnerWindow::ns is always a real ElwinduiWindow")
-            .ivars()
-            .menu_owner
+        window.expect("InnerWindow::ns is always a real ElwinduiWindow")
+    }
+
+    fn menu_owner(&self) -> main_menu::MenuOwner {
+        self.elwindui_window().ivars().menu_owner
+    }
+
+    pub(crate) fn configure_floating_pane(&self) {
+        self.elwindui_window().ivars().floating_pane.set(true);
     }
 
     /// Sets this window's menu bar, displayed while the window is in front (`inner::main_menu`).
@@ -519,7 +536,7 @@ impl InnerWindow {
     fn order_front(&self) {
         self.ns.makeKeyAndOrderFront(None);
         if self.ns.canBecomeMainWindow() {
-            main_menu::enter_front(self.menu_owner());
+            self.elwindui_window().enter_front();
         }
     }
 

@@ -23,6 +23,7 @@ nativeのAppKitの型が、共通の `elwindui-core` APIを越えることはな
 `NSApplication.mainMenu` はアプリケーションに1つだけである。`inner/main_menu.rs` が、各 `Window` と `ApplicationMenu` に付いた `NSMenu`、手前の `Window`、表示の対象である `ApplicationMenu` の順序を持ち、`ui_spec.md` の「表示されるメニューバー」の規則で1つを選ぶ。`mainMenu` を変更するのは、このmoduleだけである。
 
 - 手前の `Window` は、`windowDidBecomeMain:` と、メインウィンドウになれる `Window` の `show()`・`activate()` で決まる。`hide()` と `close()`・破棄は、その `Window` が手前である場合だけ、手前をなくす。このため、次の `Window` の通知が先に届いても後に届いても、結果は同じである。
+- Dockingのfloating host（`configure_floating_host`）は、手前の `Window` として扱わない。切り離したペインは元の `Window` の一部であり、そのmenu barのショートカットを使い続けるためである。
 - `windowDidResignMain:` は使わない。別のアプリケーションへ切り替えたときにも届くためである。
 - 所有者は、プロセス内で再利用しない番号で識別する。破棄した `Window` への遅れた通知が、別の `Window` を指すことはない。
 

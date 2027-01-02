@@ -2520,6 +2520,34 @@ fn build_props_macro(
             };
         }
     });
+    // `@assert_not_content name`: an element with nested children must not also name its one-slot
+    // content property, because the children would replace that value.
+    let assert_not_content_into_arms: Vec<TokenStream2> = shape
+        .props
+        .iter()
+        .map(|p| {
+            let name = &p.name;
+            let body = match attach_kind(&p.ty) {
+                AttachKind::Collection => quote! {},
+                AttachKind::VecProperty | AttachKind::SingleSlot => quote! {
+                    compile_error!(concat!(
+                        "`",
+                        stringify!(#name),
+                        "` is written both by name and as a nested element; write it once"
+                    ));
+                },
+            };
+            quote! { (@assert_not_content_into #name) => { #body }; }
+        })
+        .collect();
+    let assert_not_content_entry = shape.content_field().map(|content| {
+        quote! {
+            (@assert_not_content #content) => {
+                $crate::#macro_ident!(@assert_not_content_into #content);
+            };
+            (@assert_not_content $name:ident) => {};
+        }
+    });
     let content_shape_entry = shape.content_field().map(|content| {
         quote! {
             (@content_shape $scalar:block, $collection:block) => {
@@ -2698,6 +2726,7 @@ fn build_props_macro(
         declared_fallback,
         children_fallback,
         children_erased_fallback,
+        assert_not_content_fallback,
         content_shape_fallback,
         content_slot_type_fallback,
     ) = match parent {
@@ -2759,6 +2788,14 @@ fn build_props_macro(
                     };
                     (@children_erased_into $origin:ident, $name:ident, $recv:expr, [$($child:expr),* $(,)?]) => {
                         #parent_macro!(@children_erased_into $origin, $name, $recv, [$($child),*]);
+                    };
+                },
+                quote! {
+                    (@assert_not_content $name:ident) => {
+                        #parent_macro!(@assert_not_content $name);
+                    };
+                    (@assert_not_content_into $name:ident) => {
+                        #parent_macro!(@assert_not_content_into $name);
                     };
                 },
                 quote! {
@@ -2894,6 +2931,10 @@ fn build_props_macro(
                         "` property"
                     ));
                 };
+            },
+            quote! {
+                (@assert_not_content $name:ident) => {};
+                (@assert_not_content_into $name:ident) => {};
             },
             quote! {
                 (@content_shape $scalar:block, $collection:block) => {
@@ -3185,6 +3226,9 @@ fn build_props_macro(
             #children_erased_entry
             #(#children_erased_into_arms)*
             #children_erased_fallback
+            #assert_not_content_entry
+            #(#assert_not_content_into_arms)*
+            #assert_not_content_fallback
             #content_shape_entry
             #(#content_shape_into_arms)*
             #content_shape_fallback

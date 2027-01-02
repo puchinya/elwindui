@@ -335,11 +335,15 @@ fn a_menu_bar_belongs_to_one_window_or_application_menu() {
     window.close();
     menu.set_menu_bar(Some(bar.clone()));
     assert_eq!(take(&log), ["create_menu_bar", "menu_bar:true"]);
-    rejection(|| window.set_menu_bar(Some(bar.clone())));
+    // A closed window takes no menu bar, so it cannot keep one from being used elsewhere.
+    window.set_menu_bar(Some(bar.clone()));
+    assert!(take(&log).is_empty());
 
     menu.close();
     window.set_menu_bar(Some(bar.clone()));
-    drop(window);
+    let other = elwindui::ui::Window::new();
+    other.set_menu_bar(Some(bar.clone()));
+    drop(other);
     let other = elwindui::ui::Window::new();
     other.set_menu_bar(Some(bar));
 }

@@ -10,7 +10,7 @@ use crate::bindings::Microsoft::UI::Xaml::{
 };
 use crate::ffi::{
     UiCallbackRegistryOwner, invoke_ui_bool_event_callback, invoke_ui_bounds_event_callback,
-    invoke_ui_size_event_callback,
+    invoke_ui_event_callback, invoke_ui_size_event_callback,
 };
 use crate::host::{TreeHost, TreeHostViewport};
 use elwindui_core::base::Rect;
@@ -454,7 +454,6 @@ impl InnerWindow {
     /// Docking integration: a native drag surface above the body, with no OS caption.
     /// The drag callbacks only move the AppWindow; no Core document gesture is involved.
     pub(crate) fn configure_floating_title(&self) -> windows::core::Result<()> {
-        use crate::ffi::invoke_ui_event_callback;
         use bindings::Microsoft::UI::Windowing::OverlappedPresenter;
         use bindings::Microsoft::UI::Xaml::Controls::Primitives::{
             DragCompletedEventHandler, DragDeltaEventHandler, DragStartedEventHandler, Thumb,
@@ -618,10 +617,11 @@ impl InnerWindow {
     /// (`apply_window_viewport`). `sync_content_host_to_window_bounds` applies the current bounds.
     pub(crate) fn set_menu_bar(&self, menu_bar: Option<&InnerMenuBar>) {
         const MENU_BAR_HEIGHT: f64 = 32.0;
-        self.detach_menu_bar();
+        let detached = self.detach_menu_bar();
         if self.native_closed.get() {
             return;
         }
+        structural(detached, "Canvas.Children().Clear");
         let content = self.content_host.as_element();
         let top_inset = if menu_bar.is_some() {
             MENU_BAR_HEIGHT
@@ -646,15 +646,16 @@ impl InnerWindow {
     }
 
     /// Takes the menu bar and the content host out of the outer `Canvas`, so that the menu bar can
-    /// be used by another window. Also valid after the native window has closed.
-    pub(crate) fn detach_menu_bar(&self) {
+    /// be used by another window. Also valid after the native window has closed. A caller that is
+    /// tearing the window down ignores a failure: it may run inside `Drop`, where a panic aborts.
+    pub(crate) fn detach_menu_bar(&self) -> windows::core::Result<()> {
         if !self.has_menu_bar.replace(false) {
-            return;
+            return Ok(());
         }
         let outer = self.menu_wrapper.borrow_mut().take();
-        if let Some(outer) = outer {
-            let children = structural(outer.Children(), "Canvas.Children");
-            structural(children.Clear(), "Canvas.Children().Clear");
+        match outer {
+            Some(outer) => outer.Children()?.Clear(),
+            None => Ok(()),
         }
     }
 

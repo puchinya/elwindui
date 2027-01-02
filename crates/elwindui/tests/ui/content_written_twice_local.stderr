@@ -1,0 +1,7 @@
+error: LocalTwice: `inner` of `Slot` is written both by name and as a nested element; write it once
+  --> tests/ui/content_written_twice_local.rs:15:1
+   |
+15 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

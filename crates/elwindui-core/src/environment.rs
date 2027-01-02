@@ -833,7 +833,7 @@ mod tests {
         assert_eq!(
             *seen.borrow(),
             ["ja-JP", "fr-FR"],
-            "one callback per topology transition; the root snapshot's guard of the replaced              registration stays stale although the subscriber is back on that cell"
+            "one callback per topology transition; the root snapshot's guard of the replaced registration stays stale although the subscriber is back on that cell"
         );
         root.set::<LocaleKey>("de-DE");
         assert_eq!(

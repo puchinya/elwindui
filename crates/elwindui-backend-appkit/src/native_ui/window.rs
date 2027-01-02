@@ -86,6 +86,10 @@ impl WindowPeer for AppKitWindowPeer {
     fn set_bounds_changed_handler(&self, handler: Option<Rc<dyn Fn(Rect)>>) {
         self.inner.set_bounds_changed_handler(handler);
     }
+    fn configure_floating_host(&self) -> Result<(), String> {
+        self.inner.configure_floating_pane();
+        Ok(())
+    }
     /// Clears both Core handlers so no native close or bounds event reaches Core afterwards, and
     /// stops displaying this window's menu bar.
     fn dispose(&self) {

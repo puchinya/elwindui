@@ -651,15 +651,16 @@ impl InnerMenuBarItem {
     }
     /// Shows the entries of `submenu`. The previous menu's entries leave `Items` first and it is no
     /// longer installed, so it can be used by another entry (Issue #326).
+    ///
+    /// `None` only ever comes from the owner's `Drop`, where a panic could abort, so a failure to
+    /// detach is ignored there.
     pub(crate) fn set_submenu(&self, submenu: Option<&InnerMenu>) {
-        let items = structural(self.xaml.Items(), "MenuBarItem.Items");
-        if let Some(previous) = self.submenu.take() {
-            *previous.installed_into.borrow_mut() = None;
-            structural(items.Clear(), "MenuBarItem.Items().Clear");
-        }
+        let detached = self.detach_submenu();
         let Some(submenu) = submenu else {
             return;
         };
+        structural(detached, "MenuBarItem.Items().RemoveAt");
+        let items = structural(self.xaml.Items(), "MenuBarItem.Items");
         for item in submenu.items.borrow().iter() {
             let base = structural(
                 item.xaml.cast::<MenuFlyoutItemBase>(),
@@ -669,6 +670,20 @@ impl InnerMenuBarItem {
         }
         *submenu.installed_into.borrow_mut() = Some(items);
         *self.submenu.borrow_mut() = Some(submenu.clone());
+    }
+
+    /// Removes the entries one at a time: once displayed, `MenuBarItem` copies only insertions and
+    /// removals of `Items` to the flyout it opens, and ignores the reset that `Clear` reports.
+    fn detach_submenu(&self) -> windows::core::Result<()> {
+        let Some(previous) = self.submenu.take() else {
+            return Ok(());
+        };
+        *previous.installed_into.borrow_mut() = None;
+        let items = self.xaml.Items()?;
+        for index in (0..items.Size()?).rev() {
+            items.RemoveAt(index)?;
+        }
+        Ok(())
     }
 }
 
@@ -705,7 +720,7 @@ impl InnerMenuBar {
 }
 
 /// Unwraps a native menu *structure* operation (`Items`, the `MenuFlyoutItemBase` cast, `Append`,
-/// `IndexOf`, `RemoveAt`, `Clear`, the placement of a menu bar in its window). A failure here means
+/// `IndexOf`, `RemoveAt`, the placement of a menu bar in its window). A failure here means
 /// the native menu no longer matches Core's list (for example an entry already parented elsewhere),
 /// so it fails fast with the operation name instead of being ignored (Issue #323). Best-effort
 /// decoration (icons, accelerators, text) does not use this.

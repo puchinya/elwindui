@@ -116,7 +116,7 @@ impl WindowPeer for WinUi3WindowPeer {
     fn set_bounds_changed_handler(&self, handler: Option<Rc<dyn Fn(Rect)>>) {
         self.inner.set_bounds_changed_handler(handler);
     }
-    fn configure_floating_title(&self) -> Result<(), String> {
+    fn configure_floating_host(&self) -> Result<(), String> {
         self.inner
             .configure_floating_title()
             .map_err(|error| error.to_string())
@@ -125,7 +125,7 @@ impl WindowPeer for WinUi3WindowPeer {
     /// bounds event reaches Core afterwards. The native registrations themselves are owned by
     /// `InnerWindow`'s `UiCallbackRegistryOwner` and are released when the peer drops.
     fn dispose(&self) {
-        self.inner.detach_menu_bar();
+        let _ = self.inner.detach_menu_bar();
         self.inner.set_close_request_handler(None);
         self.inner.set_bounds_changed_handler(None);
     }

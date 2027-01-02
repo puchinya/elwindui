@@ -189,6 +189,12 @@ pub(crate) mod hosted_ownership_tests {
         MenuBarExt, MenuBarItem, MenuBarItemExt, MenuItem, MenuItemExt, Window, WindowExt,
     };
     use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Foundation::Collections::{
+        CollectionChange, IObservableVector, VectorChangedEventHandler,
+    };
+    use windows::core::Interface;
 
     fn bar_item_inner(item: &Rc<MenuBarItem>) -> InnerMenuBarItem {
         let peer = item.as_ui_element().__menu_bar_item_peer();
@@ -238,8 +244,25 @@ pub(crate) mod hosted_ownership_tests {
 
         rejection(|| second.set_submenu(menu_a.clone()));
         assert_eq!(native_entries(&second), vec![native_b.clone()]);
+        // A displayed `MenuBarItem` ignores a reset of `Items`, so the swap must not report one.
+        let resets = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&resets);
+        bar_item_inner(&first)
+            .items_for_test()
+            .cast::<IObservableVector<MenuFlyoutItemBase>>()
+            .and_then(|items| {
+                items.VectorChanged(&VectorChangedEventHandler::new(move |_, change| {
+                    let change = change.ok()?.CollectionChange()?;
+                    if change == CollectionChange::Reset {
+                        counted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }))
+            })
+            .expect("MenuBarItem.Items reports its changes");
         first.set_submenu(Menu::new());
         assert!(native_entries(&first).is_empty());
+        assert_eq!(resets.load(Ordering::Relaxed), 0);
         second.set_submenu(menu_a.clone());
         assert_eq!(native_entries(&second), vec![native_a.clone()]);
         // The replaced menu no longer changes the entry it left.

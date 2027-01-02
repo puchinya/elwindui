@@ -414,10 +414,9 @@ pub struct RuntimeRealization {
     /// The dragged Document's tab header, hidden while its drag is active (the reference detaches
     /// the tab at drag start) and restored before the drag commits or cancels.
     drag_hidden_tab: Option<Rc<CustomTabViewItem>>,
-    /// Presentation-only selection moved to a neighbour while the selected tab is dragged, with
-    /// the index to restore. The model's selection is never changed by this.
     /// The source group's view, the dragged item's index in it and the dragged item, while the
-    /// drag shows the neighbour instead (see `restore_drag_hidden_tab`).
+    /// drag shows a neighbour instead (see `restore_drag_hidden_tab`). The model's selection is
+    /// never changed by this.
     drag_shown_selection: Option<(Rc<CustomTabView>, usize, DockItemId)>,
     owner: Weak<crate::DockingControl>,
     reconciling: Rc<Cell<bool>>,
@@ -1538,10 +1537,53 @@ impl RuntimeRealization {
             surface_local_point,
             frames.iter().cloned(),
         );
+        let target = target.map(|target| self.stay_target(&target, &frames).unwrap_or(target));
         Some(DropResolution {
             root,
             hovered_group: hovered.map(|(_, bounds)| bounds),
             target,
+        })
+    }
+
+    /// The dragged item's own group, when `target` is beside a group or root that holds only that
+    /// item: the drop then leaves it where it is (`DockLayoutModel::group_left_empty_by`).
+    fn stay_target(
+        &self,
+        target: &ResolvedDockTarget,
+        frames: &[(SnapshotGroupKey, Rect)],
+    ) -> Option<ResolvedDockTarget> {
+        if target.target == crate::DockTarget::Center {
+            return None;
+        }
+        let item = self.drag.as_ref()?.item();
+        let mut left = Vec::new();
+        for (key, items) in &self.group_items {
+            let beside = match &target.group {
+                Some(group) => group == key,
+                None => self.group_roots.get(key) == Some(&target.root),
+            };
+            if !beside {
+                continue;
+            }
+            if let SnapshotGroupKey::Authored(id) = key
+                && self.registry.group_show_when_empty(id)
+            {
+                return None;
+            }
+            left.extend(items.iter().map(|item| (key, item)));
+        }
+        let [(own, only)] = left.as_slice() else {
+            return None;
+        };
+        let frame = frames.iter().find(|(key, _)| key == *own)?.1;
+        (*only == item).then_some(())?;
+        Some(ResolvedDockTarget {
+            root: target.root.clone(),
+            target: crate::DockTarget::Center,
+            group: Some((*own).clone()),
+            group_bounds: Some(frame),
+            preview_rect: group_preview(frame, crate::DockTarget::Center)?,
+            tab_insert_index: None,
         })
     }
 
@@ -1805,9 +1847,6 @@ impl RuntimeRealization {
             .position(|item| item == &selected)
     }
 
-    /// Applies the non-structural part of a live tab selection. The caller has already changed
-    /// the retained `CustomTabView` selected index, so this method only accepts a selection when
-    /// the model transformation preserves every item/group/root relationship.
     /// The selected index of a realized group view, if the group is realized and non-empty.
     pub(crate) fn group_selected_index(&self, group: &SnapshotGroupKey) -> Option<usize> {
         self.groups
@@ -1816,6 +1855,9 @@ impl RuntimeRealization {
             .map(|view| view.selected_index())
     }
 
+    /// Applies the non-structural part of a live tab selection. The caller has already changed
+    /// the retained `CustomTabView` selected index, so this method only accepts a selection when
+    /// the model transformation preserves every item/group/root relationship.
     pub(crate) fn apply_selection_fast_path(
         &mut self,
         model: &DockLayoutModel,

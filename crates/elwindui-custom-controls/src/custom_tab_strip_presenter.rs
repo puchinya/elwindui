@@ -446,9 +446,8 @@ impl CustomTabStripPresenter {
 
     /// The logical width of each header, from its DesiredSize: a compact header keeps its content
     /// width (WinUI TabView `Compact` / `SizeToContent`), an equal header the shared width.
-    /// Headers are never reduced to fit; overflow is clipped
-    /// (connected, like WinUI.Dock). A collapsed header (Docking hides a dragged tab) takes no
-    /// width, so the others close up.
+    /// Headers are never reduced to fit; overflow is clipped (connected, like WinUI.Dock). A
+    /// collapsed header (Docking hides a dragged tab) takes no width, so the others close up.
     fn header_widths(&self, items: &[Rc<CustomTabViewItem>], tabs_width: f32) -> Vec<f32> {
         let compact = self.sizes_to_content_mode();
         let ceiling = self.compact_ceiling();

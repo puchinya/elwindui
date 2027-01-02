@@ -1342,6 +1342,8 @@ impl CustomTabView {
         if event.button != Some(MouseButton::Left) {
             return;
         }
+        // The release of the last gesture never came, or another finger went down.
+        self.cancel_tab_gesture();
         self.set_tab_gesture(Some(TabGesture {
             item: Rc::downgrade(item),
             press_position: event.position,
@@ -1469,6 +1471,14 @@ impl CustomTabView {
         {
             return;
         }
+        self.cancel_tab_gesture();
+        let _ = event;
+    }
+
+    fn cancel_tab_gesture(&self) {
+        let Some(gesture) = self.tab_gesture() else {
+            return;
+        };
         self.set_tab_gesture(None);
         if matches!(gesture.kind, TabGestureKind::Dragging) {
             if let Some(callback) = self.tab_drag_completed_callback() {
@@ -1480,7 +1490,6 @@ impl CustomTabView {
                 });
             }
         }
-        let _ = event;
     }
 
     fn index_of(&self, item: &CustomTabViewItem) -> Option<usize> {

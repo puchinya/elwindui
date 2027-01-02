@@ -1026,7 +1026,8 @@ impl AutoHideOverlay {
         let markers = self.markers.clone();
         let resize_gesture = self.resize_gesture.clone();
         let header_gesture = self.header_gesture.clone();
-        // A press that reaches the surface through the pane is no press outside it, wherever the pointer is: while a button is held, the pressed element gets the next one.
+        // A press that reaches the surface through the pane is no press outside it, wherever the
+        // pointer is: while a button is held, the pressed element gets the next one.
         let pressed_inside = Rc::new(Cell::new(false));
         let pressed = pressed_inside.clone();
         self.pane

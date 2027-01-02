@@ -487,6 +487,11 @@ impl DockLayoutModel {
         if !next.contains_item(item) {
             return Err(DockLayoutError::UnknownItem(item.clone()));
         }
+        // Beside nothing but itself the item stays where it is, and so does its group.
+        let placement = match self.group_left_empty_by(item, &placement) {
+            Some(group) => InternalDockPlacement::Group { group, index: None },
+            None => placement,
+        };
         let return_state = next
             .remove_live_item(item)
             .or_else(|| next.remove_closed_item(item))
@@ -509,6 +514,53 @@ impl DockLayoutModel {
         next.place_item(item.clone(), placement, return_state)?;
         next.normalize();
         Ok(next)
+    }
+
+    /// The item's group, when the placement puts the item beside a group or root that holds only
+    /// this item and would disappear with it.
+    fn group_left_empty_by(
+        &self,
+        item: &DockItemId,
+        placement: &InternalDockPlacement,
+    ) -> Option<InternalDockGroupKey> {
+        let workspace = &self.workspace;
+        let roots = || {
+            let floating = workspace.floating_roots.iter().map(|root| &root.root);
+            workspace.main_root.iter().chain(floating)
+        };
+        let mut groups = Vec::new();
+        match placement {
+            InternalDockPlacement::SplitGroup { group, .. } => {
+                roots().for_each(|root| collect_groups(root, &mut groups));
+                groups.retain(|(key, _)| *key == group);
+            }
+            InternalDockPlacement::RootEdge { root, .. } => {
+                let root = match root {
+                    RootKind::Main => workspace.main_root.as_ref(),
+                    RootKind::Floating(index) => {
+                        workspace.floating_roots.get(*index).map(|root| &root.root)
+                    }
+                };
+                collect_groups(root?, &mut groups);
+            }
+            _ => return None,
+        }
+        let keep = self
+            .default_definition
+            .as_ref()
+            .map(|definition| &definition.keep_empty_groups);
+        let kept = |key: &InternalDockGroupKey| match key {
+            InternalDockGroupKey::Authored(id) => keep.is_some_and(|keep| keep.contains(id)),
+            InternalDockGroupKey::Generated(_) => false,
+        };
+        if groups.iter().any(|(key, _)| kept(key)) {
+            return None;
+        }
+        groups.retain(|(_, items)| !items.is_empty());
+        match groups.as_slice() {
+            [(key, [only])] if only == item => Some((*key).clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn validate_item_placement(
@@ -1431,6 +1483,17 @@ fn collect_node_items(root: &Option<Node>, out: &mut Vec<DockItemId>) {
     }
     if let Some(root) = root {
         visit(root, out);
+    }
+}
+
+fn collect_groups<'a>(node: &'a Node, out: &mut Vec<(&'a InternalDockGroupKey, &'a [DockItemId])>) {
+    match node {
+        Node::Group { group, items, .. } => out.push((group, items)),
+        Node::Split { children, .. } => {
+            for child in children {
+                collect_groups(&child.node, out);
+            }
+        }
     }
 }
 

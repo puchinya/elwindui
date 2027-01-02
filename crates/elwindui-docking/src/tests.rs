@@ -3144,6 +3144,120 @@ fn splitting_the_only_group_keeps_its_tabs_working() {
 }
 
 #[test]
+fn a_lone_tab_dropped_beside_its_own_group_stays() {
+    let size = Size {
+        width: 1024.0,
+        height: 420.0,
+    };
+    // Beside its own group, and at the edge of a surface that holds nothing else.
+    for (panes, edge) in [(2, false), (1, false), (1, true)] {
+        let mut sizes = vec![DockSize::default(); panes];
+        sizes[panes - 1] = DockSize::width(200.0);
+        let docking = docking_of(&sizes);
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let before = docking.layout();
+        let dragged = item(&format!("pane-{}-item", panes - 1));
+        let realization = docking.realization_for_test().unwrap();
+        let (group, _) = realization.borrow().group_for_item(&dragged).unwrap();
+        let view = realization.borrow().group_for_test(&group).unwrap();
+        let bounds = SurfaceRegistry::bounds_in_host_root(&(view as Rc<dyn UIElementExt>)).unwrap();
+        let start = Point {
+            x: bounds.x + 25.0,
+            y: 16.0,
+        };
+        let drop = Point {
+            x: if edge {
+                18.0
+            } else {
+                bounds.x + bounds.width / 2.0 - 42.0
+            },
+            y: size.height / 2.0,
+        };
+        let dispatcher = PointerDispatcher::new();
+        for (kind, point) in [(LEFT_DOWN, start), (MOVED, drop)] {
+            dispatcher.handle(&root, &FocusTracker::new(), pointer_event(kind, point));
+            layout_root(&root, size);
+        }
+        let case = format!("{panes} panes, edge {edge}");
+        let (target, preview) = realization
+            .borrow()
+            .preview_for_test(&RootKind::Main)
+            .unwrap();
+        assert_eq!(target, DockTarget::Center, "{case}");
+        assert!(
+            (preview.width - bounds.width).abs() < 1.0,
+            "{case}: {preview:?}"
+        );
+        dispatcher.handle(&root, &FocusTracker::new(), pointer_event(LEFT_UP, drop));
+        layout_root(&root, size);
+        let after = docking.layout();
+        assert_eq!(
+            after.snapshot().main_root,
+            before.snapshot().main_root,
+            "{case}"
+        );
+        assert!(after.is_item_active(&dragged), "{case}");
+    }
+}
+
+#[test]
+fn placing_a_lone_item_beside_itself_keeps_its_group() {
+    let split = |name: &str| DockPlacement::SplitGroup {
+        group: group(name),
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let root_of = |model: &DockLayoutModel| model.snapshot().main_root;
+    let edge = DockPlacement::RootEdge {
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let lone = docking_of(&[DockSize::default()]).layout();
+    for placement in [split("pane-0"), edge] {
+        let moved = lone.with_item_moved(&item("pane-0-item"), placement);
+        assert_eq!(root_of(&moved.unwrap()), root_of(&lone));
+    }
+    // A group that stays visible when empty is still there to be split.
+    let kept = mounted_default_docking_with_keep_empty_tools().layout();
+    let moved = kept.with_item_moved(&item("third"), split("tools"));
+    assert_ne!(root_of(&moved.unwrap()), root_of(&kept));
+}
+
+#[test]
+fn a_second_press_ends_the_tab_drag() {
+    let size = Size {
+        width: 928.0,
+        height: 549.0,
+    };
+    let docking = mounted_default_docking();
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    layout_root(&root, size);
+    let before = docking.layout();
+    let dispatcher = PointerDispatcher::new();
+    for (kind, x) in [
+        (LEFT_DOWN, 25.0),
+        (MOVED, 45.0),
+        (LEFT_DOWN, 45.0),
+        (LEFT_UP, 45.0),
+    ] {
+        let event = pointer_event(kind, Point { x, y: 16.0 });
+        dispatcher.handle(&root, &FocusTracker::new(), event);
+        layout_root(&root, size);
+    }
+    let realization = docking.realization_for_test().unwrap();
+    let realization = realization.borrow();
+    assert!(realization.drag_item().is_none());
+    assert_eq!(realization.preview_for_test(&RootKind::Main), None);
+    let tab = realization.wrapper_for_test(&item("first")).unwrap();
+    assert_eq!(tab.visibility(), Visibility::Visible);
+    assert_eq!(
+        docking.layout().snapshot().main_root,
+        before.snapshot().main_root
+    );
+}
+
+#[test]
 fn another_button_does_not_close_the_pane_a_press_began_in() {
     let size = Size {
         width: 928.0,

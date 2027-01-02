@@ -119,7 +119,7 @@ use elwindui_codegen::macro_route::{
     own_ext_bound_trait_ident, own_ext_policy_ident, parent_module_ident, sealed_check_ident,
 };
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use syn::{
@@ -4374,6 +4374,8 @@ fn expand_struct(
         }
     });
 
+    let path_check = args.inherits.as_ref().and_then(base_path_check);
+
     let deref_shadow = args.inherits.as_ref().map(|ty| {
         let deref = base_deref(class_name, generics, &quote! { #ty }, quote! { &self.base });
         quote! {
@@ -4393,7 +4395,43 @@ fn expand_struct(
         #shape_macro
         #template_capability_macro
         #shape_reexports
+        #path_check
     }
+}
+
+/// An error if `ty`, the class that a class inherits, is of this crate although its path does not
+/// start with `crate`. Only rustc knows whether the `w` of `w::Base` is a module here or a name
+/// that a `use` gave another crate: `OF_THIS_CRATE` of the class's own module is visible only to the
+/// crate of that class.
+fn base_path_check(ty: &Type) -> Option<TokenStream2> {
+    let Type::Path(path) = ty else { return None };
+    let first = &path.path.segments.first()?.ident;
+    if path.path.leading_colon.is_some()
+        || names_this_crate(first)
+        || ["elwindui", "$crate"].iter().any(|name| first == name)
+    {
+        return None;
+    }
+    let module = path_module_prefix(ty)?;
+    let message = format!(
+        "#[class]: `inherits = {}` names a class of this crate: write the full path starting with \
+         `crate::`, because it is also resolved in other modules",
+        crate::path_to_string(&path.path)
+    );
+    let span = syn::spanned::Spanned::span(ty);
+    Some(quote_spanned! {span=>
+        #[cfg(not(rust_analyzer))]
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[allow(dead_code)]
+            const OF_THIS_CRATE: bool = false;
+            {
+                #[allow(unused_imports)]
+                use #module::__elwindui_origin::*;
+                assert!(!OF_THIS_CRATE, #message);
+            }
+        };
+    })
 }
 
 /// Builds a `#[cfg(rust_analyzer)]`-only `impl ClassName { .. }` exposing this class's own
@@ -5319,6 +5357,11 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
                 #own_ext_alias
                 pub use #policy_ident;
                 pub use super::#bound_trait_ident;
+                // See `base_path_check`.
+                pub mod __elwindui_origin {
+                    #[allow(dead_code)]
+                    pub(crate) const OF_THIS_CRATE: bool = true;
+                }
             }
         };
         let module = match parent {

@@ -41,6 +41,7 @@ pub fn component_and_view_from_item_struct(
     item_struct: &syn::ItemStruct,
 ) -> Result<(ComponentDef, Option<ViewDef>), String> {
     let name = item_struct.ident.to_string();
+    let _own_name = parser::OwnNameScope::enter(&name);
     // `base` arrives as whatever `elwindui_macros::path_to_string` produced from the attribute's own
     // `inherits <path>` argument: a bare name (`ContentControl`) or a full crate-root-qualified path
     // (`crate::ui::LabeledPanel`, Refs #25). Split it here rather than upstream — this is the one
@@ -48,6 +49,7 @@ pub fn component_and_view_from_item_struct(
     // already expects, and `ComponentDef::base_path`, the qualified spelling `codegen::generate_view`
     // needs to emit) come together.
     let (base, base_path) = split_base_path(base);
+    let base = base.map(parser::OwnNameScope::path);
     let (sealed, is_abstract, text_style, content_field, content_lazy) =
         component_item_attrs(&item_struct.attrs)?;
 
@@ -268,6 +270,57 @@ fn is_external_generated_component_path(path: &str) -> bool {
     !matches!(first, "" | "crate" | "self" | "super" | "elwindui")
 }
 
+/// The types of `elwindui::ui` that the DSL writes with a bare name.
+pub(crate) const BUILTIN_NAMES: [&str; 38] = [
+    "ApplicationMenu",
+    "Button",
+    "CheckBox",
+    "ContentControl",
+    "ContentPresenter",
+    "Control",
+    "Dropdown",
+    "DropdownItem",
+    "Ellipse",
+    "Grid",
+    "HorizontalLayout",
+    "IconElement",
+    "IconSourceElement",
+    "Image",
+    "Layout",
+    "LazyItems",
+    "Menu",
+    "MenuBar",
+    "MenuBarItem",
+    "MenuItem",
+    "NativeControl",
+    "PasswordBox",
+    "Path",
+    "RadioButton",
+    "Rectangle",
+    "ScrollView",
+    "Shape",
+    "Slider",
+    "TabView",
+    "TabViewItem",
+    "TextArea",
+    "TextBlock",
+    "TextBox",
+    "ToggleSwitch",
+    "TrayIcon",
+    "UIElement",
+    "VerticalLayout",
+    "Window",
+];
+
+/// The name of this crate's component `name` in the symbol table. A bare name that is also a
+/// builtin's means the builtin, so the component is kept out of its way.
+pub(crate) fn table_name(name: &str) -> String {
+    match BUILTIN_NAMES.contains(&name) {
+        true => format!("crate::{name}"),
+        false => name.to_string(),
+    }
+}
+
 /// Splits a raw `inherits` argument string (as `elwindui_macros::path_to_string` produced it) into
 /// its bare symbol-table name and, only when the DSL author wrote a qualified path, that full path
 /// text — see `ComponentDef::base_path`'s own doc comment. `"ContentControl"` splits to
@@ -276,13 +329,18 @@ fn is_external_generated_component_path(path: &str) -> bool {
 /// symbol table, and its last segment may also be the name of a component or builtin that is, so it
 /// keeps the whole path as its name: `"liba::Card"` splits to
 /// `(Some("liba::Card"), Some("liba::Card"))`.
+///
+/// A component of this crate that is named like a builtin is in the table as `table_name` says.
 fn split_base_path(base: Option<String>) -> (Option<String>, Option<String>) {
     let Some(raw) = base else {
         return (None, None);
     };
     match raw.rsplit_once("::") {
         Some(_) if is_external_generated_component_path(&raw) => (Some(raw.clone()), Some(raw)),
-        Some((_, bare)) => (Some(bare.to_string()), Some(raw)),
+        Some((framework, bare)) if framework.split("::").next() == Some("elwindui") => {
+            (Some(bare.to_string()), Some(raw))
+        }
+        Some((_, bare)) => (Some(table_name(bare)), Some(raw)),
         None => (Some(raw), None),
     }
 }
@@ -817,14 +875,45 @@ pub fn base_name_error(name: &str, base: &str) -> Option<String> {
     })
 }
 
+/// Whether the component `name` of this crate, or one it inherits, has a `#[param]`.
+pub(crate) fn takes_params(name: &str) -> bool {
+    let mut visited = HashSet::new();
+    let mut next = Some(crate::codegen::dsl_type_name(name).to_string());
+    while let Some(name) = next.take_if(|name| visited.insert(name.clone())) {
+        let required = constructor_inputs(&name).is_some_and(|inputs| !inputs.required.is_empty());
+        let Some((component, _)) = registered_component_parts(&name) else {
+            return required;
+        };
+        if required
+            || component.fields.iter().any(|field| {
+                field.kind == FieldKind::Param && !attr_frontend::is_event_schema_field(field)
+            })
+        {
+            return true;
+        }
+        next = component
+            .base_path
+            .is_some()
+            .then_some(component.base)
+            .flatten()
+            .map(|base| crate::codegen::dsl_type_name(&base).to_string());
+    }
+    false
+}
+
 /// Whether `name`, which inherits `base`, is among its own bases in this crate.
 pub fn inherits_itself(name: &str, base: Option<&str>) -> bool {
     let store = same_crate_components().lock().unwrap();
     let mut base = base.map(str::to_string);
     let mut visited = HashSet::new();
     while let Some(current) = split_base_path(base).0 {
+        let is_builtin = BUILTIN_NAMES.contains(&current.as_str());
+        let current = crate::codegen::dsl_type_name(&current).to_string();
         if current == name {
             return true;
+        }
+        if is_builtin {
+            return false;
         }
         if !visited.insert(current.clone()) {
             return false;
@@ -840,6 +929,7 @@ pub fn inherits_itself(name: &str, base: Option<&str>) -> bool {
 /// sibling. Returns `None` if no `#[elwindui::component] struct name { .. }` has been expanded in
 /// this crate yet, which is exactly the "impl written before its struct" mistake.
 pub fn registered_component_parts(name: &str) -> Option<(ComponentDef, Option<ViewDef>)> {
+    let name = crate::codegen::dsl_type_name(name);
     let store = same_crate_components().lock().unwrap();
     let stored = store.get(&(compiling_crate_key(), name.to_string()))?;
     let item_struct: syn::ItemStruct = syn::parse_str(&stored.struct_src).ok()?;
@@ -874,6 +964,39 @@ pub fn register_same_crate_component_methods(name: &str, item_impl: &syn::ItemIm
     if let Some(stored) = store.get_mut(&(compiling_crate_key(), name.to_string())) {
         stored.impl_src = Some(quote::quote! { #item_impl }.to_string());
     }
+}
+
+/// Whether the component `name` of this crate has had only its `struct` expanded, so that its macros
+/// do not exist yet.
+pub fn is_same_crate_component_pending(name: &str) -> bool {
+    let store = same_crate_components().lock().unwrap();
+    store
+        .get(&(compiling_crate_key(), name.to_string()))
+        .is_some_and(|stored| stored.impl_src.is_none())
+}
+
+/// What the components of this crate answer to `@required_params`, by crate and name.
+fn same_crate_constructor_inputs()
+-> &'static Mutex<HashMap<(String, String), crate::codegen::ExternalBaseInputs>> {
+    static REGISTRY: OnceLock<
+        Mutex<HashMap<(String, String), crate::codegen::ExternalBaseInputs>>,
+    > = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_constructor_inputs(name: &str, inputs: crate::codegen::ExternalBaseInputs) {
+    same_crate_constructor_inputs()
+        .lock()
+        .unwrap()
+        .insert((compiling_crate_key(), name.to_string()), inputs);
+}
+
+pub(crate) fn constructor_inputs(name: &str) -> Option<crate::codegen::ExternalBaseInputs> {
+    same_crate_constructor_inputs()
+        .lock()
+        .unwrap()
+        .get(&(compiling_crate_key(), name.to_string()))
+        .cloned()
 }
 
 /// A registered `#[elwindui::viewmodel] mod foo { .. }` — kept as reparseable source text for the
@@ -1535,15 +1658,21 @@ pub fn modules_from_file(file: &syn::File) -> Result<Vec<Module>, String> {
 pub fn sibling_component_modules(skip_name: &str) -> Vec<Module> {
     let key = compiling_crate_key();
     let store = same_crate_components().lock().unwrap();
+    // What they compose ends up in the component that is being generated.
+    let _own_name = crate::parser::OwnNameScope::enter(skip_name);
     store
         .iter()
         .filter(|((crate_key, name), _)| crate_key == &key && name != skip_name)
         .map(|(_, stored)| {
             let item_struct: syn::ItemStruct = syn::parse_str(&stored.struct_src)
                 .expect("internal: failed to reparse a registered sibling component's struct text");
-            let (mut component_def, view_def) =
+            let (mut component_def, mut view_def) =
                 component_and_view_from_item_struct(stored.base.clone(), &item_struct)
                     .expect("internal: failed to rebuild a registered sibling component");
+            component_def.name = table_name(&component_def.name);
+            if let Some(view_def) = &mut view_def {
+                view_def.target = component_def.name.clone();
+            }
             // Replay the companion `impl` block too, so this sibling's `#[overridable]` methods are
             // visible to whoever is currently writing `#[overrides]` against them.
             if let Some(impl_src) = &stored.impl_src {
@@ -1569,6 +1698,38 @@ pub fn sibling_component_modules(skip_name: &str) -> Vec<Module> {
 mod tests {
     use super::*;
     use crate::codegen::{build_symbol_table, generate_module};
+
+    /// Every class that `elwindui-core` declares for the DSL has its name in `BUILTIN_NAMES`.
+    #[test]
+    fn the_builtin_names_are_those_of_the_core_classes() {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../elwindui-core/src/ui");
+        let mut names = std::collections::BTreeSet::new();
+        for directory in [directory.clone(), directory.join("controls")] {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|extension| extension != "rs") {
+                    continue;
+                }
+                let file = syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap();
+                names.extend(file.items.iter().filter_map(|item| {
+                    let syn::Item::Struct(item) = item else {
+                        return None;
+                    };
+                    let is_class = item.attrs.iter().any(|attribute| {
+                        let name = attribute.path().segments.last().unwrap().ident.to_string();
+                        name == "class" || name == "component"
+                    });
+                    (is_class && matches!(item.vis, syn::Visibility::Public(_)))
+                        .then(|| item.ident.to_string())
+                }));
+            }
+        }
+        assert_eq!(
+            names,
+            BUILTIN_NAMES.iter().map(|name| name.to_string()).collect()
+        );
+    }
 
     /// Issue #162 T16: `mount_override`/`unmount_override` are framework-reserved — a user
     /// `#[elwindui::component] impl` method with either name is rejected with a diagnostic

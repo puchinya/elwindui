@@ -528,6 +528,259 @@ mod past_this_crate {
     }
 }
 
+/// The methods of components whose first base is in another crate.
+mod methods_past_this_crate {
+    #[elwindui::component(inherits elwindui_external_component_fixture::ExternalDescribed)]
+    pub struct First {
+        #[prop(default = 1)]
+        first: i32,
+    }
+
+    #[elwindui::component]
+    impl First {
+        #[overrides]
+        fn describe(&self, mark: &str) -> String {
+            let (base, outer) = (base::name(), self.name());
+            format!("1[{outer} {base} {}]", base::describe(mark))
+        }
+
+        #[overrides]
+        fn name(&self) -> String {
+            format!("a {}", base::name())
+        }
+    }
+
+    #[elwindui::component(inherits crate::methods_past_this_crate::First)]
+    pub struct Second {
+        #[prop(default = 1)]
+        second: i32,
+    }
+
+    #[elwindui::component]
+    impl Second {
+        #[overrides]
+        fn name(&self) -> String {
+            format!("b {}", base::name())
+        }
+    }
+
+    #[elwindui::component(inherits crate::methods_past_this_crate::Second)]
+    pub struct Third {
+        #[prop(default = 1)]
+        third: i32,
+        body: view! {
+            TextBlock { text: "third" }
+        },
+    }
+
+    #[elwindui::component]
+    impl Third {
+        #[overrides]
+        fn describe(&self, mark: &str) -> String {
+            format!("3[{} {}]", base::name(), base::describe(mark))
+        }
+    }
+
+    #[test]
+    fn base_is_the_one_of_the_component_that_wrote_the_call() {
+        let first = elwindui::new!(crate::methods_past_this_crate::First());
+        assert_eq!(first.name(), "a external");
+        assert_eq!(first.describe("!"), "1[a external external external!]");
+        let second = elwindui::new!(crate::methods_past_this_crate::Second());
+        assert_eq!(second.name(), "b a external");
+        assert_eq!(second.describe("!"), "1[b a external external external!]");
+        let third = elwindui::new!(crate::methods_past_this_crate::Third());
+        assert_eq!(third.name(), "b a external");
+        assert_eq!(
+            third.describe("!"),
+            "3[b a external 1[b a external external external!]]"
+        );
+    }
+
+    /// Overrides one of the two methods, and calls the other's base.
+    #[elwindui::component(inherits elwindui_external_component_fixture::ExternalDescribed)]
+    pub struct One {
+        #[prop(default = 1)]
+        one: i32,
+    }
+
+    #[elwindui::component]
+    impl One {
+        #[overrides]
+        fn describe(&self, mark: &str) -> String {
+            format!("{} {}", base::name(), base::describe(mark))
+        }
+    }
+
+    /// Overrides the one that `One` did not.
+    #[elwindui::component(inherits crate::methods_past_this_crate::One)]
+    pub struct Other {
+        #[prop(default = 1)]
+        other: i32,
+    }
+
+    #[elwindui::component]
+    impl Other {
+        #[overrides]
+        fn name(&self) -> String {
+            format!("other {}", base::name())
+        }
+    }
+
+    #[test]
+    fn a_method_that_the_base_does_not_override() {
+        let one = elwindui::new!(crate::methods_past_this_crate::One());
+        assert_eq!(one.describe("!"), "external external!");
+        let other = elwindui::new!(crate::methods_past_this_crate::Other());
+        assert_eq!(other.name(), "other external");
+        assert_eq!(other.describe("!"), "external external!");
+    }
+
+    /// The same with a base of this crate, whose body is copied.
+    #[elwindui::component(inherits VerticalLayout)]
+    pub struct Local {
+        #[prop(default = 1)]
+        local: i32,
+    }
+
+    #[elwindui::component]
+    impl Local {
+        #[overridable]
+        fn describe(&self) -> String {
+            format!("local {}", self.name())
+        }
+
+        #[overridable]
+        fn name(&self) -> String {
+            "l".to_string()
+        }
+    }
+
+    #[elwindui::component(inherits crate::methods_past_this_crate::Local)]
+    pub struct OverLocal {
+        #[prop(default = 1)]
+        over: i32,
+    }
+
+    #[elwindui::component]
+    impl OverLocal {
+        #[overrides]
+        fn describe(&self) -> String {
+            format!("{} {}", base::name(), base::describe())
+        }
+    }
+
+    #[elwindui::component(inherits crate::methods_past_this_crate::OverLocal)]
+    pub struct OverOverLocal {
+        #[prop(default = 1)]
+        last: i32,
+    }
+
+    #[elwindui::component]
+    impl OverOverLocal {
+        #[overrides]
+        fn name(&self) -> String {
+            format!("o {}", base::name())
+        }
+    }
+
+    #[test]
+    fn a_method_of_this_crate() {
+        let last = elwindui::new!(crate::methods_past_this_crate::OverOverLocal());
+        assert_eq!(last.name(), "o l");
+        assert_eq!(last.describe(), "l local o l");
+    }
+}
+
+/// `new!` of a component that rustc expands later than it: the component and its base, whose base is
+/// in another crate, are in modules, and nothing at the crate root is left to expand.
+mod waiting {
+    pub mod base {
+        #[elwindui::component(inherits elwindui_external_component_fixture::ExternalRequiredBase)]
+        pub struct Base {
+            #[param]
+            level: i32,
+        }
+
+        #[elwindui::component]
+        impl Base {}
+    }
+
+    pub mod derived {
+        /// No generated trait is imported here.
+        #[elwindui::component(inherits crate::waiting::base::Base)]
+        pub struct Derived {
+            #[prop(default = 2)]
+            own: i32,
+        }
+
+        #[test]
+        fn before_the_impl() {
+            let built = elwindui::new!(crate::waiting::derived::Derived(
+                title: "t",
+                count: 1usize,
+                level: 3,
+            ));
+            assert_eq!(built.own(), 2);
+        }
+
+        #[elwindui::component]
+        impl Derived {}
+    }
+
+    #[test]
+    fn after_the_impl() {
+        use derived::DerivedExt as _;
+        let built = elwindui::new!(crate::waiting::derived::Derived(
+            title: "t",
+            count: 1usize,
+            level: 3,
+            own: 4,
+        ));
+        assert_eq!(built.own(), 4);
+    }
+}
+
+/// A component without a view over one of this crate whose view has regions: the base builds them.
+mod over_regions {
+    #[elwindui::component(inherits VerticalLayout)]
+    pub struct Regions {
+        #[prop(default = 1)]
+        cells: i32,
+        #[prop(default = vec![1, 2])]
+        rows: Vec<i32>,
+        body: view! {
+            if cells > 1 {
+                Button { text: "one", on_click: || { cells += 1; } }
+            }
+            for row in rows {
+                TextBlock { text: format!("{row}") }
+            }
+        },
+    }
+
+    #[elwindui::component]
+    impl Regions {}
+
+    #[elwindui::component(inherits crate::over_regions::Regions)]
+    pub struct OverRegions {
+        #[prop(default = 7)]
+        own: i32,
+    }
+
+    #[elwindui::component]
+    impl OverRegions {}
+
+    #[test]
+    fn the_base_builds_its_regions_once() {
+        use elwindui::core::ui::LayoutExt as _;
+        let over = elwindui::new!(crate::over_regions::OverRegions(cells: 3));
+        assert_eq!((over.own(), over.children().len()), (7, 3));
+        over.set_cells(1);
+        assert_eq!(over.children().len(), 2);
+    }
+}
+
 /// Components named like something that ElwindUI has.
 mod named_like_a_builtin {
     #[elwindui::component(inherits VerticalLayout)]
@@ -610,6 +863,110 @@ mod named_like_a_builtin {
         assert_eq!((derived.cells(), derived.own()), (5, 7));
         let button = elwindui::new!(crate::named_like_a_builtin::Button(caption: "b"));
         assert_eq!(button.caption(), "b");
+    }
+
+    /// In its own view, its bare name is the builtin's.
+    #[elwindui::component(inherits VerticalLayout)]
+    pub struct TextBlock {
+        #[param]
+        cells: i32,
+        #[prop(default = 1)]
+        more: i32,
+        body: view! {
+            #[id("inner")]
+            let inner = TextBlock { text: format!("{cells} {more}"), Grid::row: 1 };
+            inner
+        },
+    }
+
+    #[elwindui::component]
+    impl TextBlock {}
+
+    /// The bare names are ElwindUI's, whatever this crate declared before. A `#[param]` of an element
+    /// written by its path is set.
+    #[elwindui::component(inherits Grid)]
+    pub struct UsesBoth {
+        #[prop(default = 1)]
+        own: i32,
+        body: view! {
+            #[id("theirs")]
+            let theirs = Button { text: "theirs" };
+            #[id("ours")]
+            let ours = crate::named_like_a_builtin::Button { caption: "ours" };
+            rows: vec![elwindui::core::layout::GridLength::Auto],
+            theirs
+            ours
+            crate::named_like_a_builtin::TextBlock { cells: 3, more: own }
+        },
+    }
+
+    #[elwindui::component]
+    impl UsesBoth {}
+
+    #[test]
+    fn a_bare_name_is_a_builtin() {
+        let both = elwindui::new!(crate::named_like_a_builtin::UsesBoth());
+        let _: std::rc::Rc<elwindui::ui::Button> = both.theirs();
+        assert_eq!(both.ours().caption(), "ours");
+        let text = elwindui::new!(crate::named_like_a_builtin::TextBlock(cells: 3, more: 4));
+        assert_eq!(text.inner().text.borrow().to_string(), "3 4");
+    }
+
+    /// Named like the classes that ElwindUI's own generator knows by name.
+    pub mod hosts {
+        #[elwindui::component(inherits VerticalLayout)]
+        pub struct ContentControl {
+            #[prop(default = 1)]
+            cells: i32,
+            body: view! {
+                TextBlock { text: format!("{cells}") }
+            },
+        }
+
+        #[elwindui::component]
+        impl ContentControl {}
+
+        #[elwindui::component(inherits VerticalLayout)]
+        pub struct Window {
+            #[prop(default = 2)]
+            cells: i32,
+            body: view! {
+                TextBlock { text: format!("{cells}") }
+            },
+        }
+
+        #[elwindui::component]
+        impl Window {}
+    }
+
+    #[elwindui::component(inherits crate::named_like_a_builtin::hosts::ContentControl)]
+    pub struct OverContentControl {
+        #[prop(default = 3)]
+        own: i32,
+    }
+
+    #[elwindui::component]
+    impl OverContentControl {}
+
+    #[elwindui::component(inherits crate::named_like_a_builtin::hosts::Window)]
+    pub struct OverWindow {
+        #[prop(default = 4)]
+        own: i32,
+        body: view! {
+            TextBlock { text: format!("{own}") }
+        },
+    }
+
+    #[elwindui::component]
+    impl OverWindow {}
+
+    #[test]
+    fn a_base_named_like_a_host_is_an_element() {
+        use hosts::{ContentControlExt as _, WindowExt as _};
+        let over = elwindui::new!(crate::named_like_a_builtin::OverContentControl());
+        assert_eq!((over.cells(), over.own()), (1, 3));
+        let over = elwindui::new!(crate::named_like_a_builtin::OverWindow());
+        assert_eq!((over.cells(), over.own()), (2, 4));
     }
 }
 

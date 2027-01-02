@@ -242,7 +242,12 @@ pub struct ExternalDescribed {
 impl ExternalDescribed {
     #[overridable]
     fn describe(&self, mark: &str) -> String {
-        format!("external{mark}")
+        format!("{}{mark}", self.name())
+    }
+
+    #[overridable]
+    fn name(&self) -> String {
+        "external".to_string()
     }
 }
 

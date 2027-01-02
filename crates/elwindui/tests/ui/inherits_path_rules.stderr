@@ -38,6 +38,14 @@ error[E0432]: unresolved import `elwindui_external_component_fixture`
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
+error[E0433]: cannot find `missing` in `elwindui_external_component_fixture`
+  --> tests/ui/inherits_path_rules.rs:35:1
+   |
+35 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^ could not find `missing` in `elwindui_external_component_fixture`
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
 error[E0433]: cannot find `__elwindui_macros_of_Listed` in `by_name`
   --> tests/ui/inherits_path_rules.rs:22:1
    |

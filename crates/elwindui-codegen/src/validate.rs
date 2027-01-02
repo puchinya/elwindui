@@ -3451,6 +3451,10 @@ fn validate_field_overrides(
             continue;
         }
         let Some(base_method) = base_virtual_methods.get(m.name.as_str()) else {
+            // One of another crate, which only rustc knows.
+            if base_info.deferred_constructor {
+                continue;
+            }
             errors.registry_dependent(format!(
                 "{}: #[overrides] fn {} has no matching #[overridable] method named `{}` on `{base}`",
                 c.name, m.name, m.name

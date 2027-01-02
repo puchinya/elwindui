@@ -37,7 +37,9 @@ pathの解決も、全体を通じて同じ規律に従う。各呼び出し側�
 
 各段は `<module>::__elwindui_inherit_Name_classify!` のように自分のmacroを呼び、親へは `<module>::__elwindui_parent` を渡して進む。`__elwindui_parent`の元は、classの隣に置く`__elwindui_parent_of_<Name>`である。`inherits`のpathは、利用者が書いた場所でしか解決できないためである（`use some_crate as external;`の別名や、crateと同じ名前のmodule）。この`use`と、classの`__elwindui_macros_of_<Name>`は、親の方針macroの`@link`が書く。pathの最後のmoduleに基底がないとき、見つからない`__elwindui_macros_of_<Parent>`などの名前がエラーに出る。途中のmoduleがないときは、そのmoduleの名前を挙げる`unresolved import`も出る。
 
-親が自分のcrateのclassかどうかは、`inherits`のpathが`crate`から始まり、かつ同じ名前のclassが自分のcrateに登録済みであることで決める。別のcrateに同じ名前のclassがあっても取り違えない。自分のcrateのclassを`self`、`super`、`extern crate self as me;`の別名から書いた誤りは、`#[class]`が報告する。`use`で付けた別名は、自分のcrateの別名か別のcrateの別名かを見分けられないので、別のcrateとして扱う。自分のcrateの別名だったときは、rustcの禁止にかかる。
+親が自分のcrateのclassかどうかは、`inherits`のpathが`crate`から始まり、かつ同じ名前のclassが自分のcrateに登録済みであることで決める。別のcrateに同じ名前のclassがあっても取り違えない。自分のcrateのclassを`self`、`super`、`extern crate self as me;`の別名から書いた誤りは、`#[class]`が報告する。`use`で付けた別名と、`w::Base`のような相対pathの`w`は、自分のcrateのmoduleか別のcrateかをmacroからは見分けられないので、別のcrateとして扱い、rustcに確かめさせる。各classの`__elwindui_macros_of_<Name>`は、`pub(crate)`の定数`OF_THIS_CRATE`を持つmodule `__elwindui_origin`を持つ。派生classは、このmoduleをglobで取り込む定数式を生成する。`OF_THIS_CRATE`が見えれば基底は自分のcrateのclassなので、`crate::`から書くように求めるエラーを、書いたpathの位置に出す(`base_path_check`)。別のcrateからは見えないので、別crateの別名は通る。
+
+ただし、別crateの別名は、そのclassを`view!`の要素に使う場所でも同じ名前が見えている必要がある。props macroは親のpathを書かれたとおりに持ち、使う場所で解決するためである。
 
 途中の型のpathを埋め込まないので、基底が非公開のmoduleにあっても、その派生が見える場所なら、同じcrateからも別のcrateからも継承できる。crate rootのpathも使わない。
 

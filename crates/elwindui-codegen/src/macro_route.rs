@@ -87,6 +87,17 @@ fn rustc_arguments() -> Vec<String> {
         .collect()
 }
 
+/// Whether rustc is expanding, and not rust-analyzer, whose process has no crate on its command
+/// line.
+pub(crate) fn is_rustc() -> bool {
+    static RUSTC: OnceLock<bool> = OnceLock::new();
+    *RUSTC.get_or_init(|| {
+        rustc_arguments()
+            .iter()
+            .any(|argument| argument.ends_with(".rs"))
+    })
+}
+
 /// The `Deref` to the base by which rust-analyzer finds the methods of the bases. `Target` is a
 /// parameter that a private trait fixes, because the base may be less visible than the class, and
 /// an associated type may not name such a type (E0446).

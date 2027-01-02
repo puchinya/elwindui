@@ -235,12 +235,20 @@ impl Parse for NewArgument {
 }
 
 struct NewInput {
+    /// How many rounds this `new!` has waited for its component (`elwindui_codegen::new_waits`).
+    waited: usize,
     target: Path,
     args: Punctuated<NewArgument, Token![,]>,
 }
 
 impl Parse for NewInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let waited = if input.peek(Token![@]) {
+            input.parse::<Token![@]>()?;
+            input.parse::<syn::LitInt>()?.base10_parse()?
+        } else {
+            0
+        };
         let target: Path = input.parse()?;
         let content;
         parenthesized!(content in input);
@@ -257,16 +265,31 @@ impl Parse for NewInput {
                 ));
             }
         }
-        Ok(Self { target, args })
+        Ok(Self {
+            waited,
+            target,
+            args,
+        })
     }
 }
 
 #[proc_macro]
 pub fn new(input: TokenStream) -> TokenStream {
+    let authored = proc_macro2::TokenStream::from(input.clone());
     let input = match syn::parse::<NewInput>(input) {
         Ok(input) => input,
         Err(error) => return error.into_compile_error().into(),
     };
+    if elwindui_codegen::new_waits(&input.target, input.waited) {
+        let waited = input.waited + 1;
+        let skipped = if input.waited == 0 { 0 } else { 2 };
+        let authored = authored.into_iter().skip(skipped);
+        return quote::quote! {{
+            use elwindui::new as __elwindui_new;
+            __elwindui_new!(@#waited #(#authored)*)
+        }}
+        .into();
+    }
     let args: Vec<_> = input
         .args
         .into_iter()

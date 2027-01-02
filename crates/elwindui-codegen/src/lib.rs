@@ -670,6 +670,7 @@ fn control_target_knowledge(base: Option<&str>) -> ControlTargetKnowledge {
 
 fn same_crate_control_target(name: &str) -> Option<bool> {
     fn visit(name: &str, visited: &mut HashSet<String>) -> Option<bool> {
+        let name = name.strip_prefix(parser::BUILTIN_MODULE).unwrap_or(name);
         match name {
             "Control" | "ContentControl" => return Some(true),
             "UIElement" | "Layout" | "Shape" | "NativeControl" | "Window" | "TrayIcon"
@@ -678,6 +679,9 @@ fn same_crate_control_target(name: &str) -> Option<bool> {
                 return Some(false);
             }
             _ => {}
+        }
+        if component_frontend::BUILTIN_NAMES.contains(&name) {
+            return Some(false);
         }
         if !visited.insert(name.to_string()) {
             return None;
@@ -2219,6 +2223,17 @@ fn generate_component_impl_real(
         let deferred_base =
             codegen::is_external_base(&table, &module, base, base_path) || local_deferred.is_some();
         if deferred_base && codegen::external_base_params(&name).is_none() {
+            // A base of this crate has already answered. Asking its macro would put this component's
+            // macros off to rustc's next round, where a `new!` may look for them first and fail.
+            let known = local_deferred.and_then(|_| {
+                component_frontend::constructor_inputs(
+                    codegen::dsl_type_ident(base).to_string().as_str(),
+                )
+            });
+            if let Some(inputs) = known {
+                let _scope = codegen::ExternalBaseParamsScope::enter(&name, inputs);
+                return generate_component_impl_real(item_impl);
+            }
             let shape_macro = codegen::dsl_props_macro_path(base_path, local_deferred);
             // Phase two resolves its generated tokens at this attribute expansion's own context
             // (not the base crate's macro expansion that invokes it), so lints and `$crate` behave
@@ -2240,6 +2255,26 @@ fn generate_component_impl_real(
     let generated = codegen::generate_module(&module, &table);
     component_frontend::register_same_crate_component_methods(&name, item_impl);
     Ok(generated)
+}
+
+/// Whether a `new!` of `target` has to wait for the next round of macro expansion.
+///
+/// rustc looks for a macro at the crate root once: if it is not there, and nothing at the root
+/// itself is left to expand, the call fails, although a component in another module may still be
+/// about to define it. So a `new!` of a component that is not expanded yet expands to itself,
+/// through an import, which rustc resolves only at the end of a round. After `NEW_WAIT_LIMIT` rounds
+/// the component has an error of its own, or no `impl`. Another crate's component that shares the
+/// name waits too, which changes nothing else.
+pub fn new_waits(target: &syn::Path, waited: usize) -> bool {
+    const NEW_WAIT_LIMIT: usize = 32;
+    let Some(name) = target.segments.last() else {
+        return false;
+    };
+    let name = name.ident.to_string();
+    waited < NEW_WAIT_LIMIT
+        && component_frontend::is_same_crate_component_pending(&name)
+        // rust-analyzer expands in an order of its own.
+        && macro_route::is_rustc()
 }
 
 /// Re-resolves every token of `tokens` (recursively) at `anchor`'s name-resolution context,

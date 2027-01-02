@@ -71,19 +71,56 @@ fn crate_name() -> Ident {
     Ident::new(&format!("__elwindui_crate_{name}"), Span::call_site())
 }
 
-/// The names that `extern crate self as me;` gives this crate at its root. The root file is the
-/// source file that rustc, in whose process this runs, was started with. rust-analyzer's
-/// proc-macro server has none, and does not deny what the names are needed for.
+/// The command line of rustc, in whose process this runs. rust-analyzer's proc-macro server has its
+/// own, which names neither a source file nor a dependency.
+fn rustc_arguments() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .flat_map(|argument| {
+            // A command line that is too long is passed in a file, one argument a line.
+            let listed = argument.strip_prefix('@').map(std::fs::read_to_string);
+            match listed.and_then(Result::ok) {
+                Some(listed) => listed.lines().map(str::to_string).collect(),
+                None => vec![argument],
+            }
+        })
+        .collect()
+}
+
+/// Whether `name` can be another crate: a dependency of this one, or not known to be none of them,
+/// in rust-analyzer.
+pub fn may_be_another_crate(name: &Ident) -> bool {
+    static DEPENDENCIES: OnceLock<Vec<String>> = OnceLock::new();
+    let dependencies = DEPENDENCIES.get_or_init(|| dependencies_in(&rustc_arguments()));
+    let keyword = name == "self" || name == "super";
+    !keyword && (dependencies.is_empty() || dependencies.iter().any(|known| name == known))
+}
+
+/// The names in `--extern [options:]name[=path]`.
+fn dependencies_in(arguments: &[String]) -> Vec<String> {
+    let following = arguments
+        .windows(2)
+        .filter(|pair| pair[0] == "--extern")
+        .map(|pair| pair[1].as_str());
+    let joined = arguments
+        .iter()
+        .filter_map(|argument| argument.strip_prefix("--extern="));
+    following
+        .chain(joined)
+        .map(|value| {
+            let name = value.split('=').next().unwrap_or(value);
+            name.rsplit(':').next().unwrap_or(name).to_string()
+        })
+        .collect()
+}
+
+/// The names that `extern crate self as me;` gives this crate at its root, the source file that
+/// rustc was started with. rust-analyzer does not deny what the names are needed for.
 fn self_aliases() -> &'static [String] {
     static ALIASES: OnceLock<Vec<String>> = OnceLock::new();
     ALIASES.get_or_init(|| {
-        let root = std::env::args().skip(1).find_map(|argument| {
-            // A command line that is too long is passed in a file, one argument a line.
-            let listed = argument.strip_prefix('@').map(std::fs::read_to_string);
-            let arguments = listed.and_then(Result::ok).unwrap_or(argument);
-            let mut lines = arguments.lines();
-            lines.find(|line| line.ends_with(".rs")).map(str::to_string)
-        });
+        let mut arguments = rustc_arguments().into_iter();
+        let root = arguments.find(|argument| argument.ends_with(".rs"));
         root.and_then(|root| std::fs::read_to_string(root).ok())
             .map(|source| self_aliases_in(&source))
             .unwrap_or_default()
@@ -205,6 +242,98 @@ pub fn parent_link_ident(class_name: &str) -> Ident {
         &format!("__elwindui_parent_of_{class_name}"),
         Span::call_site(),
     )
+}
+
+/// PR #164 final remediation round (finding A5): the wrapper "bound" trait every non-`sealed`
+/// class generates alongside `__ElwindUIOwnExt`, reached the same way through its own wrapper
+/// module (`ancestor_own_trait_bound`). `__ElwindUIOwnExtBound<..>` is declared with *exactly* the
+/// same generic parameter list as the class's own struct declaration (`impl_generics`), with a
+/// supertrait bound to its generated `{ClassName}Ext` and a blanket impl for every implementor.
+///
+/// A descendant referencing `<ancestor's wrapper>::__ElwindUIOwnExtBound<exactly the trailing
+/// generic arguments its own `inherits = Ancestor<Args>` argument already carries>` therefore never
+/// needs to guess whether those arguments apply to the real trait — the arity is always correct by
+/// construction (Rust requires `Args` to already match the ancestor struct's own parameter count).
+///
+/// This exists specifically because Rust does not permit a macro invocation in supertrait-bound
+/// position (confirmed: `trait X: some_macro!() {}` does not parse) — the macro-expansion-time
+/// "apply-or-ignore" policy this remediation otherwise uses for *dispatch routing*
+/// (`own_ext_policy_ident`, `own_ext_policy_path`) cannot be used for a supertrait bound, which is
+/// resolved at this class's own proc-macro time and therefore needs a genuinely proc-macro-time
+/// answer — this wrapper trait is that answer, and (unlike the same-crate-registry heuristic it
+/// replaces at this one call site, `expand_impl`'s ordinary-class `bound` computation) is correct
+/// cross-crate with no registry involved at all.
+/// Parameterized by `bare_name` (unlike `own_ext_alias_ident`'s fixed `__ElwindUIOwnExt`): unlike a
+/// `pub use .. as X;` alias (scoped to its own, per-class wrapper module, so a fixed name never
+/// collides across different classes), this is a genuine `pub trait`/`impl` pair declared directly
+/// alongside the ancestor's own struct/trait declaration, in the *same* enclosing module — a fixed
+/// name here would collide (`E0428`) the moment two different classes share that module (confirmed
+/// empirically against every real class declared in `testsupport.rs`).
+pub fn own_ext_bound_trait_ident(bare_name: &str) -> Ident {
+    format_ident!("__ElwindUIOwnExtBound_{bare_name}")
+}
+
+/// PR #164 final remediation round (finding A5): the stable, per-ancestor "own-ext application
+/// policy" macro every non-`sealed` class generates alongside `__ElwindUIOwnExt`/
+/// `__ElwindUIOwnExtBound` — it receives a descendant's own trailing `inherits = Ancestor<Args>`
+/// generic arguments at *macro-expansion* time (correctly cross-crate, with no registry lookup) and
+/// hands them back to the descendant's continuation macro, which applies them to the ancestor's
+/// own `{ClassName}Ext` when routing dispatch (the `impl <ancestor's trait> for <descendant>`
+/// `build_inherit_macros` generates).
+///
+/// Invocation protocol (see `own_ext_policy_path`'s own doc comment for the exact call shape): the
+/// caller (a descendant naming this ancestor via `inherits = ..`) first defines a *fresh*,
+/// uniquely-named, `#[macro_export]`'d continuation macro at its own call site — one whose single
+/// arm is `([$($OwnTrait:tt)*]) => { <splice $($OwnTrait)* into the one place the resolved trait
+/// belongs, e.g. the entry-macro invocation this whole thing is routing into> };` — then invokes
+/// `<ancestor's wrapper>::__elwindui_apply_own_ext_<bare_name>!($cont; [$($concrete_args:tt)*]);`
+/// with that continuation's own path and *only* the trailing generic-argument tokens from its own
+/// `inherits = Ancestor<Args>` (never a full path). The policy macro echoes them back,
+/// `$cont!( [ $($args)* ] );`. The caller's continuation macro already has the correct,
+/// always-known-at-proc-macro-time prefix baked in (`<ancestor's wrapper>::__ElwindUIOwnExt`).
+pub fn own_ext_policy_ident(bare_name: &str) -> Ident {
+    format_ident!("__elwindui_apply_own_ext_{bare_name}")
+}
+
+/// `ContentControl` -> `__elwindui_check_not_sealed_ContentControl`: see `#[sealed]`'s own handling
+/// in `build_sealed_check_macro`/`expand_impl`.
+pub fn sealed_check_ident(bare_name: &str) -> Ident {
+    format_ident!("__elwindui_check_not_sealed_{}", bare_name)
+}
+
+/// The macros of a class that a class inheriting it calls while it is expanded: the check that it is
+/// not sealed, and the own-ext policy, which also writes the derived class's own module.
+pub fn inheritance_macros(class_name: &str) -> [TokenStream; 2] {
+    let sealed = sealed_check_ident(class_name);
+    let policy = own_ext_policy_ident(class_name);
+    let sealed_macro = quote! {
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #sealed {
+            () => {};
+        }
+    };
+    let policy_macro = quote! {
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #policy {
+            // A derived class's own module, and its link to this one. Written from here, a wrong
+            // path to this class is reported as its missing macros, not as an import.
+            (@link [$($module:tt)*] $link:ident; $($derived_module:tt)*) => {
+                #[doc(hidden)]
+                #[allow(unused_imports)]
+                pub use $($module)* as $link;
+                $($derived_module)*
+            };
+            ($cont:path; [$($args:tt)*]) => {
+                $cont!( [ $($args)* ] );
+            };
+            ($cont:path, [$($entrance:tt)*] $SubType:ty; [$($args:tt)*]; $($unmatched:tt)*) => {
+                $cont!( [$($entrance)*] $SubType, [ $($args)* ]; $($unmatched)* );
+            };
+        }
+    };
+    [sealed_macro, policy_macro]
 }
 
 /// The module that a class's own module (`__elwindui_shape_of_Foo`) offers as the entrance to its
@@ -640,6 +769,23 @@ mod tests {
         assert_eq!(
             routed(&mut router, other),
             quote! { you::__elwindui_ctor_A!(@extern @new you::A) }.to_string()
+        );
+    }
+
+    #[test]
+    fn the_dependencies_are_read_from_the_command_line() {
+        let arguments = [
+            "--crate-name",
+            "app",
+            "--extern",
+            "liba=/target/libliba.rlib",
+            "--extern",
+            "priv,noprelude:libb=C:/target/libb.rlib",
+            "--extern=proc_macro",
+        ];
+        assert_eq!(
+            dependencies_in(&arguments.map(str::to_string)),
+            ["liba", "libb", "proc_macro"]
         );
     }
 

@@ -1852,6 +1852,16 @@ pub fn generate_component_from_item_struct(
     let (component_def, view_def) =
         component_frontend::component_and_view_from_item_struct(base.clone(), item_struct)?;
 
+    // Each class of a chain names accessors after itself (`as_card`).
+    let name = &component_def.name;
+    if let Some(base) = &base
+        && codegen::dsl_type_ident(base) == *name
+    {
+        return Err(format!(
+            "`{name}`: a component cannot have the name of its base `{base}` — rename it"
+        ));
+    }
+
     let shadow = rust_analyzer_shadow::build_component_struct_shadow(
         component_def.base.as_deref(),
         item_struct,
@@ -1973,6 +1983,11 @@ fn register_component_struct_real(
     view_def: Option<ast::ViewDef>,
 ) -> Result<(), ComponentGenerationFailure> {
     let name = component_def.name.clone();
+    if component_frontend::inherits_itself(&name, base.as_deref()) {
+        return Err(ComponentGenerationFailure::RegistryDependent(format!(
+            "`{name}`: a component cannot inherit itself through its bases"
+        )));
+    }
     if view_def.as_ref().is_some_and(|view| view.is_template) {
         // PR #169 review remediation, round 2 (AD-R2-2): whether this is a Control-target mistake
         // is only genuinely registry-dependent when the base is a same-crate *user* Component

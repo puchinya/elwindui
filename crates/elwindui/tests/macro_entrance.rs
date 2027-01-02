@@ -320,6 +320,98 @@ mod absolute {
     }
 }
 
+/// A component with the name of another crate's, and components that inherit the one and the other.
+mod same_name_as_a_base {
+    use elwindui_external_component_fixture::ExternalInheritBaseExt as _;
+
+    #[elwindui::component(inherits VerticalLayout)]
+    pub struct ExternalInheritBase {
+        #[prop(default = 41)]
+        level: i32,
+    }
+
+    #[elwindui::component]
+    impl ExternalInheritBase {}
+
+    #[elwindui::component(inherits crate::same_name_as_a_base::ExternalInheritBase)]
+    pub struct OverThisCrate {
+        #[prop(default = 42)]
+        own: i32,
+    }
+
+    #[elwindui::component]
+    impl OverThisCrate {}
+
+    #[elwindui::component(inherits elwindui_external_component_fixture::ExternalInheritBase)]
+    pub struct OverOtherCrate {
+        #[prop(default = 43)]
+        level: i32,
+        body: view! {
+            TextBlock { text: format!("{heading}:{level}") }
+        },
+    }
+
+    #[elwindui::component]
+    impl OverOtherCrate {}
+
+    #[elwindui::class(inherits = elwindui_external_component_fixture::ExternalInheritBase)]
+    pub struct ClassOverOtherCrate {}
+
+    #[elwindui::class]
+    impl ClassOverOtherCrate {
+        pub fn construct() -> Self {
+            Self {
+                base: elwindui_external_component_fixture::ExternalInheritBase::construct(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_base_is_the_one_its_path_names() {
+        let this = elwindui::new!(crate::same_name_as_a_base::OverThisCrate());
+        assert_eq!((this.level(), this.own()), (41, 42));
+        let other = elwindui::new!(crate::same_name_as_a_base::OverOtherCrate(heading: "h"));
+        assert_eq!((other.heading(), other.level()), ("h".to_string(), 43));
+        assert_eq!(ClassOverOtherCrate::new().heading(), "external-before");
+    }
+}
+
+/// A class over a component of another crate, and a class over that class.
+mod class_over_component {
+    use elwindui::core::ui::UIElementExt;
+
+    #[elwindui::class(inherits = elwindui_external_component_fixture::ExternalInheritMiddle)]
+    pub struct OverComponent {}
+
+    #[elwindui::class]
+    impl OverComponent {
+        pub fn construct() -> Self {
+            Self {
+                base: elwindui_external_component_fixture::ExternalInheritMiddle::construct(),
+            }
+        }
+    }
+
+    #[elwindui::class(inherits = crate::class_over_component::OverComponent)]
+    pub struct OverClass {}
+
+    #[elwindui::class]
+    impl OverClass {
+        pub fn construct() -> Self {
+            Self {
+                base: crate::class_over_component::OverComponent::construct(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_class_inherits_a_component() {
+        let last = OverClass::new();
+        last.set_width(45.0);
+        assert_eq!(last.width(), Some(45.0));
+    }
+}
+
 /// `#[class]` arguments that are written on the `impl` too.
 mod on_the_impl {
     #[elwindui::class(inherits = crate::BoundedBase)]

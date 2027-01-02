@@ -283,9 +283,11 @@ impl Dashboard {}
 3. **`Base`が自前の通常`body`を持つ論理コンポーネント**(builtinでもユーザー定義でも) — フィールドと通常のcomponent compositionを既存の継承規則に従って扱う。Control-derived componentの既定の視覚ツリーはこの暗黙継承では作らず、`template: template_view!(|alias: Self| { ... })`で型付き`ControlTemplate<Self>`を明示する。基底型のControlTemplateを派生型へ共変変換したり、基底型Environment slotを派生型へ自動適用したりしない。
 4. **`Base`がネイティブ実装のみの末端要素**(例:`Button`) — 継承不可。生成されるRustコードを持たないため、委譲先が存在しない。
 
-`Base`の書き方は、それが組み込み(builtin)かユーザー定義かで異なる:組み込みは裸の名前(`inherits Control`/`inherits ContentControl`のように)、ユーザー定義コンポーネントはクレートルート起点の完全修飾パス(`inherits crate::ui::LabeledPanel`)で書く。これは`#[elwindui_macros::class]`の`inherits = ..`引数が同一クレート内でも常に完全修飾パスを要求するのと同じ理由による(`docs/specs/macro_class_spec.md`§3、理由は[`class_macro_design.md`](../design/tools/class_macro_design.md)参照)。ユーザー定義の`Base`を裸名で書くと静的エラーになる。あわせて、`Base`を公開するモジュールは名前を列挙した再エクスポートではなく、必ずグロブ再エクスポート(`pub use some_module::*;`)にすること。名前を列挙した再エクスポートでは継承できない。
+`Base`の書き方は、それが組み込み(builtin)かユーザー定義かで異なる:組み込みは裸の名前(`inherits Control`/`inherits ContentControl`のように)、ユーザー定義コンポーネントはクレートルート起点の完全修飾パス(`inherits crate::ui::LabeledPanel`)で書く。これは`#[elwindui_macros::class]`の`inherits = ..`引数が同一クレート内でも常に完全修飾パスを要求するのと同じ理由による(`docs/specs/macro_class_spec.md`§3、理由は[`class_macro_design.md`](../design/tools/class_macro_design.md)参照)。ユーザー定義の`Base`を裸名で書くと静的エラーになる。あわせて、`Base`を公開するモジュールは名前を列挙した再エクスポートではなく、必ずグロブ再エクスポート(`pub use some_module::*;`)にすること。名前を列挙した再エクスポートでは継承できない。`Name`には、`Base`やその祖先と同じ名前を付けられない(`struct Card`は、別crateの`liba::Card`も継承できない)。`Base`と同じ名前と、循環する継承は静的エラーになる。
 
-別crateのコンポーネントを使うcrateは、そのコンポーネントが直接・間接に継承するユーザー定義コンポーネントのcrateにも、同じ名前で依存する必要がある(`libb::Card`が`liba::Panel`を継承するなら、`libb::Card`を使うcrateの`Cargo.toml`に`liba`も書く)。自分のcrateの型を別名で書くときは、crate rootの`extern crate self as me;`を使う(`use crate as me;`の別名は使えない)。
+別crateのコンポーネントを使うcrateは、そのコンポーネントが直接・間接に継承するユーザー定義コンポーネントのcrateにも、同じ名前で依存する必要がある(`libb::Card`が`liba::Panel`を継承するなら、`libb::Card`を使うcrateの`Cargo.toml`に`liba`も書く)。
+
+`new!`と`view!`の要素では、自分のcrateの型を、crate rootの`extern crate self as me;`で付けた別名からも書ける(`me::ui::Card`)。`use crate as me;`の別名は使えない。この別名と同じ名前は、どのモジュールでも、`extern crate`に付けた`#[cfg]`が外れる構成でも、別のcrateを指す名前として使ってはならない。`inherits`の`Base`が自分のcrateの型なら、別名ではなく`crate::`から書く。
 
 ```rust
 #[elwindui::component(inherits Control)]

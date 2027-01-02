@@ -272,12 +272,16 @@ fn is_external_generated_component_path(path: &str) -> bool {
 /// its bare symbol-table name and, only when the DSL author wrote a qualified path, that full path
 /// text — see `ComponentDef::base_path`'s own doc comment. `"ContentControl"` splits to
 /// `(Some("ContentControl"), None)`; `"crate::ui::LabeledPanel"` splits to
-/// `(Some("LabeledPanel"), Some("crate::ui::LabeledPanel"))`.
+/// `(Some("LabeledPanel"), Some("crate::ui::LabeledPanel"))`. A path to another crate is not in the
+/// symbol table, and its last segment may also be the name of a component or builtin that is, so it
+/// keeps the whole path as its name: `"liba::Card"` splits to
+/// `(Some("liba::Card"), Some("liba::Card"))`.
 fn split_base_path(base: Option<String>) -> (Option<String>, Option<String>) {
     let Some(raw) = base else {
         return (None, None);
     };
     match raw.rsplit_once("::") {
+        Some(_) if is_external_generated_component_path(&raw) => (Some(raw.clone()), Some(raw)),
         Some((_, bare)) => (Some(bare.to_string()), Some(raw)),
         None => (Some(raw), None),
     }
@@ -803,6 +807,24 @@ pub fn register_same_crate_component(
         .lock()
         .unwrap()
         .insert((compiling_crate_key(), name.to_string()), stored);
+}
+
+/// Whether `name`, which inherits `base`, is among its own bases in this crate.
+pub fn inherits_itself(name: &str, base: Option<&str>) -> bool {
+    let store = same_crate_components().lock().unwrap();
+    let mut base = base.map(str::to_string);
+    let mut visited = HashSet::new();
+    while let Some(current) = split_base_path(base).0 {
+        if current == name {
+            return true;
+        }
+        if !visited.insert(current.clone()) {
+            return false;
+        }
+        let stored = store.get(&(compiling_crate_key(), current));
+        base = stored.and_then(|stored| stored.base.clone());
+    }
+    false
 }
 
 /// Rebuilds `name`'s `ComponentDef`/`ViewDef` from its registered struct text — the same

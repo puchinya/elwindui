@@ -314,7 +314,7 @@ fn dsl_type_origin(type_path: &str, info: Option<&TypeInfo>) -> DslTypeOrigin {
     }
 }
 
-fn dsl_type_ident(type_path: &str) -> syn::Ident {
+pub(crate) fn dsl_type_ident(type_path: &str) -> syn::Ident {
     let name = type_path.rsplit("::").next().unwrap_or(type_path);
     format_ident!("{name}")
 }
@@ -22594,7 +22594,7 @@ fn build_component_value(
         external_base_params(&component.name),
         component.base_path.as_deref(),
     ) {
-        if component.base.as_deref() == Some(dsl_type_ident(&node.type_path).to_string().as_str()) {
+        if component.base.as_deref().map(dsl_type_ident) == Some(dsl_type_ident(&node.type_path)) {
             let ctor_macro = external_ctor_macro_path(base_path);
             let type_path: syn::Path =
                 syn::parse_str(base_path).expect("inherits path must be a Rust path");

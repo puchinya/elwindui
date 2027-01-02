@@ -47,9 +47,10 @@
 //! lifecycle code; read-only fields receive no writable impl.
 
 use crate::ast::{self, ComponentDef};
-use crate::codegen::is_external_host_composition_base;
+use crate::codegen::{dsl_type_ident, is_external_host_composition_base};
 use crate::macro_route::{
-    concrete_alias, concrete_alias_ident, parent_link_ident, parent_module_ident,
+    concrete_alias, concrete_alias_ident, inheritance_macros, own_ext_bound_trait_ident,
+    own_ext_policy_ident, parent_link_ident, parent_module_ident, sealed_check_ident,
 };
 // `ComponentPublicShape` is not named directly in this file (only `component_public_shape`'s return
 // value, used structurally) but is re-exported as part of this module's own documented surface
@@ -518,7 +519,7 @@ pub(crate) fn build_component_struct_shadow(
                 host_extension_forward_impl(base_name, quote! { $SubType })
             } else {
             // Through this class's own module: its base may be in a module that the caller cannot name.
-            let inherit = format_ident!("__elwindui_inherit_{base_name}");
+            let inherit = format_ident!("__elwindui_inherit_{}", dsl_type_ident(base_name));
             let parent = parent_module_ident();
             let concrete = concrete_alias_ident();
             quote! {
@@ -547,7 +548,25 @@ pub(crate) fn build_component_struct_shadow(
                 )
             })
             .unzip();
+        let inheritance = inheritance_macros(&ident.to_string());
+        let (sealed, policy) = (sealed_check_ident(&ident.to_string()), own_ext_policy_ident(&ident.to_string()));
+        let bound = own_ext_bound_trait_ident(&ident.to_string());
         quote! {
+            // What a `#[class]` that inherits this component uses.
+            #(#inheritance)*
+            #[doc(hidden)]
+            pub trait #bound: #component_ext_ident {}
+            impl<T: #component_ext_ident> #bound for T {}
+            impl #ident {
+                #[doc(hidden)]
+                pub fn __class_construct(
+                    _self_weak: std::rc::Weak<dyn #component_ext_ident>,
+                    #ctor_params
+                ) -> Self {
+                    unreachable!()
+                }
+            }
+
             #[doc(hidden)]
             #[macro_export]
             macro_rules! #component_inherit_ident {
@@ -561,6 +580,9 @@ pub(crate) fn build_component_struct_shadow(
             #[doc(hidden)]
             pub mod #component_macro_mod_ident {
                 pub use #component_inherit_ident;
+                pub use #sealed;
+                pub use #policy;
+                pub use super::#bound;
                 pub use super::#component_ext_ident as __ElwindUIOwnExt;
                 #parent_module
                 #concrete
@@ -714,7 +736,7 @@ fn base_ext_trait_path(component: &ComponentDef, base_name: &str) -> TokenStream
 
 fn base_inherit_macro_path(component: &ComponentDef, base_name: &str) -> TokenStream {
     let prefix = base_macro_module_prefix(component, base_name);
-    let ident = format_ident!("__elwindui_inherit_{base_name}");
+    let ident = format_ident!("__elwindui_inherit_{}", dsl_type_ident(base_name));
     quote! { #prefix :: #ident }
 }
 
@@ -732,7 +754,8 @@ fn base_macro_module_prefix(component: &ComponentDef, base_name: &str) -> TokenS
     };
     path.segments.pop();
     path.segments.push(syn::PathSegment::from(format_ident!(
-        "__elwindui_macros_of_{base_name}"
+        "__elwindui_macros_of_{}",
+        dsl_type_ident(base_name)
     )));
     quote! { #path }
 }

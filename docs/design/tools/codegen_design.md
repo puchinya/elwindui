@@ -528,7 +528,8 @@ accessorを呼ぶ。
   実装するため、生成コードの内部呼び出しは`<Target as TargetExt>::__refresh_dynamic_regions(..)`
   (`ViewCtx::refresh_call`)と`elwindui::core::ui::UIElementExt::invalidate(..)`で明示的に修飾する。
 - 修飾パスで書かれ、ローカル`TypeInfo`を持たない外部生成componentを`inherits`した場合、合成rootの
-  型パスは修飾パス(`ComponentDef::base_path`)のまま保持し、shape/ctor macro・`*Ext`パスを
+  型パスは修飾パス(`ComponentDef::base_path`)のまま保持し、symbol tableを引く名前(`ComponentDef::base`)もパス全体とする。
+  末尾の名前だけで引くと、同じ名前の自分のcrateのcomponentを基底と取り違えるためである。shape/ctor macro・`*Ext`パスを
   定義側クレートで解決させる(裸名のままだとbuiltinの`elwindui::core`/`elwindui::ui`へ誤って
   解決される)。そのような外部生成componentを`inherits`する**`view`を持たない**componentには、
   frontend(`component_frontend::component_and_view_from_item_struct`)が空の暗黙合成body

@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use elwindui_codegen::macro_route::{
-    concrete_alias, concrete_alias_ident, parent_link_ident, parent_module_ident,
+    concrete_alias, concrete_alias_ident, inheritance_macros, own_ext_bound_trait_ident,
+    own_ext_policy_ident, parent_link_ident, parent_module_ident, sealed_check_ident,
 };
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -402,7 +403,11 @@ fn rust_analyzer_shape_stub(
     let parent = parent_module_ident();
     let concrete = concrete_alias_ident();
     let concrete_alias = concrete_alias(ident, generics);
-    let parent_link = parent_link_ident(&ident.to_string());
+    let name = ident.to_string();
+    let parent_link = parent_link_ident(&name);
+    let inheritance = inheritance_macros(&name);
+    let (sealed, policy) = (sealed_check_ident(&name), own_ext_policy_ident(&name));
+    let bound = own_ext_bound_trait_ident(&name);
     // The class is always handed out in an `Rc`.
     let constructor_macro = elwindui_codegen::constructor_macro_shadow(
         ident,
@@ -457,6 +462,22 @@ fn rust_analyzer_shape_stub(
         #[allow(unexpected_cfgs)]
         #constructor_macro
 
+        // What a `#[class]` that inherits this component uses.
+        #(
+            #[cfg(rust_analyzer)]
+            #[allow(unexpected_cfgs)]
+            #inheritance
+        )*
+
+        #[cfg(rust_analyzer)]
+        #[allow(unexpected_cfgs)]
+        #[doc(hidden)]
+        pub trait #bound: #ext {}
+
+        #[cfg(rust_analyzer)]
+        #[allow(unexpected_cfgs)]
+        impl<T: #ext> #bound for T {}
+
         #[cfg(rust_analyzer)]
         #[allow(unexpected_cfgs)]
         #[doc(hidden)]
@@ -468,6 +489,9 @@ fn rust_analyzer_shape_stub(
         #[doc(hidden)]
         pub mod #macros_of {
             pub use #inherit;
+            pub use #sealed;
+            pub use #policy;
+            pub use super::#bound;
             pub use super::#ext as __ElwindUIOwnExt;
             pub use super::#parent_link as #parent;
             #concrete_alias

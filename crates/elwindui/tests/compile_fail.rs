@@ -160,3 +160,9 @@ fn content_written_by_name_and_nested_is_rejected() {
     cases.compile_fail("tests/ui/content_written_twice.rs");
     cases.compile_fail("tests/ui/content_written_twice_local.rs");
 }
+
+#[test]
+fn inherits_path_that_leads_to_no_base() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/ui/inherits_path_rules.rs");
+}

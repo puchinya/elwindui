@@ -37,6 +37,8 @@ pathの解決も、全体を通じて同じ規律に従う。各呼び出し側�
 
 各段は `<module>::__elwindui_inherit_Name_classify!` のように自分のmacroを呼び、親へは `<module>::__elwindui_parent` を渡して進む。`__elwindui_parent`の元は、classの隣に置く`__elwindui_parent_of_<Name>`である。`inherits`のpathは、利用者が書いた場所でしか解決できないためである（`use some_crate as external;`の別名や、crateと同じ名前のmodule）。この`use`と、classの`__elwindui_macros_of_<Name>`は、親の方針macroの`@link`が書く。pathが誤っているとき、見つからないmacroの名前だけがエラーに出る。
 
+親が自分のcrateのclassかどうかは、`inherits`のpathが`crate`から始まり、かつ同じ名前のclassが自分のcrateに登録済みであることで決める。別のcrateに同じ名前のclassがあっても取り違えない。自分のcrateのclassを`crate`以外から書いた誤りは、先頭の名前がrustcのcommand lineの`--extern`にないことで見分ける。rust-analyzerの中ではcommand lineがないので、この誤りを報告しない。
+
 途中の型のpathを埋め込まないので、基底が非公開のmoduleにあっても、その派生が見える場所なら、同じcrateからも別のcrateからも継承できる。crate rootのpathも使わない。
 
 **rootの子孫（PR #164の指摘C2）**: root class（`inherits` がまったくないclass。例えば `UIElement`）は、`as_ui_element(&self) -> &Self` を公開する。戻り値の型がroot自身の具象型に固定された、必須のtrait methodである。すべての子孫の分類macroは、別に受け渡す `$RootConcrete` macro引数（root自身の具象のpath。`#[macro_export]` した本体は自身でそれを名指しできないため、各呼び出し側が、自身の完全修飾の `inherits=` の文字列からその都度与える）を通じて、それを `self.base.as_ui_element()` へ転送する。実行時の対象範囲: `crates/elwindui/tests/class_chain_cross_crate.rs` の `BridgeFixtureRoot` -> `BridgeFixtureConcrete` -> `BridgeFixtureDerived`（crateをまたぐ）。

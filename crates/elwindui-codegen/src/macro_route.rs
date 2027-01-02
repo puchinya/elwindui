@@ -28,39 +28,37 @@ use quote::{ToTokens, quote};
 
 /// The prefix of an entrance module's name.
 const ENTRANCE_PREFIX: &str = "__elwindui_root_";
-/// The modules that re-export a class's macros beside the class.
-const CLASS_MODULE_PREFIXES: [&str; 2] = ["__elwindui_macros_of_", "__elwindui_shape_of_"];
+/// The module that re-exports, beside a class, the macros of its struct half.
+const CLASS_MODULE_PREFIX: &str = "__elwindui_shape_of_";
+const CLASS_MODULE_ENTRANCE: &str = "__elwindui_root";
 
 /// The name of the macro parameter that holds the entrance.
 pub fn entrance_parameter() -> Ident {
     Ident::new("__elwindui_root", Span::call_site())
 }
 
-/// How a generated macro takes the entrance.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Protocol {
-    /// `(@name [entrance] ..)`: after the name, so that a wrong arm is rejected by its first token.
-    Named,
-    /// `([entrance] ..)`.
-    Leading,
-    /// The macro calls no other macro of its crate by path.
-    None,
+/// The type whose macro `name` is, if that macro takes an entrance. The macros of the inherit chain
+/// (`__elwindui_inherit_*` and its companions) take the path of their class's own module instead,
+/// which `#[class]` writes itself.
+fn type_of_macro(name: &str) -> Option<&str> {
+    [
+        "__elwindui_props_",
+        "__elwindui_ctor_",
+        "__elwindui_template_capabilities_",
+    ]
+    .iter()
+    .find_map(|prefix| name.strip_prefix(prefix))
 }
 
-fn protocol(name: &str) -> Option<Protocol> {
-    const PROTOCOLS: [(&str, Protocol); 7] = [
-        ("__elwindui_props_", Protocol::Named),
-        ("__elwindui_ctor_", Protocol::Named),
-        ("__elwindui_template_capabilities_", Protocol::Named),
-        ("__elwindui_inherit_", Protocol::Leading),
-        ("__elwindui_check_not_sealed_", Protocol::None),
-        ("__elwindui_apply_own_ext_", Protocol::None),
-        ("__elwindui_continue_recursive_inherits_of_", Protocol::None),
-    ];
-    PROTOCOLS
-        .iter()
-        .find(|(prefix, _)| name.starts_with(prefix))
-        .map(|(_, protocol)| *protocol)
+/// A same-crate macro that takes no argument but is still named from the crate root.
+fn takes_nothing(name: &str) -> bool {
+    name.starts_with("__elwindui_check_not_sealed_")
+}
+
+/// What tells this crate from another in an exported macro: see [`Route::Ambiguous`].
+fn crate_name() -> Ident {
+    let name = crate::component_frontend::compiling_crate_key().replace('-', "_");
+    Ident::new(&format!("__elwindui_crate_{name}"), Span::call_site())
 }
 
 /// Routes the macro calls of an expansion in item position. `scope` names the expansion: it must
@@ -82,10 +80,122 @@ pub fn route_expression(tokens: TokenStream) -> TokenStream {
     }
 }
 
+/// A name for the expansion of `attribute` on `item`, which no other expansion in the same module
+/// has: the attribute, `struct` or `impl`, and the type's name.
+pub fn item_scope(attribute: &str, item: TokenStream) -> String {
+    let mut kind = "";
+    let mut name = None;
+    // The depth inside the parameters of `impl<T: Fn() -> u8> Name<T>`.
+    let mut depth = 0;
+    let mut previous = ' ';
+    for token in item {
+        let mut punct = ' ';
+        match token {
+            TokenTree::Ident(ident) if kind.is_empty() => match ident.to_string().as_str() {
+                "struct" => kind = "struct",
+                "impl" => kind = "impl",
+                _ => {}
+            },
+            // `impl Name where ..`
+            TokenTree::Ident(ident) if ident == "where" => break,
+            // The last name of `impl path::Name`.
+            TokenTree::Ident(ident) if depth == 0 => name = Some(ident.to_string()),
+            TokenTree::Punct(token) if !kind.is_empty() => {
+                punct = token.as_char();
+                match punct {
+                    ':' => {}
+                    _ if name.is_some() => break,
+                    '<' => depth += 1,
+                    '>' if previous != '-' => depth -= 1,
+                    _ => {}
+                }
+            }
+            TokenTree::Group(_) if name.is_some() => break,
+            // A type that a `macro_rules!` passed as one fragment.
+            TokenTree::Group(group) if !kind.is_empty() && group.delimiter() == Delimiter::None => {
+                name = group
+                    .stream()
+                    .into_iter()
+                    .last()
+                    .map(|last| last.to_string());
+            }
+            _ => {}
+        }
+        previous = punct;
+    }
+    format!("{attribute}_{kind}_{}", name.unwrap_or_default())
+}
+
+/// In a class's own module: the same module of the class it inherits.
+pub fn parent_module_ident() -> Ident {
+    Ident::new("__elwindui_parent", Span::call_site())
+}
+
+/// In a class's own module: the class itself.
+pub fn concrete_alias_ident() -> Ident {
+    Ident::new("__ElwindUIConcrete", Span::call_site())
+}
+
+/// Re-exports the class itself in its own module, exactly as visible as `visibility` makes it
+/// beside that module.
+pub fn concrete_alias(class_name: &syn::Ident, visibility: &syn::Visibility) -> TokenStream {
+    let alias = concrete_alias_ident();
+    let visibility = match visibility {
+        syn::Visibility::Public(_) => quote! { pub },
+        syn::Visibility::Inherited => quote! { pub(super) },
+        syn::Visibility::Restricted(restricted) => {
+            let path = &restricted.path;
+            let first = path.segments.first().map(|segment| segment.ident.clone());
+            match first {
+                Some(first) if first == "crate" => quote! { pub(in #path) },
+                Some(first) if first == "super" => quote! { pub(in super::#path) },
+                _ => quote! { pub(super) },
+            }
+        }
+    };
+    quote! { #visibility use super::#class_name as #alias; }
+}
+
+/// In a class's own module: the same module of the class it inherits, at `path`. A `path` that
+/// starts with a name imported beside the class (`use some_crate as external;`) needs that scope.
+pub fn parent_module(path: &TokenStream) -> TokenStream {
+    let name = parent_module_ident();
+    let in_crate = matches!(
+        path.clone().into_iter().next(),
+        Some(TokenTree::Ident(first)) if first == "crate"
+    );
+    if in_crate {
+        return quote! { pub use #path as #name; };
+    }
+    quote! {
+        mod __elwindui_scope {
+            #[allow(unused_imports)]
+            use super::super::*;
+            pub use #path as #name;
+        }
+        pub use __elwindui_scope::#name;
+    }
+}
+
+/// The module that a class's own module (`__elwindui_shape_of_Foo`) offers as the entrance to its
+/// crate. Another crate names it there, whatever it calls the crate.
+pub fn class_module_entrance() -> TokenStream {
+    let name = Ident::new(CLASS_MODULE_ENTRANCE, Span::call_site());
+    quote! {
+        #[doc(hidden)]
+        #[allow(unused_imports)]
+        pub mod #name {
+            pub use crate::*;
+        }
+    }
+}
+
 struct Router {
     entrance: String,
     /// The span of the first same-crate call, once there is one.
     used: Option<Span>,
+    /// The entrances to crates that may be this one under another name: module, path, span.
+    aliases: Vec<(Ident, TokenStream)>,
 }
 
 /// What a path before a generated macro's name leads to.
@@ -96,8 +206,14 @@ enum Route {
     Parameter,
     /// `elwindui::core`, the root of the crate that defines the framework's macros.
     Framework(Vec<TokenTree>),
+    /// A class's own module in another crate, which offers the entrance.
+    ClassModule,
     /// Another crate, by a path that need not be the defining crate's root.
     OtherCrate,
+    /// The same, while this crate has a type of that name too: `extern crate self as me;` makes
+    /// `me::Foo` this crate's own. Only the called macro can tell, by the crate name it was
+    /// generated with.
+    Ambiguous(Vec<TokenTree>),
 }
 
 impl Router {
@@ -106,20 +222,56 @@ impl Router {
         Self {
             entrance: format!("{ENTRANCE_PREFIX}{scope}"),
             used: None,
+            aliases: Vec::new(),
         }
     }
 
     fn entrance_module(&self) -> Option<TokenStream> {
-        let span = self.used?;
-        let name = Ident::new(&self.entrance, span);
-        let root = Ident::new("crate", span);
-        Some(quote! {
-            #[doc(hidden)]
-            #[allow(unused_imports, non_snake_case)]
-            mod #name {
-                pub(crate) use #root::*;
-            }
-        })
+        let own = self.used.map(|span| {
+            let root = Ident::new("crate", span);
+            let imports = quote! { pub(crate) use #root::*; };
+            (Ident::new(&self.entrance, span), imports)
+        });
+        let aliases = self.aliases.iter().map(|(name, root)| {
+            // The name may be an import of the module that the expansion is in.
+            let imports = quote! {
+                mod __elwindui_scope {
+                    pub(super) use super::super::*;
+                    pub(super) use #root as __elwindui_crate;
+                }
+                pub(crate) use __elwindui_scope::__elwindui_crate::*;
+            };
+            (name.clone(), imports)
+        });
+        let modules: Vec<_> = own
+            .into_iter()
+            .chain(aliases)
+            .map(|(name, imports)| {
+                quote! {
+                    #[doc(hidden)]
+                    #[allow(unused_imports, non_snake_case)]
+                    mod #name {
+                        #imports
+                    }
+                }
+            })
+            .collect();
+        (!modules.is_empty()).then(|| modules.into_iter().collect())
+    }
+
+    /// The entrance to the crate that `path` names.
+    fn alias(&mut self, path: Vec<TokenTree>) -> Ident {
+        let root: TokenStream = path.into_iter().collect();
+        let suffix: String = root
+            .to_string()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let name = Ident::new(&format!("{}_as_{suffix}", self.entrance), Span::call_site());
+        if !self.aliases.iter().any(|(known, _)| *known == name) {
+            self.aliases.push((name.clone(), root));
+        }
+        name
     }
 
     /// `tokens` with its calls routed, or `None` when it holds none (the caller then keeps the
@@ -149,21 +301,22 @@ impl Router {
                     continue;
                 }
             };
-            let Some(protocol) = protocol(&name.to_string()) else {
+            let text = name.to_string();
+            if type_of_macro(&text).is_none() && !takes_nothing(&text) {
                 out.push(token.clone());
                 continue;
-            };
+            }
             if is_macro_rules_bang(&out) {
                 out.push(token.clone());
                 if let Some(TokenTree::Group(arms)) = input.get(index) {
                     index += 1;
                     changed = true;
                     let body = self.stream(arms.stream()).unwrap_or(arms.stream());
-                    out.push(regroup(arms, take_entrance(name, protocol, body)));
+                    out.push(regroup(arms, take_entrance(name, body)));
                 }
                 continue;
             }
-            let Some((start, route)) = route_of(&out) else {
+            let Some((start, route)) = route_of(&out, &text) else {
                 out.push(token.clone());
                 continue;
             };
@@ -175,6 +328,7 @@ impl Router {
                 }
                 _ => None,
             };
+            let mut first = None;
             let entrance = match route {
                 Route::Entrance(span) => {
                     self.used.get_or_insert(span);
@@ -185,11 +339,26 @@ impl Router {
                     let parameter = entrance_parameter();
                     Some(quote! { $($#parameter)* })
                 }
-                Route::Framework(path) => {
-                    let path: TokenStream = path.into_iter().collect();
-                    Some(path)
+                Route::Framework(path) => Some(path.into_iter().collect()),
+                Route::ClassModule => {
+                    let path: TokenStream = out[start..].iter().cloned().collect();
+                    let root = Ident::new(CLASS_MODULE_ENTRANCE, Span::call_site());
+                    first = Some(bracketed(quote! { #path #root }));
+                    None
                 }
                 Route::OtherCrate => None,
+                Route::Ambiguous(path) if arguments.is_some() => {
+                    let alias = self.alias(path);
+                    let this = crate_name();
+                    out.truncate(start);
+                    out.extend(quote! { #alias:: });
+                    first = Some(TokenTree::Group(Group::new(
+                        Delimiter::None,
+                        quote! { @extern #this [#alias] },
+                    )));
+                    None
+                }
+                Route::Ambiguous(_) => None,
             };
             if let Some(entrance) = &entrance {
                 changed = true;
@@ -207,7 +376,22 @@ impl Router {
                 Some(routed) => routed,
                 None => arguments.stream(),
             };
-            let passed = pass_entrance(protocol, entrance, inner);
+            let passed = if takes_nothing(&text) {
+                inner
+            } else {
+                match (entrance.map(bracketed), first) {
+                    (Some(entrance), _) => pass_entrance(entrance, inner),
+                    (None, Some(TokenTree::Group(group)))
+                        if group.delimiter() == Delimiter::None =>
+                    {
+                        let external = group.stream();
+                        quote! { #external #inner }
+                    }
+                    (None, Some(entrance)) => pass_entrance(entrance, inner),
+                    (None, None) if starts_with_extern(&inner) => inner,
+                    (None, None) => quote! { @extern #inner },
+                }
+            };
             changed = true;
             out.push(regroup(arguments, passed));
         }
@@ -233,7 +417,7 @@ fn is_macro_rules_bang(before: &[TokenTree]) -> bool {
 /// Reads the path that ends `before` (`crate::ui::`, `$crate::`, `elwindui::core::`): where it
 /// starts, and what it leads to. `None` for a name without a path, and for a path that is already
 /// routed.
-fn route_of(before: &[TokenTree]) -> Option<(usize, Route)> {
+fn route_of(before: &[TokenTree], name: &str) -> Option<(usize, Route)> {
     let mut start = before.len();
     let mut names: Vec<&Ident> = Vec::new();
     while start >= 2 && is_punct(before.get(start - 1), ':') && is_punct(before.get(start - 2), ':')
@@ -249,9 +433,7 @@ fn route_of(before: &[TokenTree]) -> Option<(usize, Route)> {
     if first.to_string().starts_with(ENTRANCE_PREFIX) {
         return None;
     }
-    let in_class_module = CLASS_MODULE_PREFIXES
-        .iter()
-        .any(|prefix| last.to_string().starts_with(prefix));
+    let in_class_module = last.to_string().starts_with(CLASS_MODULE_PREFIX);
     let of_this_crate = names.len() == 1 || in_class_module;
     if *first == "crate" && of_this_crate {
         if start >= 1 && is_punct(before.get(start - 1), '$') {
@@ -263,6 +445,15 @@ fn route_of(before: &[TokenTree]) -> Option<(usize, Route)> {
         let path = before[start..before.len() - 2].to_vec();
         return Some((start, Route::Framework(path)));
     }
+    if in_class_module {
+        return Some((start, Route::ClassModule));
+    }
+    let same_crate =
+        |name| type_of_macro(name).is_some_and(crate::component_frontend::is_same_crate_type);
+    if names.len() == 1 && same_crate(name) {
+        let path = before[start..before.len() - 2].to_vec();
+        return Some((start, Route::Ambiguous(path)));
+    }
     Some((start, Route::OtherCrate))
 }
 
@@ -270,29 +461,23 @@ fn bracketed(tokens: TokenStream) -> TokenTree {
     Group::new(Delimiter::Bracket, tokens).into()
 }
 
-/// The arguments of a call, with the entrance in them. Without one, the called macro is another
-/// crate's and finds its own.
-fn pass_entrance(
-    protocol: Protocol,
-    entrance: Option<TokenStream>,
-    arguments: TokenStream,
-) -> TokenStream {
-    // A generated item that is itself an attribute's input (`#[class]` on a generated struct) goes
-    // through here once for each of the two expansions.
-    let already = entrance.as_ref().is_some_and(|entrance| {
-        let passed = bracketed(entrance.clone()).to_string();
-        let at = if protocol == Protocol::Named { 2 } else { 0 };
-        let argument = arguments.clone().into_iter().nth(at);
-        argument.is_some_and(|argument| argument.to_string() == passed)
-    }) || arguments.to_string().starts_with("@ extern")
-        || arguments.to_string().starts_with("@extern");
-    match (protocol, entrance) {
-        _ if already => arguments,
-        (Protocol::None, _) => arguments,
-        (_, None) => quote! { @extern #arguments },
-        (Protocol::Leading, Some(entrance)) => quote! { [#entrance] #arguments },
-        (Protocol::Named, Some(entrance)) => after_name(arguments, bracketed(entrance)),
+fn starts_with_extern(arguments: &TokenStream) -> bool {
+    let mut arguments = arguments.clone().into_iter();
+    is_punct(arguments.next().as_ref(), '@')
+        && matches!(arguments.next(), Some(TokenTree::Ident(name)) if name == "extern")
+}
+
+/// The arguments of a call, with the entrance in them: after the name, so that a wrong arm is
+/// rejected by its first token. A generated item that is itself an attribute's input (`#[class]` on
+/// a generated struct) goes through here once for each of the two expansions.
+fn pass_entrance(entrance: TokenTree, arguments: TokenStream) -> TokenStream {
+    let third = arguments.clone().into_iter().nth(2);
+    let passed = matches!(&third, Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket)
+        && third.map(|third| third.to_string()) == Some(entrance.to_string());
+    if passed || starts_with_extern(&arguments) {
+        return arguments;
     }
+    after_name(arguments, entrance)
 }
 
 /// `@name rest` with `inserted` between the two.
@@ -308,38 +493,25 @@ fn after_name(tokens: TokenStream, inserted: TokenTree) -> TokenStream {
 }
 
 /// The arms of a generated macro, made to take the entrance.
-fn take_entrance(name: &Ident, protocol: Protocol, arms: TokenStream) -> TokenStream {
-    if protocol == Protocol::None {
-        return arms;
-    }
+fn take_entrance(name: &Ident, arms: TokenStream) -> TokenStream {
     let parameter = entrance_parameter();
-    let pattern = || bracketed(quote! { $($#parameter:tt)* });
-    let mut out = match protocol {
-        // `$crate` is not denied here: only another crate calls these arms.
-        Protocol::Named => quote! {
-            (@extern @$__elwindui_arm:ident $($__elwindui_rest:tt)*) => {
-                $crate::#name! { @$__elwindui_arm [$crate] $($__elwindui_rest)* }
-            };
-        },
-        _ => quote! {
-            (@extern $($__elwindui_rest:tt)*) => {
-                $crate::#name! { [$crate] $($__elwindui_rest)* }
-            };
-        },
+    let this = crate_name();
+    // `$crate` is not denied here: only another crate reaches these arms.
+    let mut out = quote! {
+        (@extern #this [$($#parameter:tt)*] @$__elwindui_arm:ident $($__elwindui_rest:tt)*) => {
+            $($#parameter)*::#name! { @$__elwindui_arm [$($#parameter)*] $($__elwindui_rest)* }
+        };
+        (@extern $($__elwindui_other:ident [$($#parameter:tt)*])? @$__elwindui_arm:ident $($__elwindui_rest:tt)*) => {
+            $crate::#name! { @$__elwindui_arm [$crate] $($__elwindui_rest)* }
+        };
     };
     let mut matcher = true;
     for token in arms {
         match &token {
             TokenTree::Group(group) if matcher => {
                 matcher = false;
-                let routed = match protocol {
-                    Protocol::Named => after_name(group.stream(), pattern()),
-                    _ => {
-                        let pattern = pattern();
-                        let rest = group.stream();
-                        quote! { #pattern #rest }
-                    }
-                };
+                let pattern = bracketed(quote! { $($#parameter:tt)* });
+                let routed = after_name(group.stream(), pattern);
                 out.extend([regroup(group, routed)]);
                 continue;
             }
@@ -398,16 +570,23 @@ mod tests {
     fn a_class_module_of_this_crate_need_not_be_visible() {
         assert_eq!(
             items(quote! {
-                crate::a::private::__elwindui_macros_of_Base::__elwindui_inherit_Base!(Card; x);
-                crate::a::private::__elwindui_macros_of_Base::__elwindui_apply_own_ext_Base!(k; []);
+                crate::a::private::__elwindui_shape_of_Base::__elwindui_props_Base!(@set r, a, 1);
             }),
             with_entrance(quote! {
-                __elwindui_root_component_Card::__elwindui_inherit_Base!(
-                    [__elwindui_root_component_Card] Card; x
+                __elwindui_root_component_Card::__elwindui_props_Base!(
+                    @set [__elwindui_root_component_Card] r, a, 1
                 );
-                __elwindui_root_component_Card::__elwindui_apply_own_ext_Base!(k; []);
             })
         );
+    }
+
+    #[test]
+    fn the_inherit_chain_is_left_alone() {
+        let chain = quote! {
+            crate::a::__elwindui_macros_of_Base::__elwindui_inherit_Base!([crate::a] Card; x);
+            other::__elwindui_macros_of_Foo::__elwindui_apply_own_ext_Foo!(k; []);
+        };
+        assert_eq!(items(chain.clone()), chain.to_string());
     }
 
     #[test]
@@ -417,22 +596,66 @@ mod tests {
                 elwindui::core::__elwindui_props_Button!(@set b, text, "x");
                 ::other::__elwindui_ctor_Foo!(@new other::Foo, props = []);
                 other::ui::__elwindui_shape_of_Foo::__elwindui_props_Foo!(@clear b, text);
-                other::ui::__elwindui_macros_of_Foo::__elwindui_inherit_Foo!(Card; );
-                other::ui::__elwindui_macros_of_Foo::__elwindui_check_not_sealed_Foo!();
             }),
             quote! {
                 elwindui::core::__elwindui_props_Button!(@set [elwindui::core] b, text, "x");
                 ::other::__elwindui_ctor_Foo!(@extern @new other::Foo, props = []);
-                other::ui::__elwindui_shape_of_Foo::__elwindui_props_Foo!(@extern @clear b, text);
-                other::ui::__elwindui_macros_of_Foo::__elwindui_inherit_Foo!(@extern Card; );
-                other::ui::__elwindui_macros_of_Foo::__elwindui_check_not_sealed_Foo!();
+                other::ui::__elwindui_shape_of_Foo::__elwindui_props_Foo!(
+                    @clear [other::ui::__elwindui_shape_of_Foo::__elwindui_root] b, text
+                );
             }
             .to_string()
         );
     }
 
     #[test]
+    fn a_crate_that_may_be_this_one_is_reached_through_its_own_entrance() {
+        crate::component_frontend::register_class_backed_constructor("RoutedByAlias");
+        let this = crate_name();
+        assert_eq!(
+            items(quote! { me::__elwindui_ctor_RoutedByAlias!(@new me::RoutedByAlias); }),
+            quote! {
+                __elwindui_root_component_Card_as_me::__elwindui_ctor_RoutedByAlias!(
+                    @extern #this [__elwindui_root_component_Card_as_me] @new me::RoutedByAlias
+                );
+                #[doc(hidden)]
+                #[allow(unused_imports, non_snake_case)]
+                mod __elwindui_root_component_Card_as_me {
+                    mod __elwindui_scope {
+                        pub(super) use super::super::*;
+                        pub(super) use me as __elwindui_crate;
+                    }
+                    pub(crate) use __elwindui_scope::__elwindui_crate::*;
+                }
+            }
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn an_expansion_is_named_after_its_type() {
+        let scope = |item: TokenStream| item_scope("class", item);
+        assert_eq!(
+            scope(quote! { pub(crate) struct Card<T>(T); }),
+            "class_struct_Card"
+        );
+        assert_eq!(
+            scope(quote! { struct Card where i32: Copy {} }),
+            "class_struct_Card"
+        );
+        assert_eq!(
+            scope(quote! { impl Card where i32: Copy {} }),
+            "class_impl_Card"
+        );
+        assert_eq!(
+            scope(quote! { impl<T: Fn() -> u8> crate::a::Card<T> where T: Copy {} }),
+            "class_impl_Card"
+        );
+    }
+
+    #[test]
     fn a_generated_macro_takes_and_passes_the_entrance() {
+        let this = crate_name();
         assert_eq!(
             items(quote! {
                 macro_rules! __elwindui_props_Card {
@@ -443,7 +666,12 @@ mod tests {
             }),
             quote! {
                 macro_rules! __elwindui_props_Card {
-                    (@extern @$__elwindui_arm:ident $($__elwindui_rest:tt)*) => {
+                    (@extern #this [$($__elwindui_root:tt)*] @$__elwindui_arm:ident $($__elwindui_rest:tt)*) => {
+                        $($__elwindui_root)*::__elwindui_props_Card! {
+                            @$__elwindui_arm [$($__elwindui_root)*] $($__elwindui_rest)*
+                        }
+                    };
+                    (@extern $($__elwindui_other:ident [$($__elwindui_root:tt)*])? @$__elwindui_arm:ident $($__elwindui_rest:tt)*) => {
                         $crate::__elwindui_props_Card! { @$__elwindui_arm [$crate] $($__elwindui_rest)* }
                     };
                     (@set [$($__elwindui_root:tt)*] $r:expr) => {
@@ -469,7 +697,8 @@ mod tests {
             quote! {
                 crate::__elwindui_props_Base!(@set a);
                 elwindui::core::__elwindui_props_Button!(@set a);
-                other::__elwindui_macros_of_A::__elwindui_inherit_A!(B;);
+                other::__elwindui_shape_of_A::__elwindui_props_A!(@set b);
+                other::__elwindui_ctor_A!(@new A);
             },
             "component_Card",
         );

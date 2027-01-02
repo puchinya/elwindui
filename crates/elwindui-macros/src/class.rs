@@ -29,8 +29,7 @@
 //!
 //! Every `inherits = Parent` class's ancestor handling — from its immediate parent all the way to
 //! the root, any number of hops, regardless of which crate each ancestor lives in — reduces to a
-//! single generated line: `<path-to-Parent's-crate>::__elwindui_inherit_Parent!(Self; <overrides>);`
-//! (`inherit_macro_prefix`/`build_inherit_invocation`). There is no per-hop special-casing in this
+//! single generated line: `<Parent's own module>::__elwindui_inherit_Parent!([<that module>] Self; ..);`. There is no per-hop special-casing in this
 //! module at all: hop-0 and hop-N are handled by the exact same code path.
 //!
 //! This works because `Parent`'s own expansion additionally emits a `#[doc(hidden)]
@@ -54,9 +53,8 @@
 //!
 //! This module tracks one fact in a process-global set (`same_crate_classes`): which bare class
 //! names were declared in the crate being compiled. It is never consulted to walk a chain, only to
-//! decide whether an `inherits = ..` target's macros live in *this* crate (bare/`$crate::` — a
-//! macro-expanded `#[macro_export]` macro can't be referred to via an absolute path from within its
-//! own defining crate) or must be reached through the target's own stated path prefix
+//! decide whether an `inherits = ..` target's shape macros live in *this* crate (then they are named
+//! from the crate root, and `elwindui_codegen::macro_route` routes them) or must be reached through the target's own stated path prefix
 //! (`path_module_prefix`, reusing exactly the module route this class already names the target
 //! *type* through — see `inherit_macro_prefix`). That answer is always correct from same-crate
 //! information alone, so no manually-maintained cross-crate fact table is needed.
@@ -116,6 +114,7 @@
 //! call site to coerce the weak reference upward — no chain-walking or cross-crate propagation is
 //! needed anywhere, even when `inherits` crosses a crate boundary.
 //!
+use elwindui_codegen::macro_route::{concrete_alias, concrete_alias_ident, parent_module_ident};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use std::collections::{HashMap, HashSet};
@@ -329,6 +328,8 @@ struct StoredClassArgs {
     /// See `register_same_crate_class`'s own doc comment — `true` unless this class's bare name
     /// collided with an earlier same-crate declaration.
     owns_inherit_macros: bool,
+    /// The struct's visibility, as `concrete_alias` needs it.
+    visibility: String,
 }
 
 /// The identifier of the crate currently being compiled, read fresh from the environment variables
@@ -364,7 +365,12 @@ fn class_arg_store() -> &'static Mutex<HashMap<(String, String), StoredClassArgs
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: bool) {
+fn store_class_args(
+    class_name: &str,
+    visibility: &Visibility,
+    args: &ClassArgs,
+    owns_inherit_macros: bool,
+) {
     let stored = StoredClassArgs {
         inherits: args.inherits.as_ref().map(|t| quote! { #t }.to_string()),
         abstract_class: args.abstract_class,
@@ -373,6 +379,7 @@ fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: boo
         template_bridge: args.template_bridge.clone(),
         default_template: args.default_template,
         owns_inherit_macros,
+        visibility: quote! { #visibility }.to_string(),
     };
     class_arg_store()
         .lock()
@@ -385,9 +392,9 @@ fn store_class_args(class_name: &str, args: &ClassArgs, owns_inherit_macros: boo
 /// the entry on success — a bare class name isn't unique crate-wide, so consuming on read means each
 /// struct/impl pair only ever collides with a same-named pair that's still "open" (pushed but not
 /// yet consumed), which the struct-immediately-followed-by-its-own-impl convention this whole macro
-/// depends on never produces. The second element of the returned pair is `owns_inherit_macros` —
-/// see `register_same_crate_class`'s own doc comment.
-fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool)> {
+/// depends on never produces. The other elements are `owns_inherit_macros` (see
+/// `register_same_crate_class`) and the struct's visibility.
+fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool, Visibility)> {
     let mut store = class_arg_store().lock().unwrap();
     let stored = store.remove(&(compiling_crate_key(), class_name.to_string()))?;
     let parse_type = |s: &String| {
@@ -404,6 +411,7 @@ fn load_class_args(class_name: &str) -> Option<(ClassArgs, bool)> {
             default_template: stored.default_template,
         },
         stored.owns_inherit_macros,
+        syn::parse_str(&stored.visibility).unwrap_or(Visibility::Inherited),
     ))
 }
 
@@ -3261,7 +3269,7 @@ fn template_capability_macro_ident(bare_name: &str) -> Ident {
 /// Whether a class declaration emits its `__elwindui_template_capabilities_*!` macro (Issue #310).
 /// Every class that owns its bare name does, so a descendant can always forward the capability
 /// query to it, even a root without properties or a marker; the impl expansion re-exports it from
-/// `__elwindui_macros_of_*` (the cross-crate route) under the same ownership condition. A later
+/// `__elwindui_shape_of_*` (the cross-crate route) under the same ownership condition. A later
 /// same-crate declaration sharing the bare name (Issue #196's boundary) emits it only when it
 /// already did before Issue #310: when it declares properties or a parent.
 fn emits_template_capability_macro(
@@ -3921,39 +3929,20 @@ fn rc_dyn_trait_bound(ty: &Type) -> Option<&syn::TypeTraitObject> {
 /// still baked a same-crate-registry-derived guess as a literal token, silently wrong across real
 /// crate boundaries.
 struct AncestorRoute {
-    /// `path_module_prefix(inh)`, rewritten — the wrapper module `Parent`'s own `__ElwindUIOwnExt`
-    /// alias, entry/classify macros, and policy macro are all reached through.
-    own_ext_prefix: TokenStream2,
+    /// `Parent`'s name, which names its macros.
+    parent: String,
     /// `last_segment_generic_args(inh)`, rewritten — this class's own `inherits = ..` argument's
     /// trailing generic arguments exactly as written (e.g. `<ConsumerSource>`), handed to `Parent`'s
     /// own policy macro to keep or discard.
     concrete_args: TokenStream2,
-    /// `#inh`, rewritten — `Parent`'s own concrete type, exactly as this class named it.
-    concrete: TokenStream2,
-    /// `own_ext_policy_path(parent_bare, inh)`, rewritten.
-    policy_path: TokenStream2,
 }
 
-/// Builds `parent_bare`/`inh`'s (an `inherits = ..` target) `AncestorRoute` — used by `expand_impl`,
-/// the producer of `build_inherit_macros`'s own `recurse_next`
-/// metadata (PR #164 final remediation round, finding A6). Every field is
-/// `rewrite_crate_segment`-treated: all of them end up embedded as literal tokens inside a
-/// `#[macro_export]`'d macro body (the continuation macro `build_inherit_macros` generates), later
-/// re-expanded from whatever crate an eventual descendant lives in — not necessarily the crate that
-/// generated this route.
-fn build_ancestor_route(parent_bare: &str, inh: &Type) -> AncestorRoute {
-    let own_ext_prefix = rewrite_crate_segment(path_module_prefix(inh).expect(
-        "#[class]: internal: inherits argument should already be validated fully-qualified",
-    ));
-    let concrete_args = rewrite_crate_segment(last_segment_generic_args(inh));
-    let concrete = rewrite_crate_segment(quote! { #inh });
-    let policy_path = rewrite_crate_segment(own_ext_policy_path(parent_bare, inh));
-    AncestorRoute {
-        own_ext_prefix,
-        concrete_args,
-        concrete,
-        policy_path,
-    }
+/// The macro parameter that holds the path of a class's own module (`macro_reexport_mod_ident`) in
+/// the macros of its inherit chain. Only the caller knows a path by which the class is visible to
+/// it, and every later ancestor is reached from there, through `parent_module_ident`. The modules
+/// between may be private (Issue #143).
+fn module_parameter() -> TokenStream2 {
+    quote! { $($__elwindui_module)* }
 }
 
 /// Builds the `__elwindui_inherit_{Name}!`/`__elwindui_inherit_{Name}_classify!` pair for a class
@@ -3969,9 +3958,7 @@ fn build_ancestor_route(parent_bare: &str, inh: &Type) -> AncestorRoute {
 /// class's own `#[overridable]`-tagged method names, each becoming one literal-matching arm in the
 /// classify muncher. `extra_required_names` are further required methods beyond `dyn_ident` that
 /// also need a blind `self.base.#name()` forward (only ever non-empty for a root class's own
-/// `as_ui_element`; see `expand_impl`'s own doc comment on root class mode). `recurse_macro_path`
-/// is the fully-qualified macro-path (crate-root-prefixed) to continue the chain with;
-/// `recurse_next` is `Some(&AncestorRoute)` — this class's *own* knowledge (from its own
+/// `as_ui_element`; see `expand_impl`'s own doc comment on root class mode). `recurse_next` is `Some(&AncestorRoute)` — this class's *own* knowledge (from its own
 /// `inherits = ..`) of how to reach the *next* hop, deliberately unresolved (see `AncestorRoute`'s
 /// own doc comment on why) — or `None` when recursing into the terminal macro.
 fn build_inherit_macros(
@@ -3985,16 +3972,12 @@ fn build_inherit_macros(
     // "reach the one true root instance", not "reach my own direct base"; it is forwarded through
     // its own, separately-threaded `$RootConcrete` parameter.
     extra_required_names: &[Ident],
-    // The path to the *next* ancestor's own entry macro (self-ref position — this function always
-    // embeds it inside a `macro_rules!` body it generates, whether used directly, `recurse_next:
-    // None`, or indirectly through the continuation macro `recurse_next: Some` generates). Ignored
-    // when `recurse_next` is `None` (the terminal case recurses into its own local check instead).
-    recurse_macro_path: &TokenStream2,
     // PR #164 final remediation round (finding A6): `AncestorRoute`, not a pre-resolved
     // `(next_trait, next_concrete)` pair — see `AncestorRoute`'s own doc comment
     // for why the semantic trait can never be baked in here.
     recurse_next: Option<&AncestorRoute>,
-) -> TokenStream2 {
+) -> InheritMacros {
+    let module = module_parameter();
     let entry_ident = inherit_macro_ident(bare_name);
     let classify_ident = inherit_macro_classify_ident(bare_name);
 
@@ -4052,21 +4035,15 @@ fn build_inherit_macros(
     // that same protocol applied recursively, not a new one.
     let continuation_ident =
         format_ident!("__elwindui_continue_recursive_inherits_of_{}", bare_name);
-    // No further ancestor: recurse into a *local* (same-crate, `$crate::`-self-referenced) leftover-
-    // `#[overrides]` check instead of the caller-supplied `recurse_macro_path` (ignored in this
-    // case) — every "no inherits" (root-mode) class generates its own copy of this
-    // rather than all sharing one fixed, `elwindui-core`-only macro: a single shared terminal macro
-    // would need every *other* crate's own classify macro to reference it by a path valid from
-    // whatever *third* crate eventually invokes that classify macro (e.g. `notepad` invoking
-    // `elwindui-backend-appkit`'s `Window` chain, which used to recurse into a macro path baked in
-    // at `elwindui-backend-appkit`'s own compile time, using *its* view of how to reach
-    // `elwindui-core` — valid there, but not necessarily from `notepad`, which only depends on the
-    // `elwindui` facade). A same-crate `$crate::` self-reference has no such problem, since it
-    // always resolves against the crate that generated *this* classify macro, regardless of caller.
-    let (recurse_macro_path, terminal_check, continuation_macro) = match recurse_next {
+    // No further ancestor: recurse into this class's own leftover-`#[overrides]` check. Every "no
+    // inherits" (root-mode) class generates its own, reached like its other macros.
+    let terminal_ident = format_ident!("__elwindui_inherit_{}_terminal", bare_name);
+    let parent_module = {
+        let parent = parent_module_ident();
+        quote! { #module::#parent }
+    };
+    let (next_ident, next_macro) = match recurse_next {
         None => {
-            let terminal_ident = format_ident!("__elwindui_inherit_{}_terminal", bare_name);
-            let path = quote! { $crate::#terminal_ident };
             let check = quote! {
                 #[doc(hidden)]
                 #[macro_export]
@@ -4080,30 +4057,27 @@ fn build_inherit_macros(
                     };
                 }
             };
-            (path, Some(check), None)
+            (terminal_ident.clone(), check)
         }
         Some(route) => {
-            // `own_ext_prefix`/`concrete` are baked here (proc-macro-time-known,
-            // reliably the same every time this hop is reached) — only the resolved trait tokens
-            // themselves (`$($OwnTraitTail)*`) come from the policy macro, fresh, per invocation.
-            let own_ext_prefix = &route.own_ext_prefix;
-            let concrete = &route.concrete;
+            // Only the resolved trait arguments (`$($OwnTraitTail)*`) come from the policy macro.
             let alias_ident = own_ext_alias_ident();
-            let path = recurse_macro_path.clone();
-            let entrance = elwindui_codegen::macro_route::entrance_parameter();
+            let concrete_ident = concrete_alias_ident();
+            let concrete_args = &route.concrete_args;
+            let parent_entry = inherit_macro_ident(&route.parent);
+            let concrete = quote! { #parent_module::#concrete_ident #concrete_args };
             let continuation = quote! {
                 #[doc(hidden)]
                 #[macro_export]
                 macro_rules! #continuation_ident {
-                    ([$($#entrance:tt)*] $SubType:ty, [$($OwnTraitTail:tt)*]; $($unmatched:tt)*) => {
-                        #path!($SubType, #own_ext_prefix::#alias_ident $($OwnTraitTail)*, #concrete, #concrete; $($unmatched)*);
+                    ([$($__elwindui_module:tt)*] $SubType:ty, [$($OwnTraitTail:tt)*]; $($unmatched:tt)*) => {
+                        #parent_module::#parent_entry!([#parent_module] $SubType, #parent_module::#alias_ident $($OwnTraitTail)*, #concrete, #concrete; $($unmatched)*);
                     };
                 }
             };
-            (path, None, Some(continuation))
+            (continuation_ident.clone(), continuation)
         }
     };
-    let recurse_macro_path = &recurse_macro_path;
 
     // The actual "recurse past me" call embedded in classify's base-case body below — routed
     // through the next ancestor's own policy macro (`recurse_next: Some`) or straight to the local
@@ -4111,13 +4085,12 @@ fn build_inherit_macros(
     // supplies (`$($unmatched)*`).
     let recurse_call = |trailing: TokenStream2| -> TokenStream2 {
         match recurse_next {
-            None => quote! { #recurse_macro_path!($SubType; #trailing); },
+            None => quote! { #module::#terminal_ident!($SubType; #trailing); },
             Some(route) => {
-                let policy_path = &route.policy_path;
+                let policy_ident = own_ext_policy_ident(&route.parent);
                 let concrete_args = &route.concrete_args;
-                let entrance = elwindui_codegen::macro_route::entrance_parameter();
                 quote! {
-                    #policy_path!($crate::#continuation_ident, [$($#entrance)*] $SubType; [#concrete_args]; #trailing);
+                    #parent_module::#policy_ident!(#module::#continuation_ident, [#module] $SubType; [#concrete_args]; #trailing);
                 }
             }
         }
@@ -4147,24 +4120,21 @@ fn build_inherit_macros(
     // against).
     let _empty_slots: Vec<TokenStream2> = slot_idents.iter().map(|_| quote! { [] }).collect();
 
-    // `$crate::#classify_ident!` (not a bare `#classify_ident!`) in every self-reference below --
-    // required whenever the entry/classify macros defined *here* are invoked from a *different*
-    // crate than this one: a bare reference inside a `macro_rules!` body only resolves within the
-    // crate it's textually invoked from, but `$crate` always resolves back to the crate that
-    // *defined* the macro, regardless of who calls it (ordinary `macro_rules!` hygiene).
+    // Every self-reference goes through the class's own module, which the caller names: a bare name
+    // would resolve in the invoking crate, and rustc denies `$crate::` in the defining one.
     let mut classify_arms = Vec::new();
     for (i, name) in overridable_names.iter().enumerate() {
         let mut expansion_slots = slot_passthroughs.clone();
         expansion_slots[i] = quote! { [$($body)*] };
         classify_arms.push(quote! {
-            ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; #(#slot_patterns)*; [$($unmatched:tt)*]; #name => { $($body:item)* } $(, $($rest:tt)*)?) => {
-                $crate::#classify_ident!($SubType, $OwnTrait, $OwnConcrete, $RootConcrete; #(#expansion_slots)*; [$($unmatched)*]; $($($rest)*)?);
+            ([$($__elwindui_module:tt)*] $SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; #(#slot_patterns)*; [$($unmatched:tt)*]; #name => { $($body:item)* } $(, $($rest:tt)*)?) => {
+                #module::#classify_ident!([#module] $SubType, $OwnTrait, $OwnConcrete, $RootConcrete; #(#expansion_slots)*; [$($unmatched)*]; $($($rest)*)?);
             };
         });
     }
 
     // Each `#[overridable]` method gets its *own* dedicated accessor (`per_method_accessor_ident`),
-    // resolved here via `$crate::#resolve_ident!` — one shared accessor per *trait* (the original
+    // resolved here via `#resolve_ident!` — one shared accessor per *trait* (the original
     // design) can't correctly represent "closest override" independently per method: a hop that
     // overrides method A but not method B needs *other*, non-overriding descendants' default
     // dispatch for A to stop at this hop, while their dispatch for B must still continue past it —
@@ -4208,7 +4178,7 @@ fn build_inherit_macros(
         };
         for (slot, name) in slot_idents.iter().zip(overridable_names.iter()) {
             let accessor = per_method_accessor_ident(name);
-            let mut tokens = quote! { $crate:: };
+            let mut tokens = quote! { #module:: };
             append_tokens(&mut tokens, &inherit_resolve_ident(bare_name));
             tokens.extend(quote! { !($OwnTrait, #accessor; $( $#slot )?); });
             append_tokens(&mut implementation_body, &tokens);
@@ -4220,19 +4190,19 @@ fn build_inherit_macros(
         implementation
     };
 
-    // Same-module `pub use` self-re-exports for these three macros (plus the sealed-check macro)
-    // are built separately, by the caller, into one shared wrapper module — see
-    // `macro_reexport_mod_ident`'s own doc comment for why. `#resolve_ident` doesn't need this
-    // treatment: it's only ever `$crate::`-self-referenced from *this* class's own classify macro,
-    // never named directly by another class's own generated code the way `entry` is.
     let classify_recurse_call = recurse_call(quote! { $($unmatched)* });
 
-    quote! {
+    let resolve_ident = (!overridable_names.is_empty()).then(|| inherit_resolve_ident(bare_name));
+    let names = [entry_ident.clone(), classify_ident.clone(), next_ident]
+        .into_iter()
+        .chain(resolve_ident)
+        .collect();
+    let macros = quote! {
         #[doc(hidden)]
         #[macro_export]
         macro_rules! #entry_ident {
-            ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
-                $crate::#classify_ident!($SubType, $OwnTrait, $OwnConcrete, $RootConcrete; #(#_empty_slots)*; []; $($overrides)*);
+            ([$($__elwindui_module:tt)*] $SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
+                #module::#classify_ident!([#module] $SubType, $OwnTrait, $OwnConcrete, $RootConcrete; #(#_empty_slots)*; []; $($overrides)*);
             };
         }
 
@@ -4241,22 +4211,28 @@ fn build_inherit_macros(
         macro_rules! #classify_ident {
             #(#classify_arms)*
             // Head belongs to some other ancestor -- keep it for the next layer of recursion.
-            ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; #(#slot_patterns)*; [$($unmatched:tt)*]; $name:ident => { $($body:item)* } $(, $($rest:tt)*)?) => {
-                $crate::#classify_ident!($SubType, $OwnTrait, $OwnConcrete, $RootConcrete; #(#slot_passthroughs)*; [$($unmatched)* $name => { $($body)* },]; $($($rest)*)?);
+            ([$($__elwindui_module:tt)*] $SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; #(#slot_patterns)*; [$($unmatched:tt)*]; $name:ident => { $($body:item)* } $(, $($rest:tt)*)?) => {
+                #module::#classify_ident!([#module] $SubType, $OwnTrait, $OwnConcrete, $RootConcrete; #(#slot_passthroughs)*; [$($unmatched)* $name => { $($body)* },]; $($($rest)*)?);
             };
             // Base case: emit the impl (required accessor + one resolved accessor per overridable
             // method), the named accessor (if any), then recurse with whatever nobody claimed yet.
-            ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; #(#slot_patterns)*; [$($unmatched:tt)*];) => {
+            ([$($__elwindui_module:tt)*] $SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; #(#slot_patterns)*; [$($unmatched:tt)*];) => {
                 #own_impl
                 #named_accessor
                 #classify_recurse_call
             };
         }
 
-        #continuation_macro
+        #next_macro
         #resolve_macro
-        #terminal_check
-    }
+    };
+    InheritMacros { macros, names }
+}
+
+/// The macros of a class's inherit chain, and the names to re-export in its own module.
+struct InheritMacros {
+    macros: TokenStream2,
+    names: Vec<Ident>,
 }
 
 /// The per-class module `path_module_prefix` routes a cross-module macro reference through —
@@ -4305,7 +4281,12 @@ pub fn expand(attr: TokenStream2, item: TokenStream2) -> TokenStream2 {
                 }
             }
             let owns_inherit_macros = register_same_crate_class(&item_struct.ident.to_string());
-            store_class_args(&item_struct.ident.to_string(), &args, owns_inherit_macros);
+            store_class_args(
+                &item_struct.ident.to_string(),
+                &item_struct.vis,
+                &args,
+                owns_inherit_macros,
+            );
             expand_struct(&args, item_struct, owns_inherit_macros)
         }
         Item::Impl(item_impl) => expand_impl(args, item_impl, attr_is_empty),
@@ -4444,10 +4425,12 @@ fn expand_struct(
     .collect();
     let shape_reexports = (!reexports.is_empty()).then(|| {
         let module = shape_reexport_mod_ident(&class_name.to_string());
+        let root = elwindui_codegen::macro_route::class_module_entrance();
         quote! {
             #[doc(hidden)]
             pub mod #module {
                 #(pub use #reexports;)*
+                #root
             }
         }
     });
@@ -4887,7 +4870,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
     // (bypassing the struct-args store entirely) have no such information available, so they
     // default to `true` (assume no collision), matching this rare, pre-existing form's existing
     // behavior before this check existed.
-    let (args, owns_inherit_macros) = if attr_is_empty {
+    let (args, owns_inherit_macros, visibility) = if attr_is_empty {
         match load_class_args(&bare_name) {
             Some(pair) => pair,
             None => {
@@ -4924,7 +4907,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             }
         }
     } else {
-        (attr_args, true)
+        (attr_args, true, Visibility::Inherited)
     };
     let args = &args;
 
@@ -4972,27 +4955,19 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             // known prefix (`<Parent's wrapper>::__ElwindUIOwnExt`) has to be supplied here, by
             // this continuation macro itself, not by the policy macro.
             //
-            // Every one of these four is embedded into a `macro_rules!` *body* below (this
-            // continuation macro), not item position — despite being defined and first invoked
-            // in this same crate, a bare `crate` token inside a macro body still doesn't
-            // reliably resolve once it's forwarded on into `Parent`'s own (different-crate, e.g.
-            // `elwindui-core`) recursive classify chain (see `rewrite_crate_segment`'s own doc
-            // comment — the exact same "bake once, re-expand elsewhere" hazard, confirmed
-            // empirically here too: `cannot find type UIElement in this scope` against a real
-            // backend-appkit build before this fix). `inherit_macro_self_ref_path` (not
-            // `inherit_macro_path`, item-position-only per its own doc comment) for the same
-            // reason.
-            let invoke_path =
-                inherit_macro_path(&parent_bare, inh, inherit_macro_ident(&parent_bare));
-            let own_ext_prefix = rewrite_crate_segment(path_module_prefix(inh).expect(
+            // These are embedded into a `macro_rules!` body below, from which `Parent`'s macros carry
+            // them on, possibly into another crate's macros, so `crate` becomes `$crate` (see
+            // `rewrite_crate_segment`).
+            let parent_module = rewrite_crate_segment(path_module_prefix(inh).expect(
                 "#[class]: internal: inherits argument should already be validated fully-qualified",
             ));
+            let parent_entry = inherit_macro_ident(&parent_bare);
             let own_ext_alias_ident_val = own_ext_alias_ident();
             let inh_rewritten = rewrite_crate_segment(quote! { #inh });
             prelude.push(quote! {
                     macro_rules! #continuation_ident {
                         ([$($OwnTrait:tt)*]) => {
-                            #invoke_path!(#impl_name #ty_generics, #own_ext_prefix :: #own_ext_alias_ident_val $($OwnTrait)*, #inh_rewritten, #inh_rewritten; #(#overrides)*);
+                            #parent_module::#parent_entry!([#parent_module] #impl_name #ty_generics, #parent_module :: #own_ext_alias_ident_val $($OwnTrait)*, #inh_rewritten, #inh_rewritten; #(#overrides)*);
                         };
                     }
                 });
@@ -5319,25 +5294,10 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
         None
     } else {
         let dyn_ident = dyn_accessor_ident(&bare_name);
-        // No further ancestor to recurse to (root mode, e.g. `UIElement`) — `build_inherit_macros` generates its own local terminal check
-        // in that case and ignores `recurse_macro_path` entirely, so `TokenStream2::new()` here is
-        // just a placeholder. Otherwise, this class's *own* knowledge of its `inherits = ..`
-        // target's fully-qualified trait/concrete path is what the next layer needs — see
-        // `build_inherit_macros`'s own doc comment on why this can't be baked in by the next
-        // layer itself.
-        let (recurse_macro_path, recurse_next) = match &args.inherits {
-            Some(inh) => {
-                let parent_bare = last_segment_name(inh).unwrap_or_default();
-                let path = inherit_macro_self_ref_path(
-                    &parent_bare,
-                    inh,
-                    inherit_macro_ident(&parent_bare),
-                );
-                (path, Some(build_ancestor_route(&parent_bare, inh)))
-            }
-            None => (TokenStream2::new(), None),
-        };
-        let recurse_next_ref = recurse_next.as_ref();
+        let recurse_next = args.inherits.as_ref().map(|inh| AncestorRoute {
+            parent: last_segment_name(inh).unwrap_or_default(),
+            concrete_args: rewrite_crate_segment(last_segment_generic_args(inh)),
+        });
         // A root class's `as_ui_element` is a *second* required method beyond `dyn_ident` itself
         // (see `build_inherit_macros`'s own doc comment on `extra_required_names`) — every other
         // shape has none.
@@ -5352,8 +5312,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             true,
             &overridable_names,
             &extra_required_names,
-            &recurse_macro_path,
-            recurse_next_ref,
+            recurse_next.as_ref(),
         ))
     };
 
@@ -5390,8 +5349,13 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
     let macro_reexports = if args.sealed || !owns_inherit_macros {
         TokenStream2::new()
     } else {
-        let entry_ident = inherit_macro_ident(&bare_name);
-        let classify_ident = inherit_macro_classify_ident(&bare_name);
+        let inherit_macro_names = inherit_macros.iter().flat_map(|macros| &macros.names);
+        let parent_module = args
+            .inherits
+            .as_ref()
+            .and_then(path_module_prefix)
+            .map(|path| elwindui_codegen::macro_route::parent_module(&path));
+        let concrete = concrete_alias(&class_name, &visibility);
         let mod_ident = macro_reexport_mod_ident(&bare_name);
         let own_ext_alias_ident_val = own_ext_alias_ident();
         let policy_ident = own_ext_policy_ident(&bare_name);
@@ -5428,9 +5392,10 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
             #[doc(hidden)]
             pub mod #mod_ident {
                 // By their textual names: the macros are defined just before this module.
-                pub use #entry_ident;
-                pub use #classify_ident;
+                #(pub use #inherit_macro_names;)*
                 pub use #sealed_ident;
+                #parent_module
+                #concrete
                 #own_ext_alias
                 pub use #policy_ident;
                 pub use super::#bound_trait_ident;
@@ -5438,6 +5403,7 @@ fn expand_impl(attr_args: ClassArgs, item: syn::ItemImpl, attr_is_empty: bool) -
         }
     };
 
+    let inherit_macros = inherit_macros.map(|macros| macros.macros);
     let out = quote! {
         #(#prelude)*
         #sealed_check_macro

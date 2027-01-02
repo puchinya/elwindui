@@ -17,6 +17,9 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use elwindui_codegen::macro_route::{
+    concrete_alias, concrete_alias_ident, parent_module, parent_module_ident,
+};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::spanned::Spanned;
@@ -307,6 +310,7 @@ pub(crate) fn expand_struct(args: &ComponentArgs, item: syn::ItemStruct) -> Toke
         let expanded = rustc_only(expanded);
         let shape_stub = rust_analyzer_shape_stub(
             &item.ident,
+            &item.vis,
             &item.attrs,
             args.base.as_ref().expect("base_generated implies a base"),
         );
@@ -325,6 +329,7 @@ pub(crate) fn expand_struct(args: &ComponentArgs, item: syn::ItemStruct) -> Toke
 /// query is answered loosely, which is enough for analysis.
 fn rust_analyzer_shape_stub(
     ident: &syn::Ident,
+    visibility: &syn::Visibility,
     attrs: &[syn::Attribute],
     base: &syn::Path,
 ) -> TokenStream2 {
@@ -393,9 +398,10 @@ fn rust_analyzer_shape_stub(
         }
     };
     let inherit_base = quote::format_ident!("__elwindui_inherit_{base_name}");
-    let base_inherit = exported(quote! { #base_macros_of::#inherit_base });
-    let base_alias = exported(quote! { #base_macros_of::__ElwindUIOwnExt });
-    let base_concrete = exported(quote! { #base });
+    let parent = parent_module_ident();
+    let concrete = concrete_alias_ident();
+    let concrete_alias = concrete_alias(ident, visibility);
+    let parent_module = parent_module(&quote! { #base_macros_of });
     let base_capability_exported = exported(base_capability.clone());
     quote! {
         #[cfg(rust_analyzer)]
@@ -423,16 +429,21 @@ fn rust_analyzer_shape_stub(
 
         #[cfg(rust_analyzer)]
         #[allow(unexpected_cfgs)]
-        #base_macros_of::#inherit_base!(#ident, #base_macros_of::__ElwindUIOwnExt, #base, #base;);
+        #base_macros_of::#inherit_base!([#base_macros_of] #ident, #base_macros_of::__ElwindUIOwnExt, #base, #base;);
 
         #[cfg(rust_analyzer)]
         #[allow(unexpected_cfgs)]
         #[doc(hidden)]
         #[macro_export]
         macro_rules! #inherit {
-            ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
+            ([$($module:tt)*] $SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
                 impl $OwnTrait for $SubType {}
-                #base_inherit!($SubType, #base_alias, #base_concrete, #base_concrete;);
+                $($module)*::#parent::#inherit_base!(
+                    [$($module)*::#parent] $SubType,
+                    $($module)*::#parent::__ElwindUIOwnExt,
+                    $($module)*::#parent::#concrete,
+                    $($module)*::#parent::#concrete;
+                );
             };
         }
 
@@ -442,6 +453,8 @@ fn rust_analyzer_shape_stub(
         pub mod #macros_of {
             pub use #inherit;
             pub use super::#ext as __ElwindUIOwnExt;
+            #parent_module
+            #concrete_alias
         }
 
         #[cfg(rust_analyzer)]

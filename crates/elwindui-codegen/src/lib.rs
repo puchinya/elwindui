@@ -2190,9 +2190,9 @@ fn generate_component_impl_real(
                 "{name}: inherits `{base}`, but `{base}` is a user-defined component — write a \
                  full crate-root-qualified path instead of a bare name (e.g. `inherits \
                  crate::ui::{base}`). Also make sure the module exposing `{base}` re-exports it \
-                 with a glob (`pub use some_module::*;`), not a named list — #[class] generates a \
-                 companion `__elwindui_macros_of_{base}` alongside `{base}` itself that a named \
-                 re-export would strand (docs/specs/dsl_spec.md §3)."
+                 with a glob (`pub use some_module::*;`), not a named list — #[class] generates \
+                 companion modules (`__elwindui_macros_of_{base}`, `__elwindui_shape_of_{base}`) \
+                 alongside `{base}` itself that a named re-export would strand (docs/specs/dsl_spec.md §3)."
             )));
         }
     }
@@ -2213,8 +2213,16 @@ fn generate_component_impl_real(
             // (not the base crate's macro expansion that invokes it), so lints and `$crate` behave
             // exactly as for a Component generated directly here.
             let anchor = format_ident!("__elwindui_resolution_anchor");
+            // rustc places what phase two generates at the base's macro, and so reports an error in it
+            // at the use site, only if no other argument of this call has the callback's span. The
+            // entrance that `macro_route` adds has the call site's.
+            let callback_span = proc_macro2::Span::call_site()
+                .located_at(syn::spanned::Spanned::span(&item_impl.self_ty));
+            let callback = quote::quote_spanned! {callback_span=>
+                elwindui::__component_with_base_params
+            };
             return Ok(quote::quote! {
-                #shape_macro!(@required_params elwindui::__component_with_base_params, { #anchor #item_impl });
+                #shape_macro!(@required_params #callback, { #anchor #item_impl });
             });
         }
     }
@@ -2291,7 +2299,9 @@ pub fn generate_component_with_base_params(
     let anchor = anchor.span();
     match generate_component_impl_real(&item_impl) {
         Ok(real) => {
-            rust_analyzer_shadow::gate_real_items_for_rustc(resolve_tokens_at(real, anchor))
+            let scope = macro_route::item_scope("component_inputs", quote::quote!(#item_impl));
+            let routed = macro_route::route_items(real, &scope);
+            rust_analyzer_shadow::gate_real_items_for_rustc(resolve_tokens_at(routed, anchor))
         }
         Err(ComponentGenerationFailure::ItemLocal(error))
         | Err(ComponentGenerationFailure::RegistryDependent(error)) => Err(error),

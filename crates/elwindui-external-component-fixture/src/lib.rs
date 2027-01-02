@@ -527,3 +527,28 @@ pub enum ExternalMode {
     #[label("the second")]
     Second,
 }
+
+/// Issue #143: a public component whose base is in a private module.
+mod private_base {
+    use super::*;
+
+    #[component(inherits VerticalLayout)]
+    pub struct ExternalPrivateBase {
+        #[prop(default = 1)]
+        depth: i32,
+        body: view! {
+            TextBlock { text: format!("{depth}") }
+        },
+    }
+
+    #[component]
+    impl ExternalPrivateBase {}
+}
+
+pub use private_base::ExternalPrivateBaseExt;
+
+#[component(inherits crate::private_base::ExternalPrivateBase)]
+pub struct ExternalOverPrivateBase {}
+
+#[component]
+impl ExternalOverPrivateBase {}

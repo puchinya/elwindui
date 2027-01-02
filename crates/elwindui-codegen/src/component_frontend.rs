@@ -709,7 +709,7 @@ pub(crate) fn component_public_shape(
 /// (rust-analyzer runs one persistent `proc-macro-srv` process workspace-wide, unlike a real `cargo
 /// build`'s one-process-per-crate model where a fresh, empty `OnceLock` per compilation would be
 /// enough on its own).
-fn compiling_crate_key() -> String {
+pub(crate) fn compiling_crate_key() -> String {
     std::env::var("CARGO_CRATE_NAME")
         .or_else(|_| std::env::var("CARGO_PKG_NAME"))
         .unwrap_or_default()
@@ -764,6 +764,15 @@ fn same_crate_components() -> &'static Mutex<HashMap<(String, String), StoredCom
 fn class_backed_constructors() -> &'static Mutex<HashSet<(String, String)>> {
     static REGISTRY: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Whether this crate has a component called `name`, as far as its expansions have come.
+pub(crate) fn is_same_crate_type(name: &str) -> bool {
+    has_class_backed_constructor(name)
+        || same_crate_components()
+            .lock()
+            .expect("same-crate component registry is never poisoned")
+            .contains_key(&(compiling_crate_key(), name.to_string()))
 }
 
 /// Records that the same-crate class-backed Component `name` exports a constructor ABI.

@@ -687,7 +687,7 @@ accessorを呼ぶ。
 #### 生成macroの呼び出し経路（入口module、#143）
 
 `#[class]`と`#[component]`は`#[macro_export]`のmacro(`__elwindui_props_*`、`__elwindui_ctor_*`、
-`__elwindui_template_capabilities_*`、`__elwindui_inherit_*`)を生成する。rustcの
+`__elwindui_template_capabilities_*`、継承の連鎖の`__elwindui_inherit_*`など)を生成する。rustcの
 `macro_expanded_macro_exports_accessed_by_absolute_paths`(既定でdeny)は、macroの展開で作られた`#[macro_export]`の
 macroを、同じcrateの中からcrate rootのpath(`crate::N!`、定義crateの中での`$crate::N!`)で名指しすることを禁じる。
 crate rootをglobで取り込んだmoduleを通す名指しは対象にならない。利用者にcrate rootの`#![allow(..)]`を書かせないため、
@@ -696,22 +696,35 @@ crate rootをglobで取り込んだmoduleを通す名指しは対象にならな
 - **入口**: 同一crateの生成macroを呼ぶ展開は、`mod __elwindui_root_<scope> { pub(crate) use crate::*; }`を1つ持ち、
   `__elwindui_root_<scope>::N!(..)`と呼ぶ。`<scope>`は属性名・`struct`/`impl`・型名で、同じmoduleの展開どうしで
   重ならない。式のmacro(`new!`、`template_view!`)は、展開をブロックにして、その中に入口を置く。
-- **入口の受け渡し**: exportしたmacroの本体は、どの入口から呼ばれたかを知らない。そこで呼び出し側が入口を角括弧で
-  渡し、本体は自分のcrateのmacroを`$($__elwindui_root)*::N!`で呼んで、同じ入口を渡していく。位置は
-  `(@name [入口] ..)`、`__elwindui_inherit_*`だけは`([入口] ..)`である。macroの本体に入口moduleを置かない。
-  `$crate`を使う`use`が、型の位置や複数回の展開で使えないためである。
-- **別crate**: 先頭に`@extern`を付けて呼ぶ。macroは`$crate`を入口として自分を呼び直す。別crateからの展開では`$crate`の
-  名指しは禁止の対象にならない。`elwindui::core::N!`だけは、Coreが定義crateなので`[elwindui::core]`を直接渡し、
-  呼び直しの1段を省く。
-- **class自身のmodule**: `__elwindui_macros_of_<Name>`(継承の連鎖)と`__elwindui_shape_of_<Name>`(形状)は、macroを
-  型と同じ場所で`pub use`する。private moduleの中の基底にも、型のpathだけで到達できる。
+- **入口の受け渡し**: exportしたmacroの本体は、どの入口から呼ばれたかを知らない。そこで呼び出し側が入口を
+  `(@name [入口] ..)`の形で渡し、本体は自分のcrateのmacroを`$($__elwindui_root)*::N!`で呼んで、同じ入口を渡していく。
+  macroの本体に入口moduleを置かない。`$crate`を使う`use`が、型の位置や複数回の展開で使えないためである。
+- **型の隣のmodule**: `__elwindui_shape_of_<Name>`は、propsとcapabilityのmacroを型と同じ場所で`pub use`し、そのcrateの
+  入口`__elwindui_root`も持つ。別crateの親へは`<module>::N!(@name [<module>::__elwindui_root] ..)`で直接進む。中継の展開を
+  挟まないので、エラーの位置は、値を書いたcomponentのままになる。継承の連鎖のmacroは入口を使わず、
+  `__elwindui_macros_of_<Name>`をたどる([`class_macro_design.md`](class_macro_design.md)の「型の隣のmoduleの連鎖」)。
+- **別crateのroot**: `new!`とviewの要素は、別crateのmacroを`some_crate::N!(@extern @name ..)`と呼ぶ。`some_crate`は、定義crateを
+  再exportするだけのcrateのことがあるので、macroが`$crate`を入口として自分を呼び直す。別crateからの展開では`$crate`の名指しは
+  禁止の対象にならない。`elwindui::core::N!`だけは、Coreが定義crateなので`[elwindui::core]`を直接渡し、呼び直しの1段を省く。
+- **自分のcrateの別名**: `extern crate self as me;`があると、`me::Foo`は自分のcrateの型である。proc-macroには、`me`が別crateか
+  どうか分からない。このcrateにも同じ名前のcomponentが登録されているときだけ、`me`のrootを取り込む入口を作り、
+  `<入口>::N!(@extern __elwindui_crate_<呼び出し側のcrate名> [<入口>] @name ..)`と呼ぶ。macroは、生成時のcrate名と同じなら
+  渡された入口を、違えば`$crate`を使う。`inherits`での別名は、`#[class]`がエラーにする。`me`が`use some_crate as me;`のように
+  module内の`use`で付けた名前でもよいよう、入口は内側に`__elwindui_scope`を置き、そこから展開先のmoduleの名前を解決する。
+- **2段階で生成するcomponentのspan**: 基底の必須入力を別crateのmacroに問い合わせるcomponentは、基底のmacroが
+  `__component_with_base_params`を呼び返して生成する。書き換えは、生成したtokenを1段目の文脈に付け直す前に行う。後に行うと、
+  追加したtokenの`$crate`が基底のcrateを指す。呼び返すmacroのpathには、入口と異なる位置のspanを付ける。同じspanだと、rustcが
+  生成物の位置をcomponent自身とみなし、エラーの位置が、値を書いたcomponentではなく途中のcomponentになる。
 
 生成器は`crate::N!(..)`と`$crate::N!(..)`をそのまま書く。`macro_route`が、proc-macroの入口で、完成した展開を1回だけ
 書き換える。利用者が書いた別名のmacroには触れない。生成した`#[class]`は2回この書き換えを通るので、すでに入口を渡している
 呼び出しは変えない。
 
-入口はcrate rootを取り込むだけなので、関数の中で定義した型のmacroも解決できる(`#[macro_export]`は常にcrate rootに
-置かれる)。rust-analyzerは、関数の中の型のmacroをcrate rootから見つけられない。
+関数の中で定義した型のmacroも、入口から見つかる(`#[macro_export]`は常にcrate rootに置かれる)。ただし、型の隣の
+moduleは`super`で型を指し、関数の中ではそれが関数の外のmoduleになるので、`inherits`を書いたcomponentは関数の中に定義できない。rust-analyzerは、関数の中の型のmacroをcrate rootから
+見つけられない。
+
+rust-analyzer用のshadowは、別crateの`new!`のために、値を使って結果の型だけを返す`__elwindui_ctor_<Name>!`を持つ。
 
 #### componentのoverrideの橋渡し
 

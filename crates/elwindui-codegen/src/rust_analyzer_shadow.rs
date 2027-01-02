@@ -48,6 +48,9 @@
 
 use crate::ast::{self, ComponentDef};
 use crate::codegen::is_external_host_composition_base;
+use crate::macro_route::{
+    concrete_alias, concrete_alias_ident, parent_module, parent_module_ident,
+};
 // `ComponentPublicShape` is not named directly in this file (only `component_public_shape`'s return
 // value, used structurally) but is re-exported as part of this module's own documented surface
 // (`docs/design/tools/codegen_design.md` §3.2a) alongside the function/enum this file does use.
@@ -260,9 +263,20 @@ pub(crate) fn build_component_struct_shadow(
         pub fn new(#ctor_params) -> Self {
             unreachable!()
         }
+
+        /// What `new!` in another crate evaluates to (`constructor_macro_shadow`).
+        #[doc(hidden)]
+        pub fn __elwindui_constructed() -> Self {
+            unreachable!()
+        }
     };
     let rc_constructors = quote! {
         pub fn new(#ctor_params) -> std::rc::Rc<Self> {
+            unreachable!()
+        }
+
+        #[doc(hidden)]
+        pub fn __elwindui_constructed() -> std::rc::Rc<Self> {
             unreachable!()
         }
 
@@ -503,25 +517,29 @@ pub(crate) fn build_component_struct_shadow(
             if component.base_path.is_none() && is_external_host_composition_base(base_name) {
                 host_extension_forward_impl(base_name, quote! { $SubType })
             } else {
-            // These paths are spliced into an exported `macro_rules!` that downstream crates
-            // expand, so a crate-relative base path must name the defining crate (`$crate`).
-            let base_macro = exported_macro_path(base_inherit_macro_path(component, base_name));
-            let base_alias = exported_macro_path(base_own_trait_alias_path(component, base_name));
-            let base_concrete = exported_macro_path(base_type_path(component, base_name));
+            // Through this class's own module: its base may be in a module that the caller cannot name.
+            let inherit = format_ident!("__elwindui_inherit_{base_name}");
+            let parent = parent_module_ident();
+            let concrete = concrete_alias_ident();
             quote! {
-                #base_macro!(
-                    $SubType,
-                    #base_alias,
-                    #base_concrete,
-                    #base_concrete;
+                $($module)*::#parent::#inherit!(
+                    [$($module)*::#parent] $SubType,
+                    $($module)*::#parent::__ElwindUIOwnExt,
+                    $($module)*::#parent::#concrete,
+                    $($module)*::#parent::#concrete;
                 );
             }
         };
+        let concrete = concrete_alias(ident, &item_struct.vis);
+        let of_host = component.base_path.is_none() && is_external_host_composition_base(base_name);
+        let parent_module = (!of_host).then(|| {
+            parent_module(&base_macro_module_prefix(component, base_name))
+        });
         quote! {
             #[doc(hidden)]
             #[macro_export]
             macro_rules! #component_inherit_ident {
-                ($SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
+                ([$($module:tt)*] $SubType:ty, $OwnTrait:path, $OwnConcrete:path, $RootConcrete:path; $($overrides:tt)*) => {
                     impl $OwnTrait for $SubType {}
                     #base_forward
                 };
@@ -531,6 +549,8 @@ pub(crate) fn build_component_struct_shadow(
             pub mod #component_macro_mod_ident {
                 pub use #component_inherit_ident;
                 pub use super::#component_ext_ident as __ElwindUIOwnExt;
+                #parent_module
+                #concrete
             }
         }
     });
@@ -547,9 +567,10 @@ pub(crate) fn build_component_struct_shadow(
             let base_path = base_type_path(component, base_name);
             let inherit_macro = base_inherit_macro_path(component, base_name);
             let own_trait_alias = base_own_trait_alias_path(component, base_name);
+            let base_module = base_macro_module_prefix(component, base_name);
             quote! {
                 #inherit_macro!(
-                    #ident,
+                    [#base_module] #ident,
                     #own_trait_alias,
                     #base_path,
                     #base_path;
@@ -559,7 +580,11 @@ pub(crate) fn build_component_struct_shadow(
 
     let id_accessors = id_accessor_shadow(ident, view)?;
 
+    let constructor_macro = constructor_macro_shadow(ident);
+
     gate_shadow_items(quote! {
+        #constructor_macro
+
         pub struct #ident {
             #base_field
         }
@@ -673,20 +698,6 @@ fn base_ext_trait_path(component: &ComponentDef, base_name: &str) -> TokenStream
     quote! { #path }
 }
 
-/// Rewrites a leading `crate` path segment to `$crate` for use inside an exported
-/// `macro_rules!` body, which may be expanded in another crate.
-fn exported_macro_path(path: TokenStream) -> TokenStream {
-    let mut tokens = path.into_iter().peekable();
-    let mut out = TokenStream::new();
-    if let Some(proc_macro2::TokenTree::Ident(first)) = tokens.peek() {
-        if first == "crate" {
-            out.extend(quote! { $ });
-        }
-    }
-    out.extend(tokens);
-    out
-}
-
 fn base_inherit_macro_path(component: &ComponentDef, base_name: &str) -> TokenStream {
     let prefix = base_macro_module_prefix(component, base_name);
     let ident = format_ident!("__elwindui_inherit_{base_name}");
@@ -721,6 +732,28 @@ fn snake_case_ident(name: &str) -> String {
         out.extend(ch.to_lowercase());
     }
     out
+}
+
+/// The constructor macro as `new!` in another crate calls it: it uses every value and gives the
+/// result its type.
+fn constructor_macro_shadow(ident: &syn::Ident) -> TokenStream {
+    let name = format_ident!("__elwindui_ctor_{ident}");
+    quote! {
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #name {
+            (@new $target:ty, props = [$(($name:ident => $value:expr)),* $(,)?]) => {{
+                $(let _ = &($value);)*
+                <$target>::__elwindui_constructed()
+            }};
+            (@environment $target:ty) => { () };
+            (@if_text_input $name:ident, { $($text:tt)* }, { $($other:tt)* }) => { $($other)* };
+            (@new_initial_params $value:expr, props = [$($props:tt)*], environment = $environment:expr) => {
+                let _ = $environment;
+            };
+            ($($other:tt)*) => {};
+        }
+    }
 }
 
 fn host_extension_forward_impl(base_name: &str, target: TokenStream) -> TokenStream {

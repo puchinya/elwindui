@@ -182,13 +182,8 @@ fn expand_component(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro]
 pub fn __component_with_base_params(input: TokenStream) -> TokenStream {
-    let item = match input.clone().into_iter().next() {
-        Some(proc_macro::TokenTree::Group(item)) => item.stream(),
-        _ => TokenStream::new(),
-    };
-    let scope = item_scope("component_inputs", item);
     match elwindui_codegen::generate_component_with_base_params(input.into()) {
-        Ok(tokens) => route_items(tokens.into(), &scope),
+        Ok(tokens) => tokens.into(),
         Err(e) => {
             let msg = format!("#[elwindui::component]: {e}");
             quote::quote! { compile_error!(#msg); }.into()
@@ -570,49 +565,6 @@ fn route_items(tokens: TokenStream, scope: &str) -> TokenStream {
     elwindui_codegen::macro_route::route_items(tokens.into(), scope).into()
 }
 
-/// A name for the expansion of `attribute` on `item`, which no other expansion in the same module
-/// has: the attribute, `struct` or `impl`, and the type's name.
 fn item_scope(attribute: &str, item: TokenStream) -> String {
-    use proc_macro::TokenTree;
-    let mut kind = "";
-    let mut name = None;
-    // The depth inside the parameters of `impl<T: Fn() -> u8> Name<T>`.
-    let mut depth = 0;
-    let mut previous = ' ';
-    for token in item {
-        let mut punct = ' ';
-        match token {
-            TokenTree::Ident(ident) if kind.is_empty() => match ident.to_string().as_str() {
-                "struct" => kind = "struct",
-                "impl" => kind = "impl",
-                _ => {}
-            },
-            // The last name of `impl path::Name`.
-            TokenTree::Ident(ident) if depth == 0 => name = Some(ident.to_string()),
-            TokenTree::Punct(token) if !kind.is_empty() => {
-                punct = token.as_char();
-                match punct {
-                    ':' => {}
-                    _ if name.is_some() => break,
-                    '<' => depth += 1,
-                    '>' if previous != '-' => depth -= 1,
-                    _ => {}
-                }
-            }
-            TokenTree::Group(_) if name.is_some() => break,
-            // A type that a `macro_rules!` passed as one fragment.
-            TokenTree::Group(group)
-                if !kind.is_empty() && group.delimiter() == proc_macro::Delimiter::None =>
-            {
-                name = group
-                    .stream()
-                    .into_iter()
-                    .last()
-                    .map(|last| last.to_string());
-            }
-            _ => {}
-        }
-        previous = punct;
-    }
-    format!("{attribute}_{kind}_{}", name.unwrap_or_default())
+    elwindui_codegen::macro_route::item_scope(attribute, item.into())
 }

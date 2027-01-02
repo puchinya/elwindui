@@ -71,7 +71,7 @@ error: `#[overrides] #[computed]`: `missing` is not a `#[computed]` field of `Ba
 98 | #[component]
    | ------------ in this attribute macro expansion
    |
-   = note: this error originates in the macro `$crate::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `elwindui::ui::__elwindui_shape_of_VerticalLayout::__elwindui_root::__elwindui_props_UIElement` which comes from the expansion of the attribute macro `component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 warning: unused import: `std::rc::Rc`
  --> tests/ui/computed_rules.rs:2:5

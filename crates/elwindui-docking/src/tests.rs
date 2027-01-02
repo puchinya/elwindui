@@ -317,11 +317,13 @@ fn default_model() -> DockLayoutModel {
     let second = item("second");
     let third = item("third");
     let root = Node::Split {
+        size: Default::default(),
         orientation: Orientation::Horizontal,
         children: vec![
             WeightedNode {
                 weight: 2.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("documents")),
                     items: vec![first, second],
                     selected: Some(item("first")),
@@ -330,6 +332,7 @@ fn default_model() -> DockLayoutModel {
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("tools")),
                     items: vec![third],
                     selected: Some(item("third")),
@@ -1001,11 +1004,13 @@ fn group_move_and_generated_empty_groups_normalize_without_losing_items() {
     assert!(moved.is_item_active(&item("first")));
 
     let root = Node::Split {
+        size: Default::default(),
         orientation: Orientation::Vertical,
         children: vec![
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("only")),
                     items: vec![item("only-item")],
                     selected: None,
@@ -1014,6 +1019,7 @@ fn group_move_and_generated_empty_groups_normalize_without_losing_items() {
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Generated(42),
                     items: Vec::new(),
                     selected: None,
@@ -1031,11 +1037,13 @@ fn group_move_and_generated_empty_groups_normalize_without_losing_items() {
 fn duplicate_live_references_are_deterministically_deduplicated() {
     let duplicate = item("duplicate");
     let root = Node::Split {
+        size: Default::default(),
         orientation: Orientation::Horizontal,
         children: vec![
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("first-group")),
                     items: vec![duplicate.clone()],
                     selected: Some(duplicate.clone()),
@@ -1044,6 +1052,7 @@ fn duplicate_live_references_are_deterministically_deduplicated() {
             WeightedNode {
                 weight: 1.0,
                 node: Node::Group {
+                    size: Default::default(),
                     group: InternalDockGroupKey::Authored(group("second-group")),
                     items: vec![duplicate.clone()],
                     selected: Some(duplicate),
@@ -3558,6 +3567,98 @@ fn a_column_record_follows_only_its_own_groups() {
 }
 
 #[test]
+fn a_fixed_column_keeps_its_width_through_every_change_of_its_groups() {
+    let size = Size {
+        width: 1400.0,
+        height: 700.0,
+    };
+    let docking_with_column = || {
+        let sized = |name: &str| {
+            let group = sized_group(name);
+            group.set_dock_size(DockSize::width(200.0));
+            group as Rc<dyn UIElementExt>
+        };
+        let column = DockSplitPanel::new_panel();
+        column.set_orientation(Orientation::Vertical);
+        column.set_children(vec![sized("a"), sized("b")]);
+        let split = DockSplitPanel::new_panel();
+        let mut children: Vec<_> = ["d0", "d1", "d2", "d3"]
+            .map(|name| sized_group(name) as Rc<dyn UIElementExt>)
+            .to_vec();
+        children.push(column as Rc<dyn UIElementExt>);
+        split.set_children(children);
+        let docking = DockingControl::__new_unmounted();
+        docking.set_content(split);
+        docking.mount(application_environment());
+        assert!(docking.apply_template());
+        docking
+    };
+    let move_to = |docking: &Rc<DockingControl>, name: &str, target: &str, side| {
+        let to = DockPlacement::SplitGroup {
+            group: group(target),
+            side,
+            weight: 1.0,
+        };
+        let layout = docking.layout();
+        layout.with_item_moved(&item(name), to).unwrap()
+    };
+    let last = |docking: &Rc<DockingControl>, layout: DockLayoutModel| {
+        docking.set_layout(layout);
+        let root: Rc<dyn UIElementExt> = docking.clone();
+        layout_root(&root, size);
+        let sizes = first_split_grid(docking).resolved_column_sizes();
+        *sizes.last().unwrap()
+    };
+
+    // Divided along the width again and again, then across it.
+    let docking = docking_with_column();
+    for (name, side) in [
+        ("d1-item", DockSide::Right),
+        ("d2-item", DockSide::Right),
+        ("d3-item", DockSide::Bottom),
+    ] {
+        let layout = move_to(&docking, name, "a", side);
+        assert_eq!(last(&docking, layout), 200.0, "{name}");
+    }
+    // Its groups leave in any order.
+    for name in ["a-item", "d2-item", "b-item", "d1-item"] {
+        let layout = docking.layout().with_item_closed(&item(name)).unwrap();
+        assert_eq!(last(&docking, layout), 200.0, "{name}");
+    }
+
+    // One of the two stacked groups is put beside the other.
+    let docking = docking_with_column();
+    let layout = move_to(&docking, "b-item", "a", DockSide::Right);
+    assert_eq!(last(&docking, layout), 200.0);
+
+    // The groups closed and declared again in one update do not change what is left.
+    let docking = docking_with_column();
+    let layout = move_to(&docking, "d1-item", "a", DockSide::Bottom);
+    last(&docking, layout);
+    let layout = docking.layout().with_item_closed(&item("b-item")).unwrap();
+    let layout = layout.with_item_closed(&item("a-item")).unwrap();
+    assert_eq!(last(&docking, layout.clone()), 200.0);
+    // The declared group comes back with its own size; a splitter changes only that one.
+    let layout = layout.with_item_reopened(&item("a-item")).unwrap();
+    assert_eq!(last(&docking, layout), 200.0);
+    let tree = first_split_grid(&docking).resolved_column_sizes();
+    assert_eq!(tree.len(), 2);
+    drag_split(&docking, size, 0, -50.0);
+    let width = |name: &str| {
+        let realization = docking.realization_for_test().unwrap();
+        let wrapper = realization.borrow().wrapper_for_test(&item(name)).unwrap();
+        let content = wrapper.__content_opt().unwrap();
+        SurfaceRegistry::bounds_in_host_root(&content)
+            .unwrap()
+            .width
+    };
+    let kept = width("d1-item");
+    let layout = docking.layout().with_item_closed(&item("d2-item")).unwrap();
+    assert_eq!(last(&docking, layout), 250.0);
+    assert_eq!(width("d1-item"), kept);
+}
+
+#[test]
 fn a_declared_fixed_column_keeps_its_width_when_a_drop_divides_one_group_along_it() {
     let tools = ["upper", "lower"].map(|name| {
         let group = sized_group(name);
@@ -4545,6 +4646,7 @@ fn restored_generated_group_allocator_advances_past_restored_ids() {
 #[test]
 fn removed_authored_groups_relocate_live_and_return_state_to_current_defaults() {
     let replacement_root = Node::Group {
+        size: Default::default(),
         group: InternalDockGroupKey::Authored(group("replacement")),
         items: vec![item("first"), item("second"), item("third")],
         selected: Some(item("first")),

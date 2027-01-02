@@ -84,6 +84,53 @@ fn collect_authored_defaults(
     }
 }
 
+/// Where a node's declared size along one axis comes from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SizeSource {
+    /// The node's own declaration: a declared group's size, or for a split that of its children.
+    #[default]
+    Own,
+    /// The split around the node took the size over, so the node only shares it by weight.
+    Given,
+    /// The size of a declared group that a drop divided. `copy` is 0 unless the group is declared
+    /// again elsewhere while its size is still in use here.
+    From { group: DockGroupId, copy: u64 },
+}
+
+/// The [`SizeSource`] of both axes. It is no part of the layout's value: a snapshot leaves it out,
+/// and layouts that differ only here are equal.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NodeSize {
+    pub(crate) width: SizeSource,
+    pub(crate) height: SizeSource,
+}
+
+impl PartialEq for NodeSize {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl NodeSize {
+    pub(crate) fn along(&self, width: bool) -> &SizeSource {
+        if width { &self.width } else { &self.height }
+    }
+
+    fn along_mut(&mut self, width: bool) -> &mut SizeSource {
+        if width {
+            &mut self.width
+        } else {
+            &mut self.height
+        }
+    }
+}
+
+/// A number for [`SizeSource::From`] that no other source in the process has.
+fn next_size_copy() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WeightedNode {
     pub(crate) weight: f32,
@@ -95,12 +142,48 @@ pub(crate) enum Node {
     Split {
         orientation: Orientation,
         children: Vec<WeightedNode>,
+        size: NodeSize,
     },
     Group {
         group: InternalDockGroupKey,
         items: Vec<DockItemId>,
         selected: Option<DockItemId>,
+        size: NodeSize,
     },
+}
+
+impl Node {
+    pub(crate) fn size(&self) -> &NodeSize {
+        match self {
+            Self::Split { size, .. } | Self::Group { size, .. } => size,
+        }
+    }
+
+    fn size_mut(&mut self) -> &mut NodeSize {
+        match self {
+            Self::Split { size, .. } | Self::Group { size, .. } => size,
+        }
+    }
+
+    /// Takes the declared size along an axis away from the node, for the split that a drop puts
+    /// around it.
+    fn take_size(&mut self, width: bool) -> SizeSource {
+        let declared = match self {
+            Self::Group {
+                group: InternalDockGroupKey::Authored(group),
+                ..
+            } => Some(group.clone()),
+            _ => None,
+        };
+        let size = self.size_mut().along_mut(width);
+        let taken = match (size.clone(), declared) {
+            (SizeSource::Own, Some(group)) => SizeSource::From { group, copy: 0 },
+            (from @ SizeSource::From { .. }, _) => from,
+            _ => return SizeSource::Own,
+        };
+        *size = SizeSource::Given;
+        taken
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1082,11 +1165,13 @@ impl DockLayoutModel {
             group: key,
             items: vec![item.clone()],
             selected: Some(item),
+            size: NodeSize::default(),
         };
         match self.workspace.main_root.take() {
             None => self.workspace.main_root = Some(new_group),
             Some(root) => {
                 self.workspace.main_root = Some(Node::Split {
+                    size: NodeSize::default(),
                     orientation: Orientation::Horizontal,
                     children: vec![
                         WeightedNode {
@@ -1146,15 +1231,22 @@ impl DockLayoutModel {
                     group: key,
                     items: vec![item.clone()],
                     selected: Some(item),
+                    size: NodeSize::default(),
                 };
                 let mut placed = false;
                 if let Some(root) = self.workspace.main_root.as_mut() {
-                    placed = split_group(root, &group, new_group.clone(), side, weight);
+                    placed = split_group(root, &group, new_group.clone(), side, weight, None);
                 }
                 if !placed {
                     for floating in &mut self.workspace.floating_roots {
-                        if split_group(&mut floating.root, &group, new_group.clone(), side, weight)
-                        {
+                        if split_group(
+                            &mut floating.root,
+                            &group,
+                            new_group.clone(),
+                            side,
+                            weight,
+                            None,
+                        ) {
                             placed = true;
                             break;
                         }
@@ -1175,6 +1267,7 @@ impl DockLayoutModel {
                     group: key,
                     items: vec![item.clone()],
                     selected: Some(item),
+                    size: NodeSize::default(),
                 };
                 let wrap_root = |old_root: Option<Node>, new_group: Node| match old_root {
                     None => new_group,
@@ -1189,6 +1282,7 @@ impl DockLayoutModel {
                             node: root,
                         };
                         Node::Split {
+                            size: NodeSize::default(),
                             orientation,
                             children: if side.is_leading() {
                                 vec![new_child, old_child]
@@ -1221,6 +1315,7 @@ impl DockLayoutModel {
                         group: key,
                         items: vec![item.clone()],
                         selected: Some(item),
+                        size: NodeSize::default(),
                     },
                 });
             }
@@ -1453,6 +1548,66 @@ impl DockLayoutModel {
         if self.workspace.next_generated_group_id <= self.max_generated_group_id() {
             self.workspace.next_generated_group_id = self.max_generated_group_id() + 1;
         }
+        self.separate_sizes();
+    }
+
+    /// The roots in the order of [`RootKind`]: the main one, then the floating ones.
+    pub(crate) fn roots(&self) -> (Option<&Node>, impl Iterator<Item = &Node>) {
+        let floating = self.workspace.floating_roots.iter().map(|root| &root.root);
+        (self.workspace.main_root.as_ref(), floating)
+    }
+
+    /// Gives a declared group that came back its size under a new number, when the rest of the
+    /// split that took its size over is still in the layout, so that each can be resized alone.
+    fn separate_sizes(&mut self) {
+        fn collect(node: &Node, used: &mut BTreeSet<(DockGroupId, bool)>) {
+            for width in [true, false] {
+                if let SizeSource::From { group, copy: 0 } = node.size().along(width) {
+                    used.insert((group.clone(), width));
+                }
+            }
+            if let Node::Split { children, .. } = node {
+                children.iter().for_each(|child| collect(&child.node, used));
+            }
+        }
+        fn separate(node: &mut Node, used: &BTreeSet<(DockGroupId, bool)>) {
+            match node {
+                Node::Split { children, .. } => {
+                    for child in children {
+                        separate(&mut child.node, used);
+                    }
+                }
+                Node::Group {
+                    group: InternalDockGroupKey::Authored(group),
+                    size,
+                    ..
+                } => {
+                    for width in [true, false] {
+                        let size = size.along_mut(width);
+                        if *size == SizeSource::Own && used.contains(&(group.clone(), width)) {
+                            *size = SizeSource::From {
+                                group: group.clone(),
+                                copy: next_size_copy(),
+                            };
+                        }
+                    }
+                }
+                Node::Group { .. } => {}
+            }
+        }
+        let mut used = BTreeSet::new();
+        let (main, floating) = self.roots();
+        main.into_iter()
+            .chain(floating)
+            .for_each(|root| collect(root, &mut used));
+        if used.is_empty() {
+            return;
+        }
+        let floating = self.workspace.floating_roots.iter_mut();
+        let floating = floating.map(|root| &mut root.root);
+        for root in self.workspace.main_root.iter_mut().chain(floating) {
+            separate(root, &used);
+        }
     }
 }
 
@@ -1549,6 +1704,7 @@ fn remove_from_node(node: &mut Node, item: &DockItemId) -> Option<(InternalDockG
             group,
             items,
             selected,
+            ..
         } => {
             let index = items.iter().position(|candidate| candidate == item)?;
             items.remove(index);
@@ -1579,6 +1735,7 @@ fn append_to_group(
             group,
             items,
             selected,
+            ..
         } if group == target => {
             let index = index.unwrap_or(items.len()).min(items.len());
             items.insert(index, item.clone());
@@ -1598,11 +1755,22 @@ fn split_group(
     new_group: Node,
     side: DockSide,
     weight: f32,
+    parent: Option<Orientation>,
 ) -> bool {
     match node {
         Node::Group { group, .. } if group == target => {
-            let old = std::mem::replace(node, new_group.clone());
+            let mut old = std::mem::replace(node, new_group.clone());
             let orientation = side.orientation();
+            // The divided group's size becomes that of the whole. Only where the parts take their
+            // places beside the parent's other children does the group keep its own.
+            let horizontal = orientation == Orientation::Horizontal;
+            let beside = parent.is_none_or(|parent| parent == orientation);
+            let mut size = NodeSize::default();
+            for width in [true, false] {
+                if width != horizontal || !beside {
+                    *size.along_mut(width) = old.take_size(width);
+                }
+            }
             let first = WeightedNode {
                 weight: if side.is_leading() { weight } else { 1.0 },
                 node: if side.is_leading() {
@@ -1618,13 +1786,26 @@ fn split_group(
             *node = Node::Split {
                 orientation,
                 children: vec![first, second],
+                size,
             };
             true
         }
         Node::Group { .. } => false,
-        Node::Split { children, .. } => children
-            .iter_mut()
-            .any(|child| split_group(&mut child.node, target, new_group.clone(), side, weight)),
+        Node::Split {
+            children,
+            orientation,
+            ..
+        } => children.iter_mut().any(|child| {
+            let parent = Some(*orientation);
+            split_group(
+                &mut child.node,
+                target,
+                new_group.clone(),
+                side,
+                weight,
+                parent,
+            )
+        }),
     }
 }
 
@@ -1641,6 +1822,7 @@ fn normalize_node(
             group,
             items,
             selected,
+            size,
         } => {
             if let InternalDockGroupKey::Authored(group_id) = &group
                 && valid_groups.is_some_and(|groups| !groups.contains(group_id))
@@ -1675,11 +1857,13 @@ fn normalize_node(
                 group,
                 items,
                 selected,
+                size,
             })
         }
         Node::Split {
             orientation,
             children,
+            size,
         } => {
             let mut children = children
                 .into_iter()
@@ -1702,7 +1886,14 @@ fn normalize_node(
                 return None;
             }
             if children.len() == 1 {
-                return children.pop().map(|child| child.node);
+                let mut node = children.pop()?.node;
+                // What is left of a divided group has the group's size again.
+                for width in [true, false] {
+                    if let from @ SizeSource::From { .. } = size.along(width) {
+                        *node.size_mut().along_mut(width) = from.clone();
+                    }
+                }
+                return Some(node);
             }
             let total = children.iter().map(|child| child.weight).sum::<f32>();
             if total.is_finite() && total > 0.0 {
@@ -1718,6 +1909,7 @@ fn normalize_node(
             Some(Node::Split {
                 orientation,
                 children,
+                size,
             })
         }
     }
@@ -1754,6 +1946,7 @@ fn find_authored_group(root: &Node, target: &DockGroupId) -> Option<Node> {
                 group: InternalDockGroupKey::Authored(target.clone()),
                 items: Vec::new(),
                 selected: None,
+                size: NodeSize::default(),
             }),
         Node::Split { children, .. } => children
             .iter()
@@ -1767,11 +1960,14 @@ fn empty_authored_root(root: &Node) -> Node {
             group: group.clone(),
             items: Vec::new(),
             selected: None,
+            size: NodeSize::default(),
         },
         Node::Split {
             orientation,
             children,
+            ..
         } => Node::Split {
+            size: NodeSize::default(),
             orientation: *orientation,
             children: children
                 .iter()
@@ -1817,6 +2013,7 @@ fn ensure_authored_group(
         None => *root = Some(group),
         Some(existing) => {
             *root = Some(Node::Split {
+                size: NodeSize::default(),
                 orientation: Orientation::Horizontal,
                 children: vec![
                     WeightedNode {
@@ -1853,6 +2050,7 @@ impl From<&Node> for SnapshotNode {
             Node::Split {
                 orientation,
                 children,
+                ..
             } => Self::Split {
                 orientation: (*orientation).into(),
                 children: children
@@ -1867,6 +2065,7 @@ impl From<&Node> for SnapshotNode {
                 group,
                 items,
                 selected,
+                ..
             } => Self::Group {
                 group: group.into(),
                 items: items.clone(),
@@ -1885,6 +2084,7 @@ impl TryFrom<SnapshotNode> for Node {
                 orientation,
                 children,
             } => Node::Split {
+                size: NodeSize::default(),
                 orientation: orientation.into(),
                 children: children
                     .into_iter()
@@ -1901,6 +2101,7 @@ impl TryFrom<SnapshotNode> for Node {
                 items,
                 selected,
             } => Node::Group {
+                size: NodeSize::default(),
                 group: group.into(),
                 items,
                 selected,

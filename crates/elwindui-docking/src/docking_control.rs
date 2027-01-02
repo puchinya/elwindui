@@ -1296,6 +1296,7 @@ fn authored_node(
             group: crate::model::InternalDockGroupKey::Authored(id),
             items,
             selected,
+            size: Default::default(),
         });
     }
     if let Some(split) = element.as_any().downcast_ref::<crate::DockSplitPanel>() {
@@ -1323,6 +1324,7 @@ fn authored_node(
         return Some(Node::Split {
             orientation: split.orientation_value(),
             children,
+            size: Default::default(),
         });
     }
     None

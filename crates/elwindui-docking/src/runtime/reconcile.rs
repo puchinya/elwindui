@@ -293,15 +293,9 @@ impl GroupRuntimeHost {
             .set_fill(themed_brush(BrushStyle::Separator));
         self.title
             .set_foreground(themed_brush(BrushStyle::Foreground));
-
-        self.pin_button.children().clear();
-        self.pin_button
-            .children()
-            .add(RuntimeRealization::private_icon(true));
-        self.close_button.children().clear();
-        self.close_button
-            .children()
-            .add(RuntimeRealization::private_icon(false));
+        // In place, so that a press on a button survives.
+        super::support::repaint_hosted_icon(&self.pin_button, ChromeIcon::Pin);
+        super::support::repaint_hosted_icon(&self.close_button, ChromeIcon::Close);
     }
 }
 
@@ -602,11 +596,8 @@ impl RuntimeRealization {
         for floating in &self.floating {
             floating.surface.refresh_theme();
         }
-        for (group, view) in &self.groups {
-            // Theme/template refreshes can recreate the visible tab presentation. Restore the
-            // retained model selection before refreshing its chrome so a theme switch cannot
-            // briefly or permanently show index zero for a different active item.
-            view.set_selected_index(self.selected_group_index(group).unwrap_or(0));
+        for view in self.groups.values() {
+            // The view keeps its own selection, which differs from the model's during a tab drag.
             view.refresh_theme();
         }
         for host in self.group_hosts.values() {
@@ -1640,7 +1631,9 @@ impl RuntimeRealization {
 
     /// Fixed extent of `node` along an axis (`width` = true), following the reference: a group
     /// with an authored (or runtime-resized) size is fixed; a split perpendicular to the axis is
-    /// fixed when every child is, at the largest child extent. Anything else is star-sized.
+    /// fixed when every child is, at the largest child extent. Children that hold only groups made
+    /// by drops declare no size and do not count, so splitting a fixed group keeps its size.
+    /// Anything else is star-sized.
     fn node_fixed_extent(&self, node: &RuntimeNode, width: bool) -> Option<f32> {
         match node {
             RuntimeNode::Group { .. } => {
@@ -1659,13 +1652,15 @@ impl RuntimeRealization {
                     SnapshotOrientation::Horizontal => !width,
                     SnapshotOrientation::Vertical => width,
                 };
-                if !perpendicular || children.is_empty() {
+                if !perpendicular {
                     return None;
                 }
-                children
+                let extents: Option<Vec<f32>> = children
                     .iter()
+                    .filter(|child| !self.node_group_ids(child).is_empty())
                     .map(|child| self.node_fixed_extent(child, width))
-                    .try_fold(0.0_f32, |acc, extent| extent.map(|extent| acc.max(extent)))
+                    .collect();
+                extents?.into_iter().reduce(f32::max)
             }
         }
     }

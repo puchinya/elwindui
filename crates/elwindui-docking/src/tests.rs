@@ -3299,6 +3299,66 @@ fn a_click_on_a_strip_entry_survives_a_layout_update() {
     assert_eq!(shown_pane(&docking), Some(item("third")));
 }
 
+#[test]
+fn a_theme_change_during_a_tab_drag_keeps_the_neighbour_shown() {
+    let (docking, root) = flushed(mounted_default_docking());
+    activate_first_document(&docking);
+    root.flush_interactive_relayout();
+    let realization = docking.realization_for_test().unwrap();
+    let key = SnapshotGroupKey::Authored(group("documents"));
+    let view = realization.borrow().group_for_test(&key).unwrap();
+    let dispatcher = PointerDispatcher::new();
+    let send = |kind, x, y| {
+        let event = pointer_event(kind, Point { x, y });
+        dispatcher.handle(&root, &FocusTracker::new(), event);
+        root.flush_interactive_relayout();
+    };
+    assert_eq!(view.selected_index(), 0);
+    send(LEFT_DOWN, 25.0, 16.0);
+    send(MOVED, 200.0, 300.0);
+    assert_eq!(realization.borrow().drag_item(), Some(item("first")));
+    assert_eq!(view.selected_index(), 1);
+    docking.refresh_runtime_theme_for_test(true);
+    root.flush_interactive_relayout();
+    assert_eq!(view.selected_index(), 1);
+    send(RawPointerEventKind::Canceled, 200.0, 300.0);
+    assert_eq!(view.selected_index(), 0);
+}
+
+#[test]
+fn a_fixed_group_keeps_its_size_when_a_drop_splits_it_across() {
+    let docking = docking_of(&[
+        DockSize::default(),
+        DockSize::default(),
+        DockSize::width(200.0),
+    ]);
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let widths = || {
+        let size = Size {
+            width: 1024.0,
+            height: 420.0,
+        };
+        layout_root(&root, size);
+        first_split_grid(&docking).resolved_column_sizes()
+    };
+    let drop_beside = |name: &str, target: &str, side| {
+        let to = DockPlacement::SplitGroup {
+            group: group(target),
+            side,
+            weight: 1.0,
+        };
+        let moved = docking.layout().with_item_moved(&item(name), to);
+        docking.set_layout(moved.unwrap());
+    };
+    assert_eq!(widths(), [400.0, 400.0, 200.0]);
+    drop_beside("pane-1-item", "pane-2", DockSide::Bottom);
+    assert_eq!(widths(), [812.0, 200.0]);
+    // A star group split the same way still shares the rest.
+    docking.set_layout(docking.layout().with_reset().unwrap());
+    drop_beside("pane-2-item", "pane-0", DockSide::Bottom);
+    assert_eq!(widths(), [506.0, 506.0]);
+}
+
 /// The items whose tab shows the active marker, a visible rectangle of 4 by 16.
 fn marked_items(docking: &Rc<DockingControl>, names: &[&str]) -> Vec<DockItemId> {
     fn marked(element: &Rc<dyn UIElementExt>) -> bool {
@@ -9210,8 +9270,10 @@ fn a_button_acts_only_on_the_item_it_was_pressed_for() {
             send(LEFT_UP);
             assert_eq!(docking.layout(), changed, "pane {in_pane}, button {index}");
 
-            // A whole click still acts on the item shown now.
+            // A whole click still acts on the item shown now, also through a theme change.
             send(LEFT_DOWN);
+            docking.refresh_runtime_theme_for_test(true);
+            layout_root(&root, size);
             send(LEFT_UP);
             let layout = docking.layout();
             assert_ne!(layout, changed, "pane {in_pane}, button {index}");

@@ -1170,16 +1170,9 @@ impl AutoHideOverlay {
         self.header.set_background(Some(dock_fill_brush()));
         self.title
             .set_foreground(themed_brush(BrushStyle::Foreground));
-        self.pin_button.children().clear();
-        self.pin_button.children().add(chrome_icon(
-            ChromeIcon::Pinned,
-            themed_brush(BrushStyle::Foreground),
-        ));
-        self.close_button.children().clear();
-        self.close_button.children().add(chrome_icon(
-            ChromeIcon::Close,
-            themed_brush(BrushStyle::Foreground),
-        ));
+        // In place, so that a press on a button survives.
+        super::support::repaint_hosted_icon(&self.pin_button, ChromeIcon::Pinned);
+        super::support::repaint_hosted_icon(&self.close_button, ChromeIcon::Close);
         for StripEntry {
             marker,
             hovered,

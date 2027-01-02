@@ -347,3 +347,40 @@ fn a_menu_bar_belongs_to_one_window_or_application_menu() {
     let other = elwindui::ui::Window::new();
     other.set_menu_bar(Some(bar));
 }
+
+thread_local! {
+    static CLOSING: RefCell<Weak<dyn WindowExt>> = RefCell::new(Weak::<elwindui::ui::Window>::new());
+}
+
+#[elwindui::component(inherits Window)]
+struct ClosingWindow {
+    seen: Rc<Cell<bool>>,
+
+    body: view! {
+        on_unmount { seen.set(close_in_progress()); }
+        TextBlock { text: "a" }
+    },
+}
+
+#[elwindui::component]
+impl ClosingWindow {}
+
+fn close_in_progress() -> bool {
+    let window = CLOSING.with_borrow(Weak::upgrade).expect("the window");
+    window.as_ui_element().__is_close_in_progress()
+}
+
+/// `application::exit()` waits for a window whose `on_unmount` called it.
+#[test]
+fn a_window_reports_its_close_while_it_unmounts() {
+    let (_log, _guard) = install(true);
+    let seen = Rc::new(Cell::new(false));
+    let window = elwindui::new!(ClosingWindow(seen: seen.clone()));
+    let erased: Rc<dyn WindowExt> = window.clone();
+    CLOSING.set(Rc::downgrade(&erased));
+    window.show();
+    assert!(!close_in_progress());
+    window.close();
+    assert!(seen.get());
+    assert!(!close_in_progress());
+}

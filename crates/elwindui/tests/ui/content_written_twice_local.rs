@@ -22,4 +22,26 @@ struct LocalTwice {
     },
 }
 
+#[elwindui::component(inherits VerticalLayout)]
+#[content(items)]
+struct Items {
+    #[param]
+    items: Vec<std::rc::Rc<dyn elwindui::core::ui::UIElementExt>>,
+    body: view! {
+        Rectangle {}
+    },
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct LocalVecTwice {
+    #[param]
+    given: Vec<std::rc::Rc<dyn elwindui::core::ui::UIElementExt>>,
+    body: view! {
+        Items {
+            items: given
+            TextBlock { text: "a" }
+        }
+    },
+}
+
 fn main() {}

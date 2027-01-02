@@ -127,48 +127,69 @@ pub(crate) fn release_application_menu(id: u64) {
     });
     drop(removed);
 
-    if EXIT_DEFERRED.with(Cell::get) {
-        terminate_if_idle();
-    }
+    resume_deferred_exit();
 }
 
-/// Closes every retained `ApplicationMenu`, including one shown by another's teardown. One whose
-/// `close()` is already running on the call stack stays retained and releases itself.
-fn close_application_menus() {
-    loop {
-        let next = APP_MENUS.with(|menus| {
-            let menus = menus.borrow();
-            let mut open = menus
-                .iter()
-                .filter(|(_, owner)| !owner.as_ui_element().__is_closed());
-            open.next().map(|(id, owner)| (*id, Rc::clone(owner)))
+/// Closes one retained owner whose `close()` is not running yet. Returns whether there was one.
+fn close_next<E, T: ?Sized>(
+    registry: &'static std::thread::LocalKey<RefCell<Vec<E>>>,
+    entry: fn(&E) -> (u64, &Rc<T>),
+    is_closing: fn(&T) -> bool,
+    close: fn(&T),
+) -> bool {
+    let next = registry.with_borrow(|owners| {
+        let mut entries = owners.iter().map(entry);
+        let next = entries.find(|(_, owner)| !is_closing(owner));
+        next.map(|(id, owner)| (id, Rc::clone(owner)))
+    });
+    let Some((id, owner)) = next else {
+        return false;
+    };
+    close(&owner);
+    if !is_closing(&owner) {
+        // Nothing to remove after an ordinary close; a custom override may not release itself.
+        let removed = registry.with_borrow_mut(|owners| {
+            let index = owners.iter().position(|retained| entry(retained).0 == id);
+            index.map(|index| owners.remove(index))
         });
-        let Some((id, menu)) = next else {
-            break;
-        };
-        menu.close();
-        if !menu.as_ui_element().__is_closed() {
-            // Defensive guard against a custom override that does not reach the base `close()`.
-            release_application_menu(id);
-        }
+        drop(removed);
     }
+    true
 }
 
-/// Whether the `close()` of a retained `ApplicationMenu` is still running.
-fn application_menu_is_closing() -> bool {
-    APP_MENUS.with(|menus| {
-        let menus = menus.borrow();
-        menus
-            .iter()
-            .any(|(_, owner)| owner.as_ui_element().__is_closed())
-    })
+/// Closes every retained owner, including one shown while another closes. An owner whose `close()`
+/// is running on the call stack stays retained and releases itself when that `close()` ends.
+fn close_all_owners() {
+    while close_next(
+        &TRAYS,
+        |tray| (tray.id, &tray.owner),
+        |tray| tray.as_ui_element().__is_close_in_progress(),
+        |tray| tray.close(),
+    ) || close_next(
+        &WINDOWS,
+        |window| (window.id, &window.owner),
+        |window| window.as_ui_element().__is_close_in_progress(),
+        |window| window.close(),
+    ) || close_next(
+        &APP_MENUS,
+        |(id, menu)| (*id, menu),
+        |menu| menu.as_ui_element().__is_closed(),
+        |menu| menu.close(),
+    ) {}
+}
+
+fn has_retained_owner() -> bool {
+    TRAYS.with_borrow(|trays| !trays.is_empty())
+        || WINDOWS.with_borrow(|windows| !windows.is_empty())
+        || APP_MENUS.with_borrow(|menus| !menus.is_empty())
 }
 
 /// Issue #254 §2.4: removes the entry under a short `RefCell` borrow, then drops the removed
 /// owner only after that borrow has ended — owner destruction can synchronously re-enter Window
 /// logic (e.g. via `Drop` on content still mounted), which must never observe `WINDOWS` still
 /// mutably borrowed. Unlike WinUI3, application termination stays entirely policy-driven through
-/// `AppDelegate::should_terminate_after_last_window_closed` (§2.12) — no exit call belongs here.
+/// `AppDelegate::should_terminate_after_last_window_closed` (§2.12) — only an
+/// `exit()` that waited for this window continues here.
 pub(crate) fn release_window(id: u64) {
     #[cfg(test)]
     RELEASE_WINDOW_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -182,6 +203,8 @@ pub(crate) fn release_window(id: u64) {
         window.owner.as_ui_element().__native_closed();
     }
     drop(removed);
+
+    resume_deferred_exit();
 }
 
 /// Releases a retained `TrayIcon` entry outside any `RefCell` borrow and terminates the running
@@ -197,23 +220,25 @@ pub(crate) fn release_tray_icon(id: u64) {
     });
     drop(removed);
 
-    terminate_if_idle();
-}
-
-/// Terminates the running event loop when no `Window` or `TrayIcon` is retained and a deferred
-/// `exit()` has no `ApplicationMenu` left to wait for.
-fn terminate_if_idle() {
-    if EXIT_DEFERRED.with(Cell::get) && application_menu_is_closing() {
+    if resume_deferred_exit() {
         return;
     }
     let should_terminate = WINDOWS.with(|windows| windows.borrow().is_empty())
         && TRAYS.with(|trays| trays.borrow().is_empty())
         && APP_LOOP_RUNNING.with(Cell::get);
     if should_terminate {
-        EXIT_DEFERRED.with(|flag| flag.set(false));
         APP_LOOP_RUNNING.with(|running| running.set(false));
         trigger_terminate();
     }
+}
+
+/// Continues an `exit()` that waited for the owner just released. Returns whether there was one.
+fn resume_deferred_exit() -> bool {
+    let deferred = EXIT_DEFERRED.with(Cell::get);
+    if deferred {
+        exit();
+    }
+    deferred
 }
 
 /// Cleanly closes every retained `TrayIcon`, `Window` and `ApplicationMenu` (disposing all
@@ -234,89 +259,12 @@ pub fn exit() {
     // window has been torn down.
     let was_running = APP_LOOP_RUNNING.with(|running| running.replace(false));
 
-    // Closing one owner can show another of any kind, so repeat until nothing is left.
-    let mut deferred_tray_ids = Vec::new();
-    loop {
-        loop {
-            let next = TRAYS.with(|trays| {
-                trays
-                    .borrow()
-                    .iter()
-                    .find(|entry| !deferred_tray_ids.contains(&entry.id))
-                    .map(|entry| (entry.id, Rc::clone(&entry.owner)))
-            });
-            let Some((id, tray)) = next else {
-                break;
-            };
-            let before = TRAYS.with(|trays| trays.borrow().len());
-            tray.close();
-            let after = TRAYS.with(|trays| trays.borrow().len());
-            if after >= before {
-                if tray.as_ui_element().__is_close_in_progress() {
-                    // Close teardown (popup dismiss/unwind, `tray:on_unmount`, or `peer.close()`) is
-                    // actively in progress on the call stack; leave this tray retained so its own
-                    // `release_tray_icon` completes termination strictly after teardown finishes.
-                    deferred_tray_ids.push(id);
-                } else {
-                    // Defensive guard against a custom override failing to release retention.
-                    let removed = TRAYS.with(|trays| {
-                        let mut trays = trays.borrow_mut();
-                        let index = trays.iter().position(|entry| entry.id == id);
-                        index.map(|i| trays.remove(i))
-                    });
-                    drop(removed);
-                }
-            }
-        }
-
-        loop {
-            let window = WINDOWS.with(|windows| {
-                windows
-                    .borrow()
-                    .first()
-                    .map(|entry| Rc::clone(&entry.owner))
-            });
-            let Some(window) = window else {
-                break;
-            };
-            let before = WINDOWS.with(|windows| windows.borrow().len());
-            window.close();
-            let after = WINDOWS.with(|windows| windows.borrow().len());
-            if after >= before {
-                let removed = WINDOWS.with(|windows| {
-                    let mut windows = windows.borrow_mut();
-                    if windows.is_empty() {
-                        None
-                    } else {
-                        Some(windows.remove(0))
-                    }
-                });
-                drop(removed);
-            }
-        }
-
-        close_application_menus();
-
-        let trays_done = TRAYS.with(|trays| {
-            let trays = trays.borrow();
-            trays
-                .iter()
-                .all(|entry| deferred_tray_ids.contains(&entry.id))
-        });
-        if trays_done && WINDOWS.with(|windows| windows.borrow().is_empty()) {
-            break;
-        }
-    }
-
-    let has_pending_trays = TRAYS.with(|trays| !trays.borrow().is_empty());
-    if has_pending_trays || application_menu_is_closing() {
-        // Restore `APP_LOOP_RUNNING` so the last `release_tray_icon` or `release_application_menu`
-        // terminates the app once the closing owner finishes its popup, host teardown, and native
-        // disposal.
-        if was_running {
-            EXIT_DEFERRED.with(|flag| flag.set(true));
-            APP_LOOP_RUNNING.with(|running| running.set(true));
-        }
+    EXIT_DEFERRED.with(|flag| flag.set(false));
+    close_all_owners();
+    if has_retained_owner() {
+        // Each of them is closing further up the call stack; its release calls `exit()` again.
+        EXIT_DEFERRED.with(|flag| flag.set(true));
+        APP_LOOP_RUNNING.with(|running| running.set(was_running));
     } else if was_running {
         trigger_terminate();
     }
@@ -350,7 +298,7 @@ mod application_menu_tests {
         ApplicationMenuPeer, MenuBarPeer, NativePeerFactory, clear_native_peer_factory,
         register_native_peer_factory,
     };
-    use elwindui_core::ui::{ApplicationMenu, ApplicationMenuExt};
+    use elwindui_core::ui::{ApplicationMenu, ApplicationMenuExt, Window};
     use std::cell::Cell;
     use std::rc::{Rc, Weak};
 
@@ -382,6 +330,48 @@ mod application_menu_tests {
             super::exit();
             assert_eq!(during.get(), 0, "the teardown is still running");
         }));
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
+
+    /// An owner shown after `exit()` in the same teardown is closed as well.
+    #[test]
+    fn a_deferred_exit_closes_what_was_shown_after_it() {
+        let terminations = count_terminations();
+        super::APP_LOOP_RUNNING.with(|running| running.set(true));
+        let menu = shown().upgrade().expect("retained while shown");
+        let later = Rc::new(Cell::new(None));
+        let shown_later = later.clone();
+        menu.__close_with_host_teardown(Box::new(move || {
+            super::exit();
+            super::retain_window(Window::new());
+            shown_later.set(Some(shown()));
+        }));
+        let later = later.take().expect("shown in the teardown");
+        assert!(later.upgrade().is_none(), "closed before the end");
+        super::WINDOWS.with_borrow(|windows| assert!(windows.is_empty()));
+        assert_eq!(terminations.get(), 1);
+        clear_native_peer_factory();
+        super::reset_window_lifecycle_test_state();
+    }
+
+    #[test]
+    fn exit_from_a_closing_window_waits_for_its_teardown() {
+        let terminations = count_terminations();
+        super::APP_LOOP_RUNNING.with(|running| running.set(true));
+        let window = Window::new();
+        let id = super::retain_window(window.clone());
+        let other = super::retain_window(Window::new());
+        let closing = window.__begin_close();
+        super::exit();
+        super::WINDOWS.with_borrow(|windows| {
+            assert!(windows.iter().any(|window| window.id == id));
+            assert!(windows.iter().all(|window| window.id != other));
+        });
+        assert_eq!(terminations.get(), 0, "the teardown is still running");
+        super::release_window(id);
+        drop(closing);
         assert_eq!(terminations.get(), 1);
         clear_native_peer_factory();
         super::reset_window_lifecycle_test_state();

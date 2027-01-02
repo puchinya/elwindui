@@ -5,3 +5,11 @@ error: LocalTwice: `inner` of `Slot` is written both by name and as a nested ele
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: LocalVecTwice: `items` of `Items` is written both by name and as a nested element; write it once
+  --> tests/ui/content_written_twice_local.rs:35:1
+   |
+35 | #[elwindui::component(inherits VerticalLayout)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

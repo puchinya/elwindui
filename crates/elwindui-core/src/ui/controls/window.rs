@@ -54,6 +54,7 @@ pub struct Window {
     title: RefCell<Option<String>>,
     menu_bar: MenuBarSlot,
     closed: Cell<bool>,
+    close_in_progress: Cell<bool>,
     content: RefCell<Option<Rc<dyn UIElementExt>>>,
     backdrop: Cell<SurfaceBackdrop>,
     transparent: Cell<bool>,
@@ -178,6 +179,7 @@ impl Window {
     /// has no native window to close. The menu bar is detached first, so it can be used elsewhere.
     #[overridable]
     fn close(&self) {
+        let _closing = self.as_ui_element().__begin_close();
         self.as_ui_element().release_menu_bar();
         if let Some(peer) = self.as_ui_element().peer.get() {
             peer.close();
@@ -284,6 +286,7 @@ impl Window {
             title: RefCell::new(None),
             menu_bar: MenuBarSlot::new(),
             closed: Cell::new(false),
+            close_in_progress: Cell::new(false),
             content: RefCell::new(None),
             backdrop: Cell::new(SurfaceBackdrop::System),
             transparent: Cell::new(false),
@@ -384,6 +387,22 @@ impl Window {
         self.release_menu_bar();
     }
 
+    /// Marks a `close()` as running until the returned value is dropped. A generated `close()` holds
+    /// it from before the unmount to the end, so `application::exit()` waits for the whole teardown.
+    #[doc(hidden)]
+    pub fn __begin_close(&self) -> WindowClosing<'_> {
+        WindowClosing {
+            in_progress: &self.close_in_progress,
+            outer: self.close_in_progress.replace(true),
+        }
+    }
+
+    /// Whether a `close()` of this window is running on the call stack.
+    #[doc(hidden)]
+    pub fn __is_close_in_progress(&self) -> bool {
+        self.close_in_progress.get()
+    }
+
     /// Detaches the menu bar for good: a closed window must not keep one from being used elsewhere.
     fn release_menu_bar(&self) {
         self.set_menu_bar(None);
@@ -408,6 +427,20 @@ impl Window {
     #[doc(hidden)]
     pub fn __configure_floating_host(&self) -> Result<(), String> {
         self.__window_peer().configure_floating_host()
+    }
+}
+
+/// See [`Window::__begin_close`].
+#[doc(hidden)]
+#[must_use]
+pub struct WindowClosing<'a> {
+    in_progress: &'a Cell<bool>,
+    outer: bool,
+}
+
+impl Drop for WindowClosing<'_> {
+    fn drop(&mut self) {
+        self.in_progress.set(self.outer);
     }
 }
 

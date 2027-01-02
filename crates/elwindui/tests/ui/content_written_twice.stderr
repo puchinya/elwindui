@@ -13,3 +13,11 @@ error: `content` is written both by name and as a nested element; write it once
    | ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the macro `$crate::__elwindui_props_ScrollView` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `children` is written both by name and as a nested element; write it once
+  --> tests/ui/content_written_twice.rs:45:1
+   |
+45 | #[elwindui::component]
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `$crate::__elwindui_props_ExternalProbeTabs` which comes from the expansion of the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

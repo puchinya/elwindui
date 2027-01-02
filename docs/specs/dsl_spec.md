@@ -1051,7 +1051,7 @@ body: view! {
 
 ### 子要素の格納先フィールドによる制約
 
-子要素の格納先フィールド(付録A `#[content(field_name)]`参照)がリスト型(`Vec<..>`/`ListExt<..>`)の場合、`if`/`match`/`for`のいずれも使える(前節の入れ子ルールも同様)。フィールドが単一値型(例:`ContentControl`/`Window`の`content: Rc<dyn UIElementExt>`)の場合は`if`/`match`のみ使え、`for`は使えない(可変長のリストは単一の格納先に収まらないため)。単一値のフィールドで`if`/`match`を使えるのは、型が`UIElement`を受け取る場合だけで、`MenuBarItem`の`submenu`と`ApplicationMenu`の`menu_bar`では使えない。単一値フィールド配下の`if`/`match`は、入れ子も含めたあらゆる分岐が最終的にちょうど1個の要素に還元できなければならない(1分岐に複数の裸の子要素を書くこともできない)。単一値のフィールドを`content: Rectangle {}`のように名前で書き、同じ要素に裸の子要素も書くと、コンパイルエラーになる。
+子要素の格納先フィールド(付録A `#[content(field_name)]`参照)がリスト型(`Vec<..>`/`ListExt<..>`)の場合、`if`/`match`/`for`のいずれも使える(前節の入れ子ルールも同様)。フィールドが単一値型(例:`ContentControl`/`Window`の`content: Rc<dyn UIElementExt>`)の場合は`if`/`match`のみ使え、`for`は使えない(可変長のリストは単一の格納先に収まらないため)。単一値のフィールドで`if`/`match`を使えるのは、型が`UIElement`を受け取る場合だけで、`MenuBarItem`の`submenu`と`ApplicationMenu`の`menu_bar`では使えない。単一値フィールド配下の`if`/`match`は、入れ子も含めたあらゆる分岐が最終的にちょうど1個の要素に還元できなければならない(1分岐に複数の裸の子要素を書くこともできない)。単一値または`Vec<..>`のフィールドを`content: Rectangle {}`のように名前で書き、同じ要素に裸の子要素も書くと、コンパイルエラーになる。
 
 ### `EnvironmentScope`:subtreeへのEnvironment override
 

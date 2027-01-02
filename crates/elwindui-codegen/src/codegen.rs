@@ -10655,6 +10655,7 @@ fn generate_view(
                 if self.__closed.replace(true) {
                     return;
                 }
+                let __closing = self.base.__begin_close();
                 self.unmount();
                 self.base.close();
             }
@@ -18199,7 +18200,7 @@ fn content_field_type(info: &TypeInfo) -> Option<&str> {
         .map(String::as_str)
 }
 
-fn content_field_is_vec(info: &TypeInfo) -> bool {
+pub(crate) fn content_field_is_vec(info: &TypeInfo) -> bool {
     content_field_type(info).is_some_and(|ty| vec_content_item_type(ty).is_some())
 }
 

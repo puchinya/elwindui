@@ -2683,8 +2683,9 @@ fn check_static_content_shapes(
         if let Some(field) = info.content_field.as_deref().filter(|_| {
             !content_is_external
                 && !node.children.is_empty()
-                && codegen::effective_content_shape(info)
-                    != codegen::EffectiveContentShape::Collection
+                && (codegen::content_field_is_vec(info)
+                    || codegen::effective_content_shape(info)
+                        != codegen::EffectiveContentShape::Collection)
         }) {
             if node
                 .attributes

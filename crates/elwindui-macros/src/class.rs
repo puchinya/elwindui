@@ -2520,8 +2520,8 @@ fn build_props_macro(
             };
         }
     });
-    // `@assert_not_content name`: an element with nested children must not also name its one-slot
-    // content property, because the children would replace that value.
+    // `@assert_not_content name`: an element with nested children must not also name a
+    // content property that holds one element or a `Vec`, because the children would replace that value.
     let assert_not_content_into_arms: Vec<TokenStream2> = shape
         .props
         .iter()

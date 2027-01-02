@@ -698,6 +698,10 @@ impl CustomGridSplitter {
         self.set_resize_session(Some(session.clone()));
         if final_delta != 0.0 {
             self.emit_delta(&session, final_delta);
+            if self.resize_session().is_none() {
+                // The host abandoned it.
+                return;
+            }
         }
         self.set_pressed(false);
         self.sync_visual(false);
@@ -764,6 +768,10 @@ impl CustomGridSplitter {
             self.set_resize_session(Some(session.clone()));
             if effective_delta != 0.0 {
                 self.emit_delta(&session, effective_delta);
+                if self.resize_session().is_none() {
+                    // The host abandoned it.
+                    return true;
+                }
             }
         }
         self.set_resize_session(None);

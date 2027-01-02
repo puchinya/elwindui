@@ -3224,6 +3224,73 @@ fn placing_a_lone_item_beside_itself_keeps_its_group() {
     assert_ne!(root_of(&moved.unwrap()), root_of(&kept));
 }
 
+/// The items whose tab shows the active marker, a visible rectangle of 4 by 16.
+fn marked_items(docking: &Rc<DockingControl>, names: &[&str]) -> Vec<DockItemId> {
+    fn marked(element: &Rc<dyn UIElementExt>) -> bool {
+        element.visibility() == Visibility::Visible
+            && ((element.type_name().contains("Rectangle")
+                && element.as_ui_element().width() == Some(4.0)
+                && element.as_ui_element().height() == Some(16.0))
+                || element.visual_children().iter().any(marked))
+    }
+    let realization = docking.realization_for_test().unwrap();
+    let realization = realization.borrow();
+    let wrapper = |name: &&str| realization.wrapper_for_test(&item(name)).unwrap();
+    names
+        .iter()
+        .filter(|name| {
+            let header: Rc<dyn UIElementExt> = wrapper(name);
+            marked(&header)
+        })
+        .map(|name| item(name))
+        .collect()
+}
+
+#[test]
+fn only_the_active_item_shows_the_marker_after_any_change() {
+    let names = ["pane-0-item", "pane-1-item", "pane-2-item"];
+    let docking = docking_of(&[DockSize::default(); 3]);
+    let root: Rc<dyn UIElementExt> = docking.clone();
+    let apply = |layout: DockLayoutModel| {
+        docking.set_layout(layout);
+        let size = Size {
+            width: 1024.0,
+            height: 420.0,
+        };
+        layout_root(&root, size);
+        let active = docking.layout().active_item();
+        assert_eq!(marked_items(&docking, &names), Vec::from_iter(active));
+    };
+    // Between groups in both directions.
+    for (name, target) in [
+        (names[0], "pane-2"),
+        (names[2], "pane-1"),
+        (names[0], "pane-1"),
+    ] {
+        let active = docking.layout().with_item_activated(&item(name)).unwrap();
+        apply(active.clone());
+        let to = DockPlacement::Group {
+            group: group(target),
+            index: None,
+        };
+        apply(active.with_item_moved(&item(name), to).unwrap());
+    }
+    // Out of a group that disappears, without an active item afterwards.
+    let edge = DockPlacement::RootEdge {
+        side: DockSide::Left,
+        weight: 1.0,
+    };
+    let alone = docking.layout().with_item_moved(&item(names[1]), edge);
+    apply(alone.unwrap().with_item_activated(&item(names[1])).unwrap());
+    apply(docking.layout().with_reset().unwrap());
+    apply(
+        docking
+            .layout()
+            .with_item_activated(&item(names[0]))
+            .unwrap(),
+    );
+}
+
 #[test]
 fn a_second_press_ends_the_tab_drag() {
     let size = Size {
@@ -8617,6 +8684,8 @@ fn an_auto_hide_resize_goes_on_through_a_model_update() {
     docking.set_layout(docking.layout().with_item_closed(&item("second")).unwrap());
     assert_eq!(pane().width, 400.0);
     send(RawPointerEventKind::Moved, 150.0);
+    // A press whose release never came is followed by another.
+    send(RawPointerEventKind::Pressed(MouseButton::Left), 150.0);
     send(RawPointerEventKind::Released(MouseButton::Left), 150.0);
     assert_eq!(pane().width, 450.0);
 

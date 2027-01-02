@@ -510,6 +510,8 @@ impl ListScrollBar {
             }));
             self.invalidate_render();
         } else {
+            // The release of the last thumb drag may never have come.
+            self.drag.set(None);
             list.scroll_page(y > top);
         }
     }

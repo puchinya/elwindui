@@ -270,8 +270,6 @@ struct GroupRuntimeHost {
     /// (`BorderThickness="0,0,0,1"` in `DockStrokeDefaultBrush`).
     content_header_host: Rc<Grid>,
     content_header_rule: Rc<crate::core::ui::Rectangle>,
-    /// The tab carrying the active-document marker, cleared when activity moves.
-    active_tab: Rc<std::cell::RefCell<Option<Rc<CustomTabViewItem>>>>,
     title: Rc<TextBlock>,
     pin_button: Rc<Grid>,
     close_button: Rc<Grid>,
@@ -279,32 +277,6 @@ struct GroupRuntimeHost {
 }
 
 impl GroupRuntimeHost {
-    /// Presents the group's activity like WinUI.Dock's `IsActive` state: the tab view's strip and
-    /// frame lines take the accent, and the active tab shows its marker.
-    fn present_active(
-        &self,
-        view: &CustomTabView,
-        is_active: bool,
-        active_tab: Option<Rc<CustomTabViewItem>>,
-    ) {
-        let mut current = self.active_tab.borrow_mut();
-        let same_tab = match (current.as_ref(), active_tab.as_ref()) {
-            (Some(current), Some(next)) => Rc::ptr_eq(current, next),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_tab {
-            if let Some(previous) = current.take() {
-                previous.set_active_document_marker_visible(false);
-            }
-            *current = active_tab.clone();
-        }
-        if let Some(tab) = active_tab.as_ref() {
-            tab.set_active_document_marker_visible(is_active);
-        }
-        view.set_active_chrome(is_active);
-    }
-
     /// Appearance-only refresh (Issue #370): the caller has checked that the chrome follows the
     /// platform appearance. Repaints in place; children keep their identity.
     fn refresh_appearance(&self) {
@@ -346,8 +318,6 @@ struct PlannedGroup {
     title_visibility: Visibility,
     pin_visibility: Visibility,
     close_visibility: Visibility,
-    is_active: bool,
-    active_tab: Option<Rc<CustomTabViewItem>>,
 }
 
 struct PlannedSplit {
@@ -650,7 +620,6 @@ impl RuntimeRealization {
     ) -> Result<ReconcilePlan, DockLayoutError> {
         let snapshot = model.snapshot();
         crate::snapshot::validate_snapshot(&snapshot)?;
-        let active_item = model.active_item();
         let desired_owners = desired_owners(&snapshot);
         let floating_count = snapshot.floating_roots.len();
         let mut auto_hide_roots = BTreeMap::new();
@@ -727,16 +696,6 @@ impl RuntimeRealization {
                 identity,
                 surface,
             });
-        }
-
-        for planned in planned_groups.values_mut() {
-            if let Some(index) = active_item
-                .as_ref()
-                .and_then(|active| planned.items.iter().position(|item| item == active))
-            {
-                planned.is_active = true;
-                planned.active_tab = planned.tabs.get(index).cloned();
-            }
         }
 
         groups.retain(|key, _| used_groups.contains(key));
@@ -970,6 +929,7 @@ impl RuntimeRealization {
             .into_iter()
             .map(|(address, planned)| (address, (planned.grid, planned.splitters)))
             .collect();
+        self.sync_active_group_chrome(snapshot.active_item.as_ref());
         #[cfg(test)]
         {
             self.full_reconcile_count = self.full_reconcile_count.saturating_add(1);
@@ -1909,7 +1869,7 @@ impl RuntimeRealization {
                     Visibility::Collapsed
                 });
         }
-        self.sync_active_group_chrome(model);
+        self.sync_active_group_chrome(model.active_item().as_ref());
         for owner in self.owners.values_mut() {
             if matches!(owner, RuntimePresentationOwner::AutoHide { .. }) {
                 *owner = RuntimePresentationOwner::None;
@@ -1919,21 +1879,17 @@ impl RuntimeRealization {
         true
     }
 
-    fn sync_active_group_chrome(&self, model: &DockLayoutModel) {
-        let active_item = model.active_item();
-        for (group, host) in &self.group_hosts {
-            let view = self.groups.get(group);
+    /// Presents activity like WinUI.Dock's `IsActive` state: the strip and frame lines of the group
+    /// that holds the active item take the accent, and that item's tab alone shows its marker.
+    /// Every wrapper is visited, so an item that changed or lost its group keeps no old marker.
+    fn sync_active_group_chrome(&self, active: Option<&DockItemId>) {
+        for (group, view) in &self.groups {
             let items = self.group_items.get(group);
-            let active_index = active_item.as_ref().and_then(|active| {
-                items.and_then(|items| items.iter().position(|item| item == active))
-            });
-            let active_tab = active_item
-                .as_ref()
-                .filter(|_| active_index.is_some())
-                .and_then(|active| self.registry.wrapper(active));
-            if let Some(view) = view {
-                host.present_active(view, active_tab.is_some(), active_tab);
-            }
+            let holds = |active| items.is_some_and(|items| items.contains(active));
+            view.set_active_chrome(active.is_some_and(holds));
+        }
+        for (item, wrapper) in &self.registry.wrappers {
+            wrapper.set_active_document_marker_visible(active == Some(item));
         }
     }
 
@@ -2111,8 +2067,6 @@ impl RuntimeRealization {
                         title_visibility,
                         pin_visibility,
                         close_visibility,
-                        is_active: false,
-                        active_tab: None,
                     },
                 );
                 Ok(RuntimeNode::Group {
@@ -2305,7 +2259,6 @@ impl RuntimeRealization {
             content_header,
             content_header_host,
             content_header_rule,
-            active_tab: Rc::new(std::cell::RefCell::new(None)),
             title,
             pin_button,
             close_button,
@@ -2360,9 +2313,6 @@ impl RuntimeRealization {
                 planned.view.select_index(index);
             }
         }
-        planned
-            .host
-            .present_active(&planned.view, planned.is_active, planned.active_tab.clone());
         planned.host.container.children().clear();
         planned.host.container.set_visibility(planned.visibility);
         planned

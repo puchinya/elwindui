@@ -1213,9 +1213,13 @@ fn bind_resize_handlers(
             if args.handled.get() {
                 return;
             }
+            if gesture_press.get().is_some() {
+                // No button starts another resize, and none is a press outside the pane, wherever
+                // the pointer is.
+                args.handled.set(true);
+                return;
+            }
             if event.button != Some(MouseButton::Left) {
-                // During a resize this is no press outside the pane, wherever the pointer is.
-                args.handled.set(gesture_press.get().is_some());
                 return;
             }
             let Some(side) = context_press.borrow().as_ref().map(|(_, side)| *side) else {

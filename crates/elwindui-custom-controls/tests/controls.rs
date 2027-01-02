@@ -1940,6 +1940,51 @@ fn custom_grid_splitter_rejects_out_of_range_pair_without_transaction() {
 }
 
 #[test]
+fn a_resize_abandoned_while_its_delta_is_notified_does_not_complete() {
+    for keyboard in [false, true] {
+        let grid = Grid::new();
+        let columns = [100.0, 6.0, 100.0].map(GridLength::Fixed);
+        grid.set_rows(vec![GridLength::Star(1.0)]);
+        grid.set_columns(columns.to_vec());
+        let splitter = CustomGridSplitter::new_splitter();
+        splitter.set_resize_direction(GridResizeDirection::Columns);
+        splitter.set_resize_behavior(GridResizeBehavior::PreviousAndNext);
+        splitter.set_attached("Grid", "column", 1i32);
+        grid.children().add(splitter.clone());
+        let root: Rc<dyn UIElementExt> = grid.clone();
+        let target: Rc<dyn UIElementExt> = splitter.clone();
+        let size = Size {
+            width: 206.0,
+            height: 100.0,
+        };
+        layout_root(&root, size);
+        let weak = Rc::downgrade(&splitter);
+        splitter.set_on_resize_delta(Box::new(move |_| weak.upgrade().unwrap().abandon_resize()));
+        let completed = Rc::new(RefCell::new(0));
+        let count = completed.clone();
+        splitter.set_on_resize_completed(Box::new(move |_| *count.borrow_mut() += 1));
+        if keyboard {
+            let key = elwindui_core::input::KeyEventArgs {
+                key: elwindui_core::input::Key::Right,
+                modifiers: Default::default(),
+                is_repeat: false,
+            };
+            dispatch_routed(&target, "on_key_down", &key, &RoutedEventArgs::default());
+        } else {
+            for (name, x) in [
+                ("on_pointer_pressed", 103.0),
+                ("on_pointer_released", 123.0),
+            ] {
+                let event = pointer(Point { x, y: 50.0 }, Some(MouseButton::Left));
+                dispatch_routed(&target, name, &event, &RoutedEventArgs::default());
+            }
+        }
+        assert_eq!(*completed.borrow(), 0, "keyboard {keyboard}");
+        assert_eq!(grid.columns.borrow().as_slice(), &columns);
+    }
+}
+
+#[test]
 fn custom_grid_splitter_release_applies_and_notifies_final_delta() {
     #[derive(Debug, PartialEq)]
     enum ResizeObservation {

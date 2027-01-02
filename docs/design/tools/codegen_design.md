@@ -417,6 +417,8 @@ event名とpayload型は宣言metadataから導出する。特定event名をcode
 
 `elwindui`(`crates/elwindui/src/lib.rs`)は、有効なbackend crateと`elwindui_core::ui`を1つの`elwindui::ui`へ再エクスポートする。このため正準パスはbackendに依存しない。`view!`の中の裸のビルトイン名は、生成コードの各構築blockが先頭に持つ`use elwindui::ui::*;`で解決する。DSL独自の名前解決規則ではない。
 
+componentはビルトインと同じ名前(`struct Grid`)でもよい。そのため、生成コードはcomponent自身の型とtraitを元の名前で書かない。componentの隣に別名`__ElwindUIOwn_<Name>`と`__ElwindUIOwn_<Name>Ext`を置き(`own_type_alias`)、それで指す。元の名前で書くのは、型の宣言と`#[class] impl`の対象だけである。
+
 #### Attached property
 
 `#[attached]`の値は、`UIElement`の`(owner, field)`をキーとする型消去された格納領域に入る。書き込みは、構築直後と、値が読むものが変わったときに、`emit_attached_setters`が`set_attached::<T>(..)`を出力して行う。`T`はownerの宣言から決め、同一crateのownerでは`TypeInfo::attached_field_types`、builtinのownerではそのprops macroの`@attached_set`を使う。読み出し側(例: Coreの`grid_cell_of`)は同じ型で`get_attached::<T>(..)`を呼ぶ。owner側のschemaだけで型が決まるので、新しいownerを追加しても`UIElement`とcodegenは変わらない。
@@ -741,6 +743,8 @@ runtime authorityとして利用する。viewを持たないcomponentの通常�
 も同じmetadata semanticsを保ち、component-to-componentの既存挙動を変更しない。生成された
 component型に残る同名のinherent compatibility methodは、既存の具象component APIを保つための
 直接呼出し面であり、hostのtrait-object dispatchや別のoverride chainではない。
+
+派生componentは、基底のmethodの本体を写して持つ。本体の`base::f()`は、同じcrateの基底の本体を写したprivate method `__base_f`の呼び出しになる。基底が別のcrateにあるときは本体を写せないので、`__base_f`は`self.base.f()`を呼ぶ。この`self.base`は派生ごとに別の型なので、そのようなmethodをさらに継承するcomponentは、本体を写さずに`self.base.f()`を呼ぶ(`call_what_reaches_past_the_base`)。
 
 ## 4. Diagnostic設計
 

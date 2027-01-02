@@ -115,7 +115,7 @@
 //! needed anywhere, even when `inherits` crosses a crate boundary.
 //!
 use elwindui_codegen::macro_route::{
-    concrete_alias, concrete_alias_ident, inheritance_macros, may_be_another_crate,
+    base_deref, concrete_alias, concrete_alias_ident, inheritance_macros, names_this_crate,
     own_ext_bound_trait_ident, own_ext_policy_ident, parent_module_ident, sealed_check_ident,
 };
 use proc_macro2::TokenStream as TokenStream2;
@@ -459,14 +459,13 @@ fn validate_fully_qualified_path(path: &Path, arg_name: &str) -> syn::Result<()>
     {
         let first = &path.segments.first().unwrap().ident;
         // Another crate's class may have the name of one of this crate's.
-        if first != "crate" && !may_be_another_crate(first) {
+        if first != "crate" && names_this_crate(first) {
             let msg = format!(
                 "#[class]: `{arg_name} = {first}::..::{bare_name}` names a class declared in this same \
-                 crate, but doesn't start with `crate::` — a local alias like `{first}::` (e.g. `use \
-                 crate as {first};`) doesn't resolve once embedded in this class's generated \
+                 crate, but doesn't start with `crate::` — a local alias like `{first}::` \
+                 doesn't resolve once embedded in this class's generated \
                  `__elwindui_inherit_*!` macro chain and expanded from a different module. Write the \
-                 full path starting with `crate::` instead, or with the crate's own name if the class \
-                 is another crate's."
+                 full path starting with `crate::` instead."
             );
             return Err(syn::Error::new_spanned(path, msg));
         }
@@ -4376,13 +4375,11 @@ fn expand_struct(
     });
 
     let deref_shadow = args.inherits.as_ref().map(|ty| {
+        let deref = base_deref(class_name, generics, &quote! { #ty }, quote! { &self.base });
         quote! {
             #[cfg(rust_analyzer)]
             #[allow(unexpected_cfgs)]
-            impl #impl_generics std::ops::Deref for #class_name #ty_generics #where_clause {
-                type Target = #ty;
-                fn deref(&self) -> &Self::Target { &self.base }
-            }
+            #deref
         }
     });
 

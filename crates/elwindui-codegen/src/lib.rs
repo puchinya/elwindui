@@ -1852,14 +1852,9 @@ pub fn generate_component_from_item_struct(
     let (component_def, view_def) =
         component_frontend::component_and_view_from_item_struct(base.clone(), item_struct)?;
 
-    // Each class of a chain names accessors after itself (`as_card`).
-    let name = &component_def.name;
-    if let Some(base) = &base
-        && codegen::dsl_type_ident(base) == *name
-    {
-        return Err(format!(
-            "`{name}`: a component cannot have the name of its base `{base}` — rename it"
-        ));
+    let base_name_error = |base| component_frontend::base_name_error(&component_def.name, base);
+    if let Some(error) = base.as_deref().and_then(base_name_error) {
+        return Err(error);
     }
 
     let shadow = rust_analyzer_shadow::build_component_struct_shadow(

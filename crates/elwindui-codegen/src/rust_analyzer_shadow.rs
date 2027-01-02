@@ -47,7 +47,9 @@
 //! lifecycle code; read-only fields receive no writable impl.
 
 use crate::ast::{self, ComponentDef};
-use crate::codegen::{dsl_type_ident, is_external_host_composition_base};
+use crate::codegen::{
+    dsl_type_ident, is_external_host_composition_base, own_type_alias, own_type_alias_ident,
+};
 use crate::macro_route::{
     concrete_alias, concrete_alias_ident, inheritance_macros, own_ext_bound_trait_ident,
     own_ext_policy_ident, parent_link_ident, parent_module_ident, sealed_check_ident,
@@ -221,8 +223,8 @@ fn template_capability_macro_ident(name: &str) -> syn::Ident {
 /// Component registry (`component_frontend::same_crate_components`) real generation depends on, so it
 /// resolves identically regardless of rust-analyzer's own macro expansion order.
 ///
-/// `base` is `component.base.as_deref()` — the bare ancestor name (a builtin or, when
-/// `component.base_path` is set, a same-crate user component), when this component declares one.
+/// `base` is `component.base.as_deref()` — the ancestor's name, when this component declares one: bare for
+/// a builtin and for a component of this crate, the whole path for one of another crate.
 /// Emits a `Deref<Target = <ancestor>>` for it (matching `class.rs`'s own `deref_shadow`) so
 /// rust-analyzer's autoderef-based method resolution can still walk to the ancestor's own methods —
 /// `codegen::immediate_base_qualified_path` is reused unchanged for a same-crate user ancestor's own
@@ -461,12 +463,11 @@ pub(crate) fn build_component_struct_shadow(
     let deref_shadow = match base {
         Some(base_name) => {
             let target = base_type_path(component, base_name);
-            Some(quote! {
-                impl std::ops::Deref for #ident {
-                    type Target = #target;
-                    fn deref(&self) -> &Self::Target { unreachable!() }
-                }
-            })
+            let generics = syn::Generics::default();
+            let body = quote! { unreachable!() };
+            Some(crate::macro_route::base_deref(
+                ident, &generics, &target, body,
+            ))
         }
         None => None,
     };
@@ -673,11 +674,14 @@ fn id_accessor_shadow(
     }
     let qualified = (!qualified.is_empty()).then(|| quote! { impl #ident { #qualified } });
     let unqualified = (!unqualified.is_empty()).then(|| {
+        let own = own_type_alias_ident(&ident.to_string());
+        let alias = own_type_alias(ident, false);
         quote! {
+            #alias
             const _: () = {
                 #[allow(unused_imports)]
                 use elwindui::ui::*;
-                impl #ident { #unqualified }
+                impl #own { #unqualified }
             };
         }
     });
@@ -1085,7 +1089,7 @@ mod tests {
         );
         assert!(s.contains("std :: rc :: Rc < Self >"), "{s}");
         assert!(s.contains("fn layout_spacing (& self) -> f32"), "{s}");
-        assert!(s.contains("impl std :: ops :: Deref for ShadowDemo"), "{s}");
+        assert!(s.contains("std :: ops :: Deref for ShadowDemo"), "{s}");
         assert!(s.contains("elwindui :: ui :: Window"), "{s}");
         assert!(
             !s.contains("__view_owner"),
@@ -1151,7 +1155,7 @@ mod tests {
                 .expect("tray struct shadow should build");
         parses_as_items(&shadow);
         let s = shadow.to_string();
-        assert!(s.contains("impl std :: ops :: Deref for ShadowDemo"), "{s}");
+        assert!(s.contains("std :: ops :: Deref for ShadowDemo"), "{s}");
         assert!(s.contains("elwindui :: ui :: TrayIcon"), "{s}");
         assert!(
             s.contains("impl elwindui :: core :: ui :: TrayIconExt for ShadowDemo"),

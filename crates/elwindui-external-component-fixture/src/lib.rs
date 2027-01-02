@@ -232,6 +232,20 @@ impl ExternalInheritBase {}
 
 /// Issue #166: a view-less middle ancestor in the defining crate; `heading` stays declared only on
 /// `ExternalInheritBase`, two hops above a downstream leaf.
+#[component(inherits VerticalLayout)]
+pub struct ExternalDescribed {
+    #[prop(default = 1)]
+    cells: i32,
+}
+
+#[component]
+impl ExternalDescribed {
+    #[overridable]
+    fn describe(&self, mark: &str) -> String {
+        format!("external{mark}")
+    }
+}
+
 #[component(inherits crate::ExternalInheritBase)]
 pub struct ExternalInheritMiddle {
     #[prop(default = 0)]

@@ -14,10 +14,18 @@ error: #[elwindui::component]: `ExternalInheritMiddle`: a component cannot have 
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: `Second`: a component cannot inherit itself through its bases
-  --> tests/ui/inherits_path_rules.rs:59:1
+error: #[elwindui::component]: `ExternalRawMiddle`: a component cannot have the name of its base `elwindui_external_component_fixture::ExternalRawMiddle` — rename it
+  --> tests/ui/inherits_path_rules.rs:53:1
    |
-59 | #[elwindui::component(inherits crate::First)]
+53 | #[elwindui::component(inherits elwindui_external_component_fixture::ExternalRawMiddle)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: `Second`: a component cannot inherit itself through its bases
+  --> tests/ui/inherits_path_rules.rs:65:1
+   |
+65 | #[elwindui::component(inherits crate::First)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: this error originates in the attribute macro `elwindui::component` (in Nightly builds, run with -Z macro-backtrace for more info)

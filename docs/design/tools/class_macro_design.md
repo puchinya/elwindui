@@ -35,9 +35,9 @@ pathの解決も、全体を通じて同じ規律に従う。各呼び出し側�
 - `__elwindui_parent`: 親の `__elwindui_macros_of_<Parent>`。
 - `__ElwindUIConcrete`: class自身の型の別名（`pub type`）。再exportではないので、classの可視性がmoduleより狭くてもよい。
 
-各段は `<module>::__elwindui_inherit_Name_classify!` のように自分のmacroを呼び、親へは `<module>::__elwindui_parent` を渡して進む。`__elwindui_parent`の元は、classの隣に置く`__elwindui_parent_of_<Name>`である。`inherits`のpathは、利用者が書いた場所でしか解決できないためである（`use some_crate as external;`の別名や、crateと同じ名前のmodule）。この`use`と、classの`__elwindui_macros_of_<Name>`は、親の方針macroの`@link`が書く。pathが誤っているとき、見つからないmacroの名前だけがエラーに出る。
+各段は `<module>::__elwindui_inherit_Name_classify!` のように自分のmacroを呼び、親へは `<module>::__elwindui_parent` を渡して進む。`__elwindui_parent`の元は、classの隣に置く`__elwindui_parent_of_<Name>`である。`inherits`のpathは、利用者が書いた場所でしか解決できないためである（`use some_crate as external;`の別名や、crateと同じ名前のmodule）。この`use`と、classの`__elwindui_macros_of_<Name>`は、親の方針macroの`@link`が書く。pathの最後のmoduleに基底がないとき、見つからない`__elwindui_macros_of_<Parent>`などの名前がエラーに出る。途中のmoduleがないときは、そのmoduleの名前を挙げる`unresolved import`も出る。
 
-親が自分のcrateのclassかどうかは、`inherits`のpathが`crate`から始まり、かつ同じ名前のclassが自分のcrateに登録済みであることで決める。別のcrateに同じ名前のclassがあっても取り違えない。自分のcrateのclassを`crate`以外から書いた誤りは、先頭の名前がrustcのcommand lineの`--extern`にないことで見分ける。rust-analyzerの中ではcommand lineがないので、この誤りを報告しない。
+親が自分のcrateのclassかどうかは、`inherits`のpathが`crate`から始まり、かつ同じ名前のclassが自分のcrateに登録済みであることで決める。別のcrateに同じ名前のclassがあっても取り違えない。自分のcrateのclassを`self`、`super`、`extern crate self as me;`の別名から書いた誤りは、`#[class]`が報告する。`use`で付けた別名は、自分のcrateの別名か別のcrateの別名かを見分けられないので、別のcrateとして扱う。自分のcrateの別名だったときは、rustcの禁止にかかる。
 
 途中の型のpathを埋め込まないので、基底が非公開のmoduleにあっても、その派生が見える場所なら、同じcrateからも別のcrateからも継承できる。crate rootのpathも使わない。
 
@@ -60,6 +60,8 @@ pathの解決も、全体を通じて同じ規律に従う。各呼び出し側�
 項目をまたぐclassの情報は、コンパイル単位のregistryに保存する。別々の利用側のcrateが互いを汚染しないように、キーを付ける。ソースの順序への依存は最小にするが、rust-analyzerは、通常のrustcでは起きない順序で、不完全なファイルを展開することがある。
 
 rust-analyzer用のshadowの展開は、rustcの出力を変えずに、名前解決に十分な生成の構造を提供する。利用者の宣言のspanは、可能な範囲で、生成した公開の項目と転送の呼び出しに維持する。このため、診断とbreakpointはソースを指す。
+
+rust-analyzer用の`Deref`は`base_deref`が作る。基底は派生より可視性が狭くてもよいが、`type Target`に基底の型を直接書くと、その場合にE0446になる。そこで、基底の型はprivateなtraitの関連型に置き、`Target`にはそのtraitの境界で決まる型パラメータを書く。
 
 ## 形状macroのprotocol（`__elwindui_props_*!`）
 

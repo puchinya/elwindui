@@ -4379,6 +4379,38 @@ fn shift_base_shadow_calls(body: syn::Block, name: &str) -> syn::Block {
     syn::parse2(shifted).expect("only names of methods were replaced")
 }
 
+/// The body that calls the method of the same name on the base.
+fn call_of_the_base(method: &MethodDef) -> syn::Block {
+    let name = format_ident!("{}", method.name.trim_start_matches(BASE_SHADOW));
+    let arguments = method
+        .params
+        .iter()
+        .map(|(name, _)| format_ident!("{name}"));
+    syn::parse_quote! { { self.base.#name(#(#arguments),*) } }
+}
+
+/// The methods of a base, as its derived class takes them. A body that calls into the base's own
+/// base (`call_of_the_base`) means another class there, so that method is called on the base
+/// instead of being copied, and its private copies stay behind.
+fn call_what_reaches_past_the_base(methods: Vec<MethodDef>) -> Vec<MethodDef> {
+    let original = |method: &MethodDef| method.name.trim_start_matches(BASE_SHADOW).to_string();
+    let past: HashSet<String> = methods
+        .iter()
+        .filter(|method| method.body == call_of_the_base(method))
+        .map(original)
+        .collect();
+    methods
+        .into_iter()
+        .filter(|method| method.name == original(method) || !past.contains(&original(method)))
+        .map(|mut method| {
+            if past.contains(&method.name) {
+                method.body = call_of_the_base(&method);
+            }
+            method
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_effective_methods<'m>(
     from: &'m Module,
     c: &ComponentDef,
@@ -4389,6 +4421,7 @@ pub(crate) fn resolve_effective_methods<'m>(
         if base != "NativeControl" {
             if let Some((base_module, base_c)) = find_component_and_module(from, base, modules) {
                 let base_methods = resolve_effective_methods(base_module, base_c, modules);
+                let base_methods = call_what_reaches_past_the_base(base_methods);
                 let overridden: HashSet<&str> = c
                     .methods
                     .iter()
@@ -4418,6 +4451,20 @@ pub(crate) fn resolve_effective_methods<'m>(
         let mut m = m.clone();
         if m.is_override {
             m.body = rewrite_base_calls(m.body, &format_ident!("self"));
+            let shadow = format!("{BASE_SHADOW}{}", m.name);
+            let body = &m.body;
+            if contains_ident(&quote! { #body }, &shadow)
+                && !result.iter().any(|known: &MethodDef| known.name == shadow)
+            {
+                // The base, or the one of its bases that declares the method, is in another crate.
+                result.push(MethodDef {
+                    name: shadow,
+                    is_virtual: false,
+                    is_override: false,
+                    body: call_of_the_base(&m),
+                    ..m.clone()
+                });
+            }
         }
         result.push(m);
     }
@@ -6408,6 +6455,30 @@ fn environment_key_type_by_name(
     }
 }
 
+/// The name by which a generated component's own code refers to its type. Code that builds elements
+/// imports `elwindui::ui::*` in its own block, where a component named like something there
+/// (`Grid`) would otherwise be hidden. The trait's is the same with `Ext`.
+pub(crate) fn own_type_alias_ident(name: &str) -> syn::Ident {
+    format_ident!("__ElwindUIOwn_{name}")
+}
+
+/// Declares `own_type_alias_ident` beside the component, and the trait's if it has one.
+pub(crate) fn own_type_alias(name: &syn::Ident, has_ext: bool) -> TokenStream {
+    let alias = own_type_alias_ident(&name.to_string());
+    let ext = has_ext.then(|| {
+        let (ext, alias) = (format_ident!("{name}Ext"), format_ident!("{alias}Ext"));
+        quote! {
+            #[allow(unused_imports)]
+            use #ext as #alias;
+        }
+    });
+    quote! {
+        #[allow(dead_code, non_camel_case_types)]
+        type #alias = #name;
+        #ext
+    }
+}
+
 // PR #169 review remediation, round 3 (A2/AD-R3-2/AD-R3-4): `source_component` is the literal,
 // un-flattened `ComponentDef` this Component's own source actually declares (never
 // `info.effective_fields`-flattened) — the only input `component_public_shape` may ever receive
@@ -7060,8 +7131,9 @@ fn generate_view(
     };
     let view = &isolated_view;
     let target_name = view.target.clone();
-    let target = format_ident!("{}", target_name);
-    let target_ext = format_ident!("{}Ext", target_name);
+    let struct_ident = format_ident!("{}", target_name);
+    let target = own_type_alias_ident(&target_name);
+    let target_ext = format_ident!("{}Ext", target);
     let has_own_view = find_view(from, &target_name).is_some();
     // A component-level `template: template_view!` is an explicit typed template declaration.
     // Environment selection is performed through the generic ControlTemplate<C> slot; no
@@ -7151,7 +7223,6 @@ fn generate_view(
             view
         };
     // `#[class]` derives an `XExt` trait from the component struct `X`.
-    let struct_ident = target.clone();
 
     // The component's own `#[param]`-shaped fields (no initializer) become `new`'s positional
     // arguments and private struct fields — e.g. `NotepadWindow`'s `#[param] #[inject] vm:
@@ -7683,12 +7754,19 @@ fn generate_view(
     // leading slice. Forwarded verbatim to the base's own `create_<snake case>(..)` factory to build
     // this component's `base` field; the (usually empty) remainder are this component's own extra
     // struct fields, unrelated to the base.
-    let base_param_count = component
-        .base
-        .as_deref()
-        .and_then(|base| table.resolve(from, base))
-        .map(|info| info.param_fields.len())
-        .unwrap_or(0);
+    let base_param_count = match external_base_params(&component.name) {
+        // A same-crate base whose own base is in another crate: its table entry does not list them.
+        Some(required) => param_names
+            .iter()
+            .take_while(|name| required.iter().any(|known| *name == known))
+            .count(),
+        None => component
+            .base
+            .as_deref()
+            .and_then(|base| table.resolve(from, base))
+            .map(|info| info.param_fields.len())
+            .unwrap_or(0),
+    };
     let forward_param_names = &param_names[..base_param_count.min(param_names.len())];
     // For `is_inherited_view_composition`: the forwarded params above are fully consumed building `base`
     // (`field_inits`'s `base: create_<base>(..)`) — storing them *again* as this component's own
@@ -12538,6 +12616,7 @@ fn generate_view(
         generated_props_macro,
     );
 
+    let own_type_alias = own_type_alias(&struct_ident, is_composed);
     let generated = if is_composed {
         // A component-level template takes the specialized path above and returns from
         // `__build_view`; it has no ordinary authored-view construction to emit after that path.
@@ -12720,7 +12799,7 @@ fn generate_view(
             #(#generated_class_fixed_decls)*
             #generated_class_constructor_inputs
             #generated_class_content_decl
-            pub struct #target {
+            pub struct #struct_ident {
                 #(#plain_required_names: #plain_required_types,)*
                 #cell_required_field_decls
                 #own_default_field_decls
@@ -12758,8 +12837,9 @@ fn generate_view(
             #root_input_errors
             #computed_override_checks
 
+            #own_type_alias
             #[elwindui::class]
-            impl #target {
+            impl #struct_ident {
                 #class_construct
 
                 // Runs automatically, exactly once, right after `#[class]`'s auto-generated `new()`
@@ -12877,6 +12957,7 @@ fn generate_view(
             }
         };
         quote! {
+            #own_type_alias
             #[allow(non_camel_case_types)]
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             pub enum #component_property_enum {
@@ -20220,7 +20301,7 @@ fn emit_deferred_view_value(
              (Issue #162 Step 6 / PR #165 A3) — this is an elwindui-codegen bug, not a user error"
         )
     });
-    let target = format_ident!("{}", lexical_owner_name);
+    let target = own_type_alias_ident(lexical_owner_name);
     // PR #165 review remediation, A3 (second half): when this factory expression is itself being
     // emitted *inside an already-lowered hidden Component* (`ctx.implicit_owner.is_some()` — a
     // `DeferredView` nested inside another `DeferredView`'s own body), `self` here is that outer
@@ -30181,7 +30262,7 @@ mod tests {
         let cache_key = crate::template_property_key("cache");
         let cache_impl = rendered
             .find(&format!(
-                "TemplateProperty < {cache_key}u64 > for GatedLayout"
+                "TemplateProperty < {cache_key}u64 > for __ElwindUIOwn_GatedLayout"
             ))
             .expect("the gated tokens keep the existing bridge");
         assert!(layout_gate < cache_impl, "{rendered}");
@@ -30192,7 +30273,7 @@ mod tests {
         let extra_key = crate::template_property_key("extra");
         let extra_impl = rendered
             .find(&format!(
-                "TemplateProperty < {extra_key}u64 > for ExplicitTemplate"
+                "TemplateProperty < {extra_key}u64 > for __ElwindUIOwn_ExplicitTemplate"
             ))
             .expect("an explicit template keeps its bridge");
         assert!(
@@ -32827,7 +32908,7 @@ struct NotepadWindow {
         // wiring closure captures an owned `Rc<NotepadWindow>` rather than trying to move a
         // borrowed `&self` into a `'static` closure.
         assert!(window_str.contains("__self_weak"));
-        assert!(window_str.contains("downcast :: < NotepadWindow >"));
+        assert!(window_str.contains("downcast :: < __ElwindUIOwn_NotepadWindow >"));
     }
 
     /// Unlike `viewmodel_module_from_rust` (used by other tests), registers the viewmodel module at
@@ -33611,18 +33692,18 @@ struct NotepadWindow {
         );
         assert!(
             generated.contains(&format!(
-                "__ElwinduiInheritedTemplateTarget : elwindui :: core :: ui :: TemplateProperty < {title}u64 , Value = < TplBase as elwindui :: core :: ui :: TemplateProperty < {title}u64 >> :: Value , >"
+                "__ElwinduiInheritedTemplateTarget : elwindui :: core :: ui :: TemplateProperty < {title}u64 , Value = < __ElwindUIOwn_TplBase as elwindui :: core :: ui :: TemplateProperty < {title}u64 >> :: Value , >"
             )),
             "{generated}"
         );
         assert!(
-            generated.contains("! (@ default_template TplLeaf ,"),
+            generated.contains("! (@ default_template __ElwindUIOwn_TplLeaf ,"),
             "the view-less descendant installs the inherited template: {generated}"
         );
         // D2/D6: one factory. The declaring component's own default is the generic factory
         // instantiated for itself, and no second concrete factory body is emitted.
         assert!(
-            generated.contains("< TplBase > :: __elwindui_default_template :: < TplBase > ()"),
+            generated.contains("< __ElwindUIOwn_TplBase > :: __elwindui_default_template :: < __ElwindUIOwn_TplBase > ()"),
             "{generated}"
         );
         assert_eq!(

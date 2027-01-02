@@ -18,8 +18,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use elwindui_codegen::macro_route::{
-    concrete_alias, concrete_alias_ident, inheritance_macros, own_ext_bound_trait_ident,
-    own_ext_policy_ident, parent_link_ident, parent_module_ident, sealed_check_ident,
+    base_deref, concrete_alias, concrete_alias_ident, inheritance_macros,
+    own_ext_bound_trait_ident, own_ext_policy_ident, parent_link_ident, parent_module_ident,
+    sealed_check_ident,
 };
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -280,6 +281,14 @@ pub(crate) fn classify_struct(args: &ComponentArgs, item: &syn::ItemStruct) -> s
 
 /// Expands a class-backed `struct` through the `#[class]` layer.
 pub(crate) fn expand_struct(args: &ComponentArgs, item: syn::ItemStruct) -> TokenStream2 {
+    if let Some(base) = &args.base {
+        let name = item.ident.to_string();
+        let path = quote! { #base }.to_string().replace(' ', "");
+        if let Some(error) = elwindui_codegen::component_frontend::base_name_error(&name, &path) {
+            let error = format!("#[elwindui::component]: {error}");
+            return syn::Error::new_spanned(base, error).to_compile_error();
+        }
+    }
     let mut constructor_inputs = None;
     for attr in &item.attrs {
         if attr.path().is_ident("constructor_inputs") {
@@ -593,6 +602,12 @@ fn rust_analyzer_shadow(info: &ClassBackedStruct, item: &syn::ItemImpl) -> Token
         f.vis = syn::parse_quote! { pub };
         methods.push(f);
     }
+    let deref = base_deref(
+        ident,
+        &syn::Generics::default(),
+        &quote! { #base },
+        quote! { &self.base },
+    );
     quote! {
         #[cfg(rust_analyzer)]
         #[allow(unexpected_cfgs, dead_code)]
@@ -613,12 +628,7 @@ fn rust_analyzer_shadow(info: &ClassBackedStruct, item: &syn::ItemImpl) -> Token
 
         #[cfg(rust_analyzer)]
         #[allow(unexpected_cfgs)]
-        impl std::ops::Deref for #ident {
-            type Target = #base;
-            fn deref(&self) -> &Self::Target {
-                &self.base
-            }
-        }
+        #deref
     }
 }
 

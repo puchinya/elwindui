@@ -809,6 +809,14 @@ pub fn register_same_crate_component(
         .insert((compiling_crate_key(), name.to_string()), stored);
 }
 
+/// The error for a component that has the name of its base. Each class of a chain names accessors
+/// after itself (`as_card`).
+pub fn base_name_error(name: &str, base: &str) -> Option<String> {
+    (crate::codegen::dsl_type_ident(base) == *name).then(|| {
+        format!("`{name}`: a component cannot have the name of its base `{base}` — rename it")
+    })
+}
+
 /// Whether `name`, which inherits `base`, is among its own bases in this crate.
 pub fn inherits_itself(name: &str, base: Option<&str>) -> bool {
     let store = same_crate_components().lock().unwrap();

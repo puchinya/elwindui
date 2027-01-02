@@ -72,7 +72,7 @@ fn crate_name() -> Ident {
 }
 
 /// The command line of rustc, in whose process this runs. rust-analyzer's proc-macro server has its
-/// own, which names neither a source file nor a dependency.
+/// own, which names no source file.
 fn rustc_arguments() -> Vec<String> {
     std::env::args()
         .skip(1)
@@ -87,31 +87,48 @@ fn rustc_arguments() -> Vec<String> {
         .collect()
 }
 
-/// Whether `name` can be another crate: a dependency of this one, or not known to be none of them,
-/// in rust-analyzer.
-pub fn may_be_another_crate(name: &Ident) -> bool {
-    static DEPENDENCIES: OnceLock<Vec<String>> = OnceLock::new();
-    let dependencies = DEPENDENCIES.get_or_init(|| dependencies_in(&rustc_arguments()));
-    let keyword = name == "self" || name == "super";
-    !keyword && (dependencies.is_empty() || dependencies.iter().any(|known| name == known))
+/// The `Deref` to the base by which rust-analyzer finds the methods of the bases. `Target` is a
+/// parameter that a private trait fixes, because the base may be less visible than the class, and
+/// an associated type may not name such a type (E0446).
+pub fn base_deref(
+    class: &Ident,
+    generics: &syn::Generics,
+    base: &TokenStream,
+    body: TokenStream,
+) -> TokenStream {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let mut with_base = generics.clone();
+    with_base.params.push(syn::parse_quote!(__ElwinduiBase));
+    with_base
+        .make_where_clause()
+        .predicates
+        .push(syn::parse_quote!(Self: __ElwinduiInherits<Base = __ElwinduiBase>));
+    let (deref_generics, _, deref_where) = with_base.split_for_impl();
+    quote! {
+        const _: () = {
+            trait __ElwinduiInherits {
+                type Base;
+                fn base(&self) -> &Self::Base;
+            }
+            impl #impl_generics __ElwinduiInherits for #class #ty_generics #where_clause {
+                type Base = #base;
+                fn base(&self) -> &Self::Base { #body }
+            }
+            impl #deref_generics std::ops::Deref for #class #ty_generics #deref_where {
+                type Target = __ElwinduiBase;
+                fn deref(&self) -> &Self::Target { __ElwinduiInherits::base(self) }
+            }
+        };
+    }
 }
 
-/// The names in `--extern [options:]name[=path]`.
-fn dependencies_in(arguments: &[String]) -> Vec<String> {
-    let following = arguments
-        .windows(2)
-        .filter(|pair| pair[0] == "--extern")
-        .map(|pair| pair[1].as_str());
-    let joined = arguments
-        .iter()
-        .filter_map(|argument| argument.strip_prefix("--extern="));
-    following
-        .chain(joined)
-        .map(|value| {
-            let name = value.split('=').next().unwrap_or(value);
-            name.rsplit(':').next().unwrap_or(name).to_string()
-        })
-        .collect()
+/// Whether a path that starts with `name` leads into this crate, as far as the name tells. A name
+/// that a `use` gave is not known.
+pub fn names_this_crate(name: &Ident) -> bool {
+    name == "crate"
+        || name == "self"
+        || name == "super"
+        || self_aliases().iter().any(|alias| name == alias)
 }
 
 /// The names that `extern crate self as me;` gives this crate at its root, the source file that
@@ -769,23 +786,6 @@ mod tests {
         assert_eq!(
             routed(&mut router, other),
             quote! { you::__elwindui_ctor_A!(@extern @new you::A) }.to_string()
-        );
-    }
-
-    #[test]
-    fn the_dependencies_are_read_from_the_command_line() {
-        let arguments = [
-            "--crate-name",
-            "app",
-            "--extern",
-            "liba=/target/libliba.rlib",
-            "--extern",
-            "priv,noprelude:libb=C:/target/libb.rlib",
-            "--extern=proc_macro",
-        ];
-        assert_eq!(
-            dependencies_in(&arguments.map(str::to_string)),
-            ["liba", "libb", "proc_macro"]
         );
     }
 

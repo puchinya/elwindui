@@ -376,6 +376,243 @@ mod same_name_as_a_base {
     }
 }
 
+/// Components that inherit one whose base is in another crate.
+mod past_this_crate {
+    use elwindui_external_component_fixture::{
+        ExternalDescribedExt as _, ExternalRequiredBaseExt as _,
+    };
+
+    #[elwindui::component(inherits elwindui_external_component_fixture::ExternalDescribed)]
+    pub struct Describes {
+        #[prop(default = 2)]
+        own: i32,
+        body: view! {
+            TextBlock { text: format!("{own}") }
+        },
+    }
+
+    #[elwindui::component]
+    impl Describes {
+        #[overrides]
+        fn describe(&self, mark: &str) -> String {
+            format!("first {}", base::describe(mark))
+        }
+    }
+
+    #[elwindui::component(inherits crate::past_this_crate::Describes)]
+    pub struct TakesIt {
+        #[prop(default = 3)]
+        taken: i32,
+    }
+
+    #[elwindui::component]
+    impl TakesIt {}
+
+    #[elwindui::component(inherits crate::past_this_crate::TakesIt)]
+    pub struct AddsToIt {
+        #[prop(default = 4)]
+        added: i32,
+    }
+
+    #[elwindui::component]
+    impl AddsToIt {
+        #[overrides]
+        fn describe(&self, mark: &str) -> String {
+            format!("third {}", base::describe(mark))
+        }
+    }
+
+    #[elwindui::component(inherits crate::past_this_crate::AddsToIt)]
+    pub struct TakesBoth {
+        #[prop(default = 5)]
+        last: i32,
+        body: view! {
+            TextBlock { text: format!("{last}") }
+        },
+    }
+
+    #[elwindui::component]
+    impl TakesBoth {}
+
+    #[test]
+    fn a_method_that_calls_its_base_is_inherited() {
+        let first = elwindui::new!(crate::past_this_crate::Describes());
+        assert_eq!(first.describe("!"), "first external!");
+        let second = elwindui::new!(crate::past_this_crate::TakesIt(cells: 9));
+        assert_eq!(
+            (second.cells(), second.describe("!")),
+            (9, "first external!".to_string())
+        );
+        let third = elwindui::new!(crate::past_this_crate::AddsToIt());
+        assert_eq!(third.describe("!"), "third first external!");
+        let fourth = elwindui::new!(crate::past_this_crate::TakesBoth());
+        assert_eq!(fourth.describe("!"), "third first external!");
+    }
+
+    #[elwindui::component(inherits elwindui_external_component_fixture::ExternalRequiredBase)]
+    pub struct Requires {
+        #[prop(default = 1)]
+        level: i32,
+        body: view! {
+            TextBlock { text: format!("{level}") }
+        },
+    }
+
+    #[elwindui::component]
+    impl Requires {}
+
+    #[elwindui::component(inherits crate::past_this_crate::Requires)]
+    pub struct RequiresToo {
+        #[prop(default = 2)]
+        own: i32,
+    }
+
+    #[elwindui::component]
+    impl RequiresToo {}
+
+    /// Adds a required input of its own, without a view and over the other crate's directly.
+    #[elwindui::component(inherits elwindui_external_component_fixture::ExternalRequiredBase)]
+    pub struct RequiresMore {
+        #[param]
+        more: i32,
+    }
+
+    #[elwindui::component]
+    impl RequiresMore {}
+
+    /// And over those of this crate.
+    #[elwindui::component(inherits crate::past_this_crate::RequiresToo)]
+    pub struct RequiresMoreToo {
+        #[param]
+        more: i32,
+    }
+
+    #[elwindui::component]
+    impl RequiresMoreToo {}
+
+    #[elwindui::component(inherits crate::past_this_crate::RequiresMoreToo)]
+    pub struct RequiresMost {
+        #[param]
+        most: i32,
+    }
+
+    #[elwindui::component]
+    impl RequiresMost {}
+
+    #[test]
+    fn required_inputs_are_added_at_every_level() {
+        let direct = elwindui::new!(crate::past_this_crate::RequiresMore(
+            title: "a",
+            count: 1usize,
+            more: 2,
+        ));
+        assert_eq!(
+            (direct.title(), direct.count(), direct.more()),
+            ("a".to_string(), 1, 2)
+        );
+        let most = elwindui::new!(crate::past_this_crate::RequiresMost(
+            title: "b",
+            count: 3usize,
+            more: 4,
+            most: 5,
+        ));
+        assert_eq!((most.title(), most.count()), ("b".to_string(), 3));
+        assert_eq!((most.more(), most.most()), (4, 5));
+    }
+
+    #[test]
+    fn required_inputs_reach_the_other_crate() {
+        let built = elwindui::new!(crate::past_this_crate::RequiresToo(title: "t", count: 3usize));
+        assert_eq!((built.title(), built.count()), ("t".to_string(), 3));
+        assert_eq!((built.level(), built.own()), (1, 2));
+    }
+}
+
+/// Components named like something that ElwindUI has.
+mod named_like_a_builtin {
+    #[elwindui::component(inherits VerticalLayout)]
+    pub struct Grid {
+        #[prop(default = 1)]
+        cells: i32,
+        #[prop(default = vec![1, 2])]
+        rows: Vec<i32>,
+        #[computed(expr = format!("{cells}!"))]
+        label: String,
+        body: view! {
+            #[id("first")]
+            let first = TextBlock { text: label };
+            first
+            if cells > 1 {
+                Button { text: "one", on_click: || { cells += 1; } }
+            }
+            for row in rows {
+                TextBlock { text: format!("{row}") }
+            }
+        },
+    }
+
+    #[elwindui::component]
+    impl Grid {
+        #[overridable]
+        fn more(&self) {
+            self.set_cells(self.cells() + 1);
+        }
+    }
+
+    #[elwindui::component(inherits crate::named_like_a_builtin::Grid)]
+    pub struct HorizontalLayout {
+        #[prop(default = 7)]
+        own: i32,
+    }
+
+    #[elwindui::component]
+    impl HorizontalLayout {}
+
+    #[elwindui::component(inherits ContentControl)]
+    pub struct Button {
+        #[prop(default = "a".to_string())]
+        caption: String,
+        template: template_view!(|parent: Self| {
+            TextBlock {
+                text: parent.caption,
+            }
+        }),
+    }
+
+    #[elwindui::component]
+    impl Button {}
+
+    #[elwindui::component(inherits Window)]
+    pub struct TabView {
+        #[prop(default = 3)]
+        cells: i32,
+        body: view! {
+            crate::named_like_a_builtin::Grid { cells: cells }
+        },
+    }
+
+    #[elwindui::component]
+    impl TabView {}
+
+    #[test]
+    fn each_is_itself() {
+        let grid = elwindui::new!(crate::named_like_a_builtin::Grid(cells: 2));
+        grid.more();
+        assert_eq!(
+            (
+                grid.cells(),
+                grid.label(),
+                grid.first().text.borrow().to_string()
+            ),
+            (3, "3!".to_string(), "3!".to_string())
+        );
+        let derived = elwindui::new!(crate::named_like_a_builtin::HorizontalLayout(cells: 5));
+        assert_eq!((derived.cells(), derived.own()), (5, 7));
+        let button = elwindui::new!(crate::named_like_a_builtin::Button(caption: "b"));
+        assert_eq!(button.caption(), "b");
+    }
+}
+
 /// A class over a component of another crate, and a class over that class.
 mod class_over_component {
     use elwindui::core::ui::UIElementExt;

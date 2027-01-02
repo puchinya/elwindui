@@ -49,6 +49,12 @@ pub struct ExternalInheritMiddle {
     level: i32,
 }
 
+// The same, with its storage written out.
+#[elwindui::component(inherits elwindui_external_component_fixture::ExternalRawMiddle)]
+pub struct ExternalRawMiddle {
+    extra: std::cell::Cell<i32>,
+}
+
 // Each other.
 #[elwindui::component(inherits crate::Second)]
 pub struct First {
